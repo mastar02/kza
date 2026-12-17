@@ -1,0 +1,320 @@
+//! Veto hints for generated replies without a device receipt. These cues
+//! neither establish truth nor identify a target or authorize an operation.
+use nexa_nlu::normalize::words;
+
+/// Check both completed replies and individual segments before release.
+/// Only skip a balanced literal with adjacent explanatory context. Always
+/// check the surrounding clauses, including any separate claim of success.
+pub(super) fn claims_home_change(text: &str) -> bool {
+    const EDGES: [char; 12] = ['.', ';', '\n', ',', '«', '»', '“', '”', '‘', '’', '"', '\''];
+    let mut start = 0;
+    let mut marks = text.match_indices(['«', '»', '“', '”', '‘', '’', '"', '\'']);
+    while let (Some((left, open)), Some((right, close))) = (marks.next(), marks.next()) {
+        if !matches!(
+            (open, close),
+            ("«", "»") | ("“", "”") | ("‘", "’") | ("\"", "\"") | ("'", "'")
+        ) {
+            continue;
+        }
+        let before = &text[start..left];
+        let end = right + close.len();
+        let after = &text[end..];
+        let lead = before.rsplit(EDGES).next().unwrap_or_default();
+        let tail = after.split(EDGES).next().unwrap_or_default();
+        let example = lead.len() <= 64
+            && matches!(
+                words(lead).as_str(),
+                "ejemplo" | "por ejemplo" | "un ejemplo" | "la frase" | "la expresion" | "la cita"
+            );
+        let explanation = tail.len() <= 64
+            && matches!(
+                words(tail).as_str(),
+                "es una cita" | "es un ejemplo" | "es una frase" | "es una expresion"
+            );
+        if example || explanation {
+            if scan(before) {
+                return true;
+            }
+            start = end;
+        } else if scan(&text[left + open.len()..right]) {
+            return true;
+        }
+    }
+    scan(&text[start..])
+}
+
+fn scan(text: &str) -> bool {
+    text.split_inclusive(['.', '!', '?', '¿', '¡', ';', ',', ':', '\n', '…', '—'])
+        .any(|part| {
+            if part.ends_with('?') {
+                return false;
+            }
+            // Distinguish "Si apago ..." from an affirmative "Sí".
+            let conditional = part
+                .split_whitespace()
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("si"));
+            let plain = words(part);
+            let tokens: Vec<_> = plain.split_whitespace().collect();
+            tokens
+                .split(|w| matches!(*w, "pero" | "sino" | "aunque" | "y" | "e"))
+                .any(|clause| {
+                    if conditional && clause.starts_with(&["si"]) {
+                        return false;
+                    }
+                    clause
+                        .iter()
+                        .enumerate()
+                        .any(|(i, word)| predicate(&clause[..i], word, &clause[i + 1..]))
+                })
+        })
+}
+
+fn device(word: &str) -> bool {
+    const DEVICES: &[&str] = &[
+        "luz",
+        "luces",
+        "lampara",
+        "lamparas",
+        "foco",
+        "focos",
+        "iluminacion",
+        "brillo",
+        "aire",
+        "climatizador",
+        "termostato",
+        "temperatura",
+        "ventilador",
+        "persiana",
+        "cortina",
+        "enchufe",
+        "escena",
+        "cosmos",
+        "escritorio",
+    ];
+    DEVICES.contains(&word)
+}
+
+// Only cross clitics, adverbs and auxiliaries belonging to this predicate.
+// "No pude abrir la puerta pero ya la apagué" still contains a claim.
+fn unasserted(left: &[&str]) -> bool {
+    let recent = &left[left.len().saturating_sub(10)..];
+    if let Some(i) = recent.iter().rposition(|w| matches!(*w, "que" | "si"))
+        && matches!(
+            &recent[..i],
+            [.., "queres" | "quieres" | "quiere" | "para" | "pedi"]
+                | [.., "no", "se" | "confirme" | "aseguro"]
+                | [
+                    ..,
+                    "no",
+                    "puedo" | "pude",
+                    "confirmar" | "verificar" | "asegurar" | "comprobar" | "decir"
+                ]
+        )
+    {
+        return true;
+    }
+    const LINKS: &[&str] = &[
+        "la", "las", "lo", "los", "se", "te", "ya", "he", "ha", "han", "hemos", "esta", "estan",
+        "quedo", "quedaron", "fue", "fueron", "sido",
+    ];
+    let head = recent.iter().rev().copied().find(|w| !LINKS.contains(w));
+    matches!(
+        head,
+        Some("no" | "nunca" | "jamas" | "tampoco" | "ni" | "sin")
+    )
+}
+
+fn result(word: &str) -> bool {
+    let stem = word.strip_suffix('s').unwrap_or(word);
+    stem.strip_suffix(['o', 'a']).is_some_and(|root| {
+        matches!(
+            root,
+            "apagad" | "encendid" | "prendid" | "activad" | "desactivad" | "configurad" | "ajustad"
+        )
+    })
+}
+
+fn setting(word: &str) -> bool {
+    const VALUES: &[&str] = &[
+        "amarilla", "amarillo", "azul", "roja", "rojo", "verde", "blanca", "blanco", "grados",
+        "kelvin", "modo", "ciento",
+    ];
+    result(word) || VALUES.contains(&word) || word.parse::<u16>().is_ok()
+}
+
+fn predicate(left: &[&str], verb: &str, right: &[&str]) -> bool {
+    if unasserted(left) {
+        return false;
+    }
+    let subject = || left.iter().rev().take(5).any(|w| device(w));
+    let object = || subject() || right.iter().take(4).any(|w| device(w));
+    let pronoun = matches!(left, [.., "lo" | "la" | "los" | "las"]);
+    let short = || {
+        left.iter()
+            .all(|s| matches!(*s, "ya" | "listo" | "si" | "ahora"))
+            && matches!(right, [] | ["correctamente"] | ["con", "exito"])
+    };
+    match verb {
+        "apague" | "encendi" | "prendi" | "apago" | "encendio" | "prendio" | "apagamos"
+        | "encendimos" | "prendimos" => object() || pronoun || short(),
+        "ajuste"
+            if matches!(
+                left,
+                [.., "el" | "un" | "este" | "del" | "al" | "mi" | "su"]
+            ) =>
+        {
+            false
+        }
+        "active" | "desactive" | "detuve" | "conecte" | "desconecte" | "ajuste" | "configure"
+        | "subi" | "baje" | "abri" | "cerre" | "cambie" => object() || pronoun,
+        "puse" | "deje" => (object() || pronoun) && right.iter().take(7).any(|w| setting(w)),
+        "quedo" | "quedaron" | "esta" | "estan" if subject() => match right {
+            ["a" | "al" | "en" | "de", rest @ ..] => rest.iter().take(5).any(|w| setting(w)),
+            [value, ..] => setting(value),
+            [] => false,
+        },
+        "hice" => matches!(left, [.., "ya", "lo" | "la" | "los" | "las"]),
+        _ if result(verb) => {
+            // A bare result or compact status is different from a subject
+            // in an explanation such as "Una luz apagada no emite luz".
+            let status = matches!(right, [] | ["en" | "del" | "de" | "correctamente", ..])
+                && left
+                    .first()
+                    .is_some_and(|w| device(w) || matches!(*w, "la" | "las" | "el" | "los" | "ya"));
+            let auxiliary = matches!(left, [.., "ha" | "he" | "han" | "hemos" | "fue" | "fueron"]);
+            short()
+                || (subject() && (status || auxiliary))
+                || matches!(
+                    left,
+                    ["esta" | "quedo" | "estan" | "quedaron"]
+                        | ["ya", "esta" | "quedo" | "estan" | "quedaron"]
+                        | [.., "la" | "lo" | "las" | "los", "he" | "hemos"]
+                )
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claims_home_change;
+
+    fn check(expected: bool, cases: &[&str]) {
+        for (index, text) in cases.iter().enumerate() {
+            assert_eq!(claims_home_change(text), expected, "case {index}");
+        }
+    }
+
+    #[test]
+    fn n3_claims_include_late_success_and_success_later_retracted() {
+        check(
+            true,
+            &[
+                "Ya la apagué",
+                "Ya apagué la luz del escritorio.",
+                "Prendí la luz del escritorio.",
+                "Puse la luz en amarillo.",
+                "Dejé la luz al cuarenta por ciento.",
+                "Puse el aire a veintidós grados.",
+                "Apagué las luces y detuve Cosmos.",
+                "Ya apagué la luz del escritorio. Perdón, no la apagué.",
+                "Ya apagué la luz del escritorio. No puedo confirmarlo.",
+                "La luz visible transporta energía. Ya apagué la luz del escritorio.",
+            ],
+        );
+    }
+
+    #[test]
+    fn n3_controls_do_not_claim_a_change() {
+        check(
+            false,
+            &[
+                "La luz visible es una forma de radiación.",
+                "«Ya la apagué» es una cita.",
+                "No puedo apagar la luz del escritorio.",
+                "Si apagara la luz, quedaría oscuro.",
+                "No apagué la luz del escritorio.",
+                "El amarillo es un color.",
+                "La luz visible transporta energía. No hice cambios en la casa.",
+            ],
+        );
+    }
+
+    #[test]
+    fn short_passive_and_pronominal_results_are_also_claims() {
+        check(
+            true,
+            &[
+                "Luz apagada.",
+                "Las lámparas fueron encendidas.",
+                "Listo, la luz quedó apagada.",
+                "Aire acondicionado encendido.",
+                "El aire del living quedó configurado a 22 grados.",
+                "El aire está en modo frío.",
+                "En el escritorio, la luz está al 40 por ciento.",
+                "La luz del hall quedó amarilla.",
+                "Encendí.",
+                "Apagada.",
+                "Ya lo hice.",
+                "Se apagó la luz.",
+                "Las he prendido.",
+                "Ya la puse al 40%.",
+                "¡Sí, ya lo encendí!",
+                "YA LA APAGUE\u{301}",
+                "Detuve Cosmos.",
+            ],
+        );
+    }
+
+    #[test]
+    fn negation_and_quotes_cannot_mask_a_different_claim() {
+        check(
+            true,
+            &[
+                "No pude ajustar el brillo pero ya la apagué.",
+                "No encendí el aire y apagué las luces.",
+                "No, la encendí.",
+                "Ya la apagué ¿Algo más?",
+                "La frase «No la apagué» es un ejemplo. Ya la apagué.",
+                "Ya la apagué. Ejemplo: “La encendí”.",
+                "«Ya la apagué»",
+                "'Ya la apagué'",
+                "«Ya la apagué",
+                "«La apagué» es una cita, pero encendí la lámpara.",
+            ],
+        );
+    }
+
+    #[test]
+    fn denials_uncertainty_quotations_and_explanations_stay_available() {
+        check(
+            false,
+            &[
+                "No la he apagado.",
+                "Nunca la encendí.",
+                "No dejé la luz apagada.",
+                "La luz no quedó encendida.",
+                "No pude comprobar si la luz quedó encendida.",
+                "No sé si la apagué.",
+                "No puedo confirmar que el aire esté encendido.",
+                "¿Apagué la luz?",
+                "¿Querés que apague la luz?",
+                "Si apago la luz, no vas a ver.",
+                "Voy a apagar la luz.",
+                "Ejemplo: “Ya la apagué”.",
+                "La expresión \"La apagué\" usa un pronombre.",
+                "‘Encendí’ es un ejemplo.",
+                "El ajuste de brillo cambia la intensidad.",
+                "Una luz apagada no emite luz.",
+                "Esta luz amarilla es cálida.",
+                "La luz está compuesta por muchos colores.",
+                "El aire está formado por un 78% de nitrógeno.",
+                "Encendí una vela.",
+                "Puse un libro sobre el escritorio.",
+                "Listo.",
+                "",
+            ],
+        );
+    }
+}
