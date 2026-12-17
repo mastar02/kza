@@ -7,6 +7,7 @@ use super::{
 };
 use crate::pipeline::review::{COMPARISON_RPC, valid_comparison, vault::fingerprint};
 use tokio::time::Instant;
+use zeroize::Zeroizing;
 
 pub(super) const MODEL: &str = "whisper-large-v3-int8-cpu";
 
@@ -181,10 +182,62 @@ impl Check {
     }
 }
 
+// Only the running request needs a count. Duration in ms rounds up and
+// cannot bind the result to the exact length of the authenticated PCM.
+#[derive(Default)]
+enum Literal {
+    #[default]
+    Absent,
+    Pending(u32),
+    Measured(Sealed),
+}
+
+impl Literal {
+    fn request(pcm: &[u8]) -> Self {
+        let (samples, tail) = pcm.as_chunks::<4>();
+        if !tail.is_empty() || !(5120..=112_000).contains(&samples.len()) {
+            return Self::Absent;
+        }
+        // Same grid as the signal views, without allocating a second clip.
+        for &bytes in samples {
+            let unit = (f32::from_le_bytes(bytes) * 32_768.0) as i16;
+            if (f32::from(unit) / 32_768.0).to_le_bytes() != bytes {
+                return Self::Absent;
+            }
+        }
+        Self::Pending(samples.len() as u32)
+    }
+
+    fn seal(
+        self,
+        cipher: &mut Cipher,
+        id: u64,
+        room: usize,
+        result: &TranscribeResponse,
+    ) -> Option<Sealed> {
+        let Self::Pending(samples) = self else {
+            return None;
+        };
+        let probe = result.wake_replay.as_ref()?.literal_probe.as_ref()?;
+        let (label, band) = (probe.label?, probe.band?);
+        if probe.recipe != "char-es-wn9-v1"
+            || probe.samples != Some(samples)
+            || label > 4
+            || band > 3
+            || (label == 0) != (band == 0)
+        {
+            return None;
+        }
+        let pair = Zeroizing::new([label as u8, band as u8]);
+        cipher.seal(id, room, Part::LiteralProbe, &pair[..])
+    }
+}
+
 pub(super) struct Comparison {
     pub(super) result: Option<Sealed>,
     pub(super) replay: Option<Replay>,
     pub(super) rate_replay: Option<RateReplay>,
+    literal: Literal,
     pub(super) check: Check,
     pub(super) changed: bool,
     pub(super) named: bool,
@@ -199,6 +252,7 @@ impl Comparison {
             result: None,
             replay: None,
             rate_replay: None,
+            literal: Literal::Absent,
             check: Check::Ready,
             changed: false,
             named: false,
@@ -206,6 +260,17 @@ impl Comparison {
             interruptions: 0,
             busy: 0,
         }
+    }
+
+    pub(super) fn literal(&self, cipher: &Cipher, id: u64, room: usize) -> Option<Value> {
+        let Literal::Measured(sealed) = &self.literal else {
+            return None;
+        };
+        let clear = cipher.open(id, room, Part::LiteralProbe, sealed)?;
+        let [label, band] = clear.as_slice() else {
+            return None;
+        };
+        Some(serde_json::json!({"label": label, "band": band}))
     }
 
     pub(super) fn compare_first(&mut self, cipher: &Cipher, index: u64, room: usize, text: &str) {
@@ -338,6 +403,7 @@ impl Archive {
             .cipher
             .open(row.index, row.room, Part::Audio, &row.audio)?;
         row.comparison.check = Check::Running;
+        row.comparison.literal = Literal::request(&pcm);
         self.order.transcripts_since_comparison = 0;
         self.order.foreground_comparisons = super::streak(
             self.order.foreground_comparisons,
@@ -352,6 +418,7 @@ impl Archive {
                 mode: SttMode::Review.into(),
                 beam_size: 1,
                 include_wake_rates: true,
+                include_literal_probe: matches!(row.comparison.literal, Literal::Pending(_)),
                 ..Default::default()
             },
         ))
@@ -364,6 +431,7 @@ impl Archive {
             .find(|r| r.index == id && r.comparison.check == Check::Running)
         {
             let c = &mut r.comparison;
+            c.literal = Literal::Absent;
             c.interruptions = c.interruptions.saturating_add(1);
             if busy {
                 c.busy = c.busy.saturating_add(1);
@@ -381,10 +449,20 @@ impl Archive {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::pipeline::review) fn finish_comparison(
         &mut self,
         id: u64,
         response: Result<&TranscribeResponse, Failure>,
+    ) {
+        self.finish_review(id, response, true);
+    }
+
+    pub(in crate::pipeline::review) fn finish_review(
+        &mut self,
+        id: u64,
+        response: Result<&TranscribeResponse, Failure>,
+        allow_literal: bool,
     ) {
         let Some(row) = self
             .rows
@@ -411,26 +489,37 @@ impl Archive {
                 .and_then(|r| RateReplay::checked(r, row.duration_ms));
             Ok(result)
         });
-        let Some(result) = row.comparison.check.accept(response) else {
-            return;
-        };
-        let Some(third) = self
-            .cipher
-            .seal(id, row.room, Part::Comparison, result.text.as_bytes())
-        else {
-            row.comparison.check = Check::Failed(Failure::Storage);
-            return;
-        };
-        row.comparison.changed = row
-            .heard
-            .as_ref()
-            .and_then(|s| self.cipher.open(id, row.room, Part::Heard, s))
-            .as_deref()
-            .and_then(|v| std::str::from_utf8(v).ok())
-            .is_some_and(|text| fingerprint(text) != fingerprint(&result.text));
-        row.comparison.named |= row.session.is_some() && preview::named(&result.text);
-        row.comparison.result = Some(third);
-        row.comparison.check = Check::Done;
+        let pending = std::mem::take(&mut row.comparison.literal);
+        if let Some(result) = row.comparison.check.accept(response) {
+            let Some(third) =
+                self.cipher
+                    .seal(id, row.room, Part::Comparison, result.text.as_bytes())
+            else {
+                row.comparison.check = Check::Failed(Failure::Storage);
+                return;
+            };
+            row.comparison.changed = row
+                .heard
+                .as_ref()
+                .and_then(|s| self.cipher.open(id, row.room, Part::Heard, s))
+                .as_deref()
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .is_some_and(|text| fingerprint(text) != fingerprint(&result.text));
+            row.comparison.named |= row.session.is_some() && preview::named(&result.text);
+            row.comparison.result = Some(third);
+            row.comparison.check = Check::Done;
+        }
+        // Text has first use of the nonce space. An optional measurement
+        // can survive rejected speech quality, never an invalid RPC or replay.
+        if allow_literal
+            && row.deadline > Instant::now()
+            && row.comparison.rate_replay.is_some()
+            && let Ok(result) = response
+            && valid_comparison(result)
+            && let Some(sealed) = pending.seal(&mut self.cipher, id, row.room, result)
+        {
+            row.comparison.literal = Literal::Measured(sealed);
+        }
     }
 
     /// Up to seven interpretations per row (three readings, four trials).

@@ -527,6 +527,8 @@ struct PageRequest {
     acoustic_only: bool,
     #[serde(default, deserialize_with = "explicit_detail")]
     command_origin: bool,
+    #[serde(default, deserialize_with = "explicit_detail")]
+    literal_probe: bool,
 }
 
 fn explicit_detail<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -731,10 +733,13 @@ impl Review {
             || (q.signal_bands && !q.voice_bounds)
             || (q.acoustic_only && !q.signal_bands)
             || (q.command_origin && !q.acoustic_only)
+            || (q.literal_probe && (!q.signal_bands || q.acoustic_only || q.command_origin))
         {
             return Err(invalid());
         }
-        let detail = if q.signal_bands {
+        let detail = if q.literal_probe {
+            archive::Detail::LiteralProbe
+        } else if q.signal_bands {
             archive::Detail::SignalBands
         } else if q.voice_bounds {
             archive::Detail::VoiceBounds
@@ -1099,6 +1104,8 @@ impl Brain {
                 }
                 Purpose::Transcript | Purpose::Comparison => {
                     let mut state = self.review.lock();
+                    // A pause can register between RPC completion and this lock.
+                    let allow_literal = state.private_ready() && !self.shutdown.is_cancelled();
                     if state.generation == generation
                         && let Some(archive) =
                             state.window.as_mut().and_then(|w| w.archive.as_mut())
@@ -1113,7 +1120,7 @@ impl Brain {
                             archive.defer_comparison(id, true);
                             after = Instant::now() + IDLE;
                         } else {
-                            archive.finish_comparison(id, response);
+                            archive.finish_review(id, response, allow_literal);
                         }
                     }
                 }

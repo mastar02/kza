@@ -216,7 +216,13 @@ fn full_page_stays_below_two_mib_even_with_six_byte_json_escapes() {
         model_id: "whisper-v3-turbo".into(),
         wake_replay: Some(nexa_proto::v1::WakeReplay {
             trial_voice: None,
-            literal_probe: None,
+            // Unsolicited on a signal view, never the original CPU result.
+            literal_probe: Some(nexa_proto::v1::LiteralProbe {
+                recipe: "char-es-wn9-v1".into(),
+                samples: Some(32_000),
+                label: Some(1),
+                band: Some(1),
+            }),
             rates: None,
             recipe: "oww-p12-v1".into(),
             primary_peak: Some(0.333_333_34),
@@ -227,8 +233,8 @@ fn full_page_stays_below_two_mib_even_with_six_byte_json_escapes() {
         ..response(&"\"".repeat(512))
     };
     let third = TranscribeResponse {
-        model_id: comparison::MODEL.into(),
-        ..response(&text)
+        text: text.clone(),
+        ..super::wake_rates::literal_answer(32_000)
     };
     for n in 1..=(MAX_PAGE + 1) {
         let mut u = input(n as u64);
@@ -245,16 +251,23 @@ fn full_page_stays_below_two_mib_even_with_six_byte_json_escapes() {
                 panic!("missing signal trial");
             };
             assert!(ticket.prepare(&mut work.input));
+            assert!(!work.input.include_literal_probe);
             assert_eq!(id, work.id);
             a.finish_signal(id, ticket, Ok(&trial));
         }
     }
     let room = "x".repeat(128);
-    let mut page = a.page(0, &room, 0, 13_000).unwrap();
+    let mut page = a
+        .private_page(0, &room, 0, 13_000, Detail::LiteralProbe)
+        .unwrap();
     Archive::preview(&mut page, &room).unwrap();
     let rows = page["rows"].as_array().unwrap();
     assert_eq!(rows.len(), MAX_PAGE);
     assert!(rows.iter().all(|r| r["channels"] == wire()["channels"]));
+    assert!(
+        rows.iter()
+            .all(|r| r["evaluation"]["literal_probe"] == json!({"label":4,"band":3}))
+    );
     assert!(rows.iter().all(|r| {
         ["neutral", "peak", "hp100"].iter().all(|key| {
             r["signal_trials"][key]["text"] == trial.text
@@ -263,8 +276,9 @@ fn full_page_stays_below_two_mib_even_with_six_byte_json_escapes() {
         })
     }));
     assert_eq!(rows[MAX_PAGE - 1]["older"], true);
-    let size = page.to_string().len();
-    assert!((MAX_PAGE * 3 * MAX_TEXT * 6..2 * 1024 * 1024).contains(&size));
+    let encoded = page.to_string();
+    assert_eq!(encoded.matches("literal_probe").count(), MAX_PAGE);
+    assert!((MAX_PAGE * 3 * MAX_TEXT * 6..2 * 1024 * 1024).contains(&encoded.len()));
     assert!(a.purge(100_000_000));
     assert!(!a.visible(&page));
 }
