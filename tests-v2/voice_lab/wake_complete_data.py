@@ -112,12 +112,14 @@ def _extract(session, rows):
     missing = {k: Counter() for k in groups}
     usable = {k: Counter() for k in groups}
     diagnostics = []
+    attempts = {k: Counter() for k in groups}
     for src, i, part, role, label, pcm in rows:
         pins = _exposures(pcm)
         require(pins.isdisjoint(exposures) and (src, i) not in seen, "wn5_repeat")
         exposures.update(pins)
         seen.add((src, i))
         counts[src, part, role] += 1
+        attempts[part][label] += 1
         tr, clip = endpoint.window(session, pcm, fit=True)
         x = window_pin = None
         if clip is not None:
@@ -140,6 +142,7 @@ def _extract(session, rows):
         windows_sha256=sha(encode(sorted(all_windows))),
         repetitions={k: sum(v.values()) - len(v) for k, v in windows.items()},
         missing={k: dict(v) for k, v in missing.items()},
+        eligible={k: dict(v) for k, v in attempts.items()},
         usable={k: dict(v) for k, v in usable.items()},
     )
     return Split(
@@ -167,6 +170,14 @@ def prepare(root, pin, producer):
             for role in roles
         }
     )
+    for part, size, rows in (("held", 540, split.held), ("train", 7344, split.train)):
+        valid = len(rows)
+        require(
+            valid == sum(split.inventory["usable"][part].values())
+            and valid + sum(split.inventory["missing"][part].values()) == size
+            and sum(split.inventory["eligible"][part].values()) == size,
+            "wn5_accounting",
+        )
     require(
         counts == expected
         and len(split.diagnostics) == 540
@@ -199,25 +210,21 @@ def diagnostic(split, judge):
         probs = None if x is None else judge(x)
         prediction = "missing" if x is None else decision(probs)
         observations.append([src, role, label, probs])
-        key = (
-            "missed"
-            if label != "reject" and prediction in ("missing", "reject")
-            else (
-                "unobserved_control"
-                if prediction == "missing"
-                else "correct"
-                if prediction == label
-                else "exposed"
-                if label == "reject"
-                else "inverted"
+        if label == "reject":
+            key = {"missing": "unobserved_control", "reject": "refused_control"}.get(
+                prediction, "exposed"
             )
-        )
+        elif prediction == label:
+            key = "correct_direction"
+        else:
+            key = {"missing": "unobserved_request", "reject": "refused_request"}.get(
+                prediction, "inverted"
+            )
         counts = by_role.setdefault(src, {}).setdefault(role, Counter())
         for group in (totals, counts):
             group["n"] += 1
             group["closed"] += int(x is not None)
             group["eligible"] += int(label != "reject")
-            group["correct_direction"] += int(label != "reject" and prediction == label)
             group[key] += 1
     return dict(
         scores_sha256=sha(encode(observations)),

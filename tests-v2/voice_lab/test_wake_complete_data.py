@@ -116,6 +116,63 @@ def test_wrong_clip_geometry(bad):
         d.features(bad)
 
 
+@pytest.mark.parametrize("wrong", [True, -1, 60, 63])
+def test_wrong_group_domain(wrong):
+    with pytest.raises(Invalid):
+        list(d._entries([(original(wrong, "on", "on"), b"aa")], []))
+    with pytest.raises(Invalid):
+        list(d._entries([], [(NS(role="on", label="on", group=wrong), b"aa")]))
+
+
+def test_all_canonical_roles_and_denominators_before_any_synthesis(monkeypatch):
+    import wake_complete_bank as bank
+    from collections import Counter
+
+    rows = [*d.base.pairs.base.text.grid()[0], *d.base.pairs.grid()[0]]
+    extra = bank.text.grid()[0]
+    first = [(e, b"aa") for e in rows]
+    second = [(e, b"bb") for e in extra]
+    monkeypatch.setattr(d.old.noise, "apply", lambda raw, i: raw)
+    monkeypatch.setattr(d.base, "bank", lambda r: first)
+    monkeypatch.setattr(bank, "verified", lambda *a: second)
+    monkeypatch.setattr(d.old.front, "engine", lambda r: None)
+    raw = list(d._entries(first, second))
+    labels = Counter((g, y) for _, _, g, _, y, _ in raw)
+    assert labels == {
+        (k, v): z
+        for k, n, p in (("train", 7344, 900), ("held", 540, 72))
+        for v, z in (("on", p), ("off", p), ("reject", n - 2 * p))
+    }
+    counts = Counter((s, g, r) for s, _, g, r, _, _ in raw)
+
+    def pack(session, rows):
+        assert list(rows) == raw
+        eligible = {
+            k: {y: labels[k, y] for y in d.model.LABELS} for k in ("held", "train")
+        }
+        inventory = dict(
+            entries=len(raw),
+            usable=eligible,
+            eligible=eligible,
+            missing={"train": {}, "held": {}},
+        )
+        return NS(
+            inventory=inventory,
+            diagnostics=[None] * 540,
+            train=[None] * 7344,
+            held=[None] * 540,
+        ), counts
+
+    monkeypatch.setattr(d, "_extract", pack)
+    assert d.prepare(None, None, None).inventory["entries"] == 7884
+    counts["wn5x", "held", "past"] -= 1
+    with pytest.raises(Invalid, match="wn5_inventory"):
+        d.prepare(None, None, None)
+    second.pop()
+    with pytest.raises(Invalid, match="wn5_banks"):
+        d.prepare(None, None, None)
+
+
 def test_diagnostic_separates_unheard_wrong_and_refused():
     p = (0.99, 0.0, 0.01)
     examples = [
@@ -136,8 +193,9 @@ def test_diagnostic_separates_unheard_wrong_and_refused():
         closed=5,
         eligible=4,
         correct_direction=1,
-        correct=2,
-        missed=2,
+        refused_control=1,
+        refused_request=1,
+        unobserved_request=1,
         unobserved_control=1,
         inverted=1,
         exposed=1,
