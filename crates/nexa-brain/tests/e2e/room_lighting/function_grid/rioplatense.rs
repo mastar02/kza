@@ -280,3 +280,6 @@ mod medial_courtesy;
 
 #[path = "rioplatense/medial_evidence.rs"]
 mod medial_evidence;
+
+#[path = "rioplatense/medial_adversarial.rs"]
+mod medial_adversarial;
