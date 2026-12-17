@@ -1,5 +1,7 @@
 //! Statistics for exactly the samples admitted to the private archive. This
 //! module cannot access audio devices or select the live input channel.
+mod rounding;
+
 use nexa_proto::v1::{AudioUtterance, ChannelTotals, CommandReviewStatus};
 
 const FRAME: u32 = 1280;
@@ -141,6 +143,19 @@ impl Paired {
             std::cmp::Ordering::Greater => "live",
             std::cmp::Ordering::Less => "other",
             std::cmp::Ordering::Equal => "equal",
+        }
+    }
+
+    /// Is the observed sign stable under ideal S16 rounding? The near-limit
+    /// count covers the whole crop, without attribution to either VAD class.
+    pub(super) fn rounding_contrast(&self) -> &'static str {
+        let live = self.live as usize;
+        match self.contrast() {
+            cause @ ("unclassified" | "zero") => cause,
+            _ if self.clipped != [0, 0] => "clipped",
+            "live" if rounding::survives(self, live) => "live",
+            "other" if rounding::survives(self, 1 - live) => "other",
+            _ => "indeterminate",
         }
     }
 
