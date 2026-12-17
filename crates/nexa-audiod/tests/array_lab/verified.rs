@@ -11,6 +11,12 @@ mod grid;
 use evidence::{Calls, Trace, Verifier};
 use grid::{Arm, Bank, Case, FRAMES, Goal, PRIMARY, PULSE, grid};
 
+// The dispatchers are thread-local but registration of a tracing callsite is
+// shared by the test binary. A first concurrent hit without a subscriber can
+// suppress a witness event. Isolate the short fixtures that exercise the
+// same callsites. Each fixture still drives its four rooms concurrently.
+pub(crate) static PIPELINE_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn slot(room: &str) -> usize {
     ROOMS.iter().position(|&name| name == room).unwrap()
 }
@@ -408,6 +414,7 @@ async fn matrix(selection: Selection) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn rejected_shadow_leaves_a_counted_drop_and_no_delivery() {
+    let _fixture = PIPELINE_FIXTURE.lock().await;
     let case = grid()
         .into_iter()
         .find(|c| c.tag == "control_rejected")

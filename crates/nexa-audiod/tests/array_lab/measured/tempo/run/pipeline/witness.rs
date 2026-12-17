@@ -144,7 +144,12 @@ impl Room {
     }
 
     fn row(&self, w: &WakeCounters, motion: &Motion, enabled: bool) -> Value {
-        let (pending_capture, pending_send) = self.pending(w).unwrap();
+        let (pending_capture, pending_send) = self.pending(w).unwrap_or_else(|| {
+            panic!(
+                "witness mismatch after settling: detected={} opens={} dropped={} losses={} selected={} published={}",
+                w.detected, self.opens.len(), w.dropped, self.drops.len(), w.selected, w.published
+            )
+        });
         assert_eq!(w.playback_blocked_frames, 0);
         assert!(w.recovered <= w.selected);
         for o in &self.opens {

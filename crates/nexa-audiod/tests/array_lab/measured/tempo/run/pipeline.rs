@@ -4,6 +4,7 @@ use super::*;
 
 #[tokio::test(flavor = "current_thread")]
 async fn four_independent_consumers_drain_the_same_trace_through_the_final_frame() {
+    let _fixture = crate::verified::PIPELINE_FIXTURE.lock().await;
     let (input, motion) = super::super::tests::fixture();
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -23,6 +24,8 @@ use tracing_subscriber::layer::SubscriberExt;
 
 #[path = "pipeline/approval.rs"]
 mod approval;
+#[path = "pipeline/arrival.rs"]
+mod arrival;
 #[path = "pipeline/noise.rs"]
 mod noise;
 #[path = "pipeline/witness.rs"]
@@ -278,6 +281,7 @@ async fn replay_matrix<const N: usize>(policies: impl Fn(bool) -> [Policy; N]) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn short_trace_with_four_unfinished_primaries_reports_four_pending_endpoints() {
+    let _fixture = crate::verified::PIPELINE_FIXTURE.lock().await;
     let (input, motion) = super::super::tests::fixture();
     let inputs = std::array::from_fn(|_| input.clone());
     let channels = Channels::rotate(&inputs, [&motion; 4], 3);
