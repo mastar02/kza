@@ -155,8 +155,34 @@ message PrivateChannelFloor {
   // hf16 and later. Disjoint windows of 25 low and soft pairs. The first
   // observation of the next band triggers but never enters the window.
   PrivatePeerVoice mixed_voice = 13;
-  // hf18 only. No new signal or audio read. Same assessed windows as above.
+  // hf18 and later. No new signal or audio read for this measurement.
   PrivateVoicePairs voice_pairs = 14;
+  // hf20 only. Homogeneous windows with a verified live pre-roll.
+  PrivateResetPairs reset_pairs = 15;
+}
+
+// Compare both sides with an empty VAD state. Mixed windows are excluded:
+// the existing 24-frame pre-roll lacks their first sample at witness time.
+message PrivateResetPairs {
+  PrivateResetMatch early = 1;
+  PrivateResetMatch sustained = 2;
+  PrivateResetMatch soft = 3;
+}
+
+// Each row is a subset of its corresponding known HF18 live category.
+message PrivateResetMatch {
+  PrivateResetCell quiet = 1;
+  PrivateResetCell brief = 2;
+  PrivateResetCell sustained = 3;
+}
+
+// Exactly one assessment per side on the same 25-frame interval.
+// Missing resets remain unknown and never count as a negative.
+message PrivateResetCell {
+  uint64 known = 1;       // Both reset assessments succeeded.
+  uint64 peer_known = 2;  // Positive on the reset peer.
+  uint64 active = 3;      // Positive on the reset live channel.
+  uint64 both = 4;        // Both reset assessments were positive.
 }
 
 // Explicit empty counters witness zero paired assessments. No timestamps,
