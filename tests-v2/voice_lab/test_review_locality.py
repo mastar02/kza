@@ -1,6 +1,7 @@
 """RW13. Only synthetic RW6 receipts; no affinity change or native worker."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -163,8 +164,12 @@ def test_invalid_input_timer_does_not_hide_an_unrelated_validator_error(
     "field,bad,reason",
     [
         ("wall_ns", True, "rw13_receipt"),
+        ("wall_ns", False, "rw13_receipt"),
+        ("wall_ns", None, "rw13_receipt"),
+        ("wall_ns", "100", "rw13_receipt"),
         ("wall_ns", 4e9, "rw13_receipt"),
         ("worker_ms", True, "rw6_read"),
+        ("worker_ms", False, "rw6_read"),
         ("worker_ms", None, "rw6_read"),
         ("worker_ms", "100", "rw6_read"),
     ],
@@ -181,8 +186,20 @@ def test_timer_types_are_checked_before_wall_division(
     assert error.value.args == (reason,)
 
 
+@pytest.mark.parametrize("value", [float("inf"), float("nan")])
+def test_nonfinite_worker_timer_cannot_be_sealed_or_validated(records, value):
+    row = records[1]
+    row["rw6_block"]["warmup"]["worker_ms"] = value
+    with pytest.raises(ValueError):
+        encode(row)
+    # No canonical bytes exist. Even before checking the seal, RW6 must
+    # reject the in-memory read at its own type guard.
+    with pytest.raises(Invalid, match="^rw6_read$"):
+        score.validate(row, 1, prior.GRID, PIN)
+
+
 @pytest.mark.parametrize(
-    "shape", ["valid", "missing", "null", "empty", "short", "long"]
+    "shape", ["valid", "missing", "null", "empty", "short", "long", "dict", "string"]
 )
 def test_malformed_warmup_with_mixed_faults_preserves_the_closed_cli_reason(
     tmp_path, monkeypatch, capsys, records, shape
@@ -192,12 +209,17 @@ def test_malformed_warmup_with_mixed_faults_preserves_the_closed_cli_reason(
     doc = run.report(PLAN, PIN, records)
     block = doc["records"][1]["rw6_block"]
     block["warmup"]["wall_ns"] = prior.SECRET
+    assert len(block["calls"]) == 16
     if shape == "missing":
         del block["calls"]
     elif shape == "null":
         block["calls"] = None
     elif shape == "empty":
         block["calls"] = []
+    elif shape == "dict":
+        block["calls"] = {str(i): row for i, row in enumerate(block["calls"])}
+    elif shape == "string":
+        block["calls"] = "X" * 16
     elif shape in ("short", "long"):
         block["calls"][0]["wall_ns"] = None
         if shape == "short":
@@ -208,6 +230,7 @@ def test_malformed_warmup_with_mixed_faults_preserves_the_closed_cli_reason(
     root = tmp_path.resolve()
     path = root / "report.json"
     raw = encode(doc)
+    assert encode(run.parse(raw.decode())) == raw
     path.write_bytes(raw)
     path.chmod(0o600)
     setup_run(monkeypatch, lambda: pytest.fail("rechecked an invalid receipt"))
@@ -278,9 +301,9 @@ def test_frozen_replay_runs_no_worker_and_rejects_fully_resealed_edits(
     monkeypatch.setattr(run, "launch", lambda *args: pytest.fail("reran worker"))
     assert run.run(root, path, verify=sha(raw)) == sha(raw)
     assert len(checks) == 3
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match="^rw13_location$"):
         run.run(root, path)
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match="^rw13_seal$"):
         run.run(root, path, verify="0" * 64)
     for field in ("summary", "records", "plan", "production_authorized_by_report"):
         doc = run.parse(raw)
@@ -290,18 +313,22 @@ def test_frozen_replay_runs_no_worker_and_rejects_fully_resealed_edits(
         else:
             doc[field] = True
         path.write_bytes(encode(doc))
-        with pytest.raises(Invalid):
+        reason = "rw13_binding" if field == "records" else "rw13_replay"
+        with pytest.raises(Invalid, match=f"^{reason}$"):
             run.run(root, path, verify=sha(path.read_bytes()))
 
 
 def test_failed_close_cannot_publish(monkeypatch, tmp_path):
+    failure = Invalid("rw13_drift")
+
     def reject():
-        raise Invalid("rw13_drift")
+        raise failure
 
     setup_run(monkeypatch, reject)
     root = tmp_path.resolve()
-    with pytest.raises(Invalid, match="rw13_drift"):
+    with pytest.raises(Invalid) as error:
         run.run(root, root / "local.json")
+    assert error.value is failure
     assert not list(root.iterdir())
 
 
@@ -459,40 +486,62 @@ def test_verify_requires_the_external_lowercase_digest_before_parsing(
 ):
     root = tmp_path.resolve()
     path = root / "report.json"
-    path.write_bytes(encode({}))
+    raw = encode({})
+    path.write_bytes(raw)
     path.chmod(0o600)
     setup_run(monkeypatch, lambda: pytest.fail("unexpected recheck"))
-    reads = []
+    reads, hashed, rejected = [], [], []
     original = run._Reports.read
+    sm = inp.rw6.sm
+    sha256 = sm.hashlib.sha256
+
+    def hash_bytes(data):
+        hashed.append(data)
+        return sha256(data)
 
     def observed(self, file, digest):
         reads.append((file, digest))
-        return original(self, file, digest)
+        try:
+            return original(self, file, digest)
+        except Invalid as error:
+            rejected.append(error.args)
+            raise
 
+    # Observe only the sealed-file module. Keep its real byte hashing and
+    # leave process-wide hashlib (including the independent digest) intact.
+    monkeypatch.setattr(sm, "hashlib", SimpleNamespace(sha256=hash_bytes))
     monkeypatch.setattr(run._Reports, "read", observed)
     monkeypatch.setattr(
         run, "_object", lambda *_: pytest.fail("parsed an unsealed file")
     )
     with pytest.raises(Invalid, match="^rw13_seal$"):
         run.run(root, path, verify=pin)
-    # Invalid syntax must not reach the report. A valid but wrong hash
-    # must fail the actual byte comparison, still before any JSON decoding.
-    assert reads == ([(path, pin)] if read_expected else [])
+    # A malformed pin must not reach the sealed reader. Only the valid
+    # but wrong digest reaches its byte check and fails there before parsing.
+    if read_expected:
+        assert reads == [(path, pin)] and hashed == [raw]
+        assert sha(raw) != pin and rejected == [("sm1_changed",)]
+    else:
+        assert not reads and not hashed and not rejected
 
 
-@pytest.mark.parametrize("kind", ["git", "ancestor", "alias"])
+@pytest.mark.parametrize("kind", ["git", "ancestor", "worktree_ancestor", "alias"])
 def test_both_rw6_and_the_report_reject_untrusted_verify_roots(
     tmp_path, monkeypatch, kind
 ):
-    real = tmp_path.resolve() / "laboratory"
-    real.mkdir()
+    base = tmp_path.resolve()
+    real = base / "laboratory"
+    if kind == "worktree_ancestor":
+        (base / ".git").touch()
+        real /= "nested"
+    real.mkdir(parents=True)
     root = real
     if kind == "alias":
         root = real.parent / "alias"
         root.symlink_to(real, target_is_directory=True)
     elif kind == "ancestor":
-        (root.parent / ".git").mkdir()
-    else:
+        (base / ".git").mkdir()
+    elif kind == "git":
         (root / ".git").touch()
     output = root / "report.json"
     raw = encode({})
@@ -539,18 +588,24 @@ def test_mode_check_is_bound_to_the_inode_read_and_rechecked(
     setup_run(monkeypatch, lambda: None)
     pin = run.run(root, path)
     read = inp.rw6.sm._Files.read
+    changed = []
+
+    def loosen():
+        path.chmod(0o644)
+        changed.append(path)
 
     def change(self, path, requested):
         # Previous code checked 0600 before acquiring any identity.
-        path.chmod(0o644)
+        loosen()
         return read(self, path, requested)
 
     if when == "first":
         monkeypatch.setattr(inp.rw6.sm._Files, "read", change)
     else:
-        setup_run(monkeypatch, lambda: path.chmod(0o644))
+        setup_run(monkeypatch, loosen)
     with pytest.raises(Invalid, match="^rw13_seal$"):
         run.run(root, path, verify=pin)
+    assert changed == [path]
 
 
 @pytest.mark.parametrize(
@@ -559,6 +614,7 @@ def test_mode_check_is_bound_to_the_inode_read_and_rechecked(
         Invalid("rw13_drift"),
         Invalid("rw13_mode"),
         Invalid("rw13_drift", prior.SECRET),
+        Invalid("rw13_mode", prior.SECRET),
         Invalid(prior.SECRET),
         ValueError(prior.SECRET),
         SystemExit(0),
@@ -566,12 +622,16 @@ def test_mode_check_is_bound_to_the_inode_read_and_rechecked(
     ],
 )
 def test_failed_cli_reports_only_closed_reasons(tmp_path, monkeypatch, capsys, code):
+    calls = []
+
     def fail(*a, **kw):
+        calls.append(kw["root"])
         raise code
 
     monkeypatch.setattr(run, "run", fail)
     monkeypatch.setattr(sys, "argv", ["rw13", str(tmp_path), str(tmp_path / "a.json")])
     assert run.main() == 1
+    assert calls == [tmp_path]
     expected = {
         ("rw13_drift",): "rw13_drift",
         ("rw13_mode",): "rw13_mode",
