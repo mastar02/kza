@@ -1,0 +1,93 @@
+"""WN15-F. Replay the CPU reader on authenticated, synthetic LP5 crops."""
+
+import os
+from pathlib import Path
+import signal
+import sys
+
+import experiment as exp
+from experiment import require
+from hybrid_run import encode, sha
+import literal_complement_inputs as inputs
+import literal_complement_run as reader
+
+INPUTS = "a7b08a29129bebbb0ee694e7dcf056f6a3a3ed235283be235a031a16061d47b3"
+READER = "16ea57a30a9771a8c2a83d1a0ca2c17c600e1d2f4a9fcb789849920b11a85d1e"
+
+
+def _frozen():
+    require(
+        inputs.source() == INPUTS
+        and reader.source() == READER
+        and reader.store is inputs.lp5.storage
+        and inputs.Bank is reader.Bank,
+        "wn15f_version",
+    )
+
+
+def load(root, blocks):
+    reader.store.private(root, folder=True)
+    _frozen()
+    bank = inputs.load(root, blocks)
+    require(len(bank.forward) == {2: 142, 3: 222, 16: 1204}[len(blocks)], "wn15f_size")
+    return bank
+
+
+def recheck(root, blocks, bank):
+    inputs.recheck(root, blocks, bank)
+    _frozen()
+
+
+def collect(root, blocks, replica=None, verify=None):
+    require(
+        (replica is None and verify is not None)
+        or (type(replica) is int and replica in (1, 2) and verify is None),
+        "wn15f_arguments",
+    )
+    bank = load(root, blocks)
+    if verify is not None:
+        # Comparing the two semantic digests is a later decision. Preserve
+        # differences and the exact two pass orders, even when one abstains.
+        votes = reader.verified(root, bank, verify, producer=READER)
+        answer = sha(encode([bank.seal, verify, votes]))
+    else:
+        answer = reader.produce(root, bank, replica)
+    # A file alone is not accepted evidence. Publish the pin to the caller
+    # only after authenticating the original ledgers and rebuilding all slots.
+    recheck(root, blocks, bank)
+    if verify is None:
+        reader.store.locked(reader._path(root, bank, replica), answer)
+    else:
+        for n, pin in enumerate(verify, 1):
+            reader.store.locked(reader._path(root, bank, n), pin)
+    return answer
+
+
+def main(argv=None):
+    p = exp.Parser(description=__doc__, allow_abbrev=False)
+    p.add_argument("root", type=Path)
+    p.add_argument("--block", action="append", required=True)
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--replica", type=int, choices=(1, 2))
+    mode.add_argument("--verify", nargs=2)
+    args = p.parse_args(argv)
+    os.umask(0o077)
+    try:
+        print(collect(args.root, args.block, args.replica, args.verify))
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        known = {"wn15f_" + s for s in ("version", "size", "arguments")}
+        print(
+            str(exc)
+            if type(exc) is exp.Invalid and str(exc) in known
+            else "wn15f_invalid",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, exp.terminate)
+    sys.exit(main())
