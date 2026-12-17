@@ -2,7 +2,7 @@
 use super::{Panel, Value, json, page_for_panel, query, take_panel};
 use crate::routes::voices::filter_capture_query;
 
-const CAPABILITIES: [&str; 11] = [
+const CAPABILITIES: [&str; 12] = [
     "ambient_signals",
     "signal_windows",
     "paired_windows",
@@ -14,8 +14,9 @@ const CAPABILITIES: [&str; 11] = [
     "voice_bounds",
     "signal_bands",
     "acoustic_only",
+    "command_origin",
 ];
-// Readers of the full page. AcousticOnly has a disjoint response schema.
+// Readers of the full page. Acoustic panels have disjoint response schemas.
 pub(super) const PANELS: [Panel; 11] = [
     Panel::Legacy,
     Panel::Ambient,
@@ -34,7 +35,10 @@ const VIEWS: [&str; 4] = ["neutral", "peak", "hp100", "other_neutral"];
 #[test]
 fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
     let bare = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
-    let negotiated: Vec<_> = PANELS.into_iter().chain([Panel::AcousticOnly]).collect();
+    let negotiated: Vec<_> = PANELS
+        .into_iter()
+        .chain([Panel::AcousticOnly, Panel::CommandOrigin])
+        .collect();
     for mask in 0u32..(1 << CAPABILITIES.len()) {
         let mut body = bare.clone();
         for (i, key) in CAPABILITIES.iter().enumerate() {
@@ -79,7 +83,16 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
     }
     // Private queries accept only scalar fields. An object in room_id
     // tests the type check, not detection of a private key at depth.
-    for panel in [Panel::AcousticOnly, Panel::SignalBands] {
+    for panel in [
+        Panel::CommandOrigin,
+        Panel::AcousticOnly,
+        Panel::SignalBands,
+    ] {
+        if panel == Panel::AcousticOnly
+            && let Some(fields) = complete.as_object_mut()
+        {
+            fields.remove("command_origin");
+        }
         if panel == Panel::SignalBands
             && let Some(fields) = complete.as_object_mut()
         {
@@ -123,6 +136,7 @@ fn ordinary_filters_reject_private_keys_even_in_otherwise_ignored_metadata() {
         "voice_bounds",
         "signal_bands",
         "acoustic_only",
+        "command_origin",
         "bands",
     ] {
         let mut nested = plain.clone();
@@ -183,6 +197,7 @@ fn quality_indicators_are_optional_and_only_exposed_to_the_asking_client() {
         assert_eq!(project(&r, panel), Some(json!({"rows":[r]})));
     }
     assert!(project(&r, Panel::AcousticOnly).is_none());
+    assert!(project(&r, Panel::CommandOrigin).is_none());
     for n in 1..=8 {
         let r = with_code(&json!(n));
         let doc = json!({"rows":[r]});

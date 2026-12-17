@@ -6,6 +6,111 @@ use super::super::{PAGE, Panel, SAFE_INTEGER, page_for_panel, quality::PANELS};
 use super::{BAD_UPSTREAM, Result, Value, json};
 use crate::routes::voices::projection;
 
+fn origin_page(doc: Value) -> Result<Value> {
+    page_for_panel(doc, "fixture", 0, 80, Panel::CommandOrigin)
+}
+
+#[test]
+fn origin_is_negotiated_on_every_row_and_never_inferred_from_a_missing_pair() {
+    assert!(origin_page(json!({"rows": [row()]})).is_err());
+    let mut r = row();
+    for v in [
+        Value::Null,
+        json!(""),
+        json!("not_command"),
+        json!("direct "),
+        json!(false),
+        json!(["direct"]),
+        json!("ambient"),
+        json!("command"),
+    ] {
+        r["command_origin"] = v;
+        reject(json!({"rows":[r]}));
+        assert!(origin_page(json!({"rows":[r]})).is_err());
+    }
+    for paired in [true, false] {
+        r["pair_available"] = json!(paired);
+        for label in ["direct", "ambiguous", "secondary", "cut"] {
+            r["command_origin"] = json!(label);
+            let doc = json!({"rows":[r]});
+            reject(doc.clone());
+            assert_eq!(
+                origin_page(doc).is_ok(),
+                matches!(label, "direct" | "ambiguous")
+            );
+            for panel in PANELS {
+                assert!(page_for_panel(json!({"rows":[r]}), "fixture", 0, 80, panel).is_err());
+            }
+        }
+    }
+    let mut unpaired = r.clone();
+    unpaired["trial_coverage"][1] = trial("absent", "none", "unknown");
+    for label in ["direct", "ambiguous", "secondary", "cut"] {
+        unpaired["command_origin"] = json!(label);
+        let mut expected = project(json!({"rows":[unpaired_without_label(&unpaired)]})).unwrap();
+        expected["rows"][0]["command_origin"] = json!(label);
+        assert_eq!(origin_page(json!({"rows":[unpaired]})).unwrap(), expected);
+        let mut leak = unpaired.clone();
+        leak["trial_coverage"][1] = trial("pending", "none", "unknown");
+        assert_eq!(
+            origin_page(json!({"rows":[leak]})).is_ok(),
+            matches!(label, "direct" | "ambiguous")
+        );
+    }
+}
+
+fn unpaired_without_label(r: &Value) -> Value {
+    let mut old = r.clone();
+    old.as_object_mut().unwrap().remove("command_origin");
+    old
+}
+
+#[test]
+fn unrelated_deliveries_never_claim_a_primary_cut() {
+    for kind in ["conversation", "follow_up", "recovered", "incomplete"] {
+        let mut r = row();
+        r["kind"] = json!(kind);
+        r["pair_available"] = json!(false);
+        r["trial_coverage"][1] = trial("absent", "none", "unknown");
+        if kind == "incomplete" {
+            r["channel_contrast"] = json!("missing");
+            r["rounding_contrast"] = json!("missing");
+        }
+        for label in ["direct", "ambiguous", "secondary", "cut", "not_command"] {
+            r["command_origin"] = json!(label);
+            assert_eq!(
+                origin_page(json!({"rows":[r]})).is_ok(),
+                label == "not_command"
+            );
+        }
+    }
+}
+
+#[test]
+fn origin_rejects_mixed_versions_private_text_and_positional_or_duplicate_fields() {
+    let mut a = row();
+    a["command_origin"] = json!("direct");
+    let mut b = a.clone();
+    b["index"] = json!(40);
+    assert!(origin_page(json!({"rows":[a,b]})).is_ok());
+    let duplicate = json!({"rows":[a]}).to_string().replacen(
+        "\"command_origin\":",
+        r#""command_\u006frigin":"ambiguous","command_origin":"#,
+        1,
+    );
+    assert!(projection(duplicate).is_err());
+    assert!(origin_page(json!({"rows":[a,unpaired_without_label(&b)]})).is_err());
+    for location in ["", "/trial_coverage/2"] {
+        let mut leak = b.clone();
+        leak.pointer_mut(location).unwrap()["text"] = json!("synthetic");
+        assert!(origin_page(json!({"rows":[a,leak]})).is_err());
+    }
+    b["trial_coverage"][1] = json!(["unavailable", "quiet", "four"]);
+    assert!(origin_page(json!({"rows":[a,b]})).is_err());
+    assert!(origin_page(json!({"rows":[a],"extra":null})).is_err());
+    assert!(origin_page(json!({"rows":[a, a]})).is_err());
+}
+
 #[test]
 fn acoustic_only_round_trip_from_two_authenticated_synthetic_brain_rows() {
     use super::super::take_panel;
@@ -431,6 +536,7 @@ fn no_acoustic_metadata_even_nested_in_an_older_panel_envelope() {
         }
         assert!(read(json!({"rows":[], "info":[{"diagnostic":1}]})));
         for name in [
+            "command_origin",
             "acoustic_only",
             "channel_contrast",
             "rounding_contrast",

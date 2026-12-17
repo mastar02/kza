@@ -58,9 +58,27 @@ struct Row<'a> {
     #[serde(borrow)]
     trial_coverage: [Trial<'a>; 4],
     pair_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command_origin: Option<&'a str>,
 }
 
 impl Row<'_> {
+    // Origin is a stored delivery class. Neither trial availability nor
+    // failure to obtain a pair can recover the original prefix decision.
+    fn origin_valid(&self, negotiated: bool) -> bool {
+        if !negotiated {
+            return self.command_origin.is_none();
+        }
+        match (self.kind, self.command_origin) {
+            ("command", Some("direct" | "ambiguous")) => true,
+            ("command", Some("cut" | "secondary")) => {
+                !self.pair_available && !self.trial_coverage[1].present()
+            }
+            ("command", _) => false,
+            (_, origin) => origin == Some("not_command"),
+        }
+    }
+
     fn valid(&self) -> bool {
         // The S16 bound may withhold the observed sign, never reverse it
         // or break a tie. Neither indicator depends on trial availability.
@@ -90,11 +108,14 @@ impl Row<'_> {
     }
 }
 
-pub(super) fn page(raw: &Value, mut cursor: PageCursor<'_>) -> Result<Value> {
+pub(super) fn page(raw: &Value, mut cursor: PageCursor<'_>, with_origin: bool) -> Result<Value> {
     let rows: Vec<Row<'_>> = serde::Deserialize::deserialize(raw).map_err(|_| BAD_UPSTREAM)?;
     for (i, row) in rows.iter().enumerate() {
         // Serde also accepts positional structs. Require named objects at both depths.
         if !raw[i].is_object()
+            // An explicit null on an older contract is not an omitted field.
+            || raw[i].get("command_origin").is_some() != with_origin
+            || !row.origin_valid(with_origin)
             || !raw[i]["trial_coverage"]
                 .as_array()
                 .is_some_and(|trials| trials.iter().all(Value::is_object))
