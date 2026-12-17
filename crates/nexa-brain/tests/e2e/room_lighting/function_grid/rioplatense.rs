@@ -277,3 +277,6 @@ async fn trial(label: &str, goal: Goal, text: &str, request: bool, evidence: Evi
 
 #[path = "rioplatense/medial_courtesy.rs"]
 mod medial_courtesy;
+
+#[path = "rioplatense/medial_evidence.rs"]
+mod medial_evidence;
