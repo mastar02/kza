@@ -211,14 +211,17 @@ async fn a_clear_fragment_only_gets_one_local_repeat_and_no_followup() -> Result
 
 #[tokio::test]
 async fn questions_about_payment_or_a_light_still_reach_conversation() -> Result {
+    // A state echo is still independently vetoed before classification.
+    let echo = "Nexa, ¿qué significa dejar la luz apagada?";
+    probe(echo, echo, Signal::Clear, None).await?;
     for (text, answer) in [
         (
             "Nexa, ¿qué significa pagar la luz?",
             "Significa pagar la factura de electricidad.",
         ),
         (
-            "Nexa, ¿qué significa dejar la luz apagada?",
-            "Significa dejarla sin encender.",
+            "Nexa, ¿qué significa una luz tenue?",
+            "Es una luz de poca intensidad.",
         ),
     ] {
         probe(text, text, Signal::Clear, Some(answer)).await?;

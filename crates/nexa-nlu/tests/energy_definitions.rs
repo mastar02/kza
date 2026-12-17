@@ -38,7 +38,7 @@ fn a_definition_of_paying_for_electricity_is_conversation() {
         "Nexa, ¿qué quiere decir pagar la factura de la luz?",
         "Nexa, decime qué significa pagar la factura de luz.",
         "Nexa, ¿qué significa pagar la factura de electricidad?",
-        "Nexa, ¿qué significa dejar la luz apagada?",
+        "Nexa, ¿qué significa una luz tenue?",
     ] {
         let turn = router.route(text, clear());
         assert!(turn.acceptance.accept, "{text} {turn:?}");
@@ -46,6 +46,34 @@ fn a_definition_of_paying_for_electricity_is_conversation() {
         assert!(router.home_state_query(&turn, ROOM).is_none(), "{text}");
         no_device_evidence(&router, text);
     }
+}
+
+#[test]
+fn definition_forms_cannot_acquire_effect_authority() {
+    let router = RouterEngine::default();
+    for opening in ["", "decime "] {
+        for expression in ["significa", "quiere decir"] {
+            for article in ["la ", "la factura de ", "la factura de la "] {
+                for subject in ["luz", "electricidad"] {
+                    let text = format!("Nexa, {opening}qué {expression} pagar {article}{subject}");
+                    let turn = router.route(&text, clear());
+                    assert_eq!(turn.route, Route::SlowLlm, "{text}");
+                    no_device_evidence(&router, &text);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn existing_state_echo_gate_precedes_the_conversation() {
+    let router = RouterEngine::default();
+    let text = "Nexa, ¿qué significa dejar la luz apagada?";
+    let turn = router.route(text, clear());
+    assert!(!turn.acceptance.accept);
+    assert_eq!(turn.route, Route::Rejected);
+    assert_eq!(turn.decision.reason.as_deref(), Some("noise_phrase"));
+    no_device_evidence(&router, text);
 }
 
 #[test]
