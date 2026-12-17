@@ -469,12 +469,27 @@ mod tests {
             let matches = (101..=103).contains(&raw);
             assert_eq!(dim.observed(&seen), matches, "{raw}");
             assert_eq!(yellow.observed(&seen), matches, "{raw}");
+            // Same independent rounding oracle as the catalog test. Zero
+            // requests a power-off, never an ON lamp rounded down to 0 %.
+            let displayed = (100.0 * f64::from(raw) / 255.0).round() as u8;
+            for pct in 0..=100 {
+                let request = Operation::Brightness {
+                    brightness: Brightness::Percent(pct),
+                };
+                assert_eq!(
+                    request.observed(&seen),
+                    pct > 0 && pct == displayed,
+                    "{raw} -> {pct}"
+                );
+            }
         }
         for invalid in [
             None,
             Some(json!(null)),
             Some(json!(-1)),
             Some(json!(256)),
+            // Even an integral float is not the native u8 wire type.
+            Some(json!(102.0)),
             Some(json!(102.4)),
             Some(json!("102")),
             Some(json!(true)),

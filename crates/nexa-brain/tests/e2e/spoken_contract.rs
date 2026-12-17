@@ -24,8 +24,9 @@ enum Feedback {
     SceneAtHalf,
     FortyWithStalePercent,
     HalfWithRequestedPercent,
-    PercentOnly,
+    PercentOnly(u8),
     CorruptLevel,
+    FloatLevel,
 }
 
 async fn office(feedback: Feedback) -> Result<(Harness, MockServer)> {
@@ -43,11 +44,16 @@ async fn office(feedback: Feedback) -> Result<(Harness, MockServer)> {
                 match feedback {
                     Feedback::FortyWithStalePercent => attrs["brightness_pct"] = json!(70),
                     Feedback::HalfWithRequestedPercent => attrs["brightness_pct"] = json!(40),
-                    Feedback::PercentOnly => {
-                        attrs = json!({"supported_color_modes":["brightness"],"brightness_pct":60});
+                    Feedback::PercentOnly(pct) => {
+                        attrs =
+                            json!({"supported_color_modes":["brightness"],"brightness_pct":pct});
                     }
-                    Feedback::CorruptLevel => {
-                        attrs["brightness"] = json!(256);
+                    Feedback::CorruptLevel | Feedback::FloatLevel => {
+                        attrs["brightness"] = if feedback == Feedback::FloatLevel {
+                            json!(102.0)
+                        } else {
+                            json!(256)
+                        };
                         attrs["brightness_pct"] = json!(40);
                     }
                     _ => (),
@@ -334,8 +340,9 @@ async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
                         | (Feedback::SceneAtHalf, Change::Reading)
                         | (
                             Feedback::HalfWithRequestedPercent
-                                | Feedback::PercentOnly
-                                | Feedback::CorruptLevel,
+                                | Feedback::PercentOnly(_)
+                                | Feedback::CorruptLevel
+                                | Feedback::FloatLevel,
                             Change::Forty
                         )
                 ) {
@@ -356,32 +363,37 @@ async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
     let expected = match feedback {
         Feedback::FortyWithStalePercent => Some(Some(40)),
         Feedback::HalfWithRequestedPercent => Some(Some(50)),
-        Feedback::PercentOnly => Some(Some(60)),
-        Feedback::CorruptLevel => Some(None),
+        Feedback::PercentOnly(pct) => Some(Some(u32::from(pct))),
+        Feedback::CorruptLevel | Feedback::FloatLevel => Some(None),
         _ => None,
     };
     if let Some(level) = expected {
-        let view = h
-            .client
-            .get_home_catalog(v1::GetHomeCatalogRequest {
-                actor: Some(actor(Role::Home, &[P::HomeRead])),
-            })
-            .await?
-            .into_inner();
-        assert!(!view.stale);
-        for id in [LIGHT, LAMP] {
-            let row = view
-                .entities
-                .iter()
-                .find(|e| e.entity_id == id)
-                .ok_or("missing light")?;
-            assert!(row.available && row.state == "on", "{id}");
-            assert_eq!(row.brightness_pct, level, "{id}");
-        }
+        check_levels(&mut h, &[(LIGHT, level), (LAMP, level)]).await?;
     }
     drop(events);
     h.stop().await?;
     assert_eq!(posts(&ha).await?, sent);
+    Ok(())
+}
+
+async fn check_levels(h: &mut Harness, expected: &[(&str, Option<u32>)]) -> Result {
+    let view = h
+        .client
+        .get_home_catalog(v1::GetHomeCatalogRequest {
+            actor: Some(actor(Role::Home, &[P::HomeRead])),
+        })
+        .await?
+        .into_inner();
+    assert!(!view.stale);
+    for &(id, level) in expected {
+        let row = view
+            .entities
+            .iter()
+            .find(|e| e.entity_id == id)
+            .ok_or("missing light")?;
+        assert!(row.available && row.state == "on", "{id}");
+        assert_eq!(row.brightness_pct, level, "{id}");
+    }
     Ok(())
 }
 
@@ -441,9 +453,29 @@ async fn f53_bad_native_level_cannot_promote_the_echoed_percentage() -> Result {
 }
 
 #[tokio::test]
+async fn f53_float_is_not_a_native_byte_even_when_integral() -> Result {
+    compare_level(
+        Feedback::FloatLevel,
+        "Mandé la orden.",
+        "La luz está encendida.",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn f53_matching_percentage_alone_can_answer_but_cannot_confirm() -> Result {
+    compare_level(
+        Feedback::PercentOnly(40),
+        "Mandé la orden.",
+        "La luz está encendida al 40 por ciento.",
+    )
+    .await
+}
+
+#[tokio::test]
 async fn f53_percentage_only_is_displayable_but_does_not_confirm_the_action() -> Result {
     compare_level(
-        Feedback::PercentOnly,
+        Feedback::PercentOnly(60),
         "Mandé la orden.",
         "La luz está encendida al 60 por ciento.",
     )

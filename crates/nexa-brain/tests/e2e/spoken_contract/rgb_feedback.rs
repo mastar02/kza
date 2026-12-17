@@ -184,6 +184,18 @@ async fn exercise(observed: Observation) -> Result {
         assert_eq!(effect.status, expected);
         verify_reread(&ha, target).await?;
     }
+    // These very same readings drove the receipts. Native 101 and 103
+    // round to 40, but 104 rounds to 41. A mixed level has no group value.
+    let (second, group) = if observed == Observation::ColorOnly {
+        (41, None)
+    } else {
+        (40, Some(40))
+    };
+    check_levels(
+        &mut h,
+        &[(LAMP, Some(40)), (OTHER, Some(second)), (LIGHT, group)],
+    )
+    .await?;
     assert!(h.spoken.is_empty() && h.queries.is_empty());
     drop(events);
     h.stop().await?;

@@ -1250,6 +1250,8 @@ mod tests {
         for raw in [
             json!(-1),
             json!(256),
+            // Match the u8 deserializer used for action observations.
+            json!(102.0),
             json!(102.4),
             json!("102"),
             json!(null),
@@ -1271,6 +1273,8 @@ mod tests {
             assert_eq!(project(json!({"brightness_pct":alias}))?, None);
         }
         assert_eq!(project(json!({}))?, None);
+        assert_eq!(project(json!({"brightness_pct":0}))?, Some(0));
+        assert_eq!(project(json!({"brightness_pct":100}))?, Some(100));
         assert_eq!(project(json!({"brightness_pct":39.6}))?, Some(40));
         assert_eq!(
             project(json!({"brightness":102,"brightness_pct":"bad"}))?,
