@@ -6,8 +6,8 @@
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufWriter, Cursor, ErrorKind, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{BufWriter, Cursor, ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use nexa_audiod::dsp::FRAME_SAMPLES as FRAME;
@@ -15,6 +15,8 @@ use nexa_audiod::hw::onnx::{OpenWakeWord, Silero, init_cpu};
 use nexa_audiod::traits::{AudioError, VadEngine, WakeEngine};
 use nexa_audiod::wake_bank::WakeBank;
 use ring::digest::{SHA256, digest};
+use rustix::fs::OFlags;
+use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
 
 const MA1: &str = "657dc9b9ef2a62dfc8d090669558528c0953ca038d9953c8db49813754277e2b";
@@ -44,22 +46,35 @@ const ASSETS: [(&str, &str); 5] = [
 ];
 
 fn checked(path: &Path, pin: &str, cap: u64) -> Vec<u8> {
-    assert!(path.canonicalize().unwrap() == path);
-    let stat = path.metadata().unwrap();
-    assert!(stat.is_file() && stat.len() <= cap);
-    let data = fs::read(path).unwrap();
+    let before = path.symlink_metadata().unwrap();
+    assert!(before.is_file() && before.len() <= cap);
+    assert!(path.canonicalize().unwrap().as_os_str() == path.as_os_str());
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .unwrap();
+    let stat = file.metadata().unwrap();
+    assert!(stat.is_file() && stat.uid() == geteuid().as_raw() && stat.nlink() == 1);
+    assert_eq!(
+        (stat.dev(), stat.ino(), stat.len()),
+        (before.dev(), before.ino(), before.len())
+    );
+    let mut data = Vec::with_capacity(stat.len() as usize);
+    file.take(stat.len() + 1).read_to_end(&mut data).unwrap();
+    assert_eq!(data.len() as u64, stat.len());
     let mut actual = String::with_capacity(64);
     for byte in digest(&SHA256, &data).as_ref() {
         write!(actual, "{byte:02x}").unwrap();
     }
-    assert_eq!(actual, pin);
+    assert!(actual == pin, "unverified input");
     data
 }
 
 fn assets(root: &Path) {
     let assets = root.join("assets");
     let ort = PathBuf::from(env::var_os("ORT_DYLIB_PATH").unwrap());
-    assert!(ort == assets.join("lib/libonnxruntime.so"));
+    assert!(ort.as_os_str() == assets.join("lib/libonnxruntime.so").as_os_str());
     for (name, pin) in ASSETS {
         checked(&assets.join(name), pin, 128 << 20);
     }
@@ -200,29 +215,31 @@ fn measure<'a>(
     }
 }
 
-fn output(root: &Path) -> PathBuf {
-    assert!(root.is_absolute() && root.canonicalize().unwrap() == root);
+fn destination(root: &Path, out: &Path) -> (u64, u64) {
+    let stat = root.symlink_metadata().unwrap();
+    assert!(stat.is_dir() && stat.uid() == geteuid().as_raw() && stat.mode() & 0o7777 == 0o700);
+    assert!(root.is_absolute() && root.canonicalize().unwrap().as_os_str() == root.as_os_str());
     for dir in root.ancestors() {
         assert!(
             fs::symlink_metadata(dir.join(".git")).is_err_and(|e| e.kind() == ErrorKind::NotFound)
         );
     }
-    let out = PathBuf::from(env::var_os("NEXA_SFW_OUT").unwrap());
-    assert!(out.parent() == Some(root));
     let name = out.file_name().unwrap().to_str().unwrap();
     assert!(name.starts_with("sfw1-") && name.ends_with(".jsonl"));
+    assert!(out.as_os_str() == root.join(name).as_os_str());
     assert!(
         out.symlink_metadata()
             .is_err_and(|e| e.kind() == ErrorKind::NotFound)
     );
-    out
+    (stat.dev(), stat.ino())
 }
 
 #[test]
 #[ignore = "SF-W1 requires the sealed MA1 synthetic bank and CPU models"]
 fn synthetic_wake_phase() {
     let root = PathBuf::from(env::var_os("NEXA_SFW_ROOT").unwrap());
-    let out = output(&root);
+    let out = PathBuf::from(env::var_os("NEXA_SFW_OUT").unwrap());
+    let identity = destination(&root, &out);
     let bank = root.join("ma1-bank-a");
     let mut cases = selection(&bank);
     let mut leads = LEADS;
@@ -237,11 +254,13 @@ fn synthetic_wake_phase() {
     let mut vad = Silero::open(&dir.join("vad/silero_vad.onnx")).unwrap();
     let mut models =
         std::array::from_fn(|_| OpenWakeWord::open(&dir.join("wakeword/nexa.onnx")).unwrap());
+    assert_eq!(destination(&root, &out), identity);
     let mut tmp = tempfile::NamedTempFile::new_in(&root).unwrap();
     assert_eq!(
         tmp.as_file().metadata().unwrap().permissions().mode() & 0o777,
         0o600
     );
+    let mut count = 0;
     {
         let mut writer = BufWriter::new(tmp.as_file_mut());
         for case in &cases {
@@ -250,12 +269,15 @@ fn synthetic_wake_phase() {
                 let row = measure(case, &pcm, lead, &mut models, &mut vad);
                 serde_json::to_writer(&mut writer, &row).unwrap();
                 writeln!(writer).unwrap();
+                count += 1;
             }
         }
         writer.flush().unwrap();
     }
+    assert_eq!(count, 384);
     tmp.as_file().sync_all().unwrap();
     assets(&root);
+    assert_eq!(destination(&root, &out), identity);
     tmp.persist_noclobber(out).unwrap();
 }
 
@@ -363,4 +385,71 @@ fn phase_rejects_partial_frame_instead_of_padding_or_truncation() {
         &mut <[Marker; 3]>::default(),
         &mut Marker::default(),
     );
+}
+
+fn private_lab() -> tempfile::TempDir {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+#[test]
+fn phase_requires_an_owned_private_root_and_a_fresh_direct_child_outside_git() {
+    let tmp = private_lab();
+    let root = tmp.path();
+    let out = root.join("sfw1-test.jsonl");
+    destination(root, &out);
+    for bad in [
+        root.join("nested/sfw1-test.jsonl"),
+        root.join("./sfw1-test.jsonl"),
+        root.join("test.jsonl"),
+    ] {
+        assert!(std::panic::catch_unwind(|| destination(root, &bad)).is_err());
+    }
+    fs::set_permissions(root, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(std::panic::catch_unwind(|| destination(root, &out)).is_err());
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let alias = root.join("alias");
+    symlink(root, &alias).unwrap();
+    assert!(
+        std::panic::catch_unwind(|| destination(&alias, &alias.join("sfw1-test.jsonl"))).is_err()
+    );
+    symlink("absent", root.join(".git")).unwrap();
+    assert!(std::panic::catch_unwind(|| destination(root, &out)).is_err());
+}
+
+#[test]
+fn phase_rejects_links_wrong_size_and_wrong_digest_without_overwriting() {
+    const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let tmp = private_lab();
+    let root = tmp.path();
+    let file = root.join("sfw1-test.jsonl");
+    fs::write(&file, b"abc").unwrap();
+    assert!(std::panic::catch_unwind(|| destination(root, &file)).is_err());
+    assert_eq!(checked(&file, ABC, 3).as_slice(), b"abc");
+    assert!(std::panic::catch_unwind(|| checked(&file, ABC, 2)).is_err());
+    assert!(std::panic::catch_unwind(|| checked(&file, MA1, 3)).is_err());
+    let link = root.join("alias");
+    symlink(&file, &link).unwrap();
+    assert!(std::panic::catch_unwind(|| checked(&link, ABC, 3)).is_err());
+    fs::hard_link(&file, root.join("hard-link")).unwrap();
+    assert!(std::panic::catch_unwind(|| checked(&file, ABC, 3)).is_err());
+}
+
+#[test]
+fn phase_taps_preserve_signed_zero_and_positive_subnormal_probabilities() {
+    struct Constant(f32);
+    impl WakeEngine for Constant {
+        fn wake_score(&mut self, _: &[f32]) -> Result<f32, AudioError> {
+            Ok(self.0)
+        }
+    }
+    let tiny = f32::from_bits(1);
+    let mut models = [Constant(-0.), Constant(-0.), Constant(tiny)];
+    let case = fixture(FRAME);
+    let row = measure(&case, &SILENCE, 0, &mut models, &mut Marker::default());
+    assert_eq!(row.primary, [(-0_f32).to_bits()]);
+    assert_eq!(row.tempo11, row.primary);
+    assert_eq!(row.tempo12, [1]);
+    assert_eq!(row.extra, row.tempo12);
 }
