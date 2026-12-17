@@ -31,21 +31,32 @@ impl Scope {
     }
 
     fn live(&self, epoch: u64) -> bool {
-        self.listener.live() && self.state.has_changed().is_ok() && {
+        let running = {
             let state = self.state.borrow();
             !state.ingress_sealed && crate::capture_seal::running_epoch(&state) == Some(epoch)
-        }
+        };
+        running && self.state.has_changed().is_ok() && self.listener.live()
     }
 }
 
 impl Permit {
     fn comparator_active(&self) -> bool {
-        self.valid()
+        // A capture-state writer can delay live(). Check both clocks, the
+        // room and grant ownership after the last potentially blocking read.
+        self.grant
+            .capture_epoch
+            .is_some_and(|epoch| self.scope.as_ref().is_some_and(|scope| scope.live(epoch)))
             && !self.tx.is_closed()
-            && self
-                .grant
-                .capture_epoch
-                .is_some_and(|epoch| self.scope.as_ref().is_some_and(|scope| scope.live(epoch)))
+            && self.valid()
+    }
+
+    fn requested(&self, demand: &mut watch::Receiver<AmbientDemand>, generation: u64) -> bool {
+        // Never hold one watch while reading another. A subscription update
+        // during the second check censors just this observation.
+        let current = demand.borrow_and_update().generation();
+        current == Some(generation)
+            && self.comparator_active()
+            && matches!(demand.has_changed(), Ok(false))
     }
 }
 
@@ -268,9 +279,7 @@ impl std::fmt::Debug for PrivateProbe {
 impl PrivateProbe {
     fn permit(&self) -> Option<Arc<Permit>> {
         let p = self.grant.upgrade()?;
-        (p.comparator_active()
-            && self.demand.has_changed().is_ok()
-            && self.demand.borrow().generation() == Some(self.generation)
+        (p.requested(&mut self.demand.clone(), self.generation)
             && AmbientStamp::now().accepts(self.position.bound))
         .then_some(p)
     }
@@ -349,14 +358,13 @@ impl Registration {
     ) -> Option<PrivateProbe> {
         let grant = self.incomplete.1.read()?;
         let permit = grant.upgrade()?;
+        let mut demand = demand.clone();
         if permit.grant.capture_epoch != Some(epoch)
             || p.bound.at <= permit.opened.at
             || p.bound.source_bound_ms <= permit.opened.unix_ms.max(permit.grant.since_unix_ms)
             || p.bound.source_bound_ms > p.bound.unix_ms
             || !p.bound.same_clock(permit.opened)
-            || !permit.comparator_active()
-            || demand.has_changed().is_err()
-            || demand.borrow().generation() != Some(generation)
+            || !permit.requested(&mut demand, generation)
         {
             return None;
         }
@@ -365,7 +373,7 @@ impl Registration {
             grant,
             position: p,
             ready,
-            demand: demand.clone(),
+            demand,
             generation,
         })
     }
