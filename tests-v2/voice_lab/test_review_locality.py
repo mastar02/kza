@@ -1,0 +1,209 @@
+"""RW13. Only synthetic RW6 receipts; no affinity change or native worker."""
+
+import sys
+
+import pytest
+
+import review_locality as run
+import review_locality_boot as boot
+import review_locality_inputs as inp
+import review_locality_score as score
+import test_review_perf as prior
+from experiment import Invalid
+from verifier_io import encode, sha
+
+PLAN = {"rw6": prior.PLAN}
+PIN = sha(encode(PLAN))
+
+
+def fixture(n):
+    job = boot.job(n)
+    perf = prior.block(job["rw6_ordinal"])
+    perf["affinity"] = len(job["cpus"])
+    for read in perf["calls"]:
+        ms = 4_000 if job["arm"] == "free" else 3_800
+        read.update(prior.usage(ms), worker_ms=ms)
+    return score.receipt(n, PIN, perf, job["cpus"], [4] * 36)
+
+
+def reseal(records, n):
+    row = records[n]
+    row.pop("sha256")
+    row["sha256"] = sha(encode(row))
+
+
+@pytest.fixture()
+def records():
+    return [fixture(n) for n in range(12)]
+
+
+def summarize(records):
+    return score.summarize(records, prior.GRID, PIN)
+
+
+def test_registered_groups_mirror_both_orders_and_compare_each_contemporary_control(
+    records,
+):
+    result = summarize(records)
+    expected = {
+        "free": [0, 5, 7, 10],
+        "local": [1, 4, 8, 9],
+        "spread": [2, 3, 6, 11],
+    }
+    for arm, positions in expected.items():
+        rows = result[arm]["passes"]
+        assert [r["ordinal"] for r in rows] == positions
+        assert [r["reference"] for r in rows] == expected["free"]
+        assert [r["delta"]["faster"] for r in rows] == [0 if arm == "free" else 16] * 4
+        assert not result[arm]["vetoes"]
+        assert result[arm]["pooled"]["count"] == 64
+        for i, n in enumerate(positions):
+            spec = boot.job(n)
+            assert spec["arm"] == arm and spec["group"] == 1 + i // 2
+            assert spec["reverse"] == (i % 2 == 1)
+            assert spec["rw6_ordinal"] == (7 if i % 2 else 0)
+    assert [boot.job(n)["cpus"] for n in (1, 2, 6, 8)] == [
+        [1, 2, 3, 4],
+        [1, 7, 13, 19],
+        [4, 10, 16, 22],
+        [19, 20, 21, 22],
+    ]
+    for r in records[10]["rw6_block"]["calls"]:
+        r.update(prior.usage(3900), worker_ms=3900)
+    reseal(records, 10)
+    result = summarize(records)
+    assert result["local"]["vetoes"] == ["9_speed"]
+    assert result["spread"]["vetoes"] == ["11_speed"]
+
+
+def test_clocks_do_not_mask_warmup_text_or_tiny_score_drift(records):
+    records[5]["rw6_block"]["warmup"]["text_sha256"] = "a" * 64
+    row = records[9]["rw6_block"]["calls"][0]
+    row["scores"][1] += 1e-12
+    row.update(score.rw6.fingerprints(row["scores"]))
+    for n in (5, 9):
+        reseal(records, n)
+    results = summarize(records)
+    assert results["free"]["passes"][1]["vs_first"]["warmup"]["text_sha256"] == [16]
+    assert all("unstable_control" in results[a]["vetoes"] for a in ("local", "spread"))
+    assert {"9_repeat", "9_parity"} <= set(results["local"]["vetoes"])
+    diff = results["local"]["passes"][-1]["vs_free"]["calls"]
+    assert diff["f64_sha256"] == [15] and diff["f32_sha256"] == []
+
+
+def test_block_thresholds_are_inclusive_except_for_rpc_budget():
+    baseline = [prior.usage(4000) for _ in range(16)]
+    measurements = [prior.usage(3800) for _ in range(16)]
+    for b, m in zip(baseline, measurements, strict=True):
+        b.update(after_bytes=100, peak_kib=100)
+        m.update(after_bytes=105, peak_kib=105, cpu_ns=b["cpu_ns"] * 105 // 100)
+    assert not score.limits(measurements, baseline, False)
+    measurements[0]["cpu_ns"] += 1
+    measurements[0].update(after_bytes=106, peak_kib=106, wall_ns=18_000 * 10**6)
+    assert set(score.limits(measurements, baseline, False)) == {
+        "tail",
+        "cpu",
+        "budget",
+        "rss",
+        "hwm",
+    }
+
+
+@pytest.mark.parametrize(
+    "path,bad",
+    [
+        (("plan_sha256",), "0" * 64),
+        (("job", "ordinal"), True),
+        (("job", "arm"), "spread"),
+        (("allowed",), [1, 7, 13, 19]),
+        (("checked_threads", 0), False),
+        (("checked_threads",), [4] * 35),
+        (("rw6_block", "nice"), 14),
+        (("rw6_block", "threads"), 2),
+        (("rw6_block", "affinity"), 48),
+        (("rw6_block", "backend"), "int8"),
+        (("rw6_block", "calls", 4, "peak_kib"), 11),
+        (("rw6_block", "calls", 1, "pcm_sha256"), "1" * 64),
+        (("rw6_block", "calls", 1, "text"), prior.SECRET),
+        (("unexpected",), prior.SECRET),
+    ],
+)
+def test_bad_receipt_rejected_even_with_rebuilt_block_seal(records, path, bad):
+    entry = records[1]
+    for key in path[:-1]:
+        entry = entry[key]
+    entry[path[-1]] = bad
+    reseal(records, 1)
+    with pytest.raises(Invalid):
+        summarize(records)
+
+
+def test_missing_repeated_reversed_and_tampered_blocks(records):
+    with pytest.raises(Invalid):
+        summarize(records[1:])
+    with pytest.raises(Invalid):
+        summarize([records[0], *records[:-1]])
+    with pytest.raises(Invalid):
+        summarize(records[::-1])
+    records[1]["rw6_block"]["calls"][0]["wall_ns"] += 1
+    with pytest.raises(Invalid):
+        summarize(records)
+    records[1]["rw6_block"]["calls"].reverse()
+    reseal(records, 1)
+    with pytest.raises(Invalid):
+        summarize(records)
+
+
+def setup_run(monkeypatch, check):
+    monkeypatch.setattr(run, "parent", lambda: None)
+    monkeypatch.setattr(inp, "bind", lambda _: (PLAN, [], check, PIN))
+    monkeypatch.setattr(run, "launch", lambda path, n, pin: fixture(n))
+
+
+def test_frozen_replay_runs_no_worker_and_rejects_fully_resealed_edits(
+    monkeypatch, tmp_path, capsys
+):
+    root = tmp_path.resolve()
+    path = root / "local.json"
+    checks = []
+    setup_run(monkeypatch, lambda: checks.append(True))
+    assert run.run(root, path, preflight=True) == PIN and not path.exists()
+    monkeypatch.setattr(sys, "argv", ["rw13", str(root), str(path)])
+    assert run.main() == 0
+    captured = capsys.readouterr()
+    raw = path.read_bytes()
+    assert captured.out == sha(raw) + "\n"
+    assert captured.err.splitlines() == [f"RW13_PLAN {PIN}"] + [
+        f"RW13_DONE {i}" for i in range(1, 13)
+    ]
+    assert prior.SECRET.encode() not in raw
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert not run.parse(raw)["production_authorized_by_report"]
+    monkeypatch.setattr(run, "launch", lambda *args: pytest.fail("reran worker"))
+    assert run.run(root, path, verify=sha(raw)) == sha(raw)
+    assert len(checks) == 3
+    with pytest.raises(Invalid):
+        run.run(root, path)
+    with pytest.raises(Invalid):
+        run.run(root, path, verify="0" * 64)
+    for field in ("summary", "records", "plan", "production_authorized_by_report"):
+        doc = run.parse(raw)
+        if field == "records":
+            doc["records"][1]["allowed"][0] = 0
+            reseal(doc["records"], 1)
+        else:
+            doc[field] = True
+        path.write_bytes(encode(doc))
+        with pytest.raises(Invalid):
+            run.run(root, path, verify=sha(path.read_bytes()))
+
+
+def test_failed_close_cannot_publish(monkeypatch, tmp_path):
+    def reject():
+        raise Invalid("rw13_drift")
+
+    setup_run(monkeypatch, reject)
+    root = tmp_path.resolve()
+    with pytest.raises(Invalid, match="rw13_drift"):
+        run.run(root, root / "local.json")
+    assert not list(root.iterdir())
