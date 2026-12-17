@@ -206,7 +206,13 @@ fn actual_seal_accepts_reclassified_history_but_both_channel_totals_must_agree()
     let sealed: SealedLive = present(source.ring.seal_live(history, LEASE, bytes));
     let decoded = present(source.ring.open_live(meter, LEASE, sealed));
     for (i, chunk) in decoded.as_chunks::<BYTES>().0.iter().enumerate() {
-        assert!(chunk == (i as i16).to_le_bytes().repeat(N));
+        assert!(
+            chunk
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|x| *x == (i as i16).to_le_bytes())
+        );
     }
     for bad in [
         Totals { live: 0, ..history },
