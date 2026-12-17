@@ -194,17 +194,22 @@ async fn a_repeat_notice_and_split_verbs_still_require_the_end_of_speech() -> Re
 
 #[tokio::test]
 async fn a_quiet_reply_check_is_never_an_action_permit() -> Result {
-    // A split verb still triggers only the reply check. The proposed
-    // effect even matches the device and room of the intact request.
+    // Room fragments stop at the local repeat. The split verb still reaches
+    // the model with a reply-only check. Only the intact request can act.
     let broken = "enc endé la luz";
     let request = "¿podés por favor encender la luz?";
-    let cases = [(broken, "turn_on", 0.99), (request, "turn_on", 0.99)];
+    let split = "a para el escritorio";
+    let infinitive = "a apagar el escritorio";
+    let cases = [split, infinitive, broken, request].map(|phrase| (phrase, "turn_on", 0.99));
     let (mut h, ha, llm) = suggested_living_actions(&cases).await?;
-    for (n, (id, phrase)) in [("fragment", broken), ("action", request)]
-        .into_iter()
-        .enumerate()
-    {
+    for (id, phrase, expected_model_calls) in [
+        ("split", split, 0),
+        ("infinitive", infinitive, 0),
+        ("fragment", broken, 1),
+        ("action", request, 2),
+    ] {
         h.clock.advance(10);
+        h.tail.answer(id, Tail::Quiet).await;
         h.capture_from(
             "living",
             id,
@@ -224,10 +229,14 @@ async fn a_quiet_reply_check_is_never_an_action_permit() -> Result {
                 .await
                 .ok_or("missing model requests")?
                 .len(),
-            n + 1
+            expected_model_calls,
+            "{id}"
         );
-        if id == "fragment" {
-            assert!(reply.starts_with("No "), "{reply}");
+        if matches!(id, "split" | "infinitive") {
+            assert_eq!(reply, "No entendí bien. Repetí mi nombre y el pedido.");
+            assert!(posts(&ha).await?.is_empty());
+        } else if id == "fragment" {
+            assert_eq!(reply, "No puedo ejecutar esa acción por voz.");
             assert!(posts(&ha).await?.is_empty());
         } else {
             assert_eq!(reply, "Mandé la orden.");
