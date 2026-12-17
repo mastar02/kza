@@ -106,20 +106,30 @@ def test_invalid(silent, fault):
 
 def test_historical_cache_rechecks_every_dependency(tmp_path, monkeypatch):
     meta = dict(
-        source=dict(git="a" * 40, dependencies={"unit": "b" * 64}), overlap={"n": 0}
+        source=dict(
+            git="a" * 40,
+            dependencies={"unit": "b" * 64, "whisper_cache.py": m.CURRENT_CACHE},
+        ),
+        overlap={"n": 0},
     )
     monkeypatch.setattr(m.exp, "source", lambda: dict(git="a" * 40))
     monkeypatch.setattr(m.old, "_restore", lambda root: ([1], ["z"], meta))
 
     def inspect(folder, seal, scope, *, full):
         assert (folder, seal, full) == (tmp_path / m.old.ASSETS, m.ENCODER, True)
-        assert scope["source"] == dict(git=m.SOURCE, dependencies={"unit": "b" * 64})
+        assert scope["source"] == dict(
+            git=m.SOURCE,
+            dependencies={"unit": "b" * 64, "whisper_cache.py": m.OLD_CACHE},
+        )
         assert scope["overlap"] == {"n": 0}
         return ["y"]
 
     monkeypatch.setattr(m.old, "_inspect", inspect)
     assert m.original(tmp_path) == (["z"], ["y"], {"n": 0})
     assert meta["source"]["git"] == "a" * 40
+    assert meta["source"]["dependencies"]["whisper_cache.py"] == m.CURRENT_CACHE
+    with pytest.raises(Invalid, match="wla4_cache_source"):
+        m.historical(dict(dependencies={"whisper_cache.py": m.OLD_CACHE}))
     meta["source"]["git"] = "c" * 40
     with pytest.raises(Invalid, match="wla4_git"):
         m.original(tmp_path)

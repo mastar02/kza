@@ -22,6 +22,8 @@ FOLDER = "wla4-silence1"
 KEY = cache._key(0)
 DOC = cache.HEADER
 SAMPLES = 16000
+OLD_CACHE = "8a510463fe4a4f5219dce2f293aa4d07c6cf73242d6bdf61f97b89e2102724d6"
+CURRENT_CACHE = "d035cff4a50e0264dbc6fb0c1805d204d93e6197c1a7cd8f15bae9dfe3c9c4c2"
 
 
 def plan():
@@ -33,6 +35,38 @@ def plan():
     return path
 
 
+def historical(metadata):
+    # c9876795 only added one CLI exception handler after WLA2 and WLA3.
+    # Require the exact old and new bytes. A different edit, even to the
+    # same file, needs a separate review. Never change the source on disk.
+    path = plan() / "whisper_cache.py"
+    current = path.read_bytes()
+    marker = b"    except (\n        ImportError,\n        Invalid,"
+    prior = current.replace(marker, b"    except (\n        Invalid,", 1)
+    deps = metadata["dependencies"].copy()
+    require(
+        Path(cache.__file__).resolve() == path
+        and sha(current) == CURRENT_CACHE
+        and deps.get(path.name) == CURRENT_CACHE
+        and sha(prior) == OLD_CACHE,
+        "wla4_cache_source",
+    )
+    deps[path.name] = OLD_CACHE
+    return dict(metadata, dependencies=deps)
+
+
+def adapter(root):
+    from whisper_lateral_run import TRAINED
+
+    trainer, folder, pin, producer, fit, seal, code = TRAINED["wla2"]
+    identity = historical(trainer._identity(root, root / folder, pin, producer, code))
+    doc, weights = trainer.read(root, root / fit, seal, identity)
+    receipt = dict(
+        source=code, seal=seal, sha256=sha(weights), initial=doc["passes"][0]["origin"]
+    )
+    return receipt, weights
+
+
 def original(root):
     require(plan() == exp.LAB, "wla4_lab")
     _, keys, expected = old._restore(root)
@@ -40,7 +74,7 @@ def original(root):
     # The sealed header authenticates every dependency digest independently
     # of the new driver, which must have its own clean Git revision.
     require(expected["source"]["git"] == exp.source()["git"], "wla4_git")
-    prior = dict(expected, source=dict(expected["source"], git=SOURCE))
+    prior = dict(expected, source=dict(historical(expected["source"]), git=SOURCE))
     pins = old._inspect(root / old.ASSETS, ENCODER, prior, full=True)
     return keys, pins, prior["overlap"]
 
