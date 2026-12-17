@@ -17,7 +17,22 @@ enum Expect {
     Light,
     Room,
     Ask,
+    RecoveredAsk,
     Silent(&'static str),
+}
+
+// Vary a single piece of evidence without changing either recognizer's text.
+#[derive(Clone, Copy, Debug)]
+enum Signal {
+    Normal,
+    Recovered,
+    Secondary,
+    Wake(f32),
+    WeakSpeech,
+    LeadingCut,
+    Segment,
+    Parent,
+    ContradictoryWinner,
 }
 
 async fn state(h: &mut Harness, lamp: bool, cosmos: bool) -> Result {
@@ -46,10 +61,40 @@ async fn trial(
     tail: Tail,
     expected: Expect,
 ) -> Result {
+    probe(
+        primary,
+        shadow,
+        tied,
+        initially_on,
+        tail,
+        expected,
+        Signal::Normal,
+    )
+    .await
+}
+
+async fn probe(
+    primary: &str,
+    shadow: &str,
+    tied: bool,
+    initially_on: bool,
+    tail: Tail,
+    expected: Expect,
+    signal: Signal,
+) -> Result {
+    let kind = match signal {
+        Signal::Recovered => Kind::RecoveredCommand,
+        Signal::Secondary => Kind::MultiRateWake,
+        _ => Kind::Command,
+    };
     // Start a fresh house per pair. The independent panel seed is the only
     // non-voice action. Both local model URLs point at this same POST ledger.
-    let (mut h, ha) = setup_with_policy(Mode::Healthy, false, 60, true, |cfg| {
-        cfg.core.audio.parakeet_model = "stt/verifier".into();
+    // A secondary wake needs its own verifier and excludes the global one.
+    let secondary = kind == Kind::MultiRateWake;
+    let (mut h, ha) = setup_with_policy(Mode::Healthy, secondary, 60, true, |cfg| {
+        if !secondary {
+            cfg.core.audio.parakeet_model = "stt/verifier".into();
+        }
     })
     .await?;
     private_review::private_mode(&mut h, true).await?;
@@ -73,11 +118,21 @@ async fn trial(
         v1::AudioUtterance {
             utterance_id: ID.into(),
             room_id: "escritorio".into(),
-            kind: Kind::Command.into(),
-            wake_score: 0.95,
+            kind: kind.into(),
+            wake_score: match signal {
+                Signal::Wake(score) => score,
+                _ => 0.95,
+            },
             rms: 0.08,
-            uncontested_wake: false,
-            ambiguous_source: tied,
+            uncontested_wake: matches!(signal, Signal::ContradictoryWinner),
+            ambiguous_source: tied && kind == Kind::Command,
+            leading_speech_cut: matches!(signal, Signal::LeadingCut),
+            continues_segment: matches!(signal, Signal::Segment),
+            follow_up_of: if matches!(signal, Signal::Parent) {
+                "previous".into()
+            } else {
+                String::new()
+            },
             capture_epoch: 7,
             parakeet_shadow_text: shadow.into(),
             parakeet_latency_ms: 80,
@@ -86,7 +141,12 @@ async fn trial(
         32_000,
         vec![v1::TranscribeResponse {
             text: primary.into(),
-            avg_logprob: -0.10,
+            // Just outside the recovery floor, still an ordinary parsed order.
+            avg_logprob: if matches!(signal, Signal::WeakSpeech) {
+                -0.61
+            } else {
+                -0.10
+            },
             no_speech_prob: 0.01,
             compression_ratio: 1.1,
             ..Default::default()
@@ -96,10 +156,22 @@ async fn trial(
     let row = event(&mut events, Event::Turn, ID).await?;
     let turn: Value = serde_json::from_str(&row.payload_json)?;
     assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+    assert_eq!(turn["kind"], kind.as_str_name(), "{turn}");
+    if secondary {
+        let gate = if matches!(expected, Expect::Ask) {
+            "matched"
+        } else {
+            "tokens_disagree"
+        };
+        assert_eq!(turn["multi_rate_gate"], gate, "{turn}");
+    }
     let reply = match expected {
         Expect::Light => Some("Luz apagada en el escritorio."),
         Expect::Room => Some("Cosmos detenido y luces apagadas en el escritorio."),
         Expect::Ask => Some("Repetí mi nombre y el pedido con la habitación."),
+        Expect::RecoveredAsk => {
+            Some("Repetí el pedido diciendo Nexa y el nombre de la habitación.")
+        }
         Expect::Silent(_) => None,
     };
     if turn["admitted"] == true {
@@ -111,24 +183,24 @@ async fn trial(
                 status
             );
         }
-        if tied {
-            // Use the actual parent, epoch and a fresh capture within 8 s.
-            // A tie may permit a reply but cannot arm an unnamed continuation.
-            h.clock.advance(3);
-            h.capture_clip(
-                "Prendé la luz",
-                v1::AudioUtterance {
-                    room_id: "escritorio".into(),
-                    utterance_id: "after".into(),
-                    kind: Kind::FollowUp.into(),
-                    capture_epoch: 7,
-                    follow_up_of: ID.into(),
-                    ..Default::default()
-                },
-            )
-            .await?;
-            wait_for_expired_followup(&mut h).await?;
-        }
+    }
+    if tied || kind != Kind::Command {
+        // Probe even a silent veto. A fresh same-epoch child inside 8 s
+        // must expire before STT, not merely fail to resolve a target.
+        h.clock.advance(3);
+        h.capture_clip(
+            "Prendé la luz",
+            v1::AudioUtterance {
+                room_id: "escritorio".into(),
+                utterance_id: "after".into(),
+                kind: Kind::FollowUp.into(),
+                capture_epoch: 7,
+                follow_up_of: ID.into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        wait_for_expired_followup(&mut h).await?;
     }
     let mut history = h
         .client
@@ -145,11 +217,17 @@ async fn trial(
     let whole = matches!(expected, Expect::Room);
     state(&mut h, initially_on && !group, initially_on && !whole).await?;
     let tails = h.tail.requests.clone();
+    let mut modes = std::mem::replace(&mut h.modes, mpsc::unbounded_channel().1);
     let mut spoken = std::mem::replace(&mut h.spoken, mpsc::unbounded_channel().1);
     let mut played = std::mem::replace(&mut h.played, mpsc::unbounded_channel().1);
     drop(events);
     h.stop().await?;
 
+    // Ignore unrelated idle review calls. The initial command above was
+    // the only allowed command transcription, including the child probe.
+    while let Ok(mode) = modes.try_recv() {
+        assert_ne!(mode, SttMode::Command, "{turn}");
+    }
     let leaves: &[&str] = match expected {
         Expect::Light => &[LAMP],
         Expect::Room => &[EFFECT, LAMP],
@@ -177,26 +255,33 @@ async fn trial(
     assert_eq!(
         turn["admitted"],
         reply.is_some(),
-        "{primary} / {shadow}: {turn}"
+        "{signal:?} {primary} / {shadow}: {turn}"
     );
     if let Expect::Silent(reason) = expected {
-        assert_eq!(turn["reason"], reason, "{primary} / {shadow}: {turn}");
+        assert_eq!(
+            turn["reason"], reason,
+            "{signal:?} {primary} / {shadow}: {turn}"
+        );
     } else {
         assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS");
         if matches!(expected, Expect::Ask) {
             assert_eq!(turn["reason"], "ask_explicit_room");
+        } else if matches!(expected, Expect::RecoveredAsk) {
+            assert_eq!(turn["reason"], "recovered_room");
         }
     }
-    if !group {
+    // The pre-existing recovered turn is restricted but has its own preview
+    // contract. Direct and secondary room prompts never expose either field.
+    if !group && !matches!(expected, Expect::RecoveredAsk) {
         assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
     }
-    let waited = reply.is_some() || tail == Tail::Continued;
+    let waited = reply.is_some() || tail != Tail::Quiet;
     let tails = tails.lock().await;
     assert_eq!(tails.len(), usize::from(waited), "{turn}");
     assert!(
         tails
             .iter()
-            .all(|r| r.utterance_id == ID && r.room_id == "escritorio")
+            .all(|r| r.utterance_id == ID && r.room_id == "escritorio" && r.capture_epoch == 7)
     );
     assert_eq!(spoken.try_recv().ok().as_deref(), reply, "{turn}");
     assert!(spoken.try_recv().is_err() && played.try_recv().is_err());
@@ -308,6 +393,105 @@ async fn a_courtesy_in_either_reading_can_only_ask_on_a_quiet_ending() -> Result
             false,
             Tail::Continued,
             Expect::Silent("speech_continued"),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+// Keep the primary and the elected microphone fixed. An exact pair may
+// already earn a room prompt where the additional courtesy cannot.
+async fn contrast(signal: Signal, plain: Expect, polite: Expect) -> Result {
+    for (shadow, expected) in [(OFF, plain), (POLITE, polite)] {
+        probe(OFF, shadow, true, true, Tail::Quiet, expected, signal).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovered_and_secondary_require_their_own_corroboration() -> Result {
+    contrast(
+        Signal::Recovered,
+        Expect::RecoveredAsk,
+        Expect::Silent("unverified_recovery"),
+    )
+    .await?;
+    contrast(
+        Signal::Secondary,
+        Expect::Ask,
+        Expect::Silent("unverified_multi_rate_wake"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_courtesy_floor_never_replaces_wake_or_speech_confidence() -> Result {
+    let denied = Expect::Silent("ambiguous_source");
+    contrast(Signal::Wake(0.60), Expect::Ask, Expect::Ask).await?;
+    contrast(Signal::Wake(0.59), Expect::Ask, denied).await?;
+    // The acoustic threshold here is 0.40. Matching words cannot raise it.
+    contrast(Signal::Wake(0.39), denied, denied).await?;
+    contrast(Signal::WeakSpeech, denied, denied).await
+}
+
+#[tokio::test]
+async fn a_courtesy_does_not_override_parent_segment_or_inconsistent_source() -> Result {
+    for signal in [Signal::Parent, Signal::Segment, Signal::ContradictoryWinner] {
+        contrast(signal, Expect::Ask, Expect::Silent("ambiguous_source")).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn neither_a_cut_prefix_nor_an_unknown_or_continuing_tail_can_ask() -> Result {
+    let cut = Expect::Silent("preceding_speech_cut");
+    contrast(Signal::LeadingCut, cut, cut).await?;
+    for (tail, reason) in [
+        (Tail::Unspecified, "speech_tail_unavailable"),
+        (Tail::Continued, "speech_continued"),
+    ] {
+        trial(OFF, POLITE, true, true, tail, Expect::Silent(reason)).await?;
+    }
+    // Unavailable tail evidence must stop even the older exact pair.
+    trial(
+        OFF,
+        OFF,
+        true,
+        true,
+        Tail::Unspecified,
+        Expect::Silent("speech_tail_unavailable"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn courtesy_cannot_fix_a_missing_recipient_or_mask_a_question_or_conflict() -> Result {
+    // In the second iteration the question even has the same folded words.
+    for primary in [OFF, POLITE] {
+        for (shadow, reason) in [
+            ("Nexa, ¿apagá la luz, por favor?", CONFLICT),
+            ("Nexa, prendé la luz, por favor.", CONFLICT),
+            ("Alexa, apagá la luz, por favor.", "unverified_wake"),
+        ] {
+            trial(
+                primary,
+                shadow,
+                true,
+                true,
+                Tail::Quiet,
+                Expect::Silent(reason),
+            )
+            .await?;
+        }
+    }
+    for shadow in [OFF, POLITE] {
+        trial(
+            "Apagá la luz, por favor.",
+            shadow,
+            true,
+            true,
+            Tail::Quiet,
+            Expect::Silent("unverified_wake"),
         )
         .await?;
     }
