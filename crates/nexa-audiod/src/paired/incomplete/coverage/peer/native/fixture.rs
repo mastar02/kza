@@ -147,7 +147,13 @@ impl Room {
         let mut history = ResetFixture::default();
         let mut samples = Zeroizing::new([0.; FRAME_SAMPLES]);
         let mut start = None;
-        for (i, raw) in study.raw(self.window).chunks_exact(BYTES).enumerate() {
+        for (i, raw) in study
+            .raw(self.window)
+            .as_chunks::<BYTES>()
+            .0
+            .iter()
+            .enumerate()
+        {
             let last = i + 1 == FRAMES;
             if last {
                 group.wait().await;

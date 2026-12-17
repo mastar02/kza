@@ -6,10 +6,11 @@
 #![allow(clippy::unwrap_used)]
 
 use super::super::{Hub, Position, WARM};
-use super::{AmbientStamp, Arc, Duration, PrivateChannelFloor, Registration};
+use super::{AmbientStamp, Arc, Duration, Registration};
 use crate::dsp::FRAME_SAMPLES;
 use crate::hw::onnx::peer::Model;
 use crate::paired::ROOMS;
+use nexa_proto::v1::PrivateChannelFloor;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Instant;
 use tokio::sync::Barrier;
@@ -35,7 +36,7 @@ impl Study {
         assert_eq!(pcm.len(), WINDOWS * FRAMES * BYTES);
         assert_eq!(peaks.len(), WINDOWS);
         let mut reference = Vec::with_capacity(WINDOWS);
-        for (raw, live) in pcm.chunks_exact(FRAMES * BYTES).zip(&peaks) {
+        for (raw, live) in pcm.as_chunks::<{ FRAMES * BYTES }>().0.iter().zip(&peaks) {
             let hf5 = model.assess(raw, &|| true).ok_or("missing HF5 reference")?;
             assert_eq!(hf5, live.windows(3).any(|r| r.iter().all(|&p| p >= 0.5)));
             reference.push(hf5);
