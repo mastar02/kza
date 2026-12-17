@@ -933,18 +933,22 @@ mod tests {
         assert_eq!(take_panel(&mut req).ok(), Some(Panel::Paired));
         // Identical base query, with the same permission and lease checks.
         assert_eq!(full, req);
-        assert!(authorize_query(&actor, false, &req).is_ok());
-        assert_eq!(
-            authorize_query(&actor, true, &req).err().map(|e| e.0),
-            Some(INVALID.0)
-        );
-        for i in 0..actor.permissions.len() {
-            let mut limited = actor.clone();
-            limited.permissions.remove(i);
+        for normalized in [&req, &capped] {
+            assert!(authorize_query(&actor, false, normalized).is_ok());
             assert_eq!(
-                authorize_query(&limited, false, &req).err().map(|e| e.0),
-                Some(StatusCode::FORBIDDEN)
+                authorize_query(&actor, true, normalized).err().map(|e| e.0),
+                Some(INVALID.0)
             );
+            for i in 0..actor.permissions.len() {
+                let mut limited = actor.clone();
+                limited.permissions.remove(i);
+                assert_eq!(
+                    authorize_query(&limited, false, normalized)
+                        .err()
+                        .map(|e| e.0),
+                    Some(StatusCode::FORBIDDEN)
+                );
+            }
         }
         let active = CommandReviewStatus {
             enabled: true,
