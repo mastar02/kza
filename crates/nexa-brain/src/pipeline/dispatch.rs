@@ -564,6 +564,37 @@ impl PreparedVoice {
 }
 
 impl Brain {
+    // A status request can become local only after admission. A second
+    // engine may choose different words for the same question, but it
+    // must not choose a different room, a device or a switch operation.
+    fn conflicting_state_evidence(
+        &self,
+        turn: &RoutedTurn,
+        source: &str,
+        secondary: &str,
+        mut context: RouteContext<'_>,
+    ) -> bool {
+        use nexa_nlu::grammar::HomeStateQuery;
+
+        let Some(query) = self.router.home_state_query(turn, source) else {
+            return false;
+        };
+        if query == HomeStateQuery::Clarify {
+            return false;
+        }
+        if address(&normalize_utterance(secondary)) == Address::Other
+            || foreign_recipient(&words(secondary))
+        {
+            return true;
+        }
+        context.gate.confidence = SttConfidence::default();
+        let other = self.router.route(secondary, context);
+        !other.acceptance.accept
+            || other.acceptance.ring_stop
+            || other.acceptance.refusal_only
+            || self.router.home_state_query(&other, source) != Some(query)
+    }
+
     /// A second recognizer can veto an action, never grant it.
     /// Compare complete parsed effects rather than token sets: punctuation
     /// can turn a command into a question, and voseo can vary by engine.
@@ -1215,6 +1246,14 @@ impl Brain {
             && self.conflicting_action_evidence(utterance, &stt.text, &routed.route, context)
         {
             Some("conflicting_action_evidence")
+        } else if admitted
+            && !multi_rate
+            && !routed.acceptance.ring_stop
+            && !secondary.trim().is_empty()
+            && *secondary != stt.text
+            && self.conflicting_state_evidence(&routed, query_source, secondary, context)
+        {
+            Some("conflicting_state_evidence")
         } else if modal_lights
             && !(utterance.kind() == UtteranceKind::Command
                 && addressed
