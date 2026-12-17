@@ -1,4 +1,4 @@
-"""VP3. Paired verifier timings on the authenticated MA1 forward-single stream.
+"""VT1. Paired verifier timings on the authenticated MA1 forward-single stream.
 
 These are model calls, not end-to-end latency or evidence of actions. The
 four previously observed losses are exploratory. Only the remaining 125

@@ -1,4 +1,4 @@
-"""VP3. Synthetic slots with no audio, inference, timestamps or user data."""
+"""VT1. Synthetic slots with no audio, inference, timestamps or user data."""
 
 from copy import deepcopy
 import json
