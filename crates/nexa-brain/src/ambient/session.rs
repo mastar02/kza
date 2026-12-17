@@ -303,25 +303,30 @@ pub(crate) struct ShortTermHistory {
 impl ShortTermHistory {
     pub(crate) fn new(max_turns: usize) -> Self {
         Self {
-            max_turns: max_turns.max(1),
+            max_turns,
             per_room: HashMap::new(),
         }
     }
 
-    pub(crate) fn push(&mut self, room_id: &str, conversation_id: &str, role: &str, content: &str) {
-        let trimmed = content.trim();
-        if trimmed.is_empty() {
+    /// A single message cannot represent a complete exchange. Keep the
+    /// configured upper bound even when it is odd or lower than two.
+    fn push_exchange(&mut self, room_id: &str, conversation_id: &str, request: &str, reply: &str) {
+        let (request, reply) = (request.trim(), reply.trim());
+        if self.max_turns < 2 || request.is_empty() || reply.is_empty() {
             return;
         }
         let queue = self.per_room.entry(room_id.to_owned()).or_default();
-        if queue.len() >= self.max_turns {
+        if queue.len() > self.max_turns - 2 {
+            queue.pop_front();
             queue.pop_front();
         }
-        queue.push_back(HistoryEntry {
-            conversation_id: conversation_id.to_owned(),
-            role: role.to_owned(),
-            content: trimmed.to_owned(),
-        });
+        for (role, content) in [("user", request), ("assistant", reply)] {
+            queue.push_back(HistoryEntry {
+                conversation_id: conversation_id.to_owned(),
+                role: role.to_owned(),
+                content: content.to_owned(),
+            });
+        }
     }
 
     pub(crate) fn chat_turns(&self, room_id: &str) -> Vec<ChatTurn> {
@@ -472,12 +477,12 @@ impl AmbientState {
             .record_window_summary(room_id, conversation_id, facts);
     }
 
-    pub(crate) fn record_chat_turn(
+    pub(crate) fn record_exchange(
         &self,
         room_id: &str,
         conversation_id: &str,
-        role: &str,
-        content: &str,
+        request: &str,
+        reply: &str,
     ) {
         let mut guard = self
             .inner
@@ -486,7 +491,9 @@ impl AmbientState {
         if guard.erased.iter().any(|id| id == conversation_id) {
             return;
         }
-        guard.history.push(room_id, conversation_id, role, content);
+        guard
+            .history
+            .push_exchange(room_id, conversation_id, request, reply);
     }
 
     pub(crate) fn chat_turns(&self, room_id: &str) -> Vec<ChatTurn> {
@@ -524,6 +531,39 @@ impl AmbientState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_keeps_only_whole_exchanges_under_its_limit_and_erasure_fence() {
+        for capacity in 0..=7 {
+            let state = AmbientState::new(capacity);
+            for id in ["one", "two", "three", "four"] {
+                state.record_exchange("living", id, id, " ok ");
+            }
+            state.record_exchange("living", "blank", "only question", "  ");
+            state.record_exchange("living", "blank", "", "only reply");
+            let entries = state.chat_turns("living");
+            assert_eq!(entries.len(), capacity / 2 * 2);
+            for (pair, id) in entries
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .rev()
+                .zip(["four", "three", "two"])
+            {
+                assert_eq!(pair[0].role, "user");
+                assert_eq!(pair[0].content, id);
+                assert_eq!(pair[1].role, "assistant");
+                assert_eq!(pair[1].content, "ok");
+            }
+            state.evict_conversation("four");
+            state.record_exchange("living", "four", "late", "response");
+            assert_eq!(
+                state.chat_turns("living").len(),
+                entries.len().saturating_sub(2)
+            );
+            assert!(state.chat_turns("hall").is_empty());
+        }
+    }
 
     #[test]
     fn stitch_transcript_deduplicates_spanish_overlap_and_joins_cleanly() {
@@ -603,7 +643,7 @@ mod tests {
     #[test]
     fn revision_changes_discard_active_text_and_stale_workers_cannot_restore_it() {
         let state = AmbientState::new(4);
-        state.record_chat_turn("living", "command", "user", "pedido");
+        state.record_exchange("living", "command", "pedido", "respuesta");
         let (id, _) = state.prepare_ambient("living", 0, 0).expect("initial");
         state.finish_ambient("living", &id, anonymous(0, "anterior", false));
         state.record_window_summary("living", &id, &["contexto anterior".into()]);
@@ -639,7 +679,7 @@ mod tests {
         assert_eq!(window.turns[0].text, "nuevo");
         assert_eq!(window.control_revision, 2);
         assert!(window.prior_context.is_none());
-        assert_eq!(state.chat_turns("living").len(), 1);
+        assert_eq!(state.chat_turns("living").len(), 2);
     }
 
     #[test]

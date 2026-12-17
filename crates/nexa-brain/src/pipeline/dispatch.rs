@@ -1561,16 +1561,16 @@ impl Brain {
                     "reply": reply.chars().take(320).collect::<String>(),
                 }),
             );
-            self.ambient.record_chat_turn(
+        }
+        let playback = self.say(turn, conversation, reply.as_str()).await?;
+        if !prepared.private_turn && playback.completed && !turn.lease.cancel.is_cancelled() {
+            self.ambient.record_exchange(
                 room,
                 conversation,
-                "user",
                 &routed.decision.normalized_text,
+                &reply,
             );
-            self.ambient
-                .record_chat_turn(room, conversation, "assistant", &reply);
         }
-        let playback = self.say(turn, conversation, reply).await?;
         if confirmed_light
             && playback.completed
             && !turn.lease.cancel.is_cancelled()

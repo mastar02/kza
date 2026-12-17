@@ -110,6 +110,9 @@ pub enum LlmError {
     Http(#[from] reqwest::Error),
     #[error("invalid or incomplete completion stream")]
     Protocol,
+    /// An invalid text completion ends this request without retry or cooldown.
+    #[error("provider ended completion early")]
+    Incomplete,
     #[error("no available endpoint")]
     Unavailable,
     #[error("I/O failure: {0}")]
@@ -146,6 +149,7 @@ impl LlmError {
             Self::Status(_) => "http_status",
             Self::Http(_) => "http_transport",
             Self::Protocol => "protocol",
+            Self::Incomplete => "incomplete",
             Self::Unavailable => "unavailable",
             Self::Io(_) => "io",
         }
@@ -176,6 +180,7 @@ struct Usage {
 #[derive(Deserialize)]
 struct Choice {
     delta: Option<Delta>,
+    finish_reason: Option<String>,
 }
 #[derive(Deserialize)]
 struct Delta {
@@ -333,6 +338,7 @@ impl OpenAiClient {
             tokio::pin!(events);
             let mut stripper = ThinkTagStripper::default();
             let mut tokens = None;
+            let mut stopped = false;
             loop {
                 let event = if first_token.load(Ordering::Relaxed) {
                     events.next().await
@@ -362,11 +368,20 @@ impl OpenAiClient {
                 if let Some(usage) = frame.usage {
                     tokens = Some(usage.completion_tokens);
                 }
-                if let Some(delta) = frame
-                    .choices
-                    .into_iter()
-                    .next()
-                    .and_then(|choice| choice.delta?.content)
+                let Some(choice) = frame.choices.into_iter().next() else {
+                    continue;
+                };
+                // This client requests text, never tools or intermediate
+                // actions. Older servers can omit the reason. If supplied,
+                // only stop closes a complete text answer. Usage frames have
+                // no choices and may still precede the required [DONE].
+                if stopped || !matches!(choice.finish_reason.as_deref(), None | Some("stop")) {
+                    return Err(LlmError::Incomplete);
+                }
+                stopped = choice.finish_reason.is_some();
+                if let Some(delta) = choice
+                    .delta
+                    .and_then(|delta| delta.content)
                     .filter(|content| !content.is_empty())
                 {
                     first_token.store(true, Ordering::Relaxed);
