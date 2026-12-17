@@ -1,4 +1,7 @@
 //! Synthetic transcripts after capture. No microphone, wake detector or ASR accuracy is tested.
+#[path = "off_request/unbacked.rs"]
+mod unbacked;
+
 use super::*;
 use tokio::sync::mpsc::error::TryRecvError::Empty;
 
