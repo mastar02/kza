@@ -1,6 +1,8 @@
 //! Ordinary single-wake commands with a live, simulated HA state feed. A
 //! successful HTTP response alone is insufficient for a spoken confirmation.
 use super::*;
+#[path = "spoken_contract/rgb_feedback.rs"]
+mod rgb_feedback;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU8, Ordering},
@@ -151,7 +153,12 @@ async fn office(feedback: Feedback) -> Result<(Harness, MockServer)> {
         );
     })
     .await?;
-    private_review::private_mode(&mut h, true).await?;
+    ready(&mut h).await?;
+    Ok((h, ha))
+}
+
+async fn ready(h: &mut Harness) -> Result {
+    private_review::private_mode(h, true).await?;
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             let view = h
@@ -168,7 +175,7 @@ async fn office(feedback: Feedback) -> Result<(Harness, MockServer)> {
         }
     })
     .await??;
-    Ok((h, ha))
+    Ok(())
 }
 
 async fn posts(ha: &MockServer) -> Result<Vec<Value>> {
@@ -245,12 +252,8 @@ async fn verify_reread(ha: &MockServer, entity: &str) -> Result {
     Ok(())
 }
 
-/// Every sequence starts with the lights and climate off. Each mutation
-/// must add its own receipt. Subsequent queries must preserve that history.
-async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
-    let (mut h, ha) = office(feedback).await?;
-    let mut events = h
-        .client
+async fn subscribe(h: &mut Harness) -> Result<tonic::Streaming<v1::LiveRuntimeEvent>> {
+    Ok(h.client
         .subscribe_live_events(v1::SubscribeLiveEventsRequest {
             actor: Some(actor(
                 Role::Operator,
@@ -258,7 +261,14 @@ async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
             )),
         })
         .await?
-        .into_inner();
+        .into_inner())
+}
+
+/// Every sequence starts with the lights and climate off. Each mutation
+/// must add its own receipt. Subsequent queries must preserve that history.
+async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
+    let (mut h, ha) = office(feedback).await?;
+    let mut events = subscribe(&mut h).await?;
     let mut history: Vec<v1::HomeActionReceipt> = Vec::new();
     let mut sent = vec![];
     for (i, &(source, text, path, answer_or_reason, change)) in steps.iter().enumerate() {
