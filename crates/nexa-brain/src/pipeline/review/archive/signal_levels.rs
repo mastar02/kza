@@ -2,6 +2,8 @@
 //! leave this pass. It runs on the private review worker, off the live path.
 
 mod bands;
+#[cfg(test)]
+mod oracle;
 mod paired;
 
 pub(super) use paired::PairMeasurement;
