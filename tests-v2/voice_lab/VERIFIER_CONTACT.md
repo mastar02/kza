@@ -46,3 +46,19 @@ Los quince cuadros cubren el prefijo ordinario. Un inicio extendido,
 una actividad previa sin voz detectada o dos hablantes independientes
 siguen siendo límites de la inferencia. El resultado no basta para
 habilitar el cambio en producción.
+
+## VT4-C con los cuatro flujos a tiempo real
+
+Repetir sólo el brazo de cuatro hilos en ambos sentidos. Se fija por el
+ensayo de contención VT2 y las cuatro primeras series ya disponibles de
+VT3. Se trata de una comprobación exploratoria. No cambiar después de
+observar el resultado el número de hilos ni los umbrales de VT3. Verificar
+la misma asignación de ondas, los tres fondos, los 129 intervalos y el
+contenido frente al inventario original. Se conservan las seis series de
+VT3 para la comparación emparejada. Un solo caso de espera por voz ajena
+en los fondos sin voz impide concluir que no se agregó espera en esta
+prueba. Cualquier pérdida, cambio, repetición o activación de fondo veta
+el candidato. Mantener la reducción mínima del 15 % en los dos p95 y
+la ausencia de retroceso del p99 de entrega frente a un hilo por orden.
+Informar también las diferencias frente a cuatro hilos sin guarda. El
+ensayo no mide el comportamiento en las habitaciones físicas.

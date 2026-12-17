@@ -120,7 +120,7 @@ async fn real_pipelines_publish_one_aligned_primary_and_reset_for_the_next_case(
     hall[FRAME_SAMPLES..5 * FRAME_SAMPLES].fill(0.125);
     let mut waves: Waves = std::array::from_fn(|_| vec![0.; hall.len()].into());
     waves[3] = hall.into();
-    let first = run_rooms(&models, &shadow, waves).await;
+    let first = run_rooms(&models, &shadow, waves, false).await;
     assert_eq!(first["rooms"].as_array().unwrap().len(), 4);
     for i in 0..4 {
         let r = &first["rooms"][i];
@@ -137,7 +137,7 @@ async fn real_pipelines_publish_one_aligned_primary_and_reset_for_the_next_case(
     assert_eq!(clips[0]["end"], 14 * FRAME_SAMPLES);
     assert_eq!(clips[0]["shadow"], "");
     let silence: Waves = std::array::from_fn(|_| vec![0.; 2 * FRAME_SAMPLES].into());
-    let next = run_rooms(&models, &shadow, silence).await;
+    let next = run_rooms(&models, &shadow, silence, false).await;
     assert_eq!(next["clips"], json!([]));
     for room in models {
         let vad = room.vad.lock().unwrap();
@@ -276,7 +276,7 @@ async fn secondary_can_arrive_after_the_final_frame_without_extending_its_pcm() 
     let mut waves: Waves = std::array::from_fn(|_| vec![0.; desk.len()].into());
     waves[0] = desk.into();
     let verifier = Arc::new(SharedShadow::new(CheckPadding(waves[0].clone())));
-    let result = run_rooms(&models, &verifier, waves).await;
+    let result = run_rooms(&models, &verifier, waves, false).await;
     let clips = result["clips"].as_array().unwrap();
     assert_eq!(clips.len(), 1);
     let clip = &clips[0];

@@ -717,7 +717,14 @@ fn synthetic_verifier_bursts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "VT3, one multi-rate room with three simultaneous primary capture pipelines"]
 async fn synthetic_verifier_rooms() {
-    dual_phase::verifier_cpu::room_load::run().await;
+    dual_phase::verifier_cpu::room_load::run(false).await;
+}
+
+#[cfg(feature = "voice-lab")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "VT4-C, unchanged VT3 waves and primary models with the guarded synthetic arbiter"]
+async fn synthetic_verifier_guarded_rooms() {
+    dual_phase::verifier_cpu::room_load::run(true).await;
 }
 
 #[cfg(feature = "voice-lab")]

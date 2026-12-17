@@ -42,7 +42,7 @@ fn playlist<'a>(cases: &'a [Case], clips: &[Crop], reverse: bool) -> Vec<(usize,
     result
 }
 
-pub(crate) async fn run() {
+pub(crate) async fn run(guarded: bool) {
     assert!(!env::vars_os().any(|(key, _)| {
         [b"NEXA_LAB_", b"NEXA_VP3_", b"NEXA_VT2_"]
             .iter()
@@ -55,7 +55,7 @@ pub(crate) async fn run() {
         env::var_os("NEXA_VT3_REVERSE").as_deref(),
     )
     .unwrap();
-    let check = || destination_for(&root, &out, "vt3-");
+    let check = || destination_for(&root, &out, if guarded { "vt4c-" } else { "vt3-" });
     let identity = check();
     let bank = root.join("ma1-bank-a");
     let source = private(&bank);
@@ -85,10 +85,13 @@ pub(crate) async fn run() {
                 bed(i, r, pcm.len() / FRAME_SAMPLES)
             }
         });
-        let mut row = tokio::time::timeout(Duration::from_secs(25), rig.replay(channels))
+        let mut row = tokio::time::timeout(Duration::from_secs(25), rig.replay(channels, guarded))
             .await
             .unwrap();
-        assert_eq!(row.as_object().unwrap().len(), 2);
+        assert_eq!(row.as_object().unwrap().len(), 2 + usize::from(guarded));
+        if guarded {
+            assert!(row["prefix_waits"].is_u64());
+        }
         assert!(row["clips"].is_array());
         assert_eq!(row["rooms"].as_array().unwrap().len(), 4);
         row["id"] = json!(c.id);
@@ -97,7 +100,7 @@ pub(crate) async fn run() {
         row["reverse"] = json!(reverse);
         writeln!(tmp, "{row}").unwrap();
         if n == 0 || (n + 1) % 12 == 0 || n + 1 == CLIPS {
-            println!("vt3 {}", n + 1);
+            println!("{} {}", if guarded { "vt4c" } else { "vt3" }, n + 1);
         }
     }
     tmp.as_file().sync_all().unwrap();

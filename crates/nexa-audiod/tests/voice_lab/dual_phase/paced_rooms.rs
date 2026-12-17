@@ -56,11 +56,11 @@ impl Rig {
         }
     }
 
-    pub(super) async fn replay(&self, waves: Waves) -> Value {
+    pub(super) async fn replay(&self, waves: Waves, guarded: bool) -> Value {
         // RoomPipeline resets both engines on entry. Never let another
         // case reset a detector still consuming its previous stream.
         let _case = self.serial.lock().await;
-        run_rooms(&self.rooms, &self.verifier, waves).await
+        run_rooms(&self.rooms, &self.verifier, waves, guarded).await
     }
 }
 
@@ -286,6 +286,7 @@ async fn run_rooms<V: VadEngine + 'static, W: WakeEngine + 'static, S: ShadowStt
     models: &[Models<V, W>; 4],
     verifier: &Arc<SharedShadow<S>>,
     waves: Waves,
+    guarded: bool,
 ) -> Value {
     let samples = waves[0].len();
     assert!(samples > 0 && samples.is_multiple_of(FRAME_SAMPLES));
@@ -304,7 +305,11 @@ async fn run_rooms<V: VadEngine + 'static, W: WakeEngine + 'static, S: ShadowStt
         .await
         .unwrap()
         .into_inner();
-    let arbiter = WakeArbiter::default();
+    let arbiter = if guarded {
+        WakeArbiter::synthetic_prefix_guard(&ROOMS)
+    } else {
+        WakeArbiter::default()
+    };
     let gate = Arc::new(Launch::new());
     let meters: [Meter; 4] = Default::default();
     let (stop, shutdown) = watch::channel(false);
@@ -396,7 +401,11 @@ async fn run_rooms<V: VadEngine + 'static, W: WakeEngine + 'static, S: ShadowStt
             room_report(mic, &meters[i], frames, log.counts[i])
         })
         .collect();
-    json!({"rooms":rooms, "clips":log.clips})
+    let mut row = json!({"rooms":rooms, "clips":log.clips});
+    if guarded {
+        row["prefix_waits"] = json!(arbiter.synthetic_prefix_waits());
+    }
+    row
 }
 
 #[cfg(test)]
