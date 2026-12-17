@@ -1,0 +1,318 @@
+//! Synthetic wire data only. Exercise the same branch that follows the
+//! permission, consent revision, and active connection checks.
+#![allow(clippy::unwrap_used)]
+
+use super::super::{PAGE, Panel, SAFE_INTEGER, page_for_panel, quality::PANELS};
+use super::{BAD_UPSTREAM, Result, Value, json};
+use crate::routes::voices::projection;
+
+fn trial(state: &str, signal: &str, margin: &str) -> Value {
+    json!({"trial_state":state, "trial_signal":signal, "trial_margin":margin})
+}
+
+fn row() -> Value {
+    json!({
+        "room_id":"fixture", "index":41, "older":false, "at_ms":80_000,
+        "expires_at":100, "kind":"command", "channel_contrast":"live",
+        "trial_coverage":[
+            trial("done","sustained","rail"), trial("unavailable","quiet","four"),
+            trial("done","brief","below_two"), trial("done","levels","below_four")
+        ],
+        "pair_available":true
+    })
+}
+
+fn project(doc: Value) -> Result<Value> {
+    page_for_panel(doc, "fixture", 0, 80, Panel::AcousticOnly)
+}
+
+fn reject(doc: Value) {
+    assert_eq!(
+        project(doc).err().map(|e| (e.0, e.1)),
+        Some((BAD_UPSTREAM.0, BAD_UPSTREAM.1))
+    );
+}
+
+#[test]
+fn acoustic_is_disjoint_from_every_text_page_and_omits_room_and_time() {
+    let empty = json!({"rows":[]});
+    assert_eq!(project(empty.clone()).ok(), Some(empty));
+    let doc = json!({"rows":[row()]});
+    let expected = json!({"rows":[{
+        "index":41, "older":false, "expires_at":100, "kind":"command",
+        "channel_contrast":"live", "trial_coverage":doc["rows"][0]["trial_coverage"],
+        "pair_available":true
+    }]});
+    assert_eq!(
+        project(projection(doc.to_string()).unwrap()).ok(),
+        Some(expected)
+    );
+    for reader in PANELS {
+        assert!(page_for_panel(doc.clone(), "fixture", 0, 80, reader).is_err());
+    }
+    // The strict wire decoder rejects a duplicate key before projection,
+    // including when its name is spelled with a JSON escape.
+    let duplicate = doc.to_string().replacen(
+        "\"trial_signal\":",
+        r#""trial_\u0073ignal":"quiet","trial_signal":"#,
+        1,
+    );
+    assert_eq!(serde_json::from_str::<Value>(&duplicate).unwrap(), doc);
+    assert!(projection(duplicate).is_err());
+}
+
+#[test]
+fn presence_and_pair_require_their_own_origin_and_matching_channels() {
+    for kind in [
+        "command",
+        "conversation",
+        "incomplete",
+        "follow_up",
+        "recovered",
+    ] {
+        for contrast in ["missing", "unclassified", "zero", "live", "other", "equal"] {
+            // The bits identify neutral, other-neutral, peak and HP100 in wire order.
+            let masks: &[u8] = match (kind, contrast) {
+                ("incomplete", "missing") => &[0b1101],
+                ("incomplete", _) => &[],
+                (_, "missing") => &[0],
+                ("command", _) => &[0, 0b1101, 0b1111],
+                _ => &[0, 0b1101],
+            };
+            for mask in 0u8..16 {
+                let mut r = row();
+                r["kind"] = json!(kind);
+                r["channel_contrast"] = json!(contrast);
+                for slot in 0usize..4 {
+                    if mask & (1 << slot) == 0 {
+                        r["trial_coverage"][slot] = trial("absent", "none", "unknown");
+                    }
+                }
+                for pair in [false, true] {
+                    r["pair_available"] = json!(pair);
+                    assert_eq!(
+                        project(json!({"rows":[r]})).is_ok(),
+                        masks.contains(&mask) && (!pair || mask == 0b1111),
+                        "{kind} {contrast} {mask} {pair}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_reading_can_lack_detector_or_levels_but_the_pair_cannot() {
+    for slot in [0usize, 1] {
+        for state in ["pending", "done", "unavailable", "unknown"] {
+            for signal in [
+                "none",
+                "detector",
+                "levels",
+                "quiet",
+                "brief",
+                "sustained",
+                "unknown",
+            ] {
+                for margin in [
+                    "unknown",
+                    "rail",
+                    "below_two",
+                    "below_four",
+                    "four",
+                    "other",
+                ] {
+                    let valid = matches!(
+                        (state, signal, margin),
+                        ("pending", "none", "unknown")
+                            | ("done" | "unavailable", "none" | "detector", "unknown")
+                            | (
+                                "done" | "unavailable",
+                                "levels" | "quiet" | "brief" | "sustained",
+                                "rail" | "below_two" | "below_four" | "four"
+                            )
+                    );
+                    let mut r = row();
+                    r["trial_coverage"][slot] = trial(state, signal, margin);
+                    for pair in [false, true] {
+                        r["pair_available"] = json!(pair);
+                        assert_eq!(
+                            project(json!({"rows":[r]})).is_ok(),
+                            valid && (!pair || margin != "unknown"),
+                            "{slot} {state} {signal} {margin} {pair}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let mut r = row();
+    r["pair_available"] = json!(false);
+    r["trial_coverage"][1] = trial("absent", "none", "unknown");
+    assert!(project(json!({"rows":[r]})).is_ok());
+    for invalid in [
+        trial("absent", "quiet", "four"),
+        trial("absent", "detector", "unknown"),
+        trial("absent", "none", "four"),
+    ] {
+        r["trial_coverage"][1] = invalid;
+        reject(json!({"rows":[r]}));
+    }
+}
+
+#[test]
+fn reject_partial_null_positional_or_extended_data_at_every_depth() {
+    let doc = json!({"rows":[row()]});
+    for path in ["", "/rows/0", "/rows/0/trial_coverage/3"] {
+        for field in doc.pointer(path).unwrap().as_object().unwrap().keys() {
+            let mut bad = doc.clone();
+            bad.pointer_mut(path)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            reject(bad.clone());
+            bad.pointer_mut(path).unwrap()[field] = Value::Null;
+            reject(bad);
+        }
+        for key in [
+            "text",
+            "preview",
+            "evaluation",
+            "signal_trials",
+            "acoustic_only",
+            "extra",
+        ] {
+            let mut bad = doc.clone();
+            bad.pointer_mut(path).unwrap()[key] = json!([{"text":"fixture"}]);
+            reject(bad);
+        }
+    }
+    let trials = &doc["rows"][0]["trial_coverage"];
+    let positional = json!([
+        "fixture", 41, false, 80_000, 100, "command", "live", trials, true
+    ]);
+    reject(json!({"rows":[positional]}));
+    reject(json!([[row()]]));
+    for (path, bad_value) in [
+        ("/rows/0/kind", json!("ambient")),
+        ("/rows/0/channel_contrast", json!("winner")),
+        ("/rows/0/channel_contrast", json!({"live":null})),
+        ("/rows/0/pair_available", json!(1)),
+        ("/rows/0/index", json!(41.0)),
+        ("/rows/0/older", json!("false")),
+        ("/rows/0/at_ms", json!(-1)),
+        ("/rows/0/expires_at", json!("100")),
+        (
+            "/rows/0/trial_coverage",
+            json!([trials[0], trials[1], trials[2]]),
+        ),
+        (
+            "/rows/0/trial_coverage",
+            json!([trials[0], trials[1], trials[2], trials[3], trials[3]]),
+        ),
+        (
+            "/rows/0/trial_coverage/3",
+            json!(["done", "levels", "below_four"]),
+        ),
+        ("/rows/0/trial_coverage/3/trial_state", json!({"done":null})),
+        ("/rows/0/trial_coverage/3/trial_signal", json!(true)),
+        ("/rows/0/trial_coverage/3/trial_margin", json!(["four"])),
+    ] {
+        let mut bad = doc.clone();
+        *bad.pointer_mut(path).unwrap() = bad_value;
+        reject(bad);
+    }
+}
+
+#[test]
+fn validate_the_last_row_and_order_before_any_projection() {
+    let rows: Vec<_> = (2..=PAGE + 1)
+        .rev()
+        .map(|index| {
+            let mut r = row();
+            r["index"] = json!(index);
+            r
+        })
+        .collect();
+    let mut doc = json!({"rows":rows});
+    let last = PAGE - 1;
+    assert!(project(doc.clone()).is_ok());
+    let mut oversized = doc.clone();
+    let mut tail = row();
+    tail["index"] = json!(1);
+    oversized["rows"].as_array_mut().unwrap().push(tail);
+    reject(oversized);
+    let mut unordered = doc.clone();
+    unordered["rows"]
+        .as_array_mut()
+        .unwrap()
+        .swap(last - 1, last);
+    reject(unordered);
+    doc["rows"][last]["older"] = json!(true);
+    assert_eq!(
+        project(doc.clone()).unwrap()["rows"][last]["older"].as_bool(),
+        Some(true)
+    );
+    let mut early = doc.clone();
+    early["rows"][last - 1]["older"] = json!(true);
+    reject(early);
+    for (field, value) in [
+        ("index", json!(0)),
+        ("index", json!(3)), // duplicate
+        ("room_id", json!("other")),
+        ("at_ms", json!(0)),
+        ("at_ms", json!(81_000)),
+        ("expires_at", json!(80)),
+        ("expires_at", json!(86_481)),
+        ("text", json!("fixture")),
+    ] {
+        let mut bad = doc.clone();
+        bad["rows"][last][field] = value;
+        reject(bad);
+    }
+    doc["rows"][last]["trial_coverage"][3]["trial_state"] = json!("pending");
+    reject(doc);
+}
+
+#[test]
+fn exclusive_boundaries_for_cursor_and_expiration() {
+    let mut r = row();
+    r["expires_at"] = json!(86_480);
+    let at = |r: &Value, before, now| {
+        page_for_panel(
+            json!({"rows":[r]}),
+            "fixture",
+            before,
+            now,
+            Panel::AcousticOnly,
+        )
+        .is_ok()
+    };
+    assert!(at(&r, 42, 86_479));
+    assert!(!at(&r, 42, 86_480));
+    assert!(!at(&r, 41, 86_479));
+    r["index"] = json!(SAFE_INTEGER - 1);
+    assert!(at(&r, 0, 80));
+    r["index"] = json!(SAFE_INTEGER);
+    assert!(!at(&r, 0, 80));
+}
+
+#[test]
+fn no_acoustic_metadata_even_nested_in_an_older_panel_envelope() {
+    for panel in PANELS {
+        let read = |doc| page_for_panel(doc, "fixture", 0, 80, panel).is_ok();
+        assert!(read(json!({"rows":[], "info":[{"diagnostic":1}]})));
+        for name in [
+            "acoustic_only",
+            "channel_contrast",
+            "trial_coverage",
+            "trial_state",
+            "trial_margin",
+            "trial_signal",
+            "pair_available",
+        ] {
+            assert!(!read(json!({"rows":[], "info":[{(name):1}]})));
+        }
+    }
+}
