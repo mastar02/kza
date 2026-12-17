@@ -20,11 +20,12 @@ import journey_times
 import profile_stage as storage
 
 # The seal for each acquisition is still a required, independent CLI argument.
-# This is a closed comparison of two native revisions, not a generic trust gate.
+# Each pair uses two members from this closed set of observed native builds.
 READS = "93c7150e39ae15ac8d4160168c92c5a3fdf3ffdb79b12a30caed5351a3310a7d"
 NATIVES = {
     "66584f34c5453b240c620ccbf1f6132470de20c0": "845129c129cbb525c083790acb7758c850d3a555674e4055bbc0e06122aa03e7",
     "70d560110f12a954b9d48428b49d8d543ae4ba72": "16afd074aa56e26d8eb8f2189c685ebe4c17ec91add6d2da5c6a5454bcc9502f",
+    "fd2013b4b53466d7675ab14b5b7574569058a5af": "a91f2cec667e1991bd7022e36b24800e8640dc93f7a8217bfc00218f1cff92ed",
 }
 BATCHES = {"reference": 1, "variant": 2, "control": 13}
 REPORT = "comparison.json"

@@ -29,7 +29,7 @@ def _pair():
 
 
 def test_order_sensitive_repetitions_are_not_wins():
-    a, b = _pair()
+    a, b = _pair()[:2]
     d = dict(changed=3, blockers=[])
     assert not p._match(a, b, d)["discard"]
     b["options"]["order"] = "reverse"
@@ -50,7 +50,7 @@ def test_order_sensitive_repetitions_are_not_wins():
 
 @pytest.mark.parametrize("field", ("arm", "scene", "initial", "fault", "model", "pin"))
 def test_same_scenario_distinct_observations_required(field):
-    a, b = _pair()
+    a, b = _pair()[:2]
     if field == "pin":
         b["acquisitions"] = deepcopy(a["acquisitions"])
     else:
@@ -75,8 +75,8 @@ def test_only_closed_set_of_direct_children(tmp_path, spec):
         p._series(tmp_path, {}, spec)
 
 
-def test_external_pins_are_independent(monkeypatch):
-    k, v = next(iter(p.NATIVES.items()))
+@pytest.mark.parametrize(("k", "v"), list(p.NATIVES.items()))
+def test_external_pins_are_independent(monkeypatch, k, v):
     a = dict(identity=dict(worker="fixed"))
     source = dict(git=p.journey_identity.PRODUCER)
     idx = dict(
@@ -87,6 +87,11 @@ def test_external_pins_are_independent(monkeypatch):
     monkeypatch.setattr(p, "READS", sha(encode(a["identity"])))
     monkeypatch.setattr(p.journey_identity, "SOURCE", sha(encode(source)))
     assert p._origin(idx, a)[1] == 0
+    for other, pin in p.NATIVES.items():
+        if k == other:
+            continue
+        with pytest.raises(Invalid):
+            p._origin(dict(idx, binary=dict(git=k, sha256=pin)), a)
     for attr, key in (
         ("binary", "git"),
         ("binary", "sha256"),
