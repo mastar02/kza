@@ -972,12 +972,30 @@ impl Cache {
     }
 }
 
+// BA14 only. The adapter hashes changed. On all 156,963 frames the four
+// probabilities were bit-identical to BA1 (live_cache::proof). Keep these
+// native timings separate from the registered guard/rearm campaigns.
+const SCREEN_CACHES: [(&str, &str); 3] = [
+    (
+        BANKS[0].0,
+        "958d42f787414da4ffbe967e5040d96792f855f4635ec885022795e2f7901829",
+    ),
+    (
+        BANKS[1].0,
+        "7556360a12ba85cf1fa732f35f5ed54e80a8f204dfd53dab3417edb0ee966b53",
+    ),
+    (
+        BANKS[2].0,
+        "0ef7747630107e31d4acb2d13abe657a69176f3cdd6e71cb83c1343e830b839d",
+    ),
+];
+
 fn require_screen(subordinate: bool, key: &Key, loaded: Option<&str>) {
     assert!(
         subordinate
             && key.subordinate_heads()
-            && loaded.is_some_and(|pin| GUARD_CACHES.contains(&(key.manifest.as_str(), pin))),
-        "BA14 requires a subordinate probe and one of the three frozen BA1 read caches"
+            && loaded.is_some_and(|pin| SCREEN_CACHES.contains(&(key.manifest.as_str(), pin))),
+        "BA14 requires a subordinate probe and a bit-verified BA1 read cache"
     );
 }
 

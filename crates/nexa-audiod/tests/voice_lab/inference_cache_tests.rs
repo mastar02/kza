@@ -427,12 +427,20 @@ fn ba14_only_replays_the_registered_ba1_caches_and_both_heads() {
     let reject = |sub, req: &Key, pin: Option<&str>| {
         assert!(std::panic::catch_unwind(|| require_screen(sub, req, pin)).is_err());
     };
-    for (i, (manifest, pin)) in GUARD_CACHES.into_iter().enumerate() {
+    for (i, (manifest, pin)) in SCREEN_CACHES.into_iter().enumerate() {
         request.manifest = manifest.into();
         require_screen(true, &request, Some(pin));
         reject(false, &request, Some(pin));
         reject(true, &request, None);
-        reject(true, &request, Some(GUARD_CACHES[(i + 1) % 3].1));
+        reject(true, &request, Some(SCREEN_CACHES[(i + 1) % 3].1));
+        reject(true, &request, Some(GUARD_CACHES[i].1));
+        assert!(!GUARD_CACHES.contains(&(manifest, pin)));
+        assert!(
+            std::panic::catch_unwind(|| {
+                require_rearm(std::ffi::OsStr::new("1"), true, &request, Some(pin));
+            })
+            .is_err()
+        );
         let mut wrong = request.clone();
         wrong.probe = None;
         reject(true, &wrong, Some(pin));
