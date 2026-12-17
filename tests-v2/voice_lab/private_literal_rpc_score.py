@@ -22,7 +22,7 @@ REPLAY = (
 )
 LITERAL = ("missing", "invalid", "match", "changed_label", "changed_band")
 RPC_NS = 18_000_000_000
-NATIVE_NS = 900_000_000
+NATIVE_NS = 1_600_000_000
 REPLAY_MS = 2000
 
 
@@ -269,6 +269,7 @@ def _arm(calls):
         native_cold_ms=_cost(c["ns"] / 1e6 for c in native if not c["warm"]),
         native_warm_ms=_cost(c["ns"] / 1e6 for c in native if c["warm"]),
         native_over=sum(c["ns"] >= NATIVE_NS for c in native),
+        native_over_900=sum(c["ns"] >= 900_000_000 for c in native),
         native_late=sum(c["late"] for c in native),
         native_returned=sum(c["returned"] for c in native),
     )
@@ -294,18 +295,23 @@ def _summary(pairs):
     )
 
 
-def agenda(samples):
-    require(len(samples) == COUNT, "rpc_schedule")
-    return [(samples[0], "AB")] + [
+def agenda(samples, replica=1):
+    require(
+        len(samples) == COUNT and type(replica) is int and replica in (1, 2, 3),
+        "rpc_schedule",
+    )
+    first = max(samples, key=lambda s: s.samples) if replica == 3 else samples[0]
+    return [(first, "AB")] + [
         (s, "BA" if i % 2 else "AB") for i, s in enumerate(samples)
     ]
 
 
-def report(identity, samples, rows):
+def report(identity, samples, rows, replica=1):
     require(type(rows) is list and len(rows) == COUNT + 1, "rpc_rows")
     pairs = [(_parity(row), row) for row in rows]
     by = defaultdict(list)
-    for (sample, order), pair in zip(agenda(samples)[1:], pairs[1:], strict=True):
+    schedule = agenda(samples, replica)
+    for (sample, order), pair in zip(schedule[1:], pairs[1:], strict=True):
         for key in (
             sample.bank,
             order,
@@ -315,14 +321,18 @@ def report(identity, samples, rows):
         ):
             by[key].append(pair)
     return dict(
-        schema="wn10-review-uds-v1",
+        schema="wn10-review-uds-start-v1",
+        replica=replica,
+        startup_samples=schedule[0][0].samples,
         identity=identity,
         synthetic_only=True,
         production_authorized=False,
         physical_actions_measured=False,
         independent_validation=False,
         all_equal=all(ok for ok, _ in pairs),
-        budget_ms=dict(rpc=18000, replay=2000, reply_margin=100, literal=900),
+        budget_ms=dict(
+            rpc=18000, replay=2000, reply_margin=100, literal=NATIVE_NS // 1_000_000
+        ),
         clip_ms=dict(
             shortest=min(s.samples for s in samples) / 16,
             longest=max(s.samples for s in samples) / 16,

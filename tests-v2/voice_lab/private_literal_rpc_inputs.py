@@ -16,6 +16,7 @@ import wake_complete_score as ledger
 PRODUCER = "a23ac79c337de88a79fa7767fc93b3fd87e87140"
 ORIGINAL = "90c2b40115a3e119009b4307527fcce63fce377ca4b392857381373ae817386b"
 PLAN = "779c45bfe83e0fb7576e4d3e8502a4a0d02af28a2c75a26194fd893826a48618"
+START = "3a986a70ca49181aa402c36e33b9a33798a7961af7e0cbf62965671d6b33c360"
 COUNT = 28
 CONTROL = ("negated", "cancelled", "quoted", "confusable", "omitted")
 data = direct.data
@@ -155,19 +156,22 @@ def snapshot(root, inputs, reviews):
     ort.disable_telemetry_events()
     worker = direct.ML
     protocol = exp.LAB / "PRIVATE_LITERAL_RPC.md"
+    startup = exp.LAB / "PRIVATE_LITERAL_START.md"
     require(
         exp.digest(protocol) == PLAN
+        and exp.digest(startup) == START
         and sha(encode(direct._source())) == ORIGINAL
         and all(
             Path(m.__file__).resolve().is_relative_to(worker)
             for m in (review, sr.runtime, sr.server, sr.wake_replay, sr.pb, sr.rpc)
         )
         and (review._REPLAY_MAX_S, review._REPLY_MARGIN_S, review._LITERAL_MAX_S)
-        == (2.0, 0.1, 0.9),
+        == (2.0, 0.1, 1.6),
         "rpc_source",
     )
     files = [
         protocol,
+        startup,
         *exp.LAB.glob("private_literal_rpc*.py"),
         exp.LAB / "experiment.py",
         exp.LAB / "hybrid_run.py",
@@ -188,6 +192,7 @@ def snapshot(root, inputs, reviews):
     meta = dict(
         sources_sha256=sha(encode(seals)),
         plan=PLAN,
+        startup=START,
         models=groups,
         packages={
             k: version(k)

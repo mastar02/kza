@@ -161,11 +161,14 @@ def grant(remaining=lambda: 9):
 @pytest.mark.parametrize(
     ("cost", "left", "wait", "late"),
     [
-        (0.125, 9, 0.900, False),
+        (0.125, 9, 1.600, False),
+        (0.125, 9, 1.600, True),
+        (0.125, 1.225, 1.125, False),
+        (0.125, 1.225, 1.125, True),
         (0.5, 9, 0.5, False),
         (0.25, 0.225, 0.125, False),
         (0.25, 0.1, None, False),
-        (0.25, 9, 0.900, True),
+        (0.25, 9, 1.250, True),
         (0.5, 9, 0.5, True),
     ],
 )

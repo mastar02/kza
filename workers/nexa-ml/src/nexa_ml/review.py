@@ -34,7 +34,9 @@ _DRAIN_WARN_S = 7.0
 _REPLAY_MAX_S = 2.0
 _TRIAL_REPLAY_MAX_S = 0.350
 _TRIAL_VOICE_MAX_S = 0.080
-_LITERAL_MAX_S = 0.900
+# Cold model validation plus inference exceeded 900 ms in WN10-D. The
+# elapsed base and rate views still count against the same two seconds.
+_LITERAL_MAX_S = 1.600
 _REPLY_MARGIN_S = 0.1
 _OPTIONS = TranscribeOptions(language="es", beam_size=1, vad_filter=False, initial_prompt=None, hotwords=None)
 

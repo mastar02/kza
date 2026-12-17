@@ -21,7 +21,10 @@ import signal_rpc as sr
 from nexa_ml import offline, review
 from nexa_ml.literal_probe import LiteralProbe
 
-FILE = "wn10-rpc.json"
+
+def receipt(replica):
+    require(type(replica) is int and replica in (1, 2, 3), "rpc_replica")
+    return f"wn10-rpc-h{replica}.json"
 
 
 class ClockedProbe(LiteralProbe):
@@ -132,9 +135,9 @@ async def _call(stub, sample, enabled):
     return (start, end), (code, end - start, reply)
 
 
-async def exercise(stub, samples):
+async def exercise(stub, samples, replica=1):
     windows, rows = [], []
-    for sample, order in score.agenda(samples):
+    for sample, order in score.agenda(samples, replica):
         calls = {}
         for arm in order:
             bounds, calls[arm] = await _call(stub, sample, arm == "B")
@@ -168,7 +171,7 @@ def attach(windows, rows, native, logs):
     return rows
 
 
-async def worker(root, samples):
+async def worker(root, samples, replica=1):
     probe = ClockedProbe(root / "assets" / "char")
     runtime = _runtime(root, probe)
     log = sr.server.logger
@@ -192,7 +195,7 @@ async def worker(root, samples):
                     f"unix:{sock}", options=(("grpc.enable_http_proxy", 0),)
                 ) as channel:
                     windows, rows = await exercise(
-                        sr.rpc.MlServiceStub(channel), samples
+                        sr.rpc.MlServiceStub(channel), samples, replica
                     )
             finally:
                 await service.stop(0)
@@ -207,9 +210,9 @@ async def worker(root, samples):
     return attach(windows, rows, probe.times, handler.events)
 
 
-def run(root, inputs_pin, reviews, verify=None):
+def run(root, inputs_pin, reviews, verify=None, *, replica=1):
     store.private(root, folder=True)
-    output = root / FILE
+    output = root / receipt(replica)
     if verify is None:
         require(not os.path.lexists(output), "rpc_occupied")
         saved = None
@@ -217,14 +220,14 @@ def run(root, inputs_pin, reviews, verify=None):
         saved = store.locked(output, inputs.pin(verify))
     meta, stamps = inputs.snapshot(root, inputs_pin, reviews)
     samples, source = inputs.references(root, inputs_pin, reviews)
-    identity = dict(**meta, origin=source)
+    identity = dict(**meta, origin=source, replica=replica)
     if saved is None:
-        rows = asyncio.run(worker(root, samples))
+        rows = asyncio.run(worker(root, samples, replica))
     else:
         report = store.record(saved, "rpc_receipt")
         require(encode(report["identity"]) == encode(identity), "rpc_provenance")
         rows = report["observations"]
-    body = encode(score.report(identity, samples, rows))
+    body = encode(score.report(identity, samples, rows, replica))
     require(inputs.snapshot(root, inputs_pin, reviews) == (meta, stamps), "rpc_changed")
     if saved is None:
         require(len(body) <= store.LIMIT, "rpc_limit")
@@ -240,6 +243,7 @@ def main(argv=None):
     p.add_argument("root", type=Path)
     p.add_argument("--inputs", required=True)
     p.add_argument("--reviews", nargs=2, required=True)
+    p.add_argument("--replica", type=int, choices=(1, 2, 3), required=True)
     p.add_argument("--verify")
     args = p.parse_args(argv)
     try:
@@ -253,7 +257,9 @@ def main(argv=None):
         )
         offline.enforce_offline_env()
         offline.assert_offline_effective()
-        print(run(args.root, args.inputs, args.reviews, args.verify))
+        print(
+            run(args.root, args.inputs, args.reviews, args.verify, replica=args.replica)
+        )
     except Exception:
         print("wn10_rpc_failed", file=sys.stderr)
         return 2

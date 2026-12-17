@@ -20,6 +20,34 @@ TEXT = "Synthetic transcript, never a receipt field."
 SAMPLE = data.Sample("ba15", 0, bytes(4 * 5120), (0, 0))
 
 
+def test_three_cold_starts_change_only_the_first_pair():
+    samples = [SAMPLE] * data.COUNT
+    long = data.Sample("ba15", 1, bytes(4 * 104960), (0, 0))
+    samples[5] = long
+    samples[6] = data.Sample("fj1", 1, long.audio, (0, 0))
+    a, b, c = [score.agenda(samples, i) for i in (1, 2, 3)]
+    assert a == b and a[1:] == c[1:]
+    assert a[0] == (SAMPLE, "AB") and c[0] == (long, "AB")
+    assert [v[0] for v in c[1:]] == samples
+    rows = [pair() for _ in a]
+    cold = rows[0]["B"]["native"]
+    cold.update(warm=False, ns=1_150_000_000)
+    rows[0]["B"]["rpc_ns"] = 7_000_000_000
+    rows[0]["B"]["replay"]["ms"] = 1500
+    doc = score.report({}, samples, rows, 3)
+    assert doc["budget_ms"]["literal"] == 1600 == rpc.review._LITERAL_MAX_S * 1000
+    assert doc["startup_samples"] == 104960 and doc["all_equal"]
+    assert doc["startup"]["B"]["native_over_900"] == 1
+    assert doc["startup"]["B"]["native_over"] == 0
+    cold["ns"] = 1_600_000_000
+    assert not score.report({}, samples, rows, 3)["all_equal"]
+    for bad in (0, 4, True, 1.0, "3"):
+        with pytest.raises(Invalid):
+            rpc.receipt(bad)
+        with pytest.raises(Invalid):
+            score.agenda(samples, bad)
+
+
 def response(literal=True):
     msg = sr.pb.TranscribeResponse(
         text=TEXT,
@@ -382,13 +410,18 @@ def test_receipt_rebuild_no_model_or_listener_and_refuses_replacement(
     monkeypatch.setattr(data, "references", refs)
     monkeypatch.setattr(rpc, "worker", fake)
     seal = rpc.run(*args)
-    out = root / rpc.FILE
+    out = root / rpc.receipt(1)
     body = out.read_bytes()
     assert seal == sha(body) and TEXT.encode() not in body
     assert out.stat().st_mode & 0o777 == 0o600
     monkeypatch.setattr(rpc, "worker", lambda *_: pytest.fail("worker on verify"))
     assert rpc.run(*args, seal) == seal
     assert len(checks) == 4
+    other = root / rpc.receipt(2)
+    other.write_bytes(body)
+    other.chmod(0o600)
+    with pytest.raises(Invalid, match="rpc_provenance"):
+        rpc.run(*args, seal, replica=2)
     with pytest.raises(Invalid):
         rpc.run(*args)
     with pytest.raises(Invalid):
@@ -432,7 +465,7 @@ def test_changed_assets_cannot_publish(tmp_path, monkeypatch):
     monkeypatch.setattr(rpc, "worker", fake)
     with pytest.raises(Invalid, match="rpc_changed"):
         rpc.run(root, "c" * 64, ["a" * 64, "b" * 64])
-    assert not (root / rpc.FILE).exists()
+    assert not (root / rpc.receipt(1)).exists()
 
 
 def test_checks_only_local_review_assets_and_rejects_changed_or_linked_weights(
