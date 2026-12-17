@@ -24,12 +24,16 @@ enum Schedule {
     EmptyVerifier,
     NewEpisode,
     AfterCommit,
+    StrongerBeforeCommit,
+    StrongerAfterCommit,
+    NewAfterYield,
 }
 
 #[derive(Clone, Copy)]
 struct Signal {
     secondary: bool,
     later: bool,
+    stronger: bool,
 }
 
 impl Signal {
@@ -37,7 +41,24 @@ impl Signal {
         if self.later { EPISODE } else { 0 }
     }
 
-    fn level(self, index: usize) -> f32 {
+    fn primary_at(self, index: usize) -> bool {
+        !self.secondary && (index == self.offset() + OPEN || (self.stronger && index == OPEN))
+    }
+
+    fn sample(self, index: usize, position: usize) -> f32 {
+        if self.stronger && index < EPISODE {
+            // Same VAD mask and crossing, different per-sample noise, quieter
+            // floor and louder speech. This is deliberately not a PCM clone.
+            let n = (index * FRAME_SAMPLES + position) as u32;
+            let bits = n.wrapping_mul(2_654_435_761).rotate_left(13);
+            let noise = ((bits >> 16) as f32 - 32_768.) * 2.0e-9;
+            let base = if (4..=28).contains(&index) {
+                0.12
+            } else {
+                0.0007
+            };
+            return base + noise;
+        }
         let base = match index.checked_sub(self.offset()) {
             Some(4..=28) if self.later => 0.06,
             Some(4..=28) => 0.04,
@@ -69,7 +90,8 @@ impl CaptureSource for Source {
             assert_eq!(range.start, next);
             next = range.end;
             for i in range {
-                sink.push(&[self.0.level(i); FRAME_SAMPLES]).await.unwrap();
+                let frame: [f32; FRAME_SAMPLES] = std::array::from_fn(|j| self.0.sample(i, j));
+                sink.push(&frame).await.unwrap();
             }
             ack.send(()).unwrap();
         }
@@ -96,7 +118,8 @@ impl WakeEngine for Wake {
         assert!(
             samples
                 .iter()
-                .all(|v| v.to_bits() == self.signal.level(i).to_bits())
+                .enumerate()
+                .all(|(j, v)| v.to_bits() == self.signal.sample(i, j).to_bits())
         );
         self.progress.send(i).unwrap();
         if i == OPEN
@@ -104,13 +127,7 @@ impl WakeEngine for Wake {
         {
             release.recv_timeout(GUARD).unwrap();
         }
-        Ok(
-            if !self.signal.secondary && i == self.signal.offset() + OPEN {
-                0.93
-            } else {
-                0.
-            },
-        )
+        Ok(if self.signal.primary_at(i) { 0.93 } else { 0. })
     }
 
     fn additional_score(&self) -> Option<f32> {
@@ -224,8 +241,14 @@ async fn check_clip(service: &Service, clip: &AudioUtterance, signal: Signal) {
         .iter()
         .enumerate()
     {
-        let level = signal.level(i + signal.offset()).to_le_bytes();
-        assert!(frame.as_chunks::<4>().0.iter().all(|v| *v == level));
+        assert!(
+            frame
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .all(|(j, v)| *v == signal.sample(i + signal.offset(), j).to_le_bytes())
+        );
     }
     let tail = service
         .wait_for_command_tail(Request::new(WaitForCommandTailRequest {
@@ -239,7 +262,22 @@ async fn check_clip(service: &Service, clip: &AudioUtterance, signal: Signal) {
     assert_eq!(tail.state(), CommandTailState::Quiet);
 }
 
-async fn exercise(schedule: Schedule) -> [u64; 2] {
+fn check_stronger_pair([a, b]: [Signal; 2]) {
+    // This check still runs when B yields and there is no B clip to inspect.
+    // Strict sample-wise separation also implies strict per-frame RMS order.
+    for i in 0..EPISODE {
+        let voiced = (4..=28).contains(&i);
+        let first = b.sample(i, 0);
+        assert!((first - b.sample(i, 1)).abs() > 0.);
+        for j in 0..FRAME_SAMPLES {
+            let (x, y) = (a.sample(i, j), b.sample(i, j));
+            assert_eq!((x > 0.01, y > 0.01), (voiced, voiced));
+            assert!(if voiced { y > 2. * x } else { y > 0. && y < x });
+        }
+    }
+}
+
+async fn exercise(schedule: Schedule) -> ([u64; 2], [u64; 2]) {
     use Schedule::*;
     let (_, service) = services();
     let mut stream = service
@@ -254,14 +292,22 @@ async fn exercise(schedule: Schedule) -> [u64; 2] {
     let shadow = Arc::new(SharedShadow::new(Verify {
         calls: calls.clone(),
         entered: entered.clone(),
-        blocked: (schedule == BeforeCommit).then_some(verify),
+        blocked: matches!(schedule, BeforeCommit | StrongerBeforeCommit).then_some(verify),
         empty: schedule == EmptyVerifier,
     }));
     let (stop, shutdown) = watch::channel(false);
     let signals = [0, 1].map(|i| Signal {
         secondary: i == 0 && schedule != TwoPrimaries,
-        later: i == 1 && schedule == NewEpisode,
+        later: i == 1 && matches!(schedule, NewEpisode | NewAfterYield),
+        stronger: i == 1
+            && matches!(
+                schedule,
+                StrongerBeforeCommit | StrongerAfterCommit | NewAfterYield
+            ),
     });
+    if signals[1].stronger {
+        check_stronger_pair(signals);
+    }
     let (allow_primary, wait) = blocking::channel();
     let mut pause = (schedule != PrimaryFirst).then_some(wait);
     let [mut a, mut b] = [0, 1].map(|i| {
@@ -300,7 +346,7 @@ async fn exercise(schedule: Schedule) -> [u64; 2] {
     a.advance(QUEUED).await;
     match schedule {
         PrimaryFirst => (),
-        BeforeCommit => {
+        BeforeCommit | StrongerBeforeCommit => {
             entered.notified().await;
             let [x, y] = counters(&service).await;
             assert_eq!((x.selected, x.published, y.detected), (1, 0, 0));
@@ -315,7 +361,7 @@ async fn exercise(schedule: Schedule) -> [u64; 2] {
             }
             allow_primary.send(()).unwrap();
         }
-        AfterCommit | TwoPrimaries | NewEpisode => {
+        AfterCommit | TwoPrimaries | NewEpisode | StrongerAfterCommit | NewAfterYield => {
             let first = stream.next().await.unwrap().unwrap();
             assert_eq!(first.room_id, ROOMS[0]);
             assert_eq!(counters(&service).await[1].detected, 0);
@@ -326,10 +372,25 @@ async fn exercise(schedule: Schedule) -> [u64; 2] {
     b.fence(QUEUED).await;
     a.advance(EPISODE).await;
     b.advance(EPISODE).await;
-    if schedule == NewEpisode {
-        // Only quiet so far on B. Stage a different onset *after* A's
-        // publication and the full silence, not after a wall-clock guess.
-        assert_eq!(counters(&service).await[1].detected, 0);
+    if matches!(schedule, NewEpisode | NewAfterYield) {
+        // Observe the first endpoint before starting a new request on the
+        // same pipeline. A win on the old PCM cannot replace the new one.
+        let b_first = counters(&service).await[1];
+        if schedule == NewAfterYield {
+            assert_eq!(
+                (
+                    b_first.detected,
+                    b_first.yielded,
+                    b_first.selected,
+                    b_first.published
+                ),
+                (1, 1, 0, 0)
+            );
+        } else {
+            assert_eq!(b_first.detected, 0);
+        }
+        // Stage a different onset after A's publication and the full
+        // silence, not after a wall-clock guess.
         for end in [OPEN, QUEUED, EPISODE] {
             b.advance(EPISODE + end).await;
         }
@@ -341,7 +402,10 @@ async fn exercise(schedule: Schedule) -> [u64; 2] {
         let c = counters(&service).await;
         assert_eq!(
             c.each_ref().map(|x| x.detected),
-            [u64::from(schedule != PrimaryFirst), 1]
+            [
+                u64::from(schedule != PrimaryFirst),
+                1 + u64::from(schedule == NewAfterYield)
+            ]
         );
         if c.iter()
             .all(|x| x.detected == x.yielded + x.dropped + x.published + x.no_speech + x.incomplete)
@@ -360,13 +424,13 @@ async fn exercise(schedule: Schedule) -> [u64; 2] {
     assert_eq!(
         dropped,
         [
-            u64::from(matches!(schedule, BeforeCommit | EmptyVerifier)),
+            u64::from(matches!(
+                schedule,
+                BeforeCommit | StrongerBeforeCommit | EmptyVerifier
+            )),
             0
         ]
     );
-    if schedule != AfterCommit {
-        assert_eq!(yielded, [0, u64::from(schedule == TwoPrimaries)]);
-    }
     assert_eq!(
         calls.load(Ordering::Relaxed),
         usize::from(!matches!(schedule, TwoPrimaries | PrimaryFirst))
@@ -384,7 +448,10 @@ async fn exercise(schedule: Schedule) -> [u64; 2] {
     assert_eq!(received, published);
     if let [first, second] = clips.as_slice() {
         assert!(first.utterance_id != second.utterance_id);
-        assert_eq!(first.pcm_f32le == second.pcm_f32le, schedule != NewEpisode);
+        assert_eq!(
+            first.pcm_f32le == second.pcm_f32le,
+            !signals[1].later && !signals[1].stronger
+        );
     }
     stop.send_replace(true);
     a.task.await.unwrap().unwrap();
@@ -393,15 +460,27 @@ async fn exercise(schedule: Schedule) -> [u64; 2] {
         "{schedule:?}: published={published:?} dropped={dropped:?} yielded={yielded:?} quiet={}",
         clips.len()
     );
-    received
+    (received, yielded)
 }
 
 async fn check(schedule: Schedule, expected: [u64; 2]) {
     eprintln!("starting {schedule:?}");
-    let published = tokio::time::timeout(GUARD, exercise(schedule))
+    let (published, yielded) = tokio::time::timeout(GUARD, exercise(schedule))
         .await
         .unwrap();
     assert_eq!(published, expected, "{schedule:?} publications by room");
+    let duplicate = matches!(
+        schedule,
+        Schedule::TwoPrimaries
+            | Schedule::AfterCommit
+            | Schedule::StrongerAfterCommit
+            | Schedule::NewAfterYield
+    );
+    assert_eq!(
+        yielded,
+        [0, u64::from(duplicate)],
+        "{schedule:?} yields by room"
+    );
 }
 
 mod controls {
@@ -434,7 +513,21 @@ mod controls {
 }
 
 #[tokio::test]
-#[ignore = "explicit regression probe for a primary delayed past secondary publication"]
 async fn delayed_primary_cannot_publish_the_same_episode_again() {
     check(Schedule::AfterCommit, [1, 0]).await;
+}
+
+#[tokio::test]
+async fn stronger_primary_before_commit_keeps_priority() {
+    check(Schedule::StrongerBeforeCommit, [0, 1]).await;
+}
+
+#[tokio::test]
+async fn stronger_primary_after_commit_cannot_replace_the_winner() {
+    check(Schedule::StrongerAfterCommit, [1, 0]).await;
+}
+
+#[tokio::test]
+async fn stronger_primary_yields_once_then_publishes_a_fresh_episode() {
+    check(Schedule::NewAfterYield, [1, 1]).await;
 }
