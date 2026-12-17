@@ -1,5 +1,6 @@
 //! RW3. Exercise the actual private review consumer on Tokio's paused clock.
 mod metrics;
+mod overlap;
 mod rw4;
 pub(in crate::pipeline::review) mod rw5;
 pub(in crate::pipeline::review) mod rw7;
@@ -100,13 +101,15 @@ struct Lane {
 
 struct Running<'a> {
     lane: &'a Lane,
+    slot: usize,
     outcome: &'static str,
 }
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
         let mut calls = self.lane.calls.lock().unwrap();
-        let call = calls.last_mut().unwrap();
+        // A virtual CPU and a nested AMBIENT call can end in either order.
+        let call = &mut calls[self.slot];
         assert_eq!(call.result, "running");
         call.end = Instant::now();
         call.result = self.outcome;
@@ -140,7 +143,7 @@ impl MlClient for Lane {
         assert!(matches.next().is_none());
         let start = Instant::now();
         let due = start + Duration::from_millis(self.cost[stage]);
-        let busy = {
+        let (busy, slot) = {
             let mut calls = self.calls.lock().unwrap();
             let busy = self.residual
                 && stage == CPU
@@ -155,17 +158,22 @@ impl MlClient for Lane {
                 end: start,
                 result: "running",
             });
-            busy
+            (busy, calls.len() - 1)
         };
         let mut guard = Running {
             lane: self,
+            slot,
             outcome: "dropped",
         };
         if busy {
             guard.outcome = "busy";
             return Err(Status::resource_exhausted("synthetic CPU occupied"));
         }
-        sleep_until(due).await;
+        if stage == CPU {
+            overlap::cpu_wait(start, due).await;
+        } else {
+            sleep_until(due).await;
+        }
         guard.outcome = "done";
         Ok(TranscribeResponse {
             text: "ensayo".into(),
@@ -389,7 +397,7 @@ async fn simulate(
         brain.shutdown();
     };
     // If a delivery and an RPC complete at the same instant the delivery wins.
-    tokio::join!(biased; feed, brain.run_command_review());
+    tokio::join!(biased; feed, overlap::consumer(&brain));
     assert_eq!(arrivals.len(), lane.clips.len());
     let calls = std::mem::take(&mut *lane.calls.lock().unwrap());
     let failures = metrics::verify(&brain, &lane.clips, &calls, &arrivals);
