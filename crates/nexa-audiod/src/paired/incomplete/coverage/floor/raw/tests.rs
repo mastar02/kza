@@ -96,10 +96,12 @@ fn hf12_missing_raw_is_sticky_without_changing_any_window_or_voice_counts() {
             let mut expected = control.totals;
             assert!(expected.raw_pairs.is_some());
             assert!(expected.mixed_voice.is_some());
+            assert!(expected.reset_pairs.is_some());
             if i >= missing {
                 expected.raw_pairs = None;
                 expected.mixed_voice = None;
                 expected.voice_pairs = None;
+                expected.reset_pairs = None;
             }
             assert_eq!(m.totals, expected);
         }
@@ -140,13 +142,21 @@ fn hf12_completed_block_is_immutable_and_fresh_generation_restores_coverage() {
                     .and_then(|c| c.channel_floor)
                     .and_then(|f| f.raw_pairs);
                 assert_eq!(old.map(|r| r.live_zero), Some(BLOCK));
+                assert!(
+                    m.closed
+                        .and_then(|c| c.channel_floor)
+                        .and_then(|f| f.reset_pairs)
+                        .is_some()
+                );
                 assert!(m.floor.totals.raw_pairs.is_none());
+                assert!(m.floor.totals.reset_pairs.is_none());
             }
         }
         let Some(floor) = m.closed.and_then(|c| c.channel_floor) else {
             panic!("no complete block")
         };
         assert_eq!(floor.paired_frames, 2 * BLOCK);
+        assert_eq!(floor.reset_pairs.is_some(), generation == 8);
         assert_eq!(
             floor.raw_pairs.map(|r| r.during_zero_varying),
             (generation == 8).then_some(8 * BLOCK)
@@ -167,6 +177,34 @@ fn hf12_counter_overflow_invalidates_only_the_extension() {
     assert!(m.interval(pair).is_none());
     assert!(m.interval(pair).is_none());
     assert_eq!(m.totals.raw_pairs, None);
+    assert_eq!(m.totals.reset_pairs, None);
     assert_eq!((m.totals.paired_frames, m.totals.low_frames), (3, 3));
     assert!(m.totals.soft_voice.is_some());
+}
+
+#[test]
+fn hf20_unknown_continuous_activity_does_not_create_a_quiet_row() {
+    use super::super::{Activity, activity};
+    let f = paired(9, 0, [0; 4], [394; 4]);
+    let mut m = Meter::default();
+    assert_eq!(m.totals.reset_pairs, None);
+    for i in 1_usize..=50 {
+        let frame = f.with_private_activity(0.0, i == 13);
+        let slot = m.interval(Some((f.floor(true), Some(frame))));
+        assert_eq!(
+            slot.map(|(band, _)| band),
+            i.is_multiple_of(25).then_some(Band::Early)
+        );
+        if i == 25 {
+            assert_eq!(m.live_in(Band::Early), None);
+        }
+    }
+    assert_eq!(m.live_in(Band::Early), Some(Activity::Quiet));
+    assert_eq!(m.totals.reset_pairs, Some(activity::empty_resets()));
+    m.gap();
+    assert_eq!(m.live_in(Band::Early), None);
+    assert_eq!(m.totals.reset_pairs, Some(activity::empty_resets()));
+    assert!(m.interval(Some((f.floor(true), None))).is_none());
+    assert!(m.interval(Some((f.floor(true), Some(f)))).is_none());
+    assert_eq!((m.totals.voice_pairs, m.totals.reset_pairs), (None, None));
 }

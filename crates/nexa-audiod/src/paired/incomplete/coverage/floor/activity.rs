@@ -1,8 +1,11 @@
-//! HF18. Coarse, short-lived evidence for the already selected 25 pairs.
+//! HF18 and HF20. Coarse, short-lived evidence for the already selected 25 pairs.
 //! The live Silero state is continuous. The peer is evaluated from a reset.
 //! Never infer that either channel contains a request from the VAD alone.
 use super::Band;
-use nexa_proto::v1::{PrivateChannelFloor, PrivateVoiceMatch, PrivateVoicePairs};
+use nexa_proto::v1::{
+    PrivateChannelFloor, PrivateResetCell, PrivateResetMatch, PrivateResetPairs, PrivateVoiceMatch,
+    PrivateVoicePairs,
+};
 
 const BITS: u32 = (1 << super::LEN) - 1;
 
@@ -54,6 +57,20 @@ pub(super) fn empty() -> PrivateVoicePairs {
     }
 }
 
+pub(super) fn empty_resets() -> PrivateResetPairs {
+    let zero = Some(PrivateResetCell::default());
+    let rows = Some(PrivateResetMatch {
+        quiet: zero,
+        brief: zero,
+        sustained: zero,
+    });
+    PrivateResetPairs {
+        early: rows,
+        sustained: rows,
+        soft: rows,
+    }
+}
+
 impl Activity {
     pub(in crate::paired::incomplete::coverage) fn update(
         self,
@@ -72,6 +89,7 @@ impl Activity {
         };
         let Some(counts) = counts else {
             totals.voice_pairs = None;
+            totals.reset_pairs = None;
             return;
         };
         // The caller just counted the peer assessment under the same
@@ -90,7 +108,69 @@ impl Activity {
             Self::Brief => (),
         }
     }
+
+    // The worker delivers at most one reset for this assessment. A missing
+    // or late live read leaves the peer-only HF18 observation unchanged.
+    pub(in crate::paired::incomplete::coverage) fn update_reset(
+        self,
+        totals: &mut PrivateChannelFloor,
+        band: Band,
+        peer: bool,
+        active: bool,
+    ) {
+        if band != Band::Mixed && self.try_reset(totals, band, peer, active).is_none() {
+            // Never resume a partial aggregate after a missing row or overflow.
+            totals.reset_pairs = None;
+        }
+    }
+
+    fn try_reset(
+        self,
+        totals: &mut PrivateChannelFloor,
+        band: Band,
+        peer: bool,
+        active: bool,
+    ) -> Option<()> {
+        let live = totals.voice_pairs.as_ref()?;
+        let reset = totals.reset_pairs.as_mut()?;
+        let (prior, rows) = match band {
+            Band::Early => (live.early.as_ref()?, reset.early.as_mut()?),
+            Band::Sustained => (live.sustained.as_ref()?, reset.sustained.as_mut()?),
+            Band::Soft => (live.soft.as_ref()?, reset.soft.as_mut()?),
+            Band::Mixed => return Some(()),
+        };
+        let (n, positive, count) = match self {
+            Self::Quiet => (prior.quiet, prior.peer_quiet, rows.quiet.as_mut()?),
+            Self::Sustained => (prior.sustained, prior.both, rows.sustained.as_mut()?),
+            Self::Brief => (
+                prior
+                    .known
+                    .checked_sub(prior.quiet)?
+                    .checked_sub(prior.sustained)?,
+                prior
+                    .peer_known
+                    .checked_sub(prior.peer_quiet)?
+                    .checked_sub(prior.both)?,
+                rows.brief.as_mut()?,
+            ),
+        };
+        // A positive cannot consume an unpaired negative, or vice versa.
+        let column = |n: u64, p| if peer { Some(p) } else { n.checked_sub(p) };
+        if column(count.known, count.peer_known)? >= column(n, positive)? {
+            return Some(());
+        }
+        *count = PrivateResetCell {
+            known: count.known.checked_add(1)?,
+            peer_known: count.peer_known.checked_add(u64::from(peer))?,
+            active: count.active.checked_add(u64::from(active))?,
+            both: count.both.checked_add(u64::from(active && peer))?,
+        };
+        Some(())
+    }
 }
+
+#[cfg(test)]
+mod reset_tests;
 
 #[cfg(test)]
 mod tests {

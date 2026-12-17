@@ -1,4 +1,4 @@
-//! HF4–HF18. Only totals in a complete grant-bound coverage block can be read.
+//! HF4–HF20. Only totals in a complete grant-bound coverage block can be read.
 use super::Floor;
 use crate::channel_comparison::{Frame, Totals};
 use crate::dsp::FRAME_SAMPLES;
@@ -59,13 +59,14 @@ impl Meter {
         let Some((level, Some(frame))) = pair else {
             // A missing stereo observation is outside paired_frames. In
             // contrast, an admitted pair without HF6 support would give a
-            // partial denominator. Never resume HF9/HF10/HF12 in those totals.
+            // partial denominator. Never resume those extensions in these totals.
             if pair.is_some() {
                 self.totals.soft = None;
                 self.totals.soft_voice = None;
                 self.totals.raw_pairs = None;
                 self.totals.mixed_voice = None;
                 self.totals.voice_pairs = None;
+                self.totals.reset_pairs = None;
                 self.edge.clear();
             }
             self.recent = activity::Recent::default();
@@ -79,10 +80,12 @@ impl Meter {
         if self.totals.paired_frames == 1 {
             self.totals.mixed_voice = Some(Default::default());
             self.totals.voice_pairs = Some(activity::empty());
+            self.totals.reset_pairs = Some(activity::empty_resets());
         }
         if self.totals.raw_pairs.is_none() {
             self.totals.mixed_voice = None;
             self.totals.voice_pairs = None;
+            self.totals.reset_pairs = None;
             self.edge.clear();
         }
         // A valid pair and a configured peer distinguish a measured zero
@@ -243,6 +246,7 @@ mod tests {
                     raw_pairs: None,
                     mixed_voice: None,
                     voice_pairs: None,
+                    reset_pairs: None,
                 }
             );
             m.observe(None);
@@ -320,6 +324,7 @@ mod tests {
                 raw_pairs: None,
                 mixed_voice: None,
                 voice_pairs: None,
+                reset_pairs: None,
             },
         };
         let before = m.totals;
