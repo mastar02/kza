@@ -278,6 +278,16 @@ pub(crate) struct Totals {
 }
 
 impl Totals {
+    /// The frame witnessing a transition must follow this exact span.
+    /// Do not add it to the read or its levels. An unsealed boundary still
+    /// costs an opportunity, but cannot authorize even a partial read.
+    pub(crate) fn witnessed_by(mut self, witness: Frame) -> Option<Self> {
+        if self.append(witness, FRAME_SAMPLES)?.other.is_none() {
+            self.other = None;
+        }
+        Some(self)
+    }
+
     pub(crate) fn append(mut self, frame: Frame, samples: usize) -> Option<Self> {
         if self.frames == 0 {
             self.generation = frame.generation;
