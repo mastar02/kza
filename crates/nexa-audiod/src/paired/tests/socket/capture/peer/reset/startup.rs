@@ -1,4 +1,4 @@
-//! HF21. Keep real 80 ms pacing for the measured two seconds only. Exercise
+//! HF23. Keep real 80 ms pacing for the measured two seconds only. Exercise
 //! the sealed ring and worker across renewals, using synthetic VAD answers.
 use super::*;
 
