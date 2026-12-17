@@ -438,6 +438,64 @@ async fn uncertain_cosmos_stop_cannot_dispatch_either_lamp_or_repeat_the_stop() 
 }
 
 #[tokio::test]
+async fn late_dependent_post_cannot_extend_the_budget_or_be_replayed() {
+    paused(async {
+        for op in [Operation::TurnOn, Operation::TurnOff] {
+            let mut house = House::start(false, 60).await;
+            let on = op == Operation::TurnOn;
+            let route = if on {
+                "/api/services/switch/turn_on"
+            } else {
+                "/api/services/light/turn_off"
+            };
+            let (arrived, release) = house.origin.hold_next(route);
+            let start = Instant::now();
+            let pending = house.submit(op.clone());
+            let sent: &[&str] = if on {
+                house.sent("turn_on", &[A, B]).await;
+                house.publish(A, "on", 1).await;
+                house.publish(B, "on", 2).await;
+                &[A, B, COSMOS]
+            } else {
+                house.sent("turn_off", &[COSMOS]).await;
+                house.publish(COSMOS, "off", 1).await;
+                &[COSMOS, A]
+            };
+            arrived.await.expect("dependent POST");
+            house.sent(op.name(), sent).await;
+            // The server has received the mutation. Crossing the shared
+            // deadline must not cancel it, or start a fresh observation window.
+            time::advance(LIMIT - start.elapsed() + Duration::from_millis(1)).await;
+            let mut result = Box::pin(pending.wait());
+            assert!(poll!(&mut result).is_pending());
+            if on {
+                house.publish(COSMOS, "on", 3).await;
+            } else {
+                house.publish(A, "off", 3).await;
+            }
+            release.send(()).expect("POST still in flight");
+            let receipt = result.await.expect("receipt");
+            let confirmed = ActionStatus::Confirmed;
+            let accepted = ActionStatus::Accepted;
+            if on {
+                assert_eq!(receipt.status, accepted);
+                effects(&receipt, "turn_on", [confirmed, confirmed, accepted]);
+            } else {
+                assert_eq!(receipt.status, ActionStatus::Partial);
+                let blocked = ActionStatus::NotSent(NotSentReason::StateUnverified);
+                effects(&receipt, "turn_off", [confirmed, accepted, blocked]);
+            }
+            assert_eq!(
+                house.submit(op.clone()).wait().await.expect("replay"),
+                receipt
+            );
+            house.sent(op.name(), sent).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn late_ws_during_point_reads_can_release_cosmos_but_cannot_freeze_the_first_phase() {
     paused(async {
         let mut house = House::start(false, 60).await;
