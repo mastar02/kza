@@ -83,6 +83,14 @@ fn finished_request<'a>(text: &'a str, place: &str) -> Option<&'a str> {
 }
 
 impl Brain {
+    /// Require the full local name and article, never a room alias. The
+    /// caller still passes the original destination to the device grammar.
+    pub(crate) fn names_source_room(phrase: &str, room: &str) -> bool {
+        location(room).is_some_and(|place| {
+            phrase.strip_prefix("en ") == Some(place) || phrase == hints::of_room(place)
+        })
+    }
+
     /// Permit a single closing courtesy or immediate-time qualifier on a
     /// primary, room-local imperative. Never remove them in a proposal from
     /// the model, a follow-up, a second room or a partially heard command.

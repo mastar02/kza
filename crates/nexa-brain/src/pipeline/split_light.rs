@@ -359,10 +359,10 @@ fn local_verb(body: &str, unknown_room: bool) -> Option<(&str, Operation)> {
     requested_switch(frame, word, question)
 }
 
-/// With no deictic or named destination, require both an actual question
-/// and a first-person beneficiary. "¿Podés apagar la luz?" on its own can
-/// also be about capabilities. Leave that distinction to the existing path.
-fn local_question(text: &str) -> Option<(&str, Operation)> {
+/// Require both an actual question and a first-person beneficiary. A
+/// capability question alone is not a request. Keep a named destination
+/// intact so the independent parse must also resolve the local room.
+fn local_question(text: &str, room: &str) -> Option<(String, Operation)> {
     let body = text
         .strip_prefix("nexa, ")
         .or_else(|| text.strip_prefix("nexa "))?
@@ -371,12 +371,16 @@ fn local_question(text: &str) -> Option<(&str, Operation)> {
     if body.contains(['.', '!', '¿', '?']) {
         return None;
     }
-    let lead = without_terminal_courtesy(body).strip_suffix(" la luz")?;
+    let (lead, suffix) = without_terminal_courtesy(body).split_once(" la luz")?;
+    if !suffix.is_empty() && !Brain::names_source_room(suffix.strip_prefix(' ')?, room) {
+        return None;
+    }
     let (frame, word) = lead.rsplit_once(' ')?;
     if frame.is_empty() {
         return None;
     }
-    requested_switch(frame, word, true)
+    let (verb, op) = requested_switch(frame, word, true)?;
+    Some((format!("{verb} la luz{suffix}"), op))
 }
 
 fn requested_switch<'a>(
@@ -508,27 +512,25 @@ impl Brain {
         let direct = u.kind() == nexa_proto::v1::UtteranceKind::Command
             && u.follow_up_of.is_empty()
             && !u.ambiguous_source;
-        let (instruction, operation) =
-            if let Some(existing) = local_request(&normalized, unknown_room) {
-                existing
-            } else if direct && let Some(explicit) = named_closing(&normalized, room) {
-                explicit
-            } else if direct
-                && !unknown_room
-                && !ordinary_shadow
-                && u.parakeet_latency_ms == 0
-                && let Some((core, op)) = plural_imperative(text).or_else(|| {
-                    let (verb, op) = local_question(text)?;
-                    Some((format!("{verb} la luz"), op))
-                })
-            {
-                canonical = core;
-                (canonical.as_str(), op)
-            } else {
-                let (verb, op) = local_verb(body, unknown_room)?;
-                canonical = format!("{verb} la luz");
-                (canonical.as_str(), op)
-            };
+        let (instruction, operation) = if let Some(existing) =
+            local_request(&normalized, unknown_room)
+        {
+            existing
+        } else if direct && let Some(explicit) = named_closing(&normalized, room) {
+            explicit
+        } else if direct
+            && !unknown_room
+            && !ordinary_shadow
+            && u.parakeet_latency_ms == 0
+            && let Some((core, op)) = plural_imperative(text).or_else(|| local_question(text, room))
+        {
+            canonical = core;
+            (canonical.as_str(), op)
+        } else {
+            let (verb, op) = local_verb(body, unknown_room)?;
+            canonical = format!("{verb} la luz");
+            (canonical.as_str(), op)
+        };
         let GrammarMatch::Command(command) =
             CommandGrammar::default().parse(instruction, Some(room))
         else {
@@ -897,6 +899,108 @@ mod tests {
                 Brain::local_switch_candidate(&changed, &turn, false).is_none(),
                 "veto {i}"
             );
+        }
+        turn.route = Route::Rejected;
+        turn.decision.reason = Some(grammar::GrammarBlock::UnknownRoom.code().into());
+        assert!(Brain::local_switch_candidate(&u, &turn, false).is_none());
+    }
+
+    #[test]
+    fn ba26_named_questions_keep_the_spoken_room_through_parsing() {
+        let engine = RouterEngine::default();
+        for (room, place) in [
+            ("escritorio", "del escritorio"),
+            ("living", "en el living"),
+            ("cocina", "de la cocina"),
+            ("hall", "en el hall"),
+        ] {
+            let u = primary(room);
+            for (head, expected) in [
+                ("me apagás", Operation::Off),
+                ("me prendés", Operation::On),
+                ("me podés apagar", Operation::Off),
+                ("podés encenderme", Operation::On),
+            ] {
+                let text = format!("Nexa, ¿{head} la luz {place}?");
+                let turn = engine.route(
+                    &text,
+                    RouteContext {
+                        acoustic_wake: true,
+                        source_room: Some(room),
+                        wake_score: u.wake_score,
+                        ..Default::default()
+                    },
+                );
+                let command = Brain::local_switch_candidate(&u, &turn, false)
+                    .unwrap_or_else(|| panic!("expected complete named request {text}"));
+                assert_eq!(command.operation, expected);
+                assert_eq!(command.room.as_deref(), Some(room));
+                assert_eq!(command.target, place);
+                assert!(!command.room_only);
+                assert_eq!(command.slots, grammar::Slots::default());
+                assert!(Brain::local_switch_candidate(&u, &turn, true).is_none());
+                let foreign = primary(if room == "hall" { "cocina" } else { "hall" });
+                assert!(Brain::local_switch_candidate(&foreign, &turn, false).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn ba26_named_questions_must_be_direct_and_complete() {
+        for sentence in [
+            "¿me apagás la luz del living?",
+            "¿me apagás la luz de la oficina?",
+            "¿me apagás la luz del escritorio o del living?",
+            "¿me apagás la luz del escritorio, no?",
+            "¿me apagás la luz del escritorio? no.",
+            "¿me apagás la luz del escritorio? ¿me prendés la luz?",
+            "¿no me apagás la luz del escritorio?",
+            "¿le apagás la luz del escritorio?",
+            "¿podés apagar la luz del escritorio?",
+            "¿me apagaste la luz del escritorio?",
+            "¿me apagás el escritorio?",
+            "¿me apagás la luz escritorio?",
+            "¿me apagás la luz de la escritorio?",
+            "¿me apagás la luz del escritorio mañana?",
+            "¿me apagás la luz del escritorio",
+            "me apagás la luz del escritorio.",
+            "«¿me apagás la luz del escritorio?»",
+            "¿me apagás la luz del escritorio y encendés el aire?",
+            "¿me apagás la luz del escritorio al 50%?",
+        ] {
+            assert!(
+                local_question(&format!("nexa, {sentence}"), "escritorio").is_none(),
+                "{sentence}"
+            );
+        }
+        let u = primary("escritorio");
+        let mut turn = RouterEngine::default().route(
+            "Nexa, ¿me apagás la luz del escritorio?",
+            RouteContext {
+                acoustic_wake: true,
+                source_room: Some("escritorio"),
+                wake_score: u.wake_score,
+                ..Default::default()
+            },
+        );
+        let vetoes: &[fn(&mut AudioUtterance)] = &[
+            |u| u.kind = UtteranceKind::FollowUp.into(),
+            |u| u.kind = UtteranceKind::Ambient.into(),
+            |u| u.kind = UtteranceKind::RecoveredCommand.into(),
+            |u| u.kind = UtteranceKind::MultiRateWake.into(),
+            |u| u.follow_up_of = "earlier".into(),
+            |u| u.ambiguous_source = true,
+            |u| u.uncontested_wake = false,
+            |u| u.leading_speech_cut = true,
+            |u| u.continues_segment = true,
+            |u| u.wake_score = 0.599,
+            |u| u.parakeet_latency_ms = 1,
+            |u| u.parakeet_shadow_text = "otra lectura".into(),
+        ];
+        for veto in vetoes {
+            let mut changed = u.clone();
+            veto(&mut changed);
+            assert!(Brain::local_switch_candidate(&changed, &turn, false).is_none());
         }
         turn.route = Route::Rejected;
         turn.decision.reason = Some(grammar::GrammarBlock::UnknownRoom.code().into());
