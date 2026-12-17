@@ -42,6 +42,57 @@ impl Causes {
     }
 }
 
+// PX2. The only data allowed into the new field are these static codes.
+// The low bits come from PX1's independent chronological oracle.
+const CODES: [&str; 8] = [
+    "none",
+    "connected",
+    "clause",
+    "connected_clause",
+    "disputed",
+    "connected_disputed",
+    "clause_disputed",
+    "connected_clause_disputed",
+];
+
+fn assert_initial(guard: PrefixGuard, kept: usize, expected: &Causes, disputed: bool) {
+    let ordinary = guard.clipped_speech(kept);
+    let actual: &'static str = guard.initial_prefix(kept, ordinary, disputed).code();
+    assert_eq!(actual, CODES[expected.bin() + 4 * usize::from(disputed)]);
+    assert_eq!(actual != "none", ordinary || disputed);
+}
+
+#[test]
+fn initial_codes_disclose_only_the_three_marks_including_overlaps() {
+    // One retained frame after each ordinary history. Only the second
+    // endpoint has a disputed burst following a non-audible frame.
+    let mut seen = std::collections::BTreeSet::new();
+    for (endpoint, disputed) in [(b"########", false), (b"####.###", true)] {
+        for fresh in [b"#".as_slice(), b"####", b"####........#", b"#####"] {
+            let mut guard = measured(&[endpoint.as_slice(), fresh].concat());
+            let tail = guard.retire_secondary(fresh.len());
+            assert_eq!(tail.clipped_tail(1), disputed);
+            assert_initial(guard, 1, &reference(fresh, 1, false), disputed);
+            let code = guard
+                .initial_prefix(1, guard.clipped_speech(1), disputed)
+                .code();
+            assert!(seen.insert(code));
+        }
+    }
+    assert_eq!(seen, CODES.into_iter().collect());
+}
+
+#[test]
+fn skipped_or_out_of_bounds_prefix_checks_cannot_create_a_trace_hit() {
+    let guard = measured(&[b'#'; 60]);
+    assert!(guard.clipped_speech(24));
+    // Speaking or an interruption can skip both checks entirely.
+    assert_eq!(guard.initial_prefix(24, false, false).code(), "none");
+    for kept in [0, 25, usize::MAX] {
+        assert_initial(guard, kept, &Causes::default(), false);
+    }
+}
+
 fn reference(history: &[u8], kept: usize, disputed: bool) -> Causes {
     let history = observed(history);
     if kept > 24 || kept > history.len() || (kept == 0 && !disputed) {
@@ -166,6 +217,8 @@ fn every_prefix_and_split_of_the_pause_matches_both_age_rules() {
                         (normal.veto(), tail.veto()),
                         "prior={prior} kept={kept} gap={gap} head={head}"
                     );
+                    assert_initial(guard, kept, &normal, false);
+                    assert_initial(guard, kept, &normal, tail.veto());
                     bins[normal.bin()] += 1;
                     total += 1;
                 }
@@ -211,6 +264,7 @@ fn retirement_of_an_observed_endpoint_matches_both_vetoes() {
                 ),
                 "code={code} newer={newer} kept={kept}"
             );
+            assert_initial(guard, kept, &reference(fresh, kept, false), veto);
             bins[usize::from(normal) + 2 * usize::from(veto)] += 1;
         }
     }
@@ -259,6 +313,9 @@ fn bound_the_effect_of_absent_history_separately() {
                 );
                 let expected = reference(disputed, kept, true).veto();
                 let actual = tail.clipped_tail(kept);
+                // Retain the known PX1 discrepancy below. The trace must
+                // represent the assigned bit, even with incomplete history.
+                assert_initial(guard, kept, &reference(fresh, kept, false), actual);
                 if expected != actual && extra + missing == 0 {
                     eprintln!(
                         "PX1 first gap history={} newer={newer} kept={kept} expected={expected} actual={actual}",
@@ -296,6 +353,7 @@ fn receipt_predating_a_reset_cannot_reclassify_fresh_frames_as_disputed() {
                         (reference(&fresh, kept, false).veto(), false),
                         "length={length} code={code} elapsed={elapsed} kept={kept}"
                     );
+                    assert_initial(guard, kept, &reference(&fresh, kept, false), false);
                     total += 1;
                 }
             }
@@ -330,6 +388,12 @@ fn retiring_only_the_latest_complete_receipt_preserves_both_decisions() {
                 (both.clipped_speech(kept), after_both.clipped_tail(kept)),
                 "code={code} newer={newer}"
             );
+            let (fresh, suffix) = retirement(&history, newer);
+            let ordinary = reference(fresh, kept, false);
+            let tail_veto = reference(suffix, kept, true).veto();
+            assert_eq!(disputed.clipped_tail(kept), tail_veto);
+            assert_initial(latest, kept, &ordinary, tail_veto);
+            assert_initial(both, kept, &ordinary, tail_veto);
             total += 1;
         }
     }
