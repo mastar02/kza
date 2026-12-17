@@ -32,6 +32,10 @@ pub(super) use signal_trials::Ticket as SignalTicket;
 pub(super) const LIMIT_MIB: u32 = 768;
 const MAX_ROWS: usize = 8192;
 const MAX_TEXT: usize = 4096;
+// Already charged to each row, separately from PCM and the three text
+// budgets. Include their four AEAD tags and the optional sealed WN10 pair.
+const ROW_OVERHEAD: usize = 1024;
+const _: () = assert!(size_of::<Segment>() + 4 * 16 + (2 + 16) <= ROW_OVERHEAD);
 const MINUTE: Duration = Duration::from_secs(60);
 const LIFETIME: Duration = Duration::from_secs(MAX_HOURS as u64 * 3600 - 60);
 const NEWEST_UNIX_MS: u64 = 45_000;
@@ -50,6 +54,7 @@ pub(super) enum Detail {
     TurnSignals,
     VoiceBounds,
     SignalBands,
+    LiteralProbe,
 }
 
 // Internal correlation only. The caller additionally binds the authorization
@@ -569,7 +574,7 @@ impl Archive {
         let signals = signal_trials::Series::for_request(u, channels.as_ref());
         let bytes = u.pcm_f32le.len()
             + 3 * MAX_TEXT
-            + 1024
+            + ROW_OVERHEAD
             + signals.as_ref().map_or(0, |_| signal_trials::RESERVATION);
         if bytes > self.max_bytes {
             return None;
@@ -1140,6 +1145,12 @@ impl Archive {
                 item["evaluation"]["replay"] = json!(replay);
                 if let Some(rates) = &row.comparison.rate_replay {
                     item["evaluation"]["rate_replay"] = json!(rates);
+                    if detail == Detail::LiteralProbe
+                        && let Some(pair) =
+                            row.comparison.literal(&self.cipher, row.index, row.room)
+                    {
+                        item["evaluation"]["literal_probe"] = pair;
+                    }
                 }
             } else if !row.incomplete() {
                 // Preserve the optional field of existing private pages.

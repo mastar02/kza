@@ -1,5 +1,7 @@
 //! RW2. No text, permission or possible-miss label can come from these peaks.
 
+mod literal_probe;
+
 use super::*;
 use nexa_proto::v1::{WakeRates, WakeReplay};
 
@@ -28,6 +30,23 @@ fn answer() -> TranscribeResponse {
         }),
         ..response("una prueba")
     }
+}
+
+#[allow(clippy::unwrap_used)]
+pub(super) fn literal_answer(samples: u32) -> TranscribeResponse {
+    let mut result = answer();
+    let r = result.wake_replay.as_mut().unwrap();
+    r.probe_frame = 1;
+    let rates = r.rates.as_mut().unwrap();
+    rates.frame_11 = 1;
+    rates.frame_12 = 1;
+    r.literal_probe = Some(nexa_proto::v1::LiteralProbe {
+        recipe: "char-es-wn9-v1".into(),
+        samples: Some(samples),
+        label: Some(4),
+        band: Some(3),
+    });
+    result
 }
 
 #[allow(clippy::unwrap_used)]

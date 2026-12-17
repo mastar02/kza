@@ -19,6 +19,7 @@ pub(super) enum Part {
     SignalHp100,
     OtherAudio,
     OtherNeutral,
+    LiteralProbe,
 }
 
 pub(super) struct Cipher {
@@ -140,8 +141,9 @@ mod tests {
             Part::Comparison,
             Part::Alternative,
             Part::Centers,
+            Part::LiteralProbe,
         ];
-        for (i, part) in parts[..5].iter().copied().enumerate() {
+        for (i, part) in parts.iter().copied().enumerate() {
             let mut blob = key.seal(9, 2, part, b"synthetic").unwrap();
             for (j, other) in parts.iter().copied().enumerate() {
                 assert_eq!(key.open(9, 2, other, &blob).is_some(), i == j);

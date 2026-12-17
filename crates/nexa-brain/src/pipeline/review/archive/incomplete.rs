@@ -74,7 +74,7 @@ impl Archive {
 
         // No eviction on this path. A burst of rejected captures can
         // occupy at most an eighth of the existing private budget.
-        let bytes = pcm.len() + 3 * MAX_TEXT + 1024 + signal_trials::RESERVATION;
+        let bytes = pcm.len() + 3 * MAX_TEXT + super::ROW_OVERHEAD + signal_trials::RESERVATION;
         let (rows, used) = self
             .rows
             .iter()
