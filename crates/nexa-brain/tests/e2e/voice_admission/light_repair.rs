@@ -1,5 +1,8 @@
 //! No recognition may supply a missing verb. A direct, addressed light
 //! fragment can ask for a complete new request after the acoustic check.
+#[path = "light_repair/balance.rs"]
+mod balance;
+
 use super::*;
 use v1::CommandTailState as Tail;
 
