@@ -31,6 +31,16 @@ impl super::Meter {
 }
 
 impl PrivateProbe {
+    fn current_pair(&self, owner: &super::Witness, ring: &OtherRing, totals: &Totals) -> bool {
+        // A control writer can hold a watch borrow while validity is
+        // checked. Re-read source identity and charge the time spent
+        // checking consent before accepting a vote or another operation.
+        self.active()
+            && owner.live()
+            && ring.still_current(totals)
+            && self.position.bound.at.elapsed() < DEADLINE
+    }
+
     /// This is the only copy of the active interval. Seal before scheduling,
     /// while the pre-roll and the grant are both still in the caller's scope.
     fn seal_window(
@@ -117,22 +127,14 @@ impl Registration {
         let snapshot = if band != Band::Mixed && live.is_some() {
             window.and_then(|w| {
                 probe.seal_window(w, &ring, totals, lease, &|| {
-                    owner.live()
-                        && probe.position.bound.at.elapsed() < DEADLINE
-                        && probe.active()
-                        && ring.still_current(&totals)
+                    probe.current_pair(&owner, &ring, &totals)
                 })
             })
         } else {
             None
         };
         *slot = Some(tokio::task::spawn_blocking(move || {
-            let valid = || {
-                owner.live()
-                    && probe.position.bound.at.elapsed() < DEADLINE
-                    && probe.active()
-                    && ring.still_current(&totals)
-            };
+            let valid = || probe.current_pair(&owner, &ring, &totals);
             if !valid() {
                 return;
             }

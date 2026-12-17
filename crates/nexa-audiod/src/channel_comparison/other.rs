@@ -173,12 +173,15 @@ impl State {
         self.slots.clear();
     }
 
-    fn current(&mut self) -> Option<Clock> {
+    fn current(&mut self, owner: &OtherRing) -> Option<Clock> {
         let (_, refreshed) = self.window?;
         let now = Clock::now();
         if now.since(refreshed).is_some_and(|d| d < TTL) {
             Some(now)
         } else {
+            // Readers drop the key before inference. Revoke the span too
+            // so even a completed decrypt cannot outlive a clock fault.
+            owner.invalidate();
             self.discard();
             None
         }
@@ -247,12 +250,13 @@ impl OtherRing {
         let mut state = match self.0.state.lock() {
             Ok(state) => state,
             Err(err) => {
+                self.invalidate();
                 err.into_inner().discard();
                 return false;
             }
         };
         if lease == state.lease {
-            let Some(now) = state.current() else {
+            let Some(now) = state.current(self) else {
                 return false;
             };
             if let Some((_, refresh)) = &mut state.window {
@@ -309,7 +313,7 @@ impl OtherRing {
     #[cfg(any(test, all(target_os = "linux", feature = "hardware")))]
     pub(crate) fn snapshot(&self, margin_ms: u64) -> Option<Ticket> {
         let mut state = self.0.state.try_lock().ok()?;
-        let now = state.current()?;
+        let now = state.current(self)?;
         let earliest = now
             .monotonic
             .checked_sub(Duration::from_millis(margin_ms))?;
@@ -328,7 +332,7 @@ impl OtherRing {
         pairs: &[[i16; 2]],
     ) -> Option<Span> {
         let mut state = self.0.state.try_lock().ok()?;
-        let now = state.current()?.monotonic;
+        let now = state.current(self)?.monotonic;
         if self.incarnation()? != ticket.incarnation
             || now.checked_duration_since(ticket.earliest)? >= HISTORY
         {
@@ -411,7 +415,7 @@ impl OtherRing {
                 return None;
             }
             let mut state = self.0.state.try_lock().ok()?;
-            let now = state.current()?.monotonic;
+            let now = state.current(self)?.monotonic;
             if state.lease != lease || self.incarnation()? != last.incarnation {
                 return None;
             }
@@ -431,7 +435,7 @@ impl OtherRing {
         }
         let mut state = self.0.state.try_lock().ok()?;
         let age = state
-            .current()?
+            .current(self)?
             .monotonic
             .checked_duration_since(earliest?)?;
         (age < HISTORY && state.lease == lease && self.incarnation()? == last.incarnation)

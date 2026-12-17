@@ -324,7 +324,7 @@ fn producer_expiry_without_rekey_retires_all_reset_access() {
         refresh.wall -= TTL;
     }
     assert!(ring.snapshot(0).is_none());
-    assert!(ring.still_current(&t));
+    assert!(!ring.still_current(&t));
     assert!(access.key.cipher().is_none());
     assert!(ring.open_live(t, LEASE, packet).is_none());
     assert!(ring.seal_live(t, LEASE, active()).is_none());
