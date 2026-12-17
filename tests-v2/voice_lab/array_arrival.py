@@ -76,6 +76,7 @@ def _input(root, out, pin):
         Path(synth.arrival_estimate.__file__),
         Path(prior.__file__),
         Path(array_noise.__file__),
+        lab.RUST.with_suffix("") / "verified.rs",
         exp.LAB / "ARRAY_ARRIVAL.md",
     ):
         source["runners"][p.relative_to(exp.ROOT).as_posix()] = exp.digest(p)
