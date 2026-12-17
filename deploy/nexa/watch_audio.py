@@ -631,13 +631,15 @@ _HF5_FLOOR = {**_HF4_FLOOR, 8: 2}
 _HF6_FLOOR = {**_HF5_FLOOR, 9: 2}
 _HF9_FLOOR = {**_HF6_FLOOR, 10: 2}
 _HF10_FLOOR = {**_HF9_FLOOR, 11: 2}
+_HF12_FLOOR = {**_HF10_FLOOR, 12: 2}
 _FLOOR_WIRES = {
     "hf4": _HF4_FLOOR,
     "hf5": _HF5_FLOOR,
     "hf6": _HF6_FLOOR,
     "hf9": _HF9_FLOOR,
     "hf10": _HF10_FLOOR,
-    "hf12": {**_HF10_FLOOR, 12: 2},
+    "hf12": _HF12_FLOOR,
+    "hf16": {**_HF12_FLOOR, 13: 2},
 }
 _PEER_VOICE = ("opportunities", "assessed", "speech_like")
 _SOFT_PAIRS = ("soft_frames", "soft_peer_raised", "soft_peer_strong")
@@ -664,11 +666,29 @@ _RAW_WIRES = dict.fromkeys(range(1, len(_RAW_PAIRS) + 1), 0)
 
 
 def _coverage_version(
-    starts, floor, peer_voice, early_voice, soft, soft_voice=False, raw_pairs=False
+    starts,
+    floor,
+    peer_voice,
+    early_voice,
+    soft,
+    soft_voice=False,
+    raw_pairs=False,
+    mixed_voice=False,
 ):
-    modes = (starts, floor, peer_voice, early_voice, soft, soft_voice, raw_pairs)
+    modes = (
+        starts,
+        floor,
+        peer_voice,
+        early_voice,
+        soft,
+        soft_voice,
+        raw_pairs,
+        mixed_voice,
+    )
     if any(type(flag) is not bool for flag in modes) or sum(modes) > 1:
         raise ValueError()
+    if mixed_voice:
+        return "hf16"
     if raw_pairs:
         return "hf12"
     if soft_voice:
@@ -811,6 +831,16 @@ def _floor_counts(data, n, version):
         result.update(("soft_" + key, value) for key, value in voice.items())
     if 12 in row:
         result.update(_raw_pair_counts(row[12], paired, low))
+    if 13 in row:
+        # Even unassessed opportunities consume their 25 pairs. A mixed
+        # window needs at least one unused pair from each band and 25 total.
+        unused_low = low - 25 * (
+            result["opportunities"] + result["early_opportunities"]
+        )
+        unused_soft = result["soft_frames"] - 25 * result["soft_opportunities"]
+        limit = min(unused_low, unused_soft, (unused_low + unused_soft) // 25)
+        voice = _peer_counts(row[13], 0, limit)
+        result.update(("mixed_" + key, value) for key, value in voice.items())
     return result
 
 
@@ -824,9 +854,10 @@ def coverage_block(
     soft=False,
     soft_voice=False,
     raw_pairs=False,
+    mixed_voice=False,
 ):
     version = _coverage_version(
-        starts, floor, peer_voice, early_voice, soft, soft_voice, raw_pairs
+        starts, floor, peer_voice, early_voice, soft, soft_voice, raw_pairs, mixed_voice
     )
     floor = version in _FLOOR_WIRES
     wires = _HF4_COVERAGE if floor else _PC2_COVERAGE if starts else None
@@ -868,9 +899,10 @@ def coverage_snapshot(
     soft=False,
     soft_voice=False,
     raw_pairs=False,
+    mixed_voice=False,
 ):
     version = _coverage_version(
-        starts, floor, peer_voice, early_voice, soft, soft_voice, raw_pairs
+        starts, floor, peer_voice, early_voice, soft, soft_voice, raw_pairs, mixed_voice
     )
     strict = version != "pc1"
     has_floor = version in _FLOOR_WIRES
@@ -919,6 +951,7 @@ def coverage_snapshot(
                 soft=soft,
                 soft_voice=soft_voice,
                 raw_pairs=raw_pairs,
+                mixed_voice=mixed_voice,
             )
             if has_floor and block["measured_frames"] > number(data.get(6, 0)):
                 raise ValueError()
@@ -939,10 +972,18 @@ def private_coverage(
     soft=False,
     soft_voice=False,
     raw_pairs=False,
+    mixed_voice=False,
 ):
     try:
         _coverage_version(
-            starts, floor, peer_voice, early_voice, soft, soft_voice, raw_pairs
+            starts,
+            floor,
+            peer_voice,
+            early_voice,
+            soft,
+            soft_voice,
+            raw_pairs,
+            mixed_voice,
         )
         with connect("audio") as audio:
             result = coverage_snapshot(
@@ -954,6 +995,7 @@ def private_coverage(
                 soft=soft,
                 soft_voice=soft_voice,
                 raw_pairs=raw_pairs,
+                mixed_voice=mixed_voice,
             )
     except Exception:
         # RPC failures and malformed payloads must not disclose their content.
@@ -985,6 +1027,7 @@ if __name__ == "__main__":
             ["private-soft"],
             ["private-soft-voice"],
             ["private-raw-pairs"],
+            ["private-mixed-voice"],
         ):
             raise SystemExit(1) from None
         raise
@@ -1010,6 +1053,8 @@ if __name__ == "__main__":
         raise SystemExit(private_coverage(client, soft_voice=True))
     if sys.argv[1:] == ["private-raw-pairs"]:
         raise SystemExit(private_coverage(client, raw_pairs=True))
+    if sys.argv[1:] == ["private-mixed-voice"]:
+        raise SystemExit(private_coverage(client, mixed_voice=True))
     if sys.argv[1:] == ["human"]:
         with client("audio") as channel:
             print(datetime.now(timezone.utc).isoformat(timespec="seconds"))
