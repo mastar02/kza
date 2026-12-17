@@ -64,3 +64,39 @@ la diferencia de las medianas del último y primer sexto de la serie.
 Mantener la salida en un solo informe agregado, con los percentiles por
 rango superior, versión de la medida y permiso de promoción falso. No
 seleccionar un perfil por la pendiente. Guardar sólo agregados y huellas.
+
+## Revisión posterior del diagnóstico de contadores
+
+**Estado** `proposed`, 17 de diciembre de 2026 UTC. El formato
+`nexa-alsa-counters-v2` añade alertas descriptivas tras la revisión de
+PR9. No se aplicaron al informe original. Se conservan el muestreo, los
+ajustes y todas las observaciones de cada serie completa. Al enumerar
+tarjetas se omiten las que carecen de enlace `device` resoluble por
+ausencia de archivo. Los cuatro puertos configurados siguen siendo
+obligatorios y se verifican en ambos extremos.
+
+Para `hw` y `app` por separado, comparar el avance en muestras multiplicado
+por 62.500 ns con el tiempo real entre puntos medios. Evaluar desde cada
+posición posible dos ventanas contiguas de cinco intervalos cada una
+(un segundo nominal por ventana). Hay alerta si en **ambas** el avance
+excede al tiempo transcurrido en más de un búfer de 5.120 muestras
+(320 ms), o en ambas queda por debajo por más de ese margen. En
+`counter_alerts` se registra el prefijo `hw_` o `app_` seguido de `fast`
+para exceso, `stalled` para déficit con avance total nulo en las dos
+ventanas y `slow` para los demás déficits. Cada código figura una vez
+por sala. `counter_anomaly` marca el informe y cada par que incluya
+alguna sala con alertas.
+
+`nonadvancing` y `app_nonadvancing` cuentan intervalos sin avance de
+hardware y aplicación. `hw_jump_steps` y `app_jump_steps` cuentan los
+intervalos individuales cuya diferencia absoluta supera ese mismo
+margen. `delay_below_available` cuenta lecturas con demora menor que
+disponibilidad. Por sí sola, una lectura así, un salto o un intervalo
+sin avance no activa la alerta sostenida.
+
+La salida 0 entrega JSON sin alertas sostenidas. La salida 1 rechaza la
+serie sin JSON y comunica un motivo cerrado por stderr. La salida 2
+conserva el JSON completo y comunica `PR9 counter_anomaly` por stderr.
+Estos límites distinguen anomalías grandes de contador. La inmovilidad
+del puntero no mide ausencia de habla y el avance tampoco prueba que la
+señal sea útil ni que los canales estén sincronizados.
