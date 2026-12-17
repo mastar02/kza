@@ -2927,7 +2927,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     );
                 }
             }
-            prefix_guard = PrefixGuard::default();
+            let initial_guard = std::mem::take(&mut prefix_guard);
             tracing::info!(
                 room_id = %room.room_id,
                 score,
@@ -2935,6 +2935,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 rms,
                 interruption_frames,
                 leading_speech_cut = recording.clipped_prefix(),
+                initial_prefix_cause = initial_guard
+                    .initial_prefix(
+                        preroll.len() - start,
+                        recording.leading_speech_cut,
+                        recording.disputed_tail_cut,
+                    )
+                    .code(),
                 voiced_level,
                 floor,
                 level_threshold = endpoint.level_threshold(),
