@@ -226,3 +226,40 @@ def test_cli_keeps_existing_results_and_redacts_errors(tmp_path, monkeypatch, ca
     assert run.main([*args, "1"]) == 2
     assert capsys.readouterr() == ("", "wn6r_failed\n")
     assert not (root / run.OUTPUTS[0]).exists()
+
+    def caught(*a):
+        raise Invalid("wn6r_hidden_data")
+
+    monkeypatch.setattr(run, "result", caught)
+    assert run.main([*args, "1"]) == 2
+    assert capsys.readouterr() == ("", "wn6r_failed\n")
+
+    def racing(*a):
+        (root / run.OUTPUTS[0]).write_bytes(b"someone-else")
+        return {"completed": True}
+
+    monkeypatch.setattr(run, "result", racing)
+    assert run.main([*args, "1"]) == 2
+    assert capsys.readouterr() == ("", "wn6r_failed\n")
+    assert (root / run.OUTPUTS[0]).read_bytes() == b"someone-else"
+
+
+@pytest.mark.parametrize(
+    "key,bad", [("p50", 1.0), ("p95", None), ("n", False), ("n", 1535)]
+)
+def test_reject_bad_elapsed_records_even_with_matching_predictions(
+    tmp_path, monkeypatch, key, bad
+):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    pins = []
+    for i, name in enumerate(run.OUTPUTS, 1):
+        r = _report(i)
+        if i == 2:
+            r["performance"]["features"][key] = bad
+        raw = encode(r)
+        run.store.publish(root / name, raw)
+        pins.append(sha(raw))
+    monkeypatch.setattr(run, "result", lambda root, torch, i, c, w: _report(i))
+    with pytest.raises(Invalid):
+        run.verify(root, None, pins, PINS, WEIGHT)

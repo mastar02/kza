@@ -2,7 +2,6 @@
 
 import os
 from pathlib import Path
-import re
 import resource
 import signal
 import sys
@@ -199,7 +198,8 @@ def result(root, torch, idx, receipts, weights):
 
 def verify(root, torch, pins, receipts, weights):
     reports = []
-    for i, (name, pin) in enumerate(zip(OUTPUTS, fit.pins(pins), strict=True), 1):
+    pins = fit.pins(pins)
+    for i, (name, pin) in enumerate(zip(OUTPUTS, pins, strict=True), 1):
         raw = store.locked(root / name, pin)
         r = store.record(raw, "wn6r_read")
         require(
@@ -209,6 +209,8 @@ def verify(root, torch, pins, receipts, weights):
     for i, r in enumerate(reports, 1):
         rebuilt = result(root, torch, i, receipts, weights)
         old._cost(r["performance"], rebuilt["ready"])
+        # The receipt seals the original wall clock and RSS. A separate run
+        # can check their schema and population, never reproduce their values.
         rebuilt["performance"] = r["performance"]
         require(encode(rebuilt) == encode(r), "wn6r_rebuild")
     for name, pin in zip(OUTPUTS, pins, strict=True):
@@ -245,9 +247,21 @@ def main(argv=None):
             require(store.locked(out, sha(raw)) == raw, "wn6r_output")
             print(sha(raw))
     except (Exception, KeyboardInterrupt) as e:
-        safe = isinstance(e, exp.Invalid) and re.fullmatch(
-            r"wn6[a-z]?_[a-z0-9_]{1,32}", str(e)
-        )
+        safe = isinstance(e, exp.Invalid) and str(e) in {
+            "wn6r_occupied",
+            "wn6r_rebuild",
+            "wn6r_reference",
+            "wn6r_changed",
+            "wn6r_repeat",
+            "wn6r_summary",
+            "wn6r_wn1",
+            "wn6r_overlap",
+            "wn6r_slice",
+            "wn6r_exposures",
+            "wn6r_first",
+            "wn6p_drift",
+            "wn6r_size",
+        }
         print(str(e) if safe else "wn6r_failed", file=sys.stderr)
         return 2
     return 0
