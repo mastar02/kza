@@ -185,19 +185,21 @@ def test_refuse_to_raise_priority_or_start_from_wrong_state(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "call", ["listdir", "getpriority", "nice", "sched_setaffinity"]
+    "call", ["listdir", "sched_getaffinity", "getpriority", "nice", "sched_setaffinity"]
 )
 def test_failed_startup_syscall_stops_before_site_without_diagnostics(
     monkeypatch, capsys, call
 ):
     events = startup(monkeypatch, 1, 12)
 
-    def fail(*args):
+    def fail(*args, **kwargs):
+        events.append(call)
         raise PermissionError(prior.SECRET)
 
     monkeypatch.setattr(boot.os, call, fail)
     assert boot.entry() == 1
-    assert "site" not in events
+    # A closed startup failure alone cannot prove we reached this syscall.
+    assert events == ([("nice", 1), call] if call == "sched_setaffinity" else [call])
     assert capsys.readouterr() == ("", "")
 
 
@@ -304,6 +306,7 @@ def test_failed_thread_enumeration_never_records_a_scan(monkeypatch, error):
         (1, "post_load_and_exit"),
         (1, "unload"),
         (1, "unload_exit"),
+        (1, "unload_exit_detail"),
         (1, "memory"),
         (1, "nice"),
         (1, "warmup"),
@@ -333,18 +336,34 @@ def test_real_loader_measure_and_decoder_contract_without_model(
     plan = {"rw6": prior.PLAN}
     pin = sha(encode(plan))
 
+    injected = {
+        "memory": ProcessError(prior.SECRET),
+        "nice": ProcessError(prior.SECRET),
+        "unload_exit": SystemExit(0),
+        "unload_exit_detail": SystemExit(prior.SECRET),
+    }
+
     def fail_measurement():
         log.append(fault)
-        raise ProcessError(prior.SECRET)
+        raise injected[fault]
 
     def unload():
-        if fault == "unload_exit":
-            log.append(fault)
         log.append("unload")
         if fault in ("unload", "post_load_and_unload"):
             raise RuntimeError(prior.SECRET)
-        if fault in ("unload_exit", "post_load_and_exit"):
+        if fault == "post_load_and_exit":
             raise SystemExit(0)
+        if fault in ("unload_exit", "unload_exit_detail"):
+            raise injected[fault]
+
+    validate = score.validate
+
+    def validated(*args, **kwargs):
+        result = validate(*args, **kwargs)
+        log.append("validated")
+        return result
+
+    monkeypatch.setattr(score, "validate", validated)
 
     def fake_model(path, **opts):
         assert path == str(model)
@@ -371,7 +390,13 @@ def test_real_loader_measure_and_decoder_contract_without_model(
     if fault in ("post_load", "post_load_and_unload", "post_load_and_exit"):
         # The final thread read in RW6.measure happens after construction
         # and before that helper returns the model to its caller.
-        app.os.getpriority = lambda _, tid: 12 if log else 13
+        def reject_loaded_thread(_, tid):
+            if log:
+                log.append("thread_policy")
+                return 12
+            return 13
+
+        app.os.getpriority = reject_loaded_thread
 
     def transcribe(model, pcm, opts, name):
         assert opts == whisper_slot.TranscribeOptions("es", 1, False, None, None)
@@ -408,17 +433,27 @@ def test_real_loader_measure_and_decoder_contract_without_model(
             thread_time_ns=count(step=2_000_000).__next__,
         ),
     )
+    decodes = [16, *(reversed(range(16)) if n in (4, 9) else range(16))]
     if fault is not None:
-        if fault in ("unload_exit", "memory", "nice"):
-            # These errors have no dedicated status. Even SystemExit(0)
-            # during cleanup must produce a closed, non-successful worker.
+        if fault in injected:
+            # The launcher deliberately returns 1 for unrelated failures too.
+            # Capture the exception which actually leaves the child.
             child = app.child
+            propagated = []
+
+            def observe_failure(*args):
+                try:
+                    child(*args)
+                except (ProcessError, SystemExit) as error:
+                    propagated.append(error)
+                    raise
+
             startup(monkeypatch, n, 13)
-            monkeypatch.setattr(app, "child", child)
-            boot.sys.argv = ["boot", str(tmp_path), str(n), pin]
+            assert boot.sys is not sys and boot.os is not app.os
+            monkeypatch.setattr(app, "child", observe_failure)
+            monkeypatch.setattr(boot.sys, "argv", ["boot", str(tmp_path), str(n), pin])
             assert boot.entry() == 1
-            assert log[-2:] == [fault, "unload"]
-            assert capsys.readouterr() == ("", "")
+            assert propagated == [injected[fault]]
         else:
             expected = {
                 "backend": "rw13_backend",
@@ -434,28 +469,34 @@ def test_real_loader_measure_and_decoder_contract_without_model(
                 match=f"^{expected}$",
             ):
                 app.child(str(tmp_path), n, pin)
-        assert log[0] == "load" and log[-1] == "unload" and log.count("unload") == 1
-        assert "seal" not in log and not stream.getvalue()
+        if fault.startswith("post_load"):
+            expected_steps = ["thread_policy"]
+        elif fault.startswith("unload"):
+            expected_steps = [*decodes, "validated"]
+        else:
+            expected_steps = {
+                "backend": [],
+                "memory": ["memory"],
+                "nice": [*decodes, "nice"],
+                "warmup": [16],
+                "decode": [16, *range(8)],
+            }[fault]
+        assert log == ["load", *expected_steps, "unload"]
+        assert not stream.getvalue()
+        assert capsys.readouterr() == ("", "")
         return
     app.child(str(tmp_path), n, pin)
     raw = stream.getvalue()
     record = app.parse(raw)
     assert prior.SECRET.encode() not in raw
-    score.validate(record, n, prior.GRID, pin)
+    validate(record, n, prior.GRID, pin)
     # The process samples count every observed task, not the configured
     # four CT2 inference threads checked separately in fake_model above.
     assert record["rw6_block"]["threads"] == 4
     assert record["checked_threads"] == [observed] * 36
     assert record["rw6_block"]["warmup"]["text_sha256"] == sha(prior.SECRET.encode())
     assert record["allowed"] == mask
-    indices = list(range(16))
-    assert log == [
-        "load",
-        16,
-        *(reversed(indices) if n in (4, 9) else indices),
-        "unload",
-        "seal",
-    ]
+    assert log == ["load", *decodes, "validated", "unload", "seal"]
 
 
 @pytest.mark.parametrize(
@@ -528,13 +569,16 @@ def test_worker_returns_only_a_closed_exit_code_to_launcher(
     if reason == "rw13_mask":
         boot.os.sched_setaffinity = lambda *_: None
 
+    calls = []
+
     def failure(*args):
-        if reason in ("rw13_startup", "rw13_priority", "rw13_mask"):
-            pytest.fail("child reached after rejected setup")
+        calls.append(args)
         raise Invalid(reason)
 
     monkeypatch.setattr(app, "child", failure)
     status = boot.entry()
+    early = reason in ("rw13_startup", "rw13_priority", "rw13_mask")
+    assert calls == ([] if early else [("root", 1, prior.PIN)])
     assert type(status) is int and 0 < status < 126
 
     def died(cmd, **kwargs):
@@ -568,11 +612,15 @@ def test_worker_returns_only_a_closed_exit_code_to_launcher(
 def test_child_cannot_borrow_a_reserved_exit_status(monkeypatch, capsys, error):
     startup(monkeypatch, 1, 13)
 
+    calls = []
+
     def fail(*args):
+        calls.append(args)
         raise error
 
     monkeypatch.setattr(app, "child", fail)
     assert boot.entry() == 1
+    assert calls == [("root", 1, prior.PIN)]
     assert capsys.readouterr() == ("", "")
 
 
