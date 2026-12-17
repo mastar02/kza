@@ -345,8 +345,12 @@ impl CaptureGate {
         Box::new(move || gate.epoch() == Some(epoch))
     }
 
+    fn stopping(&self) -> bool {
+        *self.shutdown.borrow() || *self.room_closed.borrow()
+    }
+
     fn epoch(&self) -> Option<u64> {
-        if *self.shutdown.borrow() || *self.room_closed.borrow() {
+        if self.stopping() {
             return None;
         }
         running_epoch(&self.status.borrow())
@@ -2731,6 +2735,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         if let Some((mut endpoint, mut recording, mut claim)) = current.take() {
             let remaining = endpoint.remaining().as_millis() as usize * SAMPLE_RATE as usize / 1000;
             let used = remaining.min(frame.len());
+            let cap = incomplete::Tail::capture(&recording, used, origin.as_ref(), &ambient_clock);
             recording.append_stamped(&frame[..used], origin);
             claim.observe_frame_at(rms, speech, endpoint.level_threshold(), Some(frame_time));
             // A second peak can keep a just-started word intact. It cannot
@@ -2833,9 +2838,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 // utterance, change its outcome or run the verifier here.
                 if decision == EndpointDecision::IncompleteAtMax
                     && let Some(source) = registration
-                    && gate.epoch() == Some(epoch)
-                    && ambient_clock.generation.is_some()
-                    && ambient_clock.demand.borrow().generation() == ambient_clock.generation
+                    && !gate.stopping()
+                    && let Some(audience) = crate::paired::Audience::observe(
+                        epoch,
+                        &gate.status,
+                        ambient_clock.generation,
+                        &ambient_clock.demand,
+                    )
                     && let Some(clip) = incomplete.rejected(
                         &recording,
                         &endpoint,
@@ -2845,6 +2854,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         AmbientStamp::now(),
                     )
                 {
+                    let mut clip = clip.with_cap(cap, &ambient_clock);
+                    clip.audience = Some(audience);
                     let _ = source.review_incomplete(clip);
                 }
             }

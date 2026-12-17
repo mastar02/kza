@@ -7,7 +7,7 @@ mod tests;
 mod transport;
 
 pub use incomplete::PrivateProbe;
-pub(crate) use incomplete::{Position, Rejected};
+pub(crate) use incomplete::{Audience, Position, Rejected};
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};

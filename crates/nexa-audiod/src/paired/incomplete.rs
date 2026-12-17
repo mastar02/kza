@@ -20,9 +20,12 @@ use tokio::sync::{mpsc, watch};
 use tokio_stream::Stream;
 
 mod coverage;
+mod levels;
 pub(crate) use coverage::Position;
 pub use coverage::PrivateProbe;
 pub(super) use coverage::{Directory, Scope};
+pub(crate) use levels::Audience;
+use levels::{Energy, Pending};
 #[cfg(test)]
 mod tests;
 
@@ -34,12 +37,16 @@ pub(crate) struct Rejected<'a> {
     pub captured: u64,
     pub vad_voice_ms: u32,
     pub pcm: &'a [f32],
+    pub audience: Option<Audience>,
+    // Capture-time evidence only. Revalidate the grant before any use.
+    pub energy: Option<Energy>,
 }
 
 pub(super) struct Sink {
     pub(super) scope: Option<Scope>,
     tx: mpsc::Sender<Weak<Permit>>,
     renewed: Option<AmbientStamp>,
+    levels: super::Witness,
 }
 
 fn fresh(issued: u64, received: AmbientStamp, now: AmbientStamp) -> bool {
@@ -52,6 +59,12 @@ fn fresh(issued: u64, received: AmbientStamp, now: AmbientStamp) -> bool {
             // Time spent in transit also consumes the monotonic budget.
             age < MAX_MS && now.at.duration_since(received.at) < Duration::from_millis(MAX_MS - age)
         })
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        self.levels.revoke();
+    }
 }
 
 impl Sink {
@@ -74,7 +87,14 @@ impl Sink {
             _ => false,
         };
         self.renewed = Some(at);
-        continuous && incomplete::enabled(grant) && fresh(grant.issued_at_unix_ms, at, at)
+        let valid =
+            continuous && incomplete::enabled(grant) && fresh(grant.issued_at_unix_ms, at, at);
+        // Hello negotiates this once. A downgrade invalidates sealed
+        // trailers immediately. Never upgrade a legacy stream in place.
+        if !valid || !grant.cap_levels {
+            self.levels.revoke();
+        }
+        valid
     }
 }
 
@@ -102,10 +122,10 @@ pub(super) fn outgoing(
                     .ok()
                     .and_then(|mut slot| slot.take())
                 && live()
-                && permit.valid()
+                && msg.can_emit(&permit)
             {
                 return Poll::Ready(Some(ReviewFrame {
-                    body: Some(Frame::Incomplete(msg)),
+                    body: Some(Frame::Incomplete(msg.sealed)),
                 }));
             }
         }
@@ -115,6 +135,7 @@ pub(super) fn outgoing(
             scope: None,
             tx,
             renewed: None,
+            levels: super::Witness(Arc::new(AtomicBool::new(true))),
         },
         stream,
     )
@@ -130,7 +151,8 @@ struct Permit {
     closed: watch::Receiver<bool>,
     active: AtomicBool,
     used: AtomicBool,
-    pending: Mutex<Option<ReviewIncomplete>>,
+    pending: Mutex<Option<Pending>>,
+    levels: super::Witness,
     tx: mpsc::Sender<Weak<Permit>>,
 }
 
@@ -226,6 +248,7 @@ impl Lane {
             active: AtomicBool::new(true),
             used: AtomicBool::new(false),
             pending: Mutex::new(None),
+            levels: sink.levels.clone(),
             tx: sink.tx.clone(),
         });
         *link = Arc::downgrade(&next);
@@ -243,7 +266,7 @@ impl Registration {
         if permit.grant.capture_epoch != Some(clip.epoch)
             || clip.first <= permit.opened.at
             || clip.start <= permit.opened.unix_ms.max(permit.grant.since_unix_ms)
-            || !permit.valid()
+            || !permit.registered(self)
             || permit.used.swap(true, Ordering::AcqRel)
         {
             return None;
@@ -257,10 +280,7 @@ impl Registration {
             vad_voice_ms: clip.vad_voice_ms,
             ..Default::default()
         };
-        let msg = incomplete::seal(&permit.grant, meta, clip.pcm)?;
-        if !permit.valid() {
-            return None;
-        }
+        let msg = Pending::seal(self, &permit, meta, clip)?;
         *permit.pending.try_lock().ok()? = Some(msg);
         slot.send(Arc::downgrade(&permit));
         Some(())
