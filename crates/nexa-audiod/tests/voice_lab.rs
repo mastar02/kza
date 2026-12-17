@@ -41,6 +41,14 @@ use tonic::Request;
 mod inference_cache;
 
 #[cfg(feature = "voice-lab")]
+#[path = "voice_lab/live_screen.rs"]
+mod live_screen;
+
+#[cfg(feature = "voice-lab")]
+#[path = "voice_lab/live_words.rs"]
+mod live_words;
+
+#[cfg(feature = "voice-lab")]
 #[path = "voice_lab/ambient.rs"]
 mod ambient;
 
@@ -353,7 +361,7 @@ impl Lab {
         #[cfg(feature = "voice-lab")] mut readings: Option<&mut early_tail::Readings>,
         #[cfg(feature = "voice-lab")] cursor: Option<Observation>,
         #[cfg(feature = "voice-lab")] mut observer: Option<ambient::Observer<'_>>,
-        #[cfg(feature = "voice-lab")] rearm: Option<Arc<LabProbeRearm>>,
+        #[cfg(feature = "voice-lab")] trial: Option<live_screen::Trial>,
     ) -> Value {
         let mut control = CaptureControl::restore(CaptureState::default(), true).unwrap();
         control.acknowledge_resumed(0).unwrap();
@@ -405,8 +413,9 @@ impl Lab {
             .with_lab_settle_ms(self.settle_ms)
             .with_lab_guard_rejections(self.guard_rejections);
         #[cfg(feature = "voice-lab")]
-        let pipe = match rearm {
-            Some(report) => pipe.with_lab_probe_rearm(report),
+        let pipe = match trial {
+            Some(live_screen::Trial::Rearm(report)) => pipe.with_lab_probe_rearm(report),
+            Some(live_screen::Trial::Screen(report)) => pipe.with_lab_probe_screen(report),
             None => pipe,
         };
         let worker = tokio::spawn(pipe.run(service.clone(), self.verifier.clone(), shutdown));
@@ -817,10 +826,11 @@ async fn synthetic_capture() {
     });
     let subordinate = env::var_os("NEXA_LAB_PROBE_SUBORDINATE");
     let rearm_trial = env::var_os("NEXA_LAB_PROBE_REARM");
+    let screening = env::var_os("NEXA_LAB_PROBE_SCREEN");
     let guard_trial = env::var_os("NEXA_LAB_GUARD_REJECTIONS");
     #[cfg(not(feature = "voice-lab"))]
     assert!(
-        subordinate.is_none() && rearm_trial.is_none(),
+        subordinate.is_none() && rearm_trial.is_none() && screening.is_none(),
         "subordinate probe requires voice-lab"
     );
     #[cfg(feature = "voice-lab")]
@@ -868,6 +878,15 @@ async fn synthetic_capture() {
         env::var_os("NEXA_LAB_PACED").as_deref(),
         cfg!(feature = "voice-lab") && env::var_os("NEXA_LAB_CACHE_READ").is_some(),
     );
+    #[cfg(feature = "voice-lab")]
+    if let Some(flag) = screening {
+        assert!(!paced && guard_trial.is_none() && quiet.is_none());
+        assert!(env::var_os("NEXA_LAB_TAIL_REPORT").is_none());
+        cache
+            .as_mut()
+            .expect("BA14 requires a read cache")
+            .configure_screen(&flag, input.subordinate());
+    }
     #[cfg(feature = "voice-lab")]
     let guard_rejections = guard_trial.map_or(0, |flag| {
         cache
@@ -942,7 +961,7 @@ async fn synthetic_capture() {
         #[cfg(feature = "voice-lab")]
         let mut follows = cache.as_ref().and_then(inference_cache::Cache::follows);
         #[cfg(feature = "voice-lab")]
-        let rearm = cache.as_ref().and_then(inference_cache::Cache::rearm);
+        let trial = cache.as_ref().and_then(inference_cache::Cache::probe_trial);
         #[cfg(feature = "voice-lab")]
         let mut readings = report.as_ref().map(|_| early_tail::Readings::default());
         #[cfg(feature = "voice-lab")]
@@ -955,7 +974,7 @@ async fn synthetic_capture() {
                 .map(Observation::Cache)
                 .or_else(|| low.clone().map(Observation::Quiet)),
             follows.as_mut().map(ambient::Observer::Follows),
-            rearm.clone(),
+            trial.clone(),
         );
         #[cfg(not(feature = "voice-lab"))]
         let replay = lab.replay(pcm, clock);
@@ -975,7 +994,7 @@ async fn synthetic_capture() {
         n += 1;
         #[cfg(feature = "voice-lab")]
         if let Some(cache) = &mut cache {
-            cache.complete(cursor.unwrap(), &result, follows, rearm);
+            cache.complete(cursor.unwrap(), &result, follows, trial);
             if let Some(clock) = clock {
                 cache.cadence(clock.report(id, frames));
                 if n % 12 == 0 {

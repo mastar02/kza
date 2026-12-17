@@ -420,6 +420,31 @@ fn guard_pressure_demands_canonical_flags_matching_read_cache_and_ordinary_heads
 }
 
 #[test]
+fn ba14_only_replays_the_registered_ba1_caches_and_both_heads() {
+    let mut request = key();
+    request.primary[0] = PRIMARY_HEAD.into();
+    request.probe.as_mut().unwrap()[0] = P12_HEAD.into();
+    let reject = |sub, req: &Key, pin: Option<&str>| {
+        assert!(std::panic::catch_unwind(|| require_screen(sub, req, pin)).is_err());
+    };
+    for (i, (manifest, pin)) in GUARD_CACHES.into_iter().enumerate() {
+        request.manifest = manifest.into();
+        require_screen(true, &request, Some(pin));
+        reject(false, &request, Some(pin));
+        reject(true, &request, None);
+        reject(true, &request, Some(GUARD_CACHES[(i + 1) % 3].1));
+        let mut wrong = request.clone();
+        wrong.probe = None;
+        reject(true, &wrong, Some(pin));
+        let mut wrong = request.clone();
+        wrong.primary[0] = P12_HEAD.into();
+        reject(true, &wrong, Some(pin));
+    }
+    request.manifest = PAIRS.0.into();
+    reject(true, &request, Some(PAIRS_CACHE));
+}
+
+#[test]
 fn rearm_only_accepts_the_four_exact_replay_pairs_and_subordinate_input() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
