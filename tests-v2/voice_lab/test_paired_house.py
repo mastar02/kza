@@ -373,3 +373,25 @@ def test_rebuild_can_pin_only_the_original_producer_not_replace_dependencies_or_
     lab.score = lambda after: dict(count=6)
     with pytest.raises(Invalid, match="^paired_house$"):
         run(lab, **opts)
+
+
+def test_reloading_cannot_empty_the_first_batch_evidence_just_before_sealing(lab):
+    # Both loads return fresh, valid batches. The second call discards its
+    # predecessor's mutable metadata. A context still aliasing that dict
+    # could otherwise serialize empty evidence and fail its own verification.
+    load = lab.load
+    previous = []
+
+    def refresh():
+        fresh = load()
+        if previous:
+            previous[0].metadata.clear()
+        assert fresh.metadata == {"recipe": 1}
+        previous.append(fresh)
+        return fresh
+
+    lab.load = refresh
+    with pytest.raises(Invalid, match="^paired_house$"):
+        create(lab)
+    assert lab.loads == 2 and len(lab.scores) == 1
+    assert not list(lab.root.iterdir())
