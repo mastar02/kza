@@ -419,3 +419,6 @@ mod tests {
 
 #[cfg(test)]
 mod repetition_tests;
+
+#[cfg(test)]
+mod cadence_tests;
