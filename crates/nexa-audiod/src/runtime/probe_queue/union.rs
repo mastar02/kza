@@ -10,6 +10,12 @@ enum Side {
     After,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Setup {
+    Opened,
+    Attached,
+}
+
 type Source = watch::Sender<CaptureControlStatus>;
 
 struct Joint {
@@ -24,7 +30,7 @@ impl Joint {
     // the fixture only, not the identity or authorization of a live room.
     fn register(
         lab: &Lab,
-        after_open: impl FnOnce(&Source),
+        mut hook: impl FnMut(Setup, &Source),
     ) -> Option<(Monitor<'_>, Self, Source)> {
         let source = watch::channel(CaptureControlStatus {
             phase: CapturePhase::Running as i32,
@@ -39,12 +45,13 @@ impl Joint {
             lab.closed.subscribe(),
             lab.shutdown.subscribe(),
         )?;
-        after_open(&source);
+        hook(Setup::Opened, &source);
         let mut reader = Self {
             tails: Meter::attach(&monitor, source.subscribe())?,
             delivery: Witness::new(&lab.queue, &lab.grant, 0),
             live: true,
         };
+        hook(Setup::Attached, &source);
         // Setup was sequential. Discard its first interval and establish
         // the same starting boundary for both readers before returning.
         reader.sample(lab, 1)?;
@@ -53,6 +60,36 @@ impl Joint {
 
     fn sample(&mut self, lab: &Lab, frame: u64) -> Option<bool> {
         self.observe(&lab.queue, Some(&lab.grant), frame, |_| {})
+    }
+
+    // Use only for cuts that must reach the PC6 snapshot. A premature
+    // None must not pass a test by silently skipping the injected event.
+    fn bracket(&mut self, lab: &Lab, frame: u64, mut actor: impl FnMut(Side)) -> Option<bool> {
+        let mut expected = [Side::Before, Side::After].into_iter();
+        let result = self.observe(&lab.queue, Some(&lab.grant), frame, |side| {
+            assert_eq!(expected.next(), Some(side));
+            actor(side);
+        });
+        assert_eq!(expected.next(), None, "missing delivery bracket at {frame}");
+        result
+    }
+
+    fn inject(
+        &mut self,
+        lab: &Lab,
+        frame: u64,
+        edge: Option<Side>,
+        mut event: impl FnMut(),
+    ) -> Option<bool> {
+        let Some(edge) = edge else {
+            event();
+            return self.sample(lab, frame);
+        };
+        self.bracket(lab, frame, |side| {
+            if side == edge {
+                event();
+            }
+        })
     }
 
     fn observe(
@@ -84,7 +121,7 @@ impl Joint {
 }
 
 fn pair(lab: &Lab) -> (Monitor<'_>, Joint, Source) {
-    let Some(pair) = Joint::register(lab, |_| {}) else {
+    let Some(pair) = Joint::register(lab, |_, _| {}) else {
         panic!("initial joint cut failed");
     };
     pair
@@ -100,6 +137,9 @@ fn sequential_tail(
     assert_eq!(meter.observe(1, Instant::now), Some((0, false)));
     move |i| meter.observe(i, Instant::now).map(|(_, busy)| busy)
 }
+
+// PC8's fixed quiet interval and its partial-frame controls.
+const _: () = assert!(FRAMES == 24);
 
 fn quiet(monitor: &Monitor<'_>, frames: u8) {
     for _ in 0..frames {
@@ -202,7 +242,7 @@ fn scenario(order: &[usize; 6], [a, b, c, d]: [usize; 4], totals: &mut Totals) {
     let first = voice(2);
     actors.run(&lab, &monitor, &order[a..b]);
     let mut second = None;
-    let guarded = joint.observe(&lab.queue, Some(&lab.grant), 2, |side| match side {
+    let guarded = joint.bracket(&lab, 2, |side| match side {
         Side::Before => {
             actors.run(&lab, &monitor, &order[b..c]);
             second = delivery(); // No event between the two PC6 reads.
@@ -312,70 +352,105 @@ async fn last_owner_survives_dequeue_cancel_and_either_order_of_completion() {
 
 #[tokio::test(start_paused = true)]
 async fn later_work_is_in_the_next_interval_and_a_contested_terminal_cut_is_unknown() {
-    let lab = Lab::default();
-    let (monitor, mut joint, _source) = pair(&lab);
-    let now = joint.observe(&lab.queue, Some(&lab.grant), 2, |side| {
-        if side == Side::After {
-            drop(lab.queue.begin());
+    for side in [Side::Before, Side::After] {
+        let lab = Lab::default();
+        let (monitor, mut joint, _source) = pair(&lab);
+        let now = joint.inject(&lab, 2, Some(Side::After), || drop(lab.queue.begin()));
+        assert_eq!(now, FREE);
+        assert_eq!(joint.sample(&lab, 3), BUSY);
+        assert_eq!(joint.sample(&lab, 4), FREE);
+        // The final ticket closes normally, but exactly across the two
+        // ledger loads. Even a clean end cannot certify that contested cut.
+        monitor.begin(Uuid::from_u128(1));
+        quiet(&monitor, FRAMES - 1);
+        let last = joint.inject(&lab, 5, Some(side), || quiet(&monitor, 1));
+        assert_eq!(last, None, "{side:?}");
+        assert_eq!(joint.sample(&lab, 6), None);
+    }
+}
+
+// Restore each watch's original value. Only its version proves a loss.
+fn cancel(lab: &Lab, source: &Source, loss: &str) {
+    match loss {
+        "close" | "shutdown" => {
+            let flag = if loss == "close" {
+                &lab.closed
+            } else {
+                &lab.shutdown
+            };
+            assert!(!flag.send_replace(true));
+            assert!(flag.send_replace(false));
         }
-    });
-    assert_eq!(now, FREE);
-    assert_eq!(joint.sample(&lab, 3), BUSY);
-    assert_eq!(joint.sample(&lab, 4), FREE);
-    // The final ticket closes normally, but exactly across the two
-    // ledger loads. Even a clean end cannot certify that contested cut.
-    monitor.begin(Uuid::from_u128(1));
-    quiet(&monitor, FRAMES - 1);
-    let last = joint.observe(&lab.queue, Some(&lab.grant), 5, |side| {
-        if side == Side::After {
-            quiet(&monitor, 1);
+        "pause" => {
+            source.send_modify(|s| s.phase = CapturePhase::Muting as i32);
+            source.send_modify(|s| s.phase = CapturePhase::Running as i32);
         }
-    });
-    assert_eq!(last, None);
-    assert_eq!(joint.sample(&lab, 6), None);
+        "revision" => {
+            source.send_modify(|s| s.revision = 8);
+            source.send_modify(|s| s.revision = 7);
+        }
+        "grant" => lab.grant.revoke(),
+        "replace" => drop(lab.open()),
+        _ => unreachable!(),
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn registration_rejects_cancellation_even_if_the_value_returns_to_normal() {
-    for loss in ["close", "shutdown", "pause", "revision", "grant", "replace"] {
-        let lab = Lab::default();
-        let result = Joint::register(&lab, |source| match loss {
-            "close" => {
-                lab.closed.send_replace(true);
-                lab.closed.send_replace(false);
+    for phase in [Setup::Opened, Setup::Attached] {
+        for loss in ["close", "shutdown", "pause", "revision", "grant", "replace"] {
+            let lab = Lab::default();
+            let mut visited = vec![];
+            let result = Joint::register(&lab, |at, source| {
+                visited.push(at);
+                if at == phase {
+                    cancel(&lab, source, loss);
+                }
+            });
+            // Only the grant belongs to PC6. PC7 can attach despite a
+            // revoked grant, then the first joint sample must reject it.
+            let at_attach = phase == Setup::Opened && loss != "grant";
+            if at_attach {
+                assert_eq!(visited, [Setup::Opened], "{loss} at {phase:?}");
+            } else {
+                assert_eq!(
+                    visited,
+                    [Setup::Opened, Setup::Attached],
+                    "{loss} at {phase:?}"
+                );
             }
-            "shutdown" => {
-                lab.shutdown.send_replace(true);
-                lab.shutdown.send_replace(false);
-            }
-            "pause" => {
-                source.send_modify(|s| s.phase = CapturePhase::Muting as i32);
-                source.send_modify(|s| s.phase = CapturePhase::Running as i32);
-            }
-            "revision" => {
-                source.send_modify(|s| s.revision = 8);
-                source.send_modify(|s| s.revision = 7);
-            }
-            "grant" => lab.grant.revoke(),
-            "replace" => drop(lab.open()),
-            _ => unreachable!(),
-        });
-        assert!(result.is_none(), "{loss}");
+            assert!(result.is_none(), "{loss} at {phase:?}");
+        }
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn losing_either_the_monitor_or_the_only_sender_is_terminal() {
-    let lab = Lab::default();
-    let (monitor, mut joint, _source) = pair(&lab);
-    drop(monitor);
-    assert_eq!(joint.sample(&lab, 2), None);
-    assert_eq!(joint.sample(&lab, 3), None);
-    let (_monitor, mut reader, source) = pair(&lab);
-    assert_eq!(reader.sample(&lab, 2), FREE);
-    drop(source);
-    assert_eq!(reader.sample(&lab, 3), None);
-    assert_eq!(reader.sample(&lab, 4), None);
+    for occupied in [false, true] {
+        for edge in [None, Some(Side::Before), Some(Side::After)] {
+            for lose_owner in [false, true] {
+                let lab = Lab::default();
+                let (monitor, mut joint, source) = pair(&lab);
+                let job = occupied.then(|| lab.queue.begin());
+                assert_eq!(joint.sample(&lab, 2), Some(occupied));
+                let (mut owner, mut sender) = (Some(monitor), Some(source));
+                let cut = joint.inject(&lab, 3, edge, || {
+                    if lose_owner {
+                        drop(owner.take());
+                    } else {
+                        drop(sender.take());
+                    }
+                });
+                assert_eq!(
+                    (owner.is_none(), sender.is_none()),
+                    (lose_owner, !lose_owner)
+                );
+                assert_eq!(cut, None);
+                drop(job);
+                assert_eq!(joint.sample(&lab, 4), None);
+            }
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -427,9 +502,9 @@ async fn expiry_blocks_even_if_delivery_occupancy_is_already_known() {
         let delivery = occupied.then(|| lab.queue.begin());
         monitor.begin(Uuid::from_u128(1));
         tokio::time::advance(std::time::Duration::from_millis(2499)).await;
-        assert_eq!(joint.sample(&lab, 2), BUSY);
+        assert_eq!(joint.bracket(&lab, 2, |_| {}), BUSY);
         tokio::time::advance(std::time::Duration::from_millis(1)).await;
-        assert_eq!(joint.sample(&lab, 3), None);
+        assert_eq!(joint.bracket(&lab, 3, |_| {}), None);
         drop(delivery);
         quiet(&monitor, FRAMES);
         assert_eq!(joint.sample(&lab, 4), None);
@@ -443,7 +518,7 @@ async fn partial_frames_inside_the_bracket_are_valid_until_a_ticket_changes() {
     monitor.begin(Uuid::from_u128(1));
     quiet(&monitor, FRAMES - 3);
     monitor.begin(Uuid::from_u128(2));
-    let cut = joint.observe(&lab.queue, Some(&lab.grant), 2, |_| quiet(&monitor, 1));
+    let cut = joint.bracket(&lab, 2, |_| quiet(&monitor, 1));
     assert_eq!(cut, BUSY); // 23/24 and 2/24. No membership change.
     quiet(&monitor, 1);
     assert_eq!(joint.sample(&lab, 3), BUSY); // First closes.
@@ -459,7 +534,7 @@ async fn the_delivery_cut_must_be_bracketed_by_the_two_ledger_loads() {
     for edge in [Side::Before, Side::After] {
         let lab = Lab::default();
         let (monitor, mut joint, _source) = pair(&lab);
-        let cut = joint.observe(&lab.queue, Some(&lab.grant), 2, |side| {
+        let cut = joint.bracket(&lab, 2, |side| {
             if side == edge {
                 // Valid start and finish. Sampling the clock outside the
                 // ledger loads would miss contention and certify a cut.
@@ -473,63 +548,119 @@ async fn the_delivery_cut_must_be_bracketed_by_the_two_ledger_loads() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn nonempty_ticket_sets_cannot_hide_a_contested_transition() {
+    for side in [Side::Before, Side::After] {
+        // Confirm each real ticket transition with a second, uncontested
+        // subscriber. The two ABA cases both start and finish with one job.
+        for (before, middle, after) in [(2, 1, 1), (1, 2, 2), (1, 0, 1), (1, 2, 1)] {
+            let lab = Lab::default();
+            let (monitor, mut joint, source) = pair(&lab);
+            monitor.begin(Uuid::from_u128(1));
+            quiet(&monitor, FRAMES - 1);
+            let start = || monitor.begin(Uuid::from_u128(2));
+            let finish = || quiet(&monitor, 1);
+            if before == 2 {
+                start();
+            }
+            let Some(mut witness) = Meter::attach(&monitor, source.subscribe()) else {
+                panic!("could not check pending tickets");
+            };
+            assert_eq!(witness.observe(1, Instant::now), Some((before, true)));
+            assert_eq!(joint.sample(&lab, 2), BUSY);
+            let cut = joint.inject(&lab, 3, Some(side), || {
+                if middle > before {
+                    start();
+                } else {
+                    finish();
+                }
+                assert_eq!(witness.observe(2, Instant::now), Some((middle, true)));
+                if after > middle {
+                    start();
+                }
+                if after < middle {
+                    finish();
+                }
+            });
+            assert_eq!(witness.observe(3, Instant::now), Some((after, true)));
+            assert_eq!(cut, None, "{before} -> {middle} -> {after} at {side:?}");
+            quiet(&monitor, FRAMES);
+            assert_eq!(witness.observe(4, Instant::now), Some((0, true)));
+            assert_eq!(witness.observe(5, Instant::now), Some((0, false)));
+            assert_eq!(joint.sample(&lab, 4), None);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn loss_between_samples_or_inside_the_cut_beats_a_known_delivery() {
     for edge in [None, Some(Side::Before), Some(Side::After)] {
         for loss in [
             "grant",
             "close",
             "shutdown",
-            "capture",
+            "permanent_shutdown",
+            "pause",
+            "revision",
             "gap",
             "mask",
             "replace",
             "overflow",
-            "abandoned",
         ] {
             let lab = Lab::default();
             let (monitor, mut joint, source) = pair(&lab);
             let delivery = lab.queue.begin();
             monitor.begin(Uuid::from_u128(1));
             assert_eq!(joint.sample(&lab, 2), BUSY);
-            let lose = || match loss {
-                "grant" => lab.grant.revoke(),
-                "close" => {
-                    lab.closed.send_replace(true);
-                    lab.closed.send_replace(false);
-                }
-                "shutdown" => {
-                    lab.shutdown.send_replace(true);
-                }
-                "capture" => {
-                    source.send_modify(|s| s.phase = CapturePhase::Muting as i32);
-                    source.send_modify(|s| s.phase = CapturePhase::Running as i32);
-                }
+            let cut = joint.inject(&lab, 3, edge, || match loss {
+                "permanent_shutdown" => assert!(!lab.shutdown.send_replace(true)),
                 "gap" => monitor.gap(),
                 "mask" => monitor.frame(0., 0.001, true),
-                "replace" => drop(lab.open()),
-                // The ID is in use. The PC6 future never polled cannot
-                // confirm its registration, even if PC7 stays unchanged.
-                "abandoned" => drop(lab.start_tail(&monitor, 1)),
                 "overflow" => {
                     let jobs: Vec<_> = (0..COUNT).map(|_| lab.queue.begin()).collect();
                     drop(jobs);
                 }
-                _ => unreachable!(),
-            };
-            let cut = if let Some(edge) = edge {
-                joint.observe(&lab.queue, Some(&lab.grant), 3, |side| {
-                    if side == edge {
-                        lose();
-                    }
-                })
-            } else {
-                lose();
-                joint.sample(&lab, 3)
-            };
+                _ => cancel(&lab, &source, loss),
+            });
             assert_eq!(cut, None, "{loss} at {edge:?}");
+            assert!(!joint.live);
+            if matches!(loss, "grant" | "overflow") {
+                // A late PC6 loss comes after a successful inner snapshot.
+                assert_eq!(joint.delivery.previous.is_some(), edge == Some(Side::After));
+            }
             drop(delivery);
             quiet(&monitor, FRAMES);
             assert_eq!(joint.sample(&lab, 4), None, "{loss} at {edge:?}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandoned_wait_is_unknown_for_both_duplicate_and_new_registrations() {
+    for edge in [None, Some(Side::Before), Some(Side::After)] {
+        for id in [1, 2] {
+            let lab = Lab::default();
+            let (monitor, mut joint, source) = pair(&lab);
+            let delivery = lab.queue.begin();
+            monitor.begin(Uuid::from_u128(1));
+            let Some(mut witness) = Meter::attach(&monitor, source.subscribe()) else {
+                panic!("missing independent observer");
+            };
+            assert_eq!(witness.observe(1, Instant::now), Some((1, true)));
+            assert_eq!(joint.sample(&lab, 2), BUSY);
+            let cut = joint.inject(&lab, 3, edge, || drop(lab.start_tail(&monitor, id)));
+            // PC6 loses proof in both cases. Only the fresh ID changes
+            // PC7. For a duplicate after the snapshot, the postcheck is
+            // the only reason the joint cut must abstain.
+            assert_eq!(lab.queue.0.load(SeqCst), UNKNOWN);
+            assert_eq!(joint.delivery.previous.is_some(), edge == Some(Side::After));
+            assert!(!joint.live);
+            let pending = if id == 1 { 1 } else { 2 };
+            assert_eq!(witness.observe(2, Instant::now), Some((pending, true)));
+            assert_eq!(cut, None, "id {id} at {edge:?}");
+            drop(delivery);
+            quiet(&monitor, FRAMES);
+            assert_eq!(witness.observe(3, Instant::now), Some((0, true)));
+            assert_eq!(joint.sample(&lab, 4), None);
         }
     }
 }
