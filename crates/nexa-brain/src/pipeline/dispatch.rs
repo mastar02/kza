@@ -1055,8 +1055,18 @@ impl Brain {
         // the room must not replace a conflicting transcript or prohibition.
         let needs_room =
             tied_color || (ambiguous_source && self.needs_source_room(&routed, &stt.text, room));
+        // A single terminal courtesy may differ across direct readings.
+        // This narrower answer-only check must not change trusted, admitted,
+        // the action conflict check below or the quiet-tail requirement.
         let room_prompt = needs_room
-            && trusted
+            && (trusted
+                || (wake
+                    && !ring_open
+                    && !recovered
+                    && !multi_rate
+                    && valid_confidence
+                    && recovery_evidence(utterance, &stt, now_ms)
+                    && super::split_light::polite_room_pair(utterance, &stt.text, &routed)))
             && name == Address::Nexa
             && !unverified_wake
             && admitted

@@ -25,6 +25,8 @@ mod punctuation;
 mod stream_end;
 #[path = "room_lighting/unsafe_fallback.rs"]
 mod unsafe_fallback;
+#[path = "room_lighting/voice_disagreement.rs"]
+mod voice_disagreement;
 
 #[path = "room_lighting/followup_rooms.rs"]
 mod followup_rooms;

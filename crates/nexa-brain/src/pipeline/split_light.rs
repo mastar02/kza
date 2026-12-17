@@ -245,6 +245,55 @@ fn direct_switch(verb: &str) -> Option<Operation> {
     }
 }
 
+/// Two literal readings that differ only by a closing courtesy can justify
+/// asking for the missing room. They never corroborate a device command.
+pub(super) fn polite_room_pair(u: &AudioUtterance, primary: &str, turn: &RoutedTurn) -> bool {
+    let Route::Domotics(command) = &turn.route else {
+        return false;
+    };
+    u.kind() == nexa_proto::v1::UtteranceKind::Command
+        && u.ambiguous_source
+        && !u.uncontested_wake
+        && u.follow_up_of.is_empty()
+        && !u.continues_segment
+        && u.wake_score >= LOCAL_FLOOR
+        && !turn.requires_veto
+        && command.domain == Domain::Light
+        && !command.room_only
+        && command.room.is_none()
+        && courtesy_delta(primary, &u.parakeet_shadow_text) == Some(command.operation)
+}
+
+fn courtesy_delta(primary: &str, secondary: &str) -> Option<Operation> {
+    use nexa_nlu::normalize::normalize_utterance;
+
+    fn request(text: &str) -> Option<(&str, bool)> {
+        let body = text
+            .strip_prefix("nexa, ")
+            .or_else(|| text.strip_prefix("nexa "))?;
+        let rest = without_terminal_courtesy(body);
+        let courtesy = rest.len() != body.len();
+        let phrase = if courtesy {
+            rest
+        } else {
+            rest.strip_suffix(['.', '!']).unwrap_or(rest)
+        };
+        Some((phrase, courtesy))
+    }
+    let a = normalize_utterance(primary);
+    let b = normalize_utterance(secondary);
+    let (first, polite_a) = request(&a)?;
+    let (second, polite_b) = request(&b)?;
+    if first != second || polite_a == polite_b {
+        return None;
+    }
+    let (verb, noun) = first.split_once(' ')?;
+    if !matches!(noun, "la luz" | "las luces") {
+        return None;
+    }
+    direct_switch(&fold(verb))
+}
+
 /// Do not let an unparsed location become an implicit "here". Keep the full
 /// target for the grammar and require it to identify this very microphone.
 fn named_closing<'a>(body: &'a str, room: &str) -> Option<(&'a str, Operation)> {
@@ -580,6 +629,125 @@ mod tests {
             uncontested_wake: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn courtesy_delta_requires_a_single_literal_light_clause() {
+        for (verb, op) in [
+            ("prendé", Operation::On),
+            ("encendé", Operation::On),
+            ("apagá", Operation::Off),
+        ] {
+            for noun in ["la luz", "las luces"] {
+                for extra in [", por favor.", " porfa!"] {
+                    let base = format!("Nexa, {verb} {noun}.");
+                    let polite = format!("Nexa {verb} {noun}{extra}");
+                    assert_eq!(courtesy_delta(&base, &polite), Some(op));
+                    assert_eq!(courtesy_delta(&polite, &base), Some(op));
+                    assert_eq!(courtesy_delta(&base, &base), None);
+                    assert_eq!(courtesy_delta(&polite, &polite), None);
+                }
+            }
+        }
+        for core in [
+            "Nexa, pagá la luz",
+            "Alexa, apagá la luz",
+            "Nexa apagá el escritorio",
+            "Nexa no apagues la luz",
+            "Nexa, apagá la luz y seguí",
+            "Nexa apaga la luz del living",
+            "Nexa, apagá la luz por favor",
+            "Nexa, ¿apagá la luz?",
+            "Nexa apagá la luz Alexa",
+            "Nexa, apagá la luz pero no",
+            "Nexa, a paga la luz",
+            "Dijo Nexa, apagá la luz",
+            "Nexa, apagá la luz…",
+            "Nexa apagá la luz y apagá la tele",
+            "Apagá la luz",
+        ] {
+            let polite = format!("{core}, por favor");
+            assert_eq!(courtesy_delta(core, &polite), None, "{core}");
+            assert_eq!(courtesy_delta("Nexa apagá la luz", &polite), None, "{core}");
+        }
+        assert_eq!(
+            courtesy_delta("Nexa apagá la luz", "Nexa prendé la luz porfa"),
+            None
+        );
+        assert_eq!(
+            courtesy_delta("Nexa apagá la luz", "Nexa apagá las luces porfa"),
+            None
+        );
+    }
+
+    #[test]
+    fn polite_room_pair_is_a_direct_clarification_only() {
+        const TEXT: &str = "Nexa, apagá la luz.";
+        let u = AudioUtterance {
+            ambiguous_source: true,
+            uncontested_wake: false,
+            parakeet_shadow_text: "Nexa apagá la luz por favor".into(),
+            ..primary("living")
+        };
+        let router = RouterEngine::default();
+        let context = RouteContext {
+            acoustic_wake: true,
+            wake_score: u.wake_score,
+            ..Default::default()
+        };
+        let mut turn = router.route(TEXT, context);
+        assert!(polite_room_pair(&u, TEXT, &turn), "{:?}", turn.route);
+        for bad in [
+            AudioUtterance {
+                wake_score: 0.59,
+                ..u.clone()
+            },
+            AudioUtterance {
+                wake_score: f32::NAN,
+                ..u.clone()
+            },
+            AudioUtterance {
+                ambiguous_source: false,
+                ..u.clone()
+            },
+            AudioUtterance {
+                uncontested_wake: true,
+                ..u.clone()
+            },
+            AudioUtterance {
+                kind: UtteranceKind::MultiRateWake.into(),
+                ..u.clone()
+            },
+            AudioUtterance {
+                kind: UtteranceKind::FollowUp.into(),
+                ..u.clone()
+            },
+            AudioUtterance {
+                kind: UtteranceKind::RecoveredCommand.into(),
+                ..u.clone()
+            },
+            AudioUtterance {
+                continues_segment: true,
+                ..u.clone()
+            },
+            AudioUtterance {
+                follow_up_of: "parent".into(),
+                ..u.clone()
+            },
+        ] {
+            assert!(!polite_room_pair(&bad, TEXT, &turn));
+        }
+        for other in [
+            "Nexa prendé la luz",
+            "Nexa apagá el aire",
+            "Nexa apagá el escritorio",
+            "Nexa apagá la luz del hall",
+            "Nexa qué hora es",
+        ] {
+            assert!(!polite_room_pair(&u, TEXT, &router.route(other, context)));
+        }
+        turn.requires_veto = true;
+        assert!(!polite_room_pair(&u, TEXT, &turn));
     }
 
     #[test]
