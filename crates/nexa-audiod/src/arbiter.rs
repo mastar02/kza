@@ -280,6 +280,7 @@ struct Claim {
     peak_rms: f32,
     last_voice: [f32; 2],
     sustained_voice: f32,
+    source_scale: f32,
     wake_score: f32,
     won: bool,
     peers: u8,
@@ -315,6 +316,7 @@ struct SourceTrace {
     tied: bool,
     unfinished_lead: bool,
     replaced_voice: bool,
+    unstable_floor: bool,
 }
 
 impl SourceTrace {
@@ -326,6 +328,8 @@ impl SourceTrace {
             "clear_lead"
         } else if self.replaced_voice {
             "replaced_voice"
+        } else if self.unstable_floor {
+            "unstable_floor"
         } else if !self.winner_voiced {
             "winner_unvoiced"
         } else if accounted != self.peers {
@@ -373,6 +377,10 @@ impl SourceTrace {
 }
 
 impl Claim {
+    fn source_voice(&self) -> f32 {
+        self.sustained_voice * self.source_scale
+    }
+
     fn tiebreak(&self, other: &Self, _sustained: bool) -> std::cmp::Ordering {
         self.wake_score.total_cmp(&other.wake_score).then_with(|| {
             #[cfg(feature = "voice-lab")]
@@ -423,6 +431,9 @@ impl Claim {
             tied: self.sustained_voice == strongest,
             unfinished_lead: false,
             replaced_voice: false,
+            unstable_floor: !alone
+                && !ambiguous
+                && !Group::clear_lead(self.source_voice(), strongest),
         };
         (SourceEvidence { alone, ambiguous }, trace)
     }
@@ -437,6 +448,10 @@ impl Claim {
         mut active: impl Iterator<Item = &'a Self> + Clone,
     ) -> (SourceEvidence, SourceTrace) {
         let (mut source, mut trace) = self.source(active.clone());
+        // Keep the ordinary election and the earlier disjoint-silence veto
+        // independent of the recent floor. Only a publication can lose its
+        // localization here. Never attenuate a peer to manufacture a lead.
+        source.ambiguous |= trace.unstable_floor;
         if !source.alone
             && !source.ambiguous
             && active.any(|other| {
@@ -444,7 +459,7 @@ impl Claim {
                 let pending = first.min(last);
                 other.completed_at.is_none()
                     && pending > other.sustained_voice
-                    && !Group::clear_lead(self.sustained_voice, pending)
+                    && !Group::clear_lead(self.source_voice(), pending)
             })
         {
             source.ambiguous = true;
@@ -467,7 +482,7 @@ impl Claim {
         for &(span, level) in replaced {
             if self.capture.overlaps(span) {
                 source.alone = false;
-                if !Group::clear_lead(self.sustained_voice, level) {
+                if !Group::clear_lead(self.source_voice(), level) {
                     trace.replaced_voice = !source.ambiguous;
                     source.ambiguous = true;
                     break;
@@ -944,6 +959,18 @@ impl WakeArbiter {
         initial_rms: f32,
         lead: [f32; 2],
     ) -> WakeClaim {
+        self.begin_with_floor(room_id, time, wake_score, initial_rms, lead, 1.)
+    }
+
+    pub(crate) fn begin_with_floor(
+        &self,
+        room_id: &str,
+        time: impl Into<FrameTime>,
+        wake_score: f32,
+        initial_rms: f32,
+        lead: [f32; 2],
+        source_scale: f32,
+    ) -> WakeClaim {
         let FrameTime {
             epoch,
             decided: now,
@@ -1018,6 +1045,7 @@ impl WakeArbiter {
             peak_rms: sanitize(initial_rms),
             last_voice: lead.map(sanitize),
             sustained_voice: 0.,
+            source_scale: sanitize(source_scale).min(1.),
             wake_score: sanitize(wake_score),
             won: false,
         });

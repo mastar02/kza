@@ -57,6 +57,30 @@ impl NoiseFloorTracker {
         self.history.push_back(rms);
     }
 
+    /// Bound a localization advantage without changing detection or capture.
+    /// A ten-second p20 can keep its old denominator well after an increase.
+    /// Require that even the quietest of 32 recent idle observations has at
+    /// least twice the old power. These need not be consecutive in wall time.
+    /// A burst or lower recent floor cannot increase a contender's rank.
+    pub(crate) fn source_scale(&self, floor: f32) -> f32 {
+        const RECENT: usize = 32;
+        if self.history.len() < RECENT {
+            return 1.;
+        }
+        let lower = self
+            .history
+            .iter()
+            .rev()
+            .take(RECENT)
+            .copied()
+            .fold(NOISE_FLOOR_MAX, f32::min);
+        if lower >= floor * std::f32::consts::SQRT_2 {
+            floor / lower
+        } else {
+            1.
+        }
+    }
+
     /// Estimate the current floor using the linearly interpolated 20th percentile.
     #[must_use]
     pub fn floor(&self) -> f32 {

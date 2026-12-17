@@ -48,9 +48,10 @@ fn block(frame: usize, gain: i32, noise: i32, signal: i32) -> [f32; FRAME_SAMPLE
     pcm
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Track {
     floor: f32,
+    source_scale: f32,
     voice: f32,
     quiet: f32,
     final_rms: f32,
@@ -82,6 +83,7 @@ fn track(gain: i32, ratio: i32, history: History) -> Track {
     }
     Track {
         floor: noise.floor(),
+        source_scale: noise.source_scale(noise.floor()),
         voice: levels[1],
         quiet: levels[0],
         final_rms: frame_rms(&clip),
@@ -105,6 +107,7 @@ fn one_idle_frame_moves_the_percentile_without_changing_the_capture() {
             assert_eq!(
                 Track {
                     floor: current.floor,
+                    source_scale: current.source_scale,
                     ..sample
                 },
                 current
@@ -129,12 +132,13 @@ fn election(tracks: &[Track], start: &[usize], end: &[usize]) -> (usize, bool) {
             if tick == 0 {
                 let ep = PostWakeEndpoint::with_preroll_speech(t.floor, true);
                 let prefix = Some((at - FRAME * 5, at - FRAME * 3));
-                let claim = arb.begin_with_lead(
+                let claim = arb.begin_with_floor(
                     ROOMS[room],
                     time.with_preroll(prefix),
                     0.8,
                     t.voice,
                     [0.; 2],
+                    t.source_scale,
                 );
                 claim.observe_frame_at(t.voice, 0.9, ep.level_threshold(), Some(time));
                 open[room] = Some((claim, ep));
@@ -159,7 +163,7 @@ fn election(tracks: &[Track], start: &[usize], end: &[usize]) -> (usize, bool) {
             let (outcome, pending, source) = claim.finish_capture(t.final_rms, time, true);
             assert_ne!(outcome, ArbitrationOutcome::Expired);
             if outcome == ArbitrationOutcome::Won {
-                assert!(!source.alone);
+                assert_eq!(source.alone, start.len() == 1);
                 assert!(winner.replace((room, source.ambiguous)).is_none());
             }
             held.extend(pending);
@@ -277,10 +281,57 @@ fn peer_at_one_times_background_prevents_a_clear_origin() {
 fn an_eightfold_step_before_the_command_must_not_relabel_its_origin() {
     let counts = sweep(History::Step(26), WIDE);
     assert_eq!(counts.wrong, 0);
+    assert_eq!(counts.ambiguous, TRIALS);
 }
 
 #[test]
 fn a_threefold_ramp_before_the_command_must_not_relabel_its_origin() {
     let counts = sweep(History::Ramp, CLOSER);
     assert_eq!(counts.wrong, 0);
+    assert_eq!(counts.ambiguous, TRIALS);
+}
+
+#[test]
+fn scale_needs_a_full_increase_and_one_quiet_frame_releases_it() {
+    let mut noise = NoiseFloorTracker::default();
+    let base = 0.003;
+    let step = base * std::f32::consts::SQRT_2;
+    // The thirty-one latest observations cannot certify the step.
+    for _ in 0..31 {
+        noise.observe(step);
+    }
+    assert_eq!(noise.source_scale(base), 1.);
+    noise.observe(f32::NAN);
+    noise.observe(-base);
+    assert_eq!(noise.source_scale(base), 1.);
+    noise.observe(step);
+    assert_eq!(noise.source_scale(base), base / step);
+    assert_eq!(noise.source_scale(base.next_up()), 1.);
+    let old = noise.floor();
+    noise.observe(0.);
+    assert_eq!(noise.source_scale(base), 1.);
+    assert_eq!(noise.floor(), old);
+}
+
+#[test]
+fn recent_floor_limits_certainty_but_never_moves_the_recording_or_creates_a_lead() {
+    let speaker = track(1, 15, History::Step(26));
+    assert_eq!(speaker.source_scale, 0.125);
+    assert_eq!(election(&[speaker], &[0], &[0]), (0, false));
+    let far = track(1, 4, History::Stable);
+    let equal = track(1, 15, History::Stable);
+    for order in [[0, 1], [1, 0]] {
+        assert_eq!(election(&[speaker, far], &order, &order), (0, false));
+        assert_eq!(election(&[speaker, equal], &order, &order), (0, true));
+        // A stable winner must not benefit from a discount on its peer.
+        let ordinary = Track {
+            source_scale: 1.,
+            ..equal
+        };
+        let uncertain = Track {
+            source_scale: 0.125,
+            ..equal
+        };
+        assert!(election(&[ordinary, uncertain], &order, &order).1);
+    }
 }

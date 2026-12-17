@@ -2980,12 +2980,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 recording.append_stamped(&prior, stamp);
             }
             recording.append_stamped(frame, origin);
-            let claim = arbiter.begin_with_lead(
+            let claim = arbiter.begin_with_floor(
                 &room.room_id,
                 frame_time.with_preroll(prefix_at),
                 score,
                 rms.max(voiced_level),
                 lead,
+                noise.source_scale(floor),
             );
             #[cfg(feature = "voice-lab")]
             resolved();
