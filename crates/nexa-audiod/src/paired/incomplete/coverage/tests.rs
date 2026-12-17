@@ -327,3 +327,21 @@ fn an_observed_start_may_close_later_but_never_across_missing_frames() {
         assert_eq!(m.closed.unwrap().starts, Some(expected));
     }
 }
+
+impl Registration {
+    // A diagnostic reader on a different thread holds only the actual
+    // coverage mutex. Never retain a lock guard across an async yield.
+    pub(in crate::paired) fn hold_test_coverage(
+        &self,
+        entered: tokio::sync::oneshot::Sender<nexa_proto::v1::PrivateChannelFloor>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) -> tokio::task::JoinHandle<()> {
+        let permit = self.incomplete.1.read().unwrap().upgrade().unwrap();
+        tokio::task::spawn_blocking(move || {
+            let meter = permit.coverage.try_lock().unwrap();
+            entered.send(meter.floor.totals).unwrap();
+            release.recv_timeout(Duration::from_secs(3)).unwrap();
+            drop(meter);
+        })
+    }
+}

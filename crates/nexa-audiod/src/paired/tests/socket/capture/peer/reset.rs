@@ -427,3 +427,43 @@ async fn a_completed_reset_awaiting_collection_cannot_cross_a_grant_change() {
         [([1, 1], [0; 4]), EMPTY, EMPTY],
     );
 }
+
+#[tokio::test]
+async fn a_busy_meter_cannot_erase_a_completed_live_reset() {
+    let mut input = source();
+    let _grant = input.open(7);
+    let bound = prior(0);
+    let second = hold(&mut input, bound, true).await;
+    let (entered, ready) = oneshot::channel();
+    let (unlock, release) = sync::channel();
+    let reader = input.source.hold_test_coverage(entered, release);
+    let before = timeout(Duration::from_secs(2), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    rows(before, [([1, 1], [0; 4]), EMPTY, EMPTY]);
+
+    // The peer vote is already final. Deliver the live vote and join the
+    // worker entirely inside the collision, while the grant is still fresh.
+    assert!(second.step(Some(true)).await);
+    input.joined().await;
+    assert!(!reader.is_finished());
+    assert!(bound.at.elapsed() < Duration::from_millis(500));
+    unlock.send(()).unwrap();
+    reader.await.unwrap();
+
+    // No further paired frame or model opportunity. Ordinary observations
+    // must collect the result exactly once and leave all HF18 counts intact.
+    input.frames(725, false, prior(0));
+    let closed = input.report(750, [1, 1, 1], NONE, NONE);
+    assert_eq!(
+        PrivateChannelFloor {
+            reset_pairs: before.reset_pairs,
+            ..closed
+        },
+        before
+    );
+    rows(closed, [([1, 1], [1, 1, 1, 1]), EMPTY, EMPTY]);
+    input.frames(750, false, prior(0));
+    assert_eq!(input.report(1500, [1, 1, 1], NONE, NONE), closed);
+}
