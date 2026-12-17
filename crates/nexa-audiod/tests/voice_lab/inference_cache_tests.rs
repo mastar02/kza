@@ -429,6 +429,7 @@ fn ba14_only_replays_the_registered_ba1_caches_and_both_heads() {
     };
     for (i, (manifest, pin)) in SCREEN_CACHES.into_iter().enumerate() {
         request.manifest = manifest.into();
+        reject(true, &request, Some(ADDRESSED_CACHE));
         require_screen(true, &request, Some(pin));
         reject(false, &request, Some(pin));
         reject(true, &request, None);
@@ -448,6 +449,27 @@ fn ba14_only_replays_the_registered_ba1_caches_and_both_heads() {
         wrong.primary[0] = P12_HEAD.into();
         reject(true, &wrong, Some(pin));
     }
+    request.manifest = ADDRESSED.0.into();
+    require_screen(true, &request, Some(ADDRESSED_CACHE));
+    reject(false, &request, Some(ADDRESSED_CACHE));
+    reject(true, &request, None);
+    for (_, pin) in SCREEN_CACHES {
+        reject(true, &request, Some(pin));
+    }
+    assert!(
+        std::panic::catch_unwind(|| {
+            require_rearm(
+                std::ffi::OsStr::new("1"),
+                true,
+                &request,
+                Some(ADDRESSED_CACHE),
+            );
+        })
+        .is_err()
+    );
+    let mut single = request.clone();
+    single.probe = None;
+    reject(true, &single, Some(ADDRESSED_CACHE));
     request.manifest = PAIRS.0.into();
     reject(true, &request, Some(PAIRS_CACHE));
 }
