@@ -16,6 +16,8 @@ use crate::normalize::{
 };
 use crate::world::{self, ClockQuery, WeatherHorizon};
 
+mod modal_state;
+
 const MAX_UTTERANCE_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,25 +310,16 @@ impl RouterEngine {
     }
 
     fn read_request_surface(&self, text: &str) -> Option<(PathType, Route)> {
-        let raw = text
-            .strip_prefix("nexa, ")
-            .or_else(|| text.strip_prefix("nexa "))?;
+        let raw = modal_state::addressed(text)?;
         if current_time_request(raw) {
             return Some((PathType::FastTime, Route::Time(ClockQuery::Time)));
         }
-        let body = ["por favor, ", "por favor ", "porfa, ", "porfa "]
-            .into_iter()
-            .find_map(|head| raw.strip_prefix(head))
-            .unwrap_or(raw);
-        let question = body.ends_with('?');
-        if body.starts_with('¿') && !question {
-            return None;
+        if raw.contains(" si ")
+            && let Some((_, query)) = self.indirect_light(text)
+        {
+            return Some((PathType::FastDomotics, Route::HomeState(query)));
         }
-        let body = body.strip_prefix('¿').unwrap_or(body);
-        let body = without_terminal_courtesy(body.strip_suffix(['?', '.']).unwrap_or(body));
-        if !body.chars().all(|c| c.is_alphabetic() || c == ' ') {
-            return None;
-        }
+        let (body, question) = modal_state::body(raw)?;
         let plain = fold(body);
         // Without a question mark, "tenés hora" could be a statement.
         if (question
@@ -343,18 +336,9 @@ impl RouterEngine {
         {
             return Some((PathType::FastTime, Route::Time(ClockQuery::Time)));
         }
-        let core = [
-            "me podes decir ",
-            "me podrias decir ",
-            "podes decirme ",
-            "podrias decirme ",
-            "me podes indicar ",
-            "me podrias indicar ",
-            "podes indicarme ",
-            "podrias indicarme ",
-        ]
-        .into_iter()
-        .find_map(|head| plain.strip_prefix(head))?;
+        let core = modal_state::HEADS
+            .into_iter()
+            .find_map(|head| plain.strip_prefix(head)?.strip_prefix(' '))?;
         let (device, room) = scoped_device(core)?;
         if !matches!(device, "como esta la luz" | "como estan las luces")
             || core.split_whitespace().next_back()? != room
@@ -577,7 +561,7 @@ impl RouterEngine {
         let weather = (claim.is_none() && clock.is_none())
             .then(|| world::parse_weather_query(&core, &self.indoor_rooms))
             .flatten();
-        let acceptance = self.gate.evaluate_with_evidence(
+        let mut acceptance = self.gate.evaluate_with_evidence(
             text,
             &core,
             context.gate,
@@ -588,6 +572,35 @@ impl RouterEngine {
             },
         );
         let weak_wake = !context.acoustic_wake || context.tv_signal;
+        // Only a complete, explicitly addressed question can bind this "si".
+        // Recheck the entire transcript (including prompt, wake and confidence)
+        // with just its status predicate as the read-only grammar evidence.
+        let indirect = if acceptance.reason
+            == GateReason::NonImmediate(grammar::GrammarBlock::Conditional)
+            && !weak_wake
+            && context.wake_score > 0.0
+            && context.wake_score <= 1.0
+            && context.source_room.is_some_and(|room| !room.is_empty())
+            && !context.gate.ring_stop_open
+            && !context.gate.reply_to_deferred_routine
+            && claim.is_none()
+            && clock.is_none()
+            && weather.is_none()
+            && let Some((predicate, _)) = self.indirect_light(&normalized_text)
+        {
+            acceptance = self.gate.evaluate_with_evidence(
+                text,
+                predicate,
+                context.gate,
+                Evidence {
+                    read_only: true,
+                    ..Default::default()
+                },
+            );
+            true
+        } else {
+            false
+        };
         let (path, route, reason, requires_veto) = if !acceptance.accept {
             (
                 PathType::Rejected,
@@ -602,6 +615,10 @@ impl RouterEngine {
                 Some("non_immediate:deferred"),
                 false,
             )
+        } else if indirect {
+            // Keep the same late, named-read evidence checks as "cómo está".
+            // Never route the isolated predicate as a command or an early read.
+            (PathType::SlowLlm, Route::SlowLlm, None, false)
         } else if normalized_text.strip_prefix("nexus").is_some_and(|tail| {
             // A similar name is neither a wake alias nor authority for the
             // conversational model to reinterpret a complete device command.
