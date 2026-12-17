@@ -151,7 +151,10 @@ message PrivateChannelFloor {
   PrivatePeerVoice early_voice = 9; // hf6 and later. Low frames 25 and 50 per run.
   PrivateSoftPairs soft = 10; // hf9 and later. Disjoint from low_frames.
   PrivatePeerVoice soft_voice = 11; // hf10 and later. Soft frames 25, 50, 75, ... per run.
-  PrivateRawPairs raw_pairs = 12; // hf12 only. Absent without complete S16 coverage.
+  PrivateRawPairs raw_pairs = 12; // hf12 and later. Absent without complete S16 coverage.
+  // hf16 only. Disjoint windows of 25 low and soft pairs. The first
+  // observation of the next band triggers but never enters the window.
+  PrivatePeerVoice mixed_voice = 13;
 }
 
 // Aggregates only. Same paired_frames as PrivateChannelFloor. Unit means

@@ -204,6 +204,7 @@ mod tests {
                     soft: None,
                     soft_voice: None,
                     raw_pairs: None,
+                    mixed_voice: None,
                 }
             );
             m.observe(None);
@@ -277,6 +278,7 @@ mod tests {
                 soft: None,
                 soft_voice: None,
                 raw_pairs: None,
+                mixed_voice: None,
             },
         };
         let before = m.totals;

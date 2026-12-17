@@ -181,6 +181,7 @@ pub(super) async fn verify(service: &AudioService<Ma1260, Simulation>, socket: &
                 soft: None,
                 soft_voice: None,
                 raw_pairs: None,
+                mixed_voice: None,
                 runs: 1,
             }),
             ..common
