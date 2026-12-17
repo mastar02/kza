@@ -87,3 +87,20 @@ de fórmula o falta de un acierto literal completo de OFF local en BA15 o
 FJ1. Mantener `blockers` y `discard` separados por regla. Los campos
 superiores reflejan sólo la principal. Ninguna coincidencia identifica
 la habitación, constituye permiso o implica validación independiente.
+
+### Lectura de la salida
+
+Las celdas principales de `rules[regla][banco]` exponen los recuentos
+directamente y los cambios en `vs_wn5` y `vs_wn6`. Las particiones
+`literal_targets`, `variants`, `other_requests` y `controls` son
+disjuntas. `off_literal` es un subconjunto de la primera. En
+`overlap[banco][grupo].masks`, `missed_complete` sólo incluye los cierres
+elegibles. Las demás máscaras incluyen todos los cierres del grupo.
+Por ejemplo, `011` en `exposed` cuenta exposiciones compartidas por WN6 y
+WN8 en las mismas ondas sin exposición de WN5. Consultar `both_positive.wn6_wn8` para separar
+sentidos coincidentes de opuestos en el conjunto de votos positivos.
+
+Los dos secundarios con WN9 son diagnósticos de cobertura. Como WN4-V2
+carece de fórmulas literales, allí siempre se activa al menos un veto.
+Un acierto de sentido exige una propuesta fuera de fórmula y la abstención
+general carece de aciertos. No se relaja ningún criterio por ese motivo.
