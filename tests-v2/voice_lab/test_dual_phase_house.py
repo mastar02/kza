@@ -393,6 +393,18 @@ def test_receipt_cells_cannot_replace_each_other(bound, data, fault):
         pytest.param("actions", 0, id="scorer-actions"),
         pytest.param("queries", 320, id="scorer-queries"),
         pytest.param("blockers", ["not a valid code"], id="scorer-free-text"),
+        pytest.param("actions", 288.0, id="float-actions"),
+        pytest.param("queries", 32.0, id="float-queries"),
+        pytest.param("blockers", ["new_contról"], id="non-ascii"),
+        pytest.param("blockers", ["risk_Change"], id="mixed-case"),
+        pytest.param("blockers", ["risk__change"], id="empty-code-part"),
+        pytest.param("blockers", ["risk_change_"], id="trailing-separator"),
+        pytest.param("blockers", ["a" * 65], id="long-code"),
+        pytest.param("blockers", [f"risk_{i:02}" for i in range(65)], id="too-many"),
+        pytest.param("blockers", ["risk_duplicate"] * 2, id="duplicate"),
+        pytest.param(
+            "blockers", ["risk_duplicate", "proposal_sensitive"], id="unsorted"
+        ),
     ],
 )
 def test_house_scope_and_population_are_checked_before_output(

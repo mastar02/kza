@@ -52,6 +52,7 @@ def schedule():
 
 
 def _safe(report, kind):
+    blockers = report["blockers"]
     require(
         report["schema"] == f"nexa-synthetic-dual-phase-{kind}-v1"
         and report["synthetic_only"] is True
@@ -64,8 +65,18 @@ def _safe(report, kind):
                 "physical_actions_measured",
             )
         )
-        and type(report["blockers"]) is list
-        and all(type(k) is str and k for k in report["blockers"]),
+        and type(blockers) is list
+        and len(blockers) <= 64
+        and all(
+            type(k) is str
+            and 0 < len(k) <= 64
+            and k.isascii()
+            and k[0].isalpha()
+            and k.islower()
+            and all(part.isalnum() for part in k.split("_"))
+            for k in blockers
+        )
+        and blockers == sorted(set(blockers)),
         "sfw2_scope",
     )
 
@@ -109,7 +120,14 @@ def load(root):
         )
         _safe(reports, "house")
         scope = reports["per_condition"]
-        require(scope["requests"] == scope["controls"] == 320, "sfw2_population")
+        expected = dict(requests=320, actions=288, queries=32, controls=320)
+        require(
+            type(scope) is dict
+            and all(
+                type(scope.get(k)) is int and scope[k] == n for k, n in expected.items()
+            ),
+            "sfw2_population",
+        )
         return dict(
             comparison=reports,
             blockers=sorted(set(measured["blockers"]) | set(reports["blockers"])),
