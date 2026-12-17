@@ -12,13 +12,27 @@ const GENERATION: u64 = 9;
 const PID: i32 = 123;
 
 // The worker acknowledges each barrier from *inside* the native call.
-// Some(bit) deliberately returns that result even if consent has vanished.
-struct Gate(sync::Sender<(Option<bool>, oneshot::Sender<bool>)>);
+// Finish deliberately returns the supplied result even after revocation.
+// Inspect keeps the call open, distinct from a terminal missing assessment.
+enum Check {
+    Inspect,
+    Finish(Option<bool>),
+}
+
+struct Gate(sync::Sender<(Check, oneshot::Sender<bool>)>);
 
 impl Gate {
     async fn step(&self, finish: Option<bool>) -> bool {
+        self.check(match finish {
+            None => Check::Inspect,
+            Some(_) => Check::Finish(finish),
+        })
+        .await
+    }
+
+    async fn check(&self, action: Check) -> bool {
         let (tx, rx) = oneshot::channel();
-        self.0.send((finish, tx)).unwrap();
+        self.0.send((action, tx)).unwrap();
         rx.await.unwrap()
     }
 }
@@ -73,10 +87,10 @@ impl InputFrames {
                 entered.send(Gate(tx)).unwrap();
                 loop {
                     // Bound even a regression that blocks the capture thread.
-                    let (finish, checked) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                    let (action, checked) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
                     checked.send(valid()).unwrap();
-                    if finish.is_some() {
-                        return finish;
+                    if let Check::Finish(result) = action {
+                        return result;
                     }
                 }
             })),
@@ -102,6 +116,19 @@ impl InputFrames {
 
     // Hold the listener, open stream, status and keys for exactly this window.
     fn open(&self, nonce: u8) -> impl Send + 'static + use<> {
+        let rooms = self
+            .source
+            .hub
+            .sources
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        self.open_for(nonce, rooms)
+    }
+
+    fn open_for(&self, nonce: u8, room_ids: Vec<String>) -> impl Send + 'static + use<> {
         let hub = &self.source.hub;
         let subscription = hub.add(PID).unwrap();
         let (state, status) = watch::channel(CaptureControlStatus {
@@ -121,7 +148,7 @@ impl InputFrames {
         let opened = prior(750);
         let mut permit = ReviewGrant {
             session: vec![nonce; 16],
-            room_ids: hub.sources.lock().unwrap().keys().cloned().collect(),
+            room_ids,
             since_unix_ms: opened.unix_ms - 1,
             issued_at_unix_ms: opened.unix_ms,
             ..grant()
@@ -140,29 +167,13 @@ impl InputFrames {
     fn feed(&mut self, n: usize, sample: Option<i16>, bound: AmbientStamp) {
         let demand = self.demand.subscribe();
         for _ in 0..n {
-            self.number += 1;
-            let position = Position {
-                number: self.number,
-                span: 1,
-                bound,
-            };
-            let probe = self.source.probe(position, 0, GENERATION, &demand).unwrap();
+            let probe = self.probe(bound, &demand).unwrap();
             let Some(live) = sample else {
                 probe.finish(Some(bound), 0., Some(false));
                 continue;
             };
             assert!(probe.active());
-            let before = self.tx.stereo_snapshot(Some(0));
-            self.tx
-                .try_push_compared(
-                    &[f32::from(live) / 32768.; N],
-                    [[live, self.peer]; N].as_flattened(),
-                    0,
-                    before,
-                )
-                .unwrap();
-            assert_eq!(self.rx.try_read(&mut [0.; N]), N);
-            let pair = self.rx.take_channels(Some(GENERATION)).unwrap();
+            let pair = self.stereo(live);
             probe.finish_frame(
                 Some(bound),
                 0.,
@@ -172,6 +183,34 @@ impl InputFrames {
                 Some((pair.floor(live.unsigned_abs() <= 1), pair, &self.source)),
             );
         }
+    }
+
+    fn probe(
+        &mut self,
+        bound: AmbientStamp,
+        demand: &watch::Receiver<AmbientDemand>,
+    ) -> Option<PrivateProbe> {
+        self.number += 1;
+        let position = Position {
+            number: self.number,
+            span: 1,
+            bound,
+        };
+        self.source.probe(position, 0, GENERATION, demand)
+    }
+
+    fn stereo(&mut self, live: i16) -> crate::channel_comparison::Frame {
+        let before = self.tx.stereo_snapshot(Some(0));
+        self.tx
+            .try_push_compared(
+                &[f32::from(live) / 32768.; N],
+                [[live, self.peer]; N].as_flattened(),
+                0,
+                before,
+            )
+            .unwrap();
+        assert_eq!(self.rx.try_read(&mut [0.; N]), N);
+        self.rx.take_channels(Some(GENERATION)).unwrap()
     }
 
     async fn gate(&mut self) -> Gate {
@@ -189,7 +228,24 @@ impl InputFrames {
             std::pin::Pin::new(slot.as_mut().unwrap()).poll(cx)
         });
         timeout(Duration::from_secs(2), job).await.unwrap().unwrap();
-        assert!(self.entered.try_recv().is_err());
+        self.no_entry();
+    }
+
+    fn no_entry(&mut self) {
+        // The finished handle remains installed until the next opportunity.
+        assert!(
+            self.source
+                .peer_job
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|job| job.is_finished())
+        );
+        // A disconnected test double is not evidence of an empty queue.
+        assert!(matches!(
+            self.entered.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     async fn early_windows(&mut self) {
