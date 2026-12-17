@@ -226,3 +226,55 @@ fn a_gap_cannot_release_a_reserve_already_replaced_by_a_queued_voice() {
     });
     assert_eq!(covered, 35);
 }
+
+// Same event and common audio in every permutation. A late entrant can
+// supersede A and keep its own recording. Neither a completed A nor a
+// missing B can be evidence *for* the late entrant's localization.
+fn unearned(exit: ExitAt63, held: f32, copy: f32, raised: bool) -> usize {
+    // Per scene: no selection, recovered, ambiguous, clear peer, alone.
+    let mut counts = [[0_usize; 5]; 2];
+    orders(|order, reverse| {
+        let kind = match run(order, reverse, exit, held, copy, raised) {
+            Choice::None => 0,
+            Choice::Recovered => 1,
+            Choice::Ordinary(s) if s.alone => 4,
+            Choice::Ordinary(s) if s.ambiguous => 2,
+            Choice::Ordinary(_) => 3,
+        };
+        // Keep the order witness: a poll before B leaves is still pending.
+        // A claim opened before B leaves sees the live blocker.
+        if kind >= 3 {
+            assert_eq!(order.iter().find(|&&id| id != A), Some(&B));
+        }
+        if kind == 1 {
+            assert_eq!(&order[..2], &[B, A]);
+        }
+        counts[order.len() - 3][kind] += 1;
+    });
+    let [three, four] = counts;
+    assert_eq!(three.iter().sum::<usize>(), 6);
+    assert_eq!(four.iter().sum::<usize>(), 48);
+    println!("AR24 {exit:?} raised={raised} three={three:?} four={four:?}");
+    three[3] + three[4] + four[3] + four[4]
+}
+
+#[test]
+fn lost_blocker_cannot_make_a_queued_copy_clearer_than_the_completed_standby() {
+    // Even ignoring B, A's full seven voiced frames are stronger than C
+    // (0.09 vs 0.06), or prevent a clear lead after C's floor step
+    // (0.09 vs 0.20 * 0.5). Loss must not release the standby either.
+    let stable = unearned(ExitAt63::Gap, 0.09, 0.06, false);
+    let raised = unearned(ExitAt63::Gap, 0.09, 0.20, true);
+    assert_eq!([stable, raised], [0, 0]);
+}
+
+#[test]
+fn rejected_blocker_still_prevents_a_clear_origin_for_the_same_voiced_frames() {
+    // A alone (0.02) would allow C's clear lead in both cases. B heard
+    // the same frames at 0.12 and explicitly rejected at IncompleteAtMax.
+    // Its incomplete recording cannot win, but C's 0.06 (or 0.20 * 0.5)
+    // is insufficient for a local attribution. No transitive overlap.
+    let stable = unearned(ExitAt63::Cap, 0.02, 0.06, false);
+    let raised = unearned(ExitAt63::Cap, 0.02, 0.20, true);
+    assert_eq!([stable, raised], [0, 0]);
+}
