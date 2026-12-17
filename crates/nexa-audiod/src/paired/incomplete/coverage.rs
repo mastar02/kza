@@ -305,9 +305,12 @@ impl PrivateProbe {
         let observation =
             floor.map(|(level, frame, source)| (level, source.hub.peer.is_some().then_some(frame)));
         let interval = meter.measure(self.generation, self.position, pair, step, low, observation);
+        // Resolve before releasing the meter. A later capture or the end
+        // of this block must not shift the evidence used for a slow peer.
+        let live = interval.and_then(|(band, _)| meter.floor.live_in(band));
         drop(meter);
         if let (Some((band, totals)), Some((_, _, source))) = (interval, floor) {
-            source.try_peer(self, band, totals);
+            source.try_peer(self, band, totals, live);
         }
     }
 }

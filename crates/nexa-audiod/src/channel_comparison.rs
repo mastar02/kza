@@ -20,6 +20,8 @@ pub(crate) struct Frame {
     clipped: [u16; 2],
     voice: bool,
     background: bool,
+    // Set on the private meter's copy only. No mark means unknown.
+    pub(crate) private_activity: Option<bool>,
     other: Option<Span>,
     raw: Option<s16::Reading>,
 }
@@ -110,6 +112,11 @@ impl Frame {
         true
     }
 
+    pub(crate) fn with_private_activity(mut self, peak: f32, echo: bool) -> Self {
+        self.private_activity = (!echo && (0.0..=1.0).contains(&peak)).then_some(peak >= 0.5);
+        self
+    }
+
     pub(crate) fn classify(mut self, vad: f32, echo: bool) -> Option<Self> {
         if echo || !(0.0..=1.0).contains(&vad) {
             return None;
@@ -117,6 +124,7 @@ impl Frame {
         // HF12 belongs only to the current private coverage observation.
         // No per-frame summary follows the stamp into pre-roll or recordings.
         self.raw = None;
+        self.private_activity = None;
         self.voice = vad >= 0.5;
         self.background = vad < 0.2;
         Some(self)

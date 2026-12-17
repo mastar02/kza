@@ -255,6 +255,33 @@ async fn run(trial: Trial) {
         let mut mixed = coverage::view(&service, Some(witness.connect_info()), &["hf16"])
             .await
             .unwrap();
+        let mut activity = coverage::view(&service, Some(witness.connect_info()), &["hf18"])
+            .await
+            .unwrap();
+        // The live detector sees the first sample, always zero. The
+        // alternate detector uses different markers per band and channel.
+        let quiet = |peer: Option<nexa_proto::v1::PrivatePeerVoice>| {
+            let p = peer.unwrap();
+            Some(nexa_proto::v1::PrivateVoiceMatch {
+                known: p.assessed,
+                quiet: p.assessed,
+                sustained: 0,
+                peer_known: p.speech_like,
+                peer_quiet: p.speech_like,
+                both: 0,
+            })
+        };
+        let original = mixed.channel_floor.unwrap();
+        assert_eq!(
+            activity.channel_floor.as_mut().unwrap().voice_pairs.take(),
+            Some(nexa_proto::v1::PrivateVoicePairs {
+                early: quiet(original.early_voice),
+                sustained: quiet(original.peer_voice),
+                soft: quiet(original.soft_voice),
+                mixed: quiet(original.mixed_voice),
+            })
+        );
+        assert_eq!(activity, mixed);
         assert_eq!(
             mixed.channel_floor.as_mut().unwrap().mixed_voice.take(),
             Some(nexa_proto::v1::PrivatePeerVoice {

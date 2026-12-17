@@ -632,6 +632,7 @@ _HF6_FLOOR = {**_HF5_FLOOR, 9: 2}
 _HF9_FLOOR = {**_HF6_FLOOR, 10: 2}
 _HF10_FLOOR = {**_HF9_FLOOR, 11: 2}
 _HF12_FLOOR = {**_HF10_FLOOR, 12: 2}
+_HF16_FLOOR = {**_HF12_FLOOR, 13: 2}
 _FLOOR_WIRES = {
     "hf4": _HF4_FLOOR,
     "hf5": _HF5_FLOOR,
@@ -639,7 +640,8 @@ _FLOOR_WIRES = {
     "hf9": _HF9_FLOOR,
     "hf10": _HF10_FLOOR,
     "hf12": _HF12_FLOOR,
-    "hf16": {**_HF12_FLOOR, 13: 2},
+    "hf16": _HF16_FLOOR,
+    "hf18": {**_HF16_FLOOR, 14: 2},
 }
 _PEER_VOICE = ("opportunities", "assessed", "speech_like")
 _SOFT_PAIRS = ("soft_frames", "soft_peer_raised", "soft_peer_strong")
@@ -663,6 +665,10 @@ _RAW_PAIRS = (
     "during_zero_varying",
 )
 _RAW_WIRES = dict.fromkeys(range(1, len(_RAW_PAIRS) + 1), 0)
+_PAIR_BANDS = ("early", "sustained", "soft", "mixed")
+_PAIR_MATCH = ("known", "quiet", "sustained", "peer_known", "peer_quiet", "both")
+_PAIR_BAND_WIRES = dict.fromkeys(range(1, len(_PAIR_BANDS) + 1), 2)
+_PAIR_MATCH_WIRES = dict.fromkeys(range(1, len(_PAIR_MATCH) + 1), 0)
 
 
 def _coverage_version(
@@ -674,6 +680,7 @@ def _coverage_version(
     soft_voice=False,
     raw_pairs=False,
     mixed_voice=False,
+    voice_pairs=False,
 ):
     modes = (
         starts,
@@ -684,9 +691,12 @@ def _coverage_version(
         soft_voice,
         raw_pairs,
         mixed_voice,
+        voice_pairs,
     )
     if any(type(flag) is not bool for flag in modes) or sum(modes) > 1:
         raise ValueError()
+    if voice_pairs:
+        return "hf18"
     if mixed_voice:
         return "hf16"
     if raw_pairs:
@@ -784,6 +794,37 @@ def _raw_pair_counts(data, paired, low):
     return {"raw_" + k: v for k, v in zip(_RAW_PAIRS, counts, strict=True)}
 
 
+def _voice_pair_counts(data, counts):
+    bands = singular(fields(data, _PAIR_BAND_WIRES))
+    if bands.keys() != _PAIR_BAND_WIRES.keys():
+        raise ValueError()
+    result = {}
+    for tag, band in enumerate(_PAIR_BANDS, 1):
+        row = singular(fields(bands[tag], _PAIR_MATCH_WIRES))
+        values = [number(row.get(k, 0)) for k in _PAIR_MATCH_WIRES]
+        known, quiet, sustained, peer_known, peer_quiet, both = values
+        prefix = "" if band == "sustained" else band + "_"
+        # Partition all assessed windows by live VAD. Each row must have
+        # nonnegative peer-positive AND peer-negative cells. Never infer
+        # silence from unknown live VAD or from an unassessed opportunity.
+        cells = (
+            (quiet, peer_quiet),
+            (sustained, both),
+            (known - quiet - sustained, peer_known - peer_quiet - both),
+            (
+                counts[prefix + "assessed"] - known,
+                counts[prefix + "speech_like"] - peer_known,
+            ),
+        )
+        if any(not 0 <= positive <= total for total, positive in cells):
+            raise ValueError()
+        result.update(
+            (f"pair_{band}_{name}", value)
+            for name, value in zip(_PAIR_MATCH, values, strict=True)
+        )
+    return result
+
+
 def _floor_counts(data, n, version):
     wires = _FLOOR_WIRES[version]
     row = singular(fields(data, wires))
@@ -841,6 +882,8 @@ def _floor_counts(data, n, version):
         limit = min(unused_low, unused_soft, (unused_low + unused_soft) // 25)
         voice = _peer_counts(row[13], 0, limit)
         result.update(("mixed_" + key, value) for key, value in voice.items())
+    if 14 in row:
+        result.update(_voice_pair_counts(row[14], result))
     return result
 
 
@@ -855,9 +898,18 @@ def coverage_block(
     soft_voice=False,
     raw_pairs=False,
     mixed_voice=False,
+    voice_pairs=False,
 ):
     version = _coverage_version(
-        starts, floor, peer_voice, early_voice, soft, soft_voice, raw_pairs, mixed_voice
+        starts,
+        floor,
+        peer_voice,
+        early_voice,
+        soft,
+        soft_voice,
+        raw_pairs,
+        mixed_voice,
+        voice_pairs,
     )
     floor = version in _FLOOR_WIRES
     wires = _HF4_COVERAGE if floor else _PC2_COVERAGE if starts else None
@@ -900,9 +952,18 @@ def coverage_snapshot(
     soft_voice=False,
     raw_pairs=False,
     mixed_voice=False,
+    voice_pairs=False,
 ):
     version = _coverage_version(
-        starts, floor, peer_voice, early_voice, soft, soft_voice, raw_pairs, mixed_voice
+        starts,
+        floor,
+        peer_voice,
+        early_voice,
+        soft,
+        soft_voice,
+        raw_pairs,
+        mixed_voice,
+        voice_pairs,
     )
     strict = version != "pc1"
     has_floor = version in _FLOOR_WIRES
@@ -952,6 +1013,7 @@ def coverage_snapshot(
                 soft_voice=soft_voice,
                 raw_pairs=raw_pairs,
                 mixed_voice=mixed_voice,
+                voice_pairs=voice_pairs,
             )
             if has_floor and block["measured_frames"] > number(data.get(6, 0)):
                 raise ValueError()
@@ -973,6 +1035,7 @@ def private_coverage(
     soft_voice=False,
     raw_pairs=False,
     mixed_voice=False,
+    voice_pairs=False,
 ):
     try:
         _coverage_version(
@@ -984,6 +1047,7 @@ def private_coverage(
             soft_voice,
             raw_pairs,
             mixed_voice,
+            voice_pairs,
         )
         with connect("audio") as audio:
             result = coverage_snapshot(
@@ -996,6 +1060,7 @@ def private_coverage(
                 soft_voice=soft_voice,
                 raw_pairs=raw_pairs,
                 mixed_voice=mixed_voice,
+                voice_pairs=voice_pairs,
             )
     except Exception:
         # RPC failures and malformed payloads must not disclose their content.

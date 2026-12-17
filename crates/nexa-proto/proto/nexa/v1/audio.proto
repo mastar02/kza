@@ -152,9 +152,32 @@ message PrivateChannelFloor {
   PrivateSoftPairs soft = 10; // hf9 and later. Disjoint from low_frames.
   PrivatePeerVoice soft_voice = 11; // hf10 and later. Soft frames 25, 50, 75, ... per run.
   PrivateRawPairs raw_pairs = 12; // hf12 and later. Absent without complete S16 coverage.
-  // hf16 only. Disjoint windows of 25 low and soft pairs. The first
+  // hf16 and later. Disjoint windows of 25 low and soft pairs. The first
   // observation of the next band triggers but never enters the window.
   PrivatePeerVoice mixed_voice = 13;
+  // hf18 only. No new signal or audio read. Same assessed windows as above.
+  PrivateVoicePairs voice_pairs = 14;
+}
+
+// Explicit empty counters witness zero paired assessments. No timestamps,
+// levels, text, individual start positions or overlap across bands.
+message PrivateVoicePairs {
+  PrivateVoiceMatch early = 1;
+  PrivateVoiceMatch sustained = 2;
+  PrivateVoiceMatch soft = 3;
+  PrivateVoiceMatch mixed = 4;
+}
+
+// The live detector carries its normal state. The peer starts anew for each
+// window. Each match requires exactly the same 25 frames. Counts overlap as
+// described here. Unknown live windows stay in PrivatePeerVoice.assessed.
+message PrivateVoiceMatch {
+  uint64 known = 1;       // Valid, echo-free live VAD in every frame.
+  uint64 quiet = 2;       // Known with no live VAD peak >=0.50.
+  uint64 sustained = 3;   // Known with >=3 consecutive live peaks >=0.50.
+  uint64 peer_known = 4;  // Known with peer speech_like.
+  uint64 peer_quiet = 5;  // Quiet live and peer speech_like.
+  uint64 both = 6;        // Sustained live and peer speech_like.
 }
 
 // Aggregates only. Same paired_frames as PrivateChannelFloor. Unit means
