@@ -366,3 +366,19 @@ fn synthetic_cost_per_eighty_ms_of_both_capture_paths() {
         }
     }
 }
+
+impl OtherRing {
+    /// Expire only the producer credential while an already opened read
+    /// is in flight. Let snapshot perform the actual retirement.
+    pub(crate) fn expire_producer_for_test(&self) {
+        {
+            let mut state = self.0.state.lock().unwrap();
+            assert!(state.key.is_some());
+            let refresh = &mut state.window.as_mut().unwrap().1;
+            refresh.monotonic -= TTL;
+            refresh.wall -= TTL;
+        }
+        assert!(self.snapshot(0).is_none());
+        assert!(self.0.state.lock().unwrap().key.is_none());
+    }
+}

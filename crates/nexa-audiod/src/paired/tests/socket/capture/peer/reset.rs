@@ -4,6 +4,8 @@ use super::*;
 use crate::runtime::reset::ResetFixture;
 use nexa_proto::v1::{PrivateResetCell, PrivateVoiceMatch};
 
+mod expiry;
+
 const LOW: i16 = 1;
 const SOFT: i16 = -131;
 const NONE: [u64; 3] = [0; 3];
