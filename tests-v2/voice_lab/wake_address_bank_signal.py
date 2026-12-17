@@ -16,13 +16,13 @@ import whisper_contrast_text as wla2
 from experiment import require
 from hybrid_run import encode, sha
 
-PLAN = "2baffd6541fed0af11a5db4a41a7703ec835a2027c69636e63eb6e8d77bd6e34"
+PLAN = "604414f1547ef1f4b9ae0358358f05f3d7bfd6b4b22e408de647d63fe861f7ac"
 FAMILIES = ("off", "on", "room_off", "room_on", "time", "state", "yellow", "forty")
 ROLES = ("direct", "negated", "cancel", "quoted", "rival", "unnamed")
 PROFILES = ("near", "room")
 HZ, FRAME = 16_000, 1280
-SAMPLES = 160 * FRAME
-LOW, HIGH = 6400, 128_000
+SAMPLES = 320 * FRAME
+LOW, HIGH = 6400, 320_000
 PEAK = 22_937
 ECHOES = ((19, 0.30), (61, -0.16), (137, 0.09))
 
@@ -39,6 +39,7 @@ class Case:
     addressed: bool
     onset: int
     end: int
+    original_samples: int
 
 
 @dataclass(frozen=True)
@@ -201,5 +202,15 @@ def signal(c: Prompt, raw: bytes, p: int) -> tuple[Case, bytes]:
     require(np.isfinite(mixed).all() and np.abs(mixed).max() < 0.95, "wn4_mix")
     pcm = np.rint(mixed * 32768).astype("<i2").tobytes()
     key = sha(f"WN4-V/{c.v}/{c.f}/{c.r}/{p}".encode("ascii"))
-    case = Case(key, c.v, PROFILES[p], FAMILIES[c.f], ROLES[c.r], c.r < 3, onset, end)
+    case = Case(
+        key,
+        c.v,
+        PROFILES[p],
+        FAMILIES[c.f],
+        ROLES[c.r],
+        c.r < 3,
+        onset,
+        end,
+        len(samples),
+    )
     return case, pcm

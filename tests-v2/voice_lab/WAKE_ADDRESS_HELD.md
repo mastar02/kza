@@ -1,11 +1,42 @@
-# WN4-V · Transferencia de la invocación inicial
+# WN4-V2 · Transferencia de la invocación inicial
 
 Protocolo previo a generar o escuchar cualquier onda. Esta reserva es solo
 para comparar candidatos ya congelados en KZA. No elegir pesos, umbrales,
 diccionarios ni reglas a partir de sus audios, textos o resultados. No pasarle
 al detector identidad, longitud de la voz, reloj de referencia, transcripción,
-objetivo ni etiqueta. Procesar los 160 cuadros de cada onda desde cero. Cada
+objetivo ni etiqueta. Procesar los 320 cuadros de cada onda desde cero. Cada
 aviso es evidencia de detección y nunca otorga autoridad doméstica.
+
+## Ampliación de duración antes de la lectura
+
+WN4-V2, propuesta del 17 de diciembre de 2026 UTC. La primera versión
+`8d4a9976` de este protocolo quedó sin resultado. En el intento
+`rc53wn4v1` el generador `2a4637a2` se detuvo en `wn4_length`.
+No publicó ninguna réplica ni se evaluó el detector. Una pasada de
+duraciones sin publicar audio midió los 192 originales. En la primera
+voz 17 de 48 superaron ocho segundos, con un máximo de 251.418
+muestras. Las otras tres no superaron ese límite. Conservar ese banco
+como fallo de construcción. No reintentar pronunciaciones individuales.
+
+Se amplía para todas las voces el límite del seco a 20 segundos y se
+duplica la longitud uniforme de 160 a 320 cuadros. Antes de cambiar
+la duración del contexto se congelaron clasificador, pesos, dos brazos,
+umbral y lector `fe985fd4`. Conservar las 48 frases, todas las ondas
+enteras, el origen de voz, las semillas y los vetos. El ruido FIR se
+genera desde el mismo origen. Verificar que el prefijo de las primeras
+204.800 muestras se conserva bit a bit a igual señal seca y semilla.
+Guardar las réplicas con esquema v2 en `wn4-long1` y `wn4-long2`.
+No mezclar versiones ni computar el contexto nuevo como tiempo de
+exposición natural.
+
+Informar el subgrupo de duración ampliada por separado, sin excluirlo
+de la evaluación. Una voz sintetizada con duración anómala puede no
+pronunciar bien las palabras. La referencia es el guion del generador.
+Contar las diferencias de un brazo respecto del otro por onda, incluso
+pérdidas de invocaciones y nuevas falsas activaciones. El candidato
+sólo admite un pulso. Se inicia con estado vacío y los cuadros posteriores
+al plazo no modifican la predicción. Esta revisión no cambia la medición
+de BA15 ni el ajuste ni los criterios de descarte.
 
 ## Población y pregunta
 
@@ -66,11 +97,11 @@ exactamente la pausa en ceros y conservar ambas señales completas. Son 288
 llamadas a Piper. Compartir la misma onda seca entre perfiles.
 
 * Convertir cada original finito a S16LE, redondeo al entero par en empates,
-  escalando su pico absoluto a 22937. Exigir duración de 0,4 a 8 s y actividad
+  escalando su pico absoluto a 22937. Exigir duración de 0,4 a 20 s y actividad
   por encima de 65 unidades. `onset` y `end` delimitan el intervalo semiabierto
   desde la primera hasta después de la última muestra activa del seco, en
   coordenadas de la señal completa. No representan fronteras fonéticas humanas.
-* Conservar exactamente 204800 muestras de salida, 160 cuadros de 1280. La
+* Conservar exactamente 409600 muestras de salida, 320 cuadros de 1280. La
   primera muestra del seco va en `32000 + (127 + 211*v + 293*f) % 1280`.
   Reservar al menos 40000 muestras tras el último eco. El contexto contiene
   exclusivamente ruido sintético. No acortar el original ni las reflexiones.

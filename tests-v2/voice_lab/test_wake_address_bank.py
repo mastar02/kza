@@ -91,14 +91,14 @@ def test_full_last_echo_and_exact_native_edges(monkeypatch, p):
     # Independent sample-level construction at the longest permitted length
     # and latest phase, including both polarities on the threshold.
     c = max(s.grid()[0], key=lambda c: c.start)
-    raw = np.zeros(128_000, dtype="<i2")
+    raw = np.zeros(320_000, dtype="<i2")
     raw[0:4] = [65, -65, 66, -66]
     raw[4:1200] = 1101
     raw[1200:1600] = -5000
     raw[-1] = 22937
 
     def noise(seed, n, rms):
-        assert seed == [20261217, 4, c.v, c.f, p] and n == 204800
+        assert seed == [20261217, 4, c.v, c.f, p] and n == 409600
         assert rms == (0.00030, 0.00350)[p]
         return np.full(n, 3 / 32768)
 
@@ -107,7 +107,7 @@ def test_full_last_echo_and_exact_native_edges(monkeypatch, p):
     start = 32_000 + (127 + 211 * c.v + 293 * c.f) % 1280
     assert (case.onset, case.end) == (start + 2, start + len(raw))
     samples = np.frombuffer(data, dtype="<i2")
-    reference = np.full(204800, 3.0)
+    reference = np.full(409600, 3.0)
     direct = raw.astype(np.float64) * (0.60, 0.18)[p]
     reference[start : case.end] += direct
     if p:
@@ -116,6 +116,18 @@ def test_full_last_echo_and_exact_native_edges(monkeypatch, p):
     assert np.array_equal(samples, np.rint(reference))
     assert np.all(samples[:32000] == 3) and np.all(samples[-40000:] == 3)
     assert samples[case.end - 1 + (2192 if p else 0)] != 3
+    assert case.original_samples == 320_000
+
+
+@pytest.mark.parametrize("p", [0, 1])
+def test_expansion_preserves_every_existing_prefix(monkeypatch, p):
+    raw = np.full(128_000, s.PEAK, dtype="<i2").tobytes()
+    c = max(s.grid()[0], key=lambda r: r.start)
+    case, new = s.signal(c, raw, p)
+    assert case.original_samples == 128_000 and len(new) == 819200
+    monkeypatch.setattr(s, "SAMPLES", 204_800)
+    prior, old = s.signal(c, raw, p)
+    assert case == prior and len(old) == 409600 and new[: len(old)] == old
 
 
 def test_real_noise_and_delays_do_not_depend_on_address_label():
@@ -137,14 +149,14 @@ def test_no_clipping_nonfinite_or_partial_synthesis(monkeypatch):
     for bad in (
         np.zeros(8_000),
         np.ones(320),
-        np.ones(128_001),
+        np.ones(320_001),
         np.ones((9_000, 1)),
         np.ones(9000, dtype=int),
         np.full(9000, np.nan),
     ):
         with pytest.raises(Invalid):
             s.dry(c, lambda *_: bad)
-    for data in (raw[:-1], raw[:6400], bytes(len(raw)), raw * 13, b"\x00\x80" * 8000):
+    for data in (raw[:-1], raw[:6400], bytes(len(raw)), raw * 33, b"\x00\x80" * 8000):
         with pytest.raises(Invalid):
             s.signal(c, data, 0)
     for value in (np.inf, np.nan, 0.91):
@@ -236,8 +248,8 @@ def test_full_paired_render_and_read_only_verification(pair):
     for row, (case, data) in zip(obj["waves"], clips, strict=True):
         assert asdict(case).items() <= row.items()
         assert row["pcm_sha256"] == sha(data)
-        assert len(data) == 160 * 1280 * 2
-        assert 32_000 <= case.onset < case.end <= 204800 - 40_000
+        assert len(data) == 320 * 1280 * 2
+        assert 32_000 <= case.onset < case.end <= 409600 - 40_000
         assert case.addressed is (case.role in ("direct", "negated", "cancel"))
         assert pairs.setdefault(row["dry"], (case.onset, case.end)) == (
             case.onset,

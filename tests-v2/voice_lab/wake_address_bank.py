@@ -22,7 +22,7 @@ from hybrid_run import encode, sha
 
 Case = acoustic.Case
 ORDER = "4fb3fdcbc8a84c51a59c3db832e0aada916fe2a59d3934a4b78455b066843ee0"
-OUTPUTS = ("wn4-held1", "wn4-held2")
+OUTPUTS = ("wn4-long1", "wn4-long2")
 MANIFEST = "manifest.json"
 MODULES = (
     "wake_address_bank",
@@ -82,7 +82,7 @@ def _inputs():
     prompts, inventory = acoustic.grid()
     require(inventory == INVENTORY, "wn4_checks")
     return prompts, dict(
-        schema="nexa-wn4-held-address-v1",
+        schema="nexa-wn4-held-address-v2",
         synthetic_only=True,
         training_allowed=False,
         physical_actions_measured=False,
