@@ -2,6 +2,7 @@
 
 import inspect
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -138,29 +139,152 @@ def test_import_cannot_start_collection_or_change_descriptors(monkeypatch):
         t._private_console(None)
 
 
-@pytest.mark.parametrize("threads,tasks", [(2, 1), (1, 2)])
-def test_exclusivity_before_duplicating_any_descriptor(monkeypatch, threads, tasks):
+@pytest.mark.parametrize("fault", ["worker", "threads", "tasks", "proc", "platform"])
+def test_exclusivity_before_duplicating_any_descriptor(monkeypatch, fault):
+    checked = []
+
+    def tasks(path):
+        checked.append(path)
+        if fault == "proc":
+            raise OSError("private-proc")
+        return range(2 if fault == "tasks" else 1)
+
     monkeypatch.setattr(t, "__name__", "__main__")
     monkeypatch.setattr(
         t,
         "threading",
         SimpleNamespace(
-            current_thread=lambda: None,
+            current_thread=lambda: object() if fault == "worker" else None,
             main_thread=lambda: None,
-            active_count=lambda: threads,
+            active_count=lambda: 2 if fault == "threads" else 1,
         ),
     )
-    monkeypatch.setattr(t, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(
+        t, "sys", SimpleNamespace(platform="darwin" if fault == "platform" else "linux")
+    )
     monkeypatch.setattr(
         t,
         "os",
         SimpleNamespace(
-            listdir=lambda path: range(tasks),
-            dup=lambda _: pytest.fail("opened a descriptor"),
+            listdir=tasks, dup=lambda _: pytest.fail("opened a descriptor")
         ),
     )
     with pytest.raises(Invalid, match="^ac8_process$"):
         t._private_console(None)
+    if fault in ("tasks", "proc"):
+        assert checked == ["/proc/self/task"]
+    if fault == "platform":
+        assert not checked
+
+
+@pytest.mark.parametrize("channel", ["stdout", "stderr"])
+@pytest.mark.parametrize("bad", ["absent", "closed", "wrapped", "wrong"])
+def test_nonstandard_streams_are_rejected_before_flush(monkeypatch, channel, bad):
+    def stream(name, fd):
+        def number():
+            if channel == name and bad == "closed":
+                raise ValueError("private-error")
+            return fd + int(channel == name and bad == "wrong")
+
+        return SimpleNamespace(
+            fileno=number,
+            writable=lambda: True,
+            flush=lambda: pytest.fail("flushed before checking both streams"),
+        )
+
+    console = SimpleNamespace()
+    for name, fd in [("stdout", 1), ("stderr", 2)]:
+        handle = None if channel == name and bad == "absent" else stream(name, fd)
+        setattr(console, name, handle)
+        setattr(
+            console,
+            "__" + name + "__",
+            stream(name, fd) if channel == name and bad == "wrapped" else handle,
+        )
+    monkeypatch.setattr(t, "__name__", "__main__")
+    monkeypatch.setattr(t, "_single_native_task", lambda: True)
+    monkeypatch.setattr(t, "sys", console)
+    with pytest.raises(Invalid, match="^ac8_process$"):
+        t._private_console(None)
+
+
+@pytest.mark.parametrize("bad", ["stat", "fstat", "threads", "changed"])
+def test_collect_rechecks_process_before_loading(monkeypatch, bad):
+    def denied(*_):
+        raise OSError("private-probe")
+
+    fake = SimpleNamespace(**vars(os))
+    fake.fstat = lambda _: os.stat(os.devnull)
+    console = SimpleNamespace(
+        stdout=sys.__stdout__,
+        stderr=sys.__stderr__,
+        __stdout__=sys.__stdout__,
+        __stderr__=sys.__stderr__,
+    )
+    monkeypatch.setattr(t, "__name__", "__main__")
+    monkeypatch.setattr(t, "os", fake)
+    monkeypatch.setattr(t, "sys", console)
+    monkeypatch.setattr(t, "_single_native_task", lambda: True)
+    assert t._isolated()
+    if bad in ("stat", "fstat"):
+        setattr(fake, bad, denied)
+    elif bad == "changed":
+        console.stderr = console.stdout
+    else:
+        monkeypatch.setattr(t, "_single_native_task", lambda: False)
+    monkeypatch.setattr(t, "decoder", lambda _: pytest.fail("opened decoder"))
+    with pytest.raises(Invalid, match="^ac8_process$"):
+        t.collect(None, None, None, console.stderr)
+
+
+def test_unwrapped_duplicate_is_closed_on_fdopen_failure(monkeypatch):
+    closed = []
+
+    def fail(*_, **__):
+        raise OSError("private-open")
+
+    monkeypatch.setattr(
+        t,
+        "os",
+        SimpleNamespace(dup=lambda fd: fd + 10, fdopen=fail, close=closed.append),
+    )
+    with pytest.raises(OSError):
+        t._save(None, 2)
+    assert closed == [12]
+
+
+def test_empty_verify_pin_cannot_fall_through_to_collection(bank, monkeypatch, capsys):
+    monkeypatch.setattr(t, "collect", lambda *_: pytest.fail("unexpected inference"))
+    assert t.main([str(bank.root), LABEL, "--signals", bank.pin, "--verify", ""]) == 1
+    assert capsys.readouterr() == ("", "q17_private\n")
+    assert not bank.path.exists()
+
+
+def _child(*args):
+    # A fresh interpreter is the only owner of these descriptors.
+    return subprocess.run(
+        [sys.executable, "-B", "-c", *args],
+        cwd=Path(t.__file__).resolve().parent,
+        env={"PYTHONNOUSERSITE": "1", **dict.fromkeys(t.THREADS, "1")},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+@pytest.mark.parametrize("fd", [1, 2])
+@pytest.mark.parametrize("mode", ["--preflight", "--signals=bad", "--verify="])
+def test_closed_descriptor_at_interpreter_start_never_writes_to_stdout(fd, mode):
+    child = _child(
+        "import os, sys; os.close(int(sys.argv[1])); "
+        "os.execv(sys.executable, [sys.executable, '-B', 'tempo_run.py', '.', 'invalid', sys.argv[2]])",
+        str(fd),
+        mode,
+    )
+    assert child.returncode == 1
+    assert child.stdout == ""
+    assert child.stderr == ("ac8_process\n" if fd == 1 else "")
 
 
 def _native_double():
@@ -170,6 +294,7 @@ def _native_double():
     import os
     import sys
     import threading
+    from types import SimpleNamespace
 
     import tempo_run as run
 
@@ -199,10 +324,17 @@ def _native_double():
         read(None)
         return [], []
 
-    def simulate(*, progress, **_):
-        run.collect(None, None, None, progress)
+    def report(*_):
         noise("private-after")
-        return "a" * 64
+        return b"synthetic"
+
+    original = run._private_console
+
+    def checked(stack):
+        output, progress = original(stack)
+        assert not os.get_inheritable(output.fileno())
+        assert not os.get_inheritable(progress.fileno())
+        return output, progress
 
     # Only this short-lived process owns its descriptors. Model successful
     # Linux task enumeration on a Mac, but exercise the real fds on both.
@@ -211,8 +343,28 @@ def _native_double():
     run.__name__ = "__main__"
     run.decoder = decoder
     run.acquire = acquire
-    run.run = simulate
-    args = [".", "ac8-synthetic-fixture", "--signals", "a" * 64]
+    run._private_console = checked
+    run.source = lambda _: {}
+    run.fa.si.weights = lambda _: {}
+    run.inputs.evaluation = lambda _: SimpleNamespace(rows=(), keys=())
+    run.pcm.inventory = lambda _: {}
+    run.rec.fingerprint = lambda *_: "a" * 64
+    run.report = report
+    args = [sys.argv[2], "ac8-synthetic-fixture", "--signals", "a" * 64]
+    if sys.argv[1] == "read_only":
+        with open(os.devnull, "rb") as source:
+            os.dup2(source.fileno(), 1)
+        sys.exit(run.main(args))
+    if sys.argv[1] == "partial_redirect":
+        dup2 = os.dup2
+
+        def partial(source, dest):
+            if dest == 2:
+                raise OSError("private-dup2")
+            return dup2(source, dest)
+
+        os.dup2 = partial
+        sys.exit(run.main(args))
     if sys.argv[1] == "busy":
         release = threading.Event()
 
@@ -235,30 +387,23 @@ def _native_double():
 @pytest.mark.parametrize(
     "case,code,output,progress",
     [
-        ("warning", 0, "a" * 64 + "\n", "forward 0\n"),
+        ("warning", 0, sha(b"synthetic") + "\n", "forward 0\n"),
+        ("read_only", 1, "", "ac8_process\n"),
+        ("partial_redirect", 1, "", "ac8_process\n"),
         ("failure", 1, "", "forward 0\nac8_identity\n"),
         ("exit", 1, "", "ac8_failed\n"),
         ("busy", 1, "other-thread\n", "ac8_process\n"),
     ],
 )
 def test_native_and_cached_logging_remain_private_until_process_exit(
-    case, code, output, progress
+    case, code, output, progress, tmp_path
 ):
-    child = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            "-c",
-            inspect.getsource(_native_double) + "\n_native_double()",
-            case,
-        ],
-        cwd=Path(t.__file__).resolve().parent,
-        env={"PYTHONNOUSERSITE": "1", **dict.fromkeys(t.THREADS, "1")},
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=30,
+    child = _child(
+        inspect.getsource(_native_double) + "\n_native_double()",
+        case,
+        str(tmp_path.resolve()),
     )
+    assert bool(list(tmp_path.iterdir())) == (code == 0)
     assert child.returncode == code
     assert child.stdout == output
     assert child.stderr == progress
@@ -365,6 +510,7 @@ def test_anomalies(bank, fault, code):
         ("prior", "ac8_signals"),
         ("mode", "ac8_mode"),
         ("changed", "ac8_drift"),
+        ("keys", "ac8_failed"),
     ],
 )
 def test_closed_and_opaque_failure(bank, monkeypatch, capsys, how, expected):
@@ -412,6 +558,12 @@ def test_closed_and_opaque_failure(bank, monkeypatch, capsys, how, expected):
     if how == "changed":
         n = iter((1, 2))
         monkeypatch.setattr(t, "source", lambda _: next(n))
+    if how == "keys":
+
+        def invalid_inventory(_):
+            raise Invalid("ac5_keys")
+
+        monkeypatch.setattr(t.pcm, "inventory", invalid_inventory)
     if how == "foreign":
         a[1] = "../" + LABEL
     if how == "prior":
@@ -451,13 +603,22 @@ def test_independent_verdict_guards(bank, monkeypatch, flag, fault):
     assert not bank.path.exists()
 
 
-@pytest.mark.parametrize("missing", [False, True])
-def test_verdict_only_accepts_a_plain_dictionary(bank, monkeypatch, missing):
+@pytest.mark.parametrize("kind", ["missing", "lying", "subclass"])
+def test_verdict_only_accepts_a_plain_dictionary(bank, monkeypatch, kind):
     class Disguised(dict):
         def get(self, key, *_):
             return key == "synthetic_only"
 
-    value = None if missing else Disguised(production_authorized_by_report=True)
+    value = None
+    if kind == "lying":
+        value = Disguised(production_authorized_by_report=True)
+    elif kind == "subclass":
+        value = Disguised(
+            production_authorized_by_report=False,
+            synthetic_only=True,
+            independent_validation=False,
+        )
+        assert all(value[k] is value.get(k) for k in value)
     monkeypatch.setattr(t, "comparison", lambda *_: value)
     with pytest.raises(Invalid, match="^ac8_verdict$"):
         t.run(bank.root, LABEL, signals=bank.pin)

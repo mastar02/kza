@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import resource
 import sys
 import threading
 import time
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 
 import activity_pcm as pcm
@@ -72,7 +73,46 @@ def acquire(data, indices, recognize, progress):
 
 
 def _single_native_task():
-    return sys.platform == "linux" and len(os.listdir("/proc/self/task")) == 1
+    try:
+        return sys.platform == "linux" and len(os.listdir("/proc/self/task")) == 1
+    except OSError:
+        return False
+
+
+def _writer(stream, original, fd):
+    try:
+        return (
+            stream is not None
+            and stream is original
+            and stream.fileno() == fd
+            and stream.writable()
+            and (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE)
+            in (os.O_WRONLY, os.O_RDWR)
+        )
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _exclusive():
+    return (
+        __name__ == "__main__"
+        and threading.current_thread() is threading.main_thread()
+        and threading.active_count() == 1
+        and _single_native_task()
+        and _writer(sys.stdout, sys.__stdout__, 1)
+        and _writer(sys.stderr, sys.__stderr__, 2)
+    )
+
+
+def _save(stack, fd):
+    saved = os.dup(fd)
+    try:
+        writer = os.fdopen(saved, "w", encoding="utf-8")
+    except (OSError, ValueError):
+        with suppress(OSError):
+            os.close(saved)
+        raise
+    return stack.enter_context(writer)
 
 
 def _private_console(stack):
@@ -82,32 +122,28 @@ def _private_console(stack):
     closed diagnostics and schedule counters. Never restore 1 or 2: native
     libraries can still have workers or flush output at interpreter exit.
     """
-    require(
-        __name__ == "__main__"
-        and threading.current_thread() is threading.main_thread()
-        and threading.active_count() == 1
-        and _single_native_task()
-        and sys.stdout is sys.__stdout__
-        and sys.stderr is sys.__stderr__
-        and sys.stdout.fileno() == 1
-        and sys.stderr.fileno() == 2,
-        "ac8_process",
-    )
-    sys.stdout.flush()
-    sys.stderr.flush()
-    output = stack.enter_context(os.fdopen(os.dup(1), "w", encoding="utf-8"))
-    progress = stack.enter_context(os.fdopen(os.dup(2), "w", encoding="utf-8"))
-    with open(os.devnull, "wb") as sink:
-        os.dup2(sink.fileno(), 1)
-        os.dup2(sink.fileno(), 2)
+    require(_exclusive(), "ac8_process")
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        output = _save(stack, 1)
+        progress = _save(stack, 2)
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
+    except (OSError, ValueError):
+        raise Invalid("ac8_process") from None
     return output, progress
 
 
 def _isolated():
-    null = os.stat(os.devnull)
-    return __name__ == "__main__" and all(
-        os.path.samestat(os.fstat(fd), null) for fd in (1, 2)
-    )
+    if not _exclusive():
+        return False
+    try:
+        null = os.stat(os.devnull)
+        return all(os.path.samestat(os.fstat(fd), null) for fd in (1, 2))
+    except OSError:
+        return False
 
 
 def collect(root, data, indices, progress=None):
@@ -252,7 +288,18 @@ def main(argv=None):
     args = p.parse_args(argv)
     with ExitStack() as stack:
         output, progress = sys.stdout, sys.stderr
+        # print(file=None) falls back to stdout. Never send a diagnostic
+        # to the digest stream when stderr was absent or is unusable.
+        if progress is None or (
+            __name__ == "__main__" and not _writer(progress, sys.__stderr__, 2)
+        ):
+            return 1
         try:
+            require(
+                output is not None
+                and (__name__ != "__main__" or _writer(output, sys.__stdout__, 1)),
+                "ac8_process",
+            )
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             if __name__ == "__main__" and not args.preflight and args.verify is None:
                 output, progress = _private_console(stack)
@@ -263,11 +310,12 @@ def main(argv=None):
                 if isinstance(error, Invalid) and len(error.args) == 1
                 else None
             )
-            print(
-                code if type(code) is str and code in PUBLIC else "ac8_failed",
-                file=progress,
-                flush=True,
-            )
+            with suppress(OSError, ValueError):
+                print(
+                    code if type(code) is str and code in PUBLIC else "ac8_failed",
+                    file=progress,
+                    flush=True,
+                )
             return 1
     return 0
 
