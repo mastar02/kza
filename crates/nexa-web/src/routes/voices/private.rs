@@ -1,5 +1,6 @@
 //! Private text needs all four permissions and a live receipt. The inventory
 //! registers a POST with no query parameters. No profile IDs are exposed.
+mod acoustic;
 #[cfg(test)]
 mod channel_cards;
 mod channels;
@@ -32,6 +33,7 @@ pub(super) enum Panel {
     TurnSignals,
     VoiceBounds,
     SignalBands,
+    AcousticOnly,
 }
 
 impl Panel {
@@ -52,7 +54,10 @@ impl Panel {
     }
 
     fn supports_voice_bounds(self) -> bool {
-        matches!(self, Self::VoiceBounds | Self::SignalBands)
+        matches!(
+            self,
+            Self::VoiceBounds | Self::SignalBands | Self::AcousticOnly
+        )
     }
 
     /// The four original capabilities only affect the Web projection.
@@ -75,8 +80,11 @@ impl Panel {
         if self.supports_voice_bounds() {
             body["voice_bounds"] = json!(true);
         }
-        if self == Self::SignalBands {
+        if matches!(self, Self::SignalBands | Self::AcousticOnly) {
             body["signal_bands"] = json!(true);
+        }
+        if self == Self::AcousticOnly {
+            body["acoustic_only"] = json!(true);
         }
         body.to_string()
     }
@@ -98,6 +106,7 @@ pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
         ("turn_signals", Panel::TurnSignals),
         ("voice_bounds", Panel::VoiceBounds),
         ("signal_bands", Panel::SignalBands),
+        ("acoustic_only", Panel::AcousticOnly),
     ] {
         match fields.remove(name) {
             None => complete = false,
@@ -554,6 +563,47 @@ fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Value> {
     page_for_panel(doc, room, before, now, Panel::Rates)
 }
 
+/// The two disjoint projections have the same scope, lifetime and cursor.
+/// Count every row before projecting anything, including the final page.
+struct PageCursor<'a> {
+    room: &'a str,
+    now: u64,
+    before: u64,
+    count: usize,
+}
+
+impl PageCursor<'_> {
+    fn accept(
+        &mut self,
+        room: &str,
+        index: u64,
+        kind: &str,
+        at_ms: u64,
+        expires_at: u64,
+        older: bool,
+    ) -> bool {
+        self.count += 1;
+        if room != self.room
+            || index == 0
+            || index >= self.before
+            || !matches!(
+                kind,
+                "conversation" | "command" | "follow_up" | "recovered" | "incomplete"
+            )
+            || at_ms == 0
+            || at_ms / 1000 > self.now
+            || self.now.saturating_sub(at_ms / 1000) >= 86_400
+            || expires_at <= self.now
+            || expires_at > at_ms / 1000 + 86_400
+            || (older && self.count != PAGE)
+        {
+            return false;
+        }
+        self.before = index;
+        true
+    }
+}
+
 pub(super) fn page_for_panel(
     doc: Value,
     room: &str,
@@ -562,6 +612,9 @@ pub(super) fn page_for_panel(
     panel: Panel,
 ) -> Result<Value> {
     let fields = doc.as_object().ok_or(BAD_UPSTREAM)?;
+    if panel == Panel::AcousticOnly && fields.len() != 1 {
+        return Err(BAD_UPSTREAM);
+    }
     if fields.iter().any(|(key, value)| {
         key != "rows"
             && (super::PRIVATE_KEYS.contains(&key.as_str())
@@ -573,23 +626,26 @@ pub(super) fn page_for_panel(
     if raw.as_array().is_none_or(|items| items.len() > PAGE) {
         return Err(BAD_UPSTREAM);
     }
+    let mut cursor = PageCursor {
+        room,
+        now,
+        before: if before == 0 { SAFE_INTEGER } else { before },
+        count: 0,
+    };
+    if panel == Panel::AcousticOnly {
+        return acoustic::page(raw, cursor);
+    }
     let mut rows: Vec<Row> = serde::Deserialize::deserialize(raw).map_err(|_| BAD_UPSTREAM)?;
-    let mut cursor = if before == 0 { SAFE_INTEGER } else { before };
     for (i, row) in rows.iter().enumerate() {
         let ambient = row.kind == "conversation";
-        if row.room_id != room
-            || row.index == 0
-            || row.index >= cursor
-            || !matches!(
-                row.kind.as_str(),
-                "conversation" | "command" | "follow_up" | "recovered" | "incomplete"
-            )
-            || !row.valid_evidence(&raw[i])
-            || row.at_ms == 0
-            || row.at_ms / 1000 > now
-            || now.saturating_sub(row.at_ms / 1000) >= 86_400
-            || row.expires_at <= now
-            || row.expires_at > row.at_ms / 1000 + 86_400
+        if !cursor.accept(
+            &row.room_id,
+            row.index,
+            &row.kind,
+            row.at_ms,
+            row.expires_at,
+            row.older,
+        ) || !row.valid_evidence(&raw[i])
             || !(1..=12_000).contains(&row.duration_ms)
             || ambient != row.session.is_some()
             || row.session.is_some_and(|n| n == 0 || n > row.index)
@@ -608,7 +664,6 @@ pub(super) fn page_for_panel(
                 .signal_trials
                 .as_ref()
                 .is_some_and(|trials| !trials.valid(row, panel))
-            || (row.older && i + 1 != PAGE)
             || row
                 .text
                 .iter()
@@ -618,7 +673,6 @@ pub(super) fn page_for_panel(
         {
             return Err(BAD_UPSTREAM);
         }
-        cursor = row.index;
     }
     // Never hide malformed, expired or unrecognized upstream data by
     // stripping a field before validation.
@@ -767,6 +821,10 @@ mod tests {
         bounds["voice_bounds"] = json!(true);
         let mut bands = bounds.clone();
         bands["signal_bands"] = json!(true);
+        let mut acoustic = bands.clone();
+        acoustic["acoustic_only"] = json!(true);
+        assert!(authorize_query(&actor, false, &acoustic).is_err());
+        assert_eq!(take_panel(&mut acoustic).ok(), Some(Panel::AcousticOnly));
         assert!(authorize_query(&actor, false, &bands).is_err());
         assert_eq!(take_panel(&mut bands).ok(), Some(Panel::SignalBands));
         assert!(authorize_query(&actor, false, &bounds).is_err());
@@ -775,6 +833,7 @@ mod tests {
         assert_eq!(take_panel(&mut turns).ok(), Some(Panel::TurnSignals));
         assert!(authorize_query(&actor, false, &full).is_err());
         assert_eq!(take_panel(&mut full).ok(), Some(Panel::TrialVoice));
+        assert_eq!(acoustic, bands);
         assert_eq!(bands, bounds);
         assert_eq!(bounds, turns);
         assert_eq!(turns, full);
