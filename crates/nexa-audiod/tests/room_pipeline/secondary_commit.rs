@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 
 type Service = AudioService<Ma1260, Simulation>;
 const ROOMS: [&str; 2] = ["escritorio", "living"];
+const CAPACITY: usize = 24;
 const OPEN: usize = 24;
 const END: usize = 38; // Exclusive. After the wake: 4 voiced + 9 quiet.
 const QUEUED: usize = OPEN + 1 + 19;
@@ -48,7 +49,7 @@ impl Signal {
 }
 
 // A batch is acknowledged only after every complete frame has entered the
-// bounded production ring. A retry, an overrun or a missing frame fails.
+// bounded production ring. Wait for space without reordering or skipping.
 type Batch = (std::ops::Range<usize>, oneshot::Sender<()>);
 struct Source(Signal, mpsc::Receiver<Batch>);
 
@@ -62,10 +63,13 @@ impl CaptureSource for Source {
         mut sink: CaptureProducer,
         _: Arc<CaptureCounters>,
     ) -> Result<(), AudioError> {
-        assert_eq!(sink.capacity(), 24 * FRAME_SAMPLES);
+        assert_eq!(sink.capacity(), CAPACITY * FRAME_SAMPLES);
+        let mut next = 0;
         while let Some((range, ack)) = self.1.recv().await {
+            assert_eq!(range.start, next);
+            next = range.end;
             for i in range {
-                sink.try_push(&[self.0.level(i); FRAME_SAMPLES]).unwrap();
+                sink.push(&[self.0.level(i); FRAME_SAMPLES]).await.unwrap();
             }
             ack.send(()).unwrap();
         }
@@ -157,6 +161,9 @@ struct Mic {
 
 impl Mic {
     async fn enqueue(&mut self, end: usize) {
+        // Only frames already taken by the detector release slots. This
+        // remains true when the detector is deliberately held inside a call.
+        assert!(self.sent < end && end <= self.seen + CAPACITY);
         let (ack, sent) = oneshot::channel();
         self.input.send((self.sent..end, ack)).await.unwrap();
         sent.await.unwrap();
@@ -280,6 +287,8 @@ async fn exercise(schedule: Schedule) -> [u64; 2] {
 
     let mut clips = Vec::new();
     a.advance(OPEN).await;
+    b.advance(OPEN).await;
+    // Fence the 24-frame prefix before offering the trigger and its backlog.
     b.advance(OPEN + 1).await;
     b.enqueue(QUEUED).await;
     if schedule == PrimaryFirst {
@@ -388,20 +397,40 @@ async fn exercise(schedule: Schedule) -> [u64; 2] {
 }
 
 async fn check(schedule: Schedule, expected: [u64; 2]) {
+    eprintln!("starting {schedule:?}");
     let published = tokio::time::timeout(GUARD, exercise(schedule))
         .await
         .unwrap();
     assert_eq!(published, expected, "{schedule:?} publications by room");
 }
 
-#[tokio::test]
-async fn controls() {
-    use Schedule::*;
-    check(PrimaryFirst, [0, 1]).await;
-    check(BeforeCommit, [0, 1]).await;
-    check(EmptyVerifier, [0, 1]).await;
-    check(TwoPrimaries, [1, 0]).await;
-    check(NewEpisode, [1, 1]).await;
+mod controls {
+    use super::{Schedule, check};
+
+    #[tokio::test]
+    async fn primary_first() {
+        check(Schedule::PrimaryFirst, [0, 1]).await;
+    }
+
+    #[tokio::test]
+    async fn before_commit() {
+        check(Schedule::BeforeCommit, [0, 1]).await;
+    }
+
+    #[tokio::test]
+    async fn empty_verifier() {
+        check(Schedule::EmptyVerifier, [0, 1]).await;
+    }
+
+    #[tokio::test]
+    async fn two_primaries() {
+        check(Schedule::TwoPrimaries, [1, 0]).await;
+    }
+
+    #[tokio::test]
+    async fn new_episode() {
+        check(Schedule::NewEpisode, [1, 1]).await;
+    }
 }
 
 #[tokio::test]
