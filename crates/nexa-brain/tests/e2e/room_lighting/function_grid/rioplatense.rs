@@ -145,8 +145,15 @@ async fn trial(label: &str, goal: Goal, text: &str, request: bool) -> Result {
     let row = event(&mut events, Event::Turn, TRIAL).await?;
     assert_eq!(row.room_id, goal.source());
     let turn: Value = serde_json::from_str(&row.payload_json)?;
-    assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
     let admitted = turn["admitted"].as_bool().ok_or("missing verdict")?;
+    // This is the privileged live event stream, not a public projection.
+    // A refusal must always remain opaque. An ordinary accepted turn may
+    // contain its own preview. Never include either field in BA18 output.
+    if !admitted {
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+    } else if !turn["transcript"].is_null() {
+        assert!(turn["transcript"].as_str() == Some(text));
+    }
     if admitted {
         let frames = h.playback().await?;
         let zone = format!("zone_{}", goal.source());
