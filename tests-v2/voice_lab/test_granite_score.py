@@ -1,10 +1,17 @@
 """Synthetic BA15 transcripts and events only. No decoding or audio access."""
 
 from copy import deepcopy
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 import addressed_bank as bank
+import granite_cli as cli
+import granite_inputs as inputs
+import granite_run as run
 import granite_score as lab
 from experiment import Invalid
 from hybrid_run import encode
@@ -62,6 +69,21 @@ def batch():
 @pytest.fixture(scope="module")
 def report(batch):
     return lab.summarize(*batch)
+
+
+def test_seq_keeps_the_same_denominators_and_labels_every_nested_candidate(
+    batch, report
+):
+    def rename(x):
+        if isinstance(x, dict):
+            return {("seq" if k == "ctc" else k): rename(v) for k, v in x.items()}
+        return x
+
+    expected = rename(report)
+    expected["schema"] = "nexa-synthetic-granite-seq-score-v1"
+    assert lab.summarize(*batch, kind="seq") == expected
+    with pytest.raises(Invalid):
+        lab.summarize(*batch, kind="turbo")
 
 
 def test_exact_gains_do_not_hide_losses_and_wer_weights_missing_clips(report):
@@ -275,3 +297,161 @@ def test_inventory_and_shared_interval_identity_checked_before_normalizing(
         tables["current"][1] = tables["current"][0]
     with pytest.raises(Invalid, match="^granite_score$"):
         lab.summarize(cases, runs, tables, ctc)
+
+
+def test_vx_preserves_all_existing_metrics_with_reconciled_lexical_counts(
+    batch, report
+):
+    measured = lab.summarize(*batch, kind="vx")
+    assert measured["schema"] == "nexa-synthetic-voxtral-score-v1"
+
+    def baseline(row):
+        if not isinstance(row, dict):
+            return row
+        if "turbo" in row:
+            lexical = row["lexical_direction"]
+            n = lexical["published"]
+            assert n + lexical["unpublished"] == lexical["n"] <= row["n"]
+            assert n <= row["published"]
+            for name in ("turbo", "vx"):
+                assert sum(lexical[name].values()) == n
+            for field in ("opposite", "conflict"):
+                paired = lexical["paired"][field]
+                assert sum(paired.values()) == n
+                assert paired["lost"] + paired["both"] == lexical["turbo"][field]
+                assert paired["gained"] + paired["both"] == lexical["vx"][field]
+        return {
+            "ctc" if k == "vx" else k: baseline(v)
+            for k, v in row.items()
+            if k != "lexical_direction"
+        }
+
+    assert baseline(measured) == report | {"schema": measured["schema"]}
+    literal = measured["arms"]["current"]["off_literal"]["lexical_direction"]
+    assert (literal["n"], literal["published"], literal["unpublished"]) == (16, 4, 12)
+    assert literal["turbo"] == dict(same=3, opposite=0, conflict=0, missing=1)
+    assert literal["vx"] == dict(same=2, opposite=1, conflict=0, missing=1)
+    assert literal["paired"]["opposite"] == dict(both=0, gained=1, lost=0, neither=3)
+    blank = measured["arms"]["veto"]["requests"]["lexical_direction"]
+    assert blank["n"] == blank["unpublished"] == 128
+    assert blank["vx"]["missing"] == 0
+    assert measured["arms"]["observe"]["controls"]["lexical_direction"]["n"] == 0
+    raw = encode(measured)
+    assert len(raw) < 2 * 1024 * 1024
+    assert not any(marker in raw for marker in (b"CANARY", b"blind-", b"Nexa"))
+
+
+def test_vx_conflicts_are_not_switch_substitutions_and_repeated_verbs_count_once(batch):
+    cases, runs, tables, candidates = batch
+    changed = deepcopy(candidates)
+    for arm in ("current", "observe"):
+        changed[arm]["blind-40-006-0"] = "Nexa, apagad el escritorio o encended"
+        changed[arm]["blind-40-007-0"] = "Nexa, apagad el escritorio"
+        changed[arm]["blind-40-000-2"] = "Nexa, prendé, prended"
+    result = lab.summarize(cases, runs, tables, changed, kind="vx")
+    for name in ("current", "observe"):
+        room = result["arms"][name]["room_off"]["lexical_direction"]
+        assert room["vx"]["conflict"] == room["paired"]["conflict"]["gained"] == 1
+        assert room["vx"]["opposite"] == 0
+        inverse = result["arms"][name]["room_on"]["lexical_direction"]
+        assert inverse["vx"]["opposite"] == inverse["paired"]["opposite"]["gained"] == 1
+    assert result["arms"]["current"]["off_literal"]["lexical_direction"]["vx"] == dict(
+        same=1, opposite=2, conflict=0, missing=1
+    )
+    # BA15 item 3 uses the exact voseo "apagás", absent in the GR5 risk list.
+    seen = result["arms"]["observe"]["local_off"]["lexical_direction"]
+    assert seen["vx"]["same"] == seen["published"] - 2
+    assert seen["vx"]["missing"] == 1
+
+
+def test_source_binds_only_the_selected_local_reader_and_its_own_protocol(
+    monkeypatch, tmp_path
+):
+    # Simulate the separate producer and analysis checkouts, including clean
+    # Git status. The file inventory and SHA-256 digests are the real checks.
+    root = tmp_path.resolve()
+    directory = root / "tests-v2" / "voice_lab"
+    directory.mkdir(parents=True)
+    base = {
+        "granite_cli.py",
+        "granite_run.py",
+        "granite_inputs.py",
+        "granite_score.py",
+        "granite_cpu.py",
+        "GRANITE_CTC.md",
+    }
+    gb = {"granite_seq.py", "GRANITE_SEQ.md"}
+    vx = {"voxtral_realtime.py", "VOXTRAL_REALTIME.md"}
+    for name in base | gb | vx:
+        (directory / name).write_bytes(name.encode())
+    for module in (inputs, inputs.cpu, inputs.score):
+        monkeypatch.setattr(
+            module, "__file__", str(directory / Path(module.__file__).name)
+        )
+    monkeypatch.setattr(inputs, "PLAN", inputs.exp.digest(directory / "GRANITE_CTC.md"))
+    monkeypatch.setattr(inputs.exp, "source", lambda: dict(git=inputs.PRODUCER))
+
+    def version(argv):
+        assert argv[:3] == ["git", "-C", str(root)]
+        if argv[3] == "status":
+            return ""
+        if argv[3:] == ["rev-parse", "--verify", "HEAD"]:
+            return "a" * 40
+        assert argv[3] in ("hash-object", "rev-parse")
+        return argv[-1].split(":")[-1]
+
+    monkeypatch.setattr(inputs.exp, "version", version)
+    seq = SimpleNamespace(
+        __file__=str(directory / "granite_seq.py"),
+        PLAN=inputs.exp.digest(directory / "GRANITE_SEQ.md"),
+    )
+    reader = SimpleNamespace(
+        __file__=str(directory / "voxtral_realtime.py"),
+        PLAN=inputs.exp.digest(directory / "VOXTRAL_REALTIME.md"),
+    )
+    for options, files in (
+        ({}, base),
+        (dict(seq=seq), base | gb),
+        (dict(vx=reader), base | vx),
+    ):
+        assert inputs.source(**options)["files"] == {
+            k: inputs.exp.digest(directory / k) for k in files
+        }
+    with pytest.raises(Invalid, match="^granite_modes$"):
+        inputs.source(seq=seq, vx=reader)
+    with pytest.raises(Invalid, match="^vx52_location$"):
+        inputs.source(vx=seq)
+    (directory / "VOXTRAL_REALTIME.md").write_bytes(b"changed")
+    with pytest.raises(Invalid, match="^vx52_protocol$"):
+        inputs.source(vx=reader)
+
+
+@pytest.mark.parametrize("seq,vx", [(True, True), (1, False), (False, "yes")])
+def test_reader_modes_are_mutually_exclusive_before_loading_a_reader(seq, vx):
+    with pytest.raises(Invalid, match="^granite_modes$"):
+        run.compare(None, {}, seq=seq, vx=vx)
+    with pytest.raises(Invalid, match="^granite_modes$"):
+        run.execute(None, "vx52-demo", seq=seq, vx=vx)
+
+
+@pytest.mark.parametrize("label", ["gb52-demo", "gr5-demo", "vx52-../demo"])
+def test_vx_rejects_wrong_namespace_before_loading_a_reader(label):
+    with pytest.raises(Invalid, match="^vx52_label$"):
+        run.execute(None, label, vx=True)
+
+
+def test_cli_cannot_mix_vx_and_seq_before_dispatch(monkeypatch):
+    execute = Mock()
+    io = SimpleNamespace(umask=Mock(), close=Mock(), write=Mock())
+    monkeypatch.setattr(cli, "os", io)
+    monkeypatch.setattr(
+        cli, "resource", SimpleNamespace(RLIMIT_CORE=1, setrlimit=Mock())
+    )
+    monkeypatch.setattr(run, "execute", execute)
+    monkeypatch.setattr(
+        sys, "argv", ["granite", "/synthetic", "vx52-demo", "--vx", "--seq"]
+    )
+    assert cli.main(42) == 1
+    execute.assert_not_called()
+    io.write.assert_not_called()
+    io.close.assert_called_once_with(42)

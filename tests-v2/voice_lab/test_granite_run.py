@@ -145,7 +145,8 @@ def lab(tmp_path, monkeypatch):
     )
     reports = [_summary(0), _summary(1)]
 
-    def score(cases, runs, tables, text):
+    def score(cases, runs, tables, text, *, kind):
+        assert kind == "ctc"
         assert (cases, runs, tables) == bank.batch
         assert text["current"] == dict(a="A", b="") and text["observe"] == dict(
             a="A", c=""
@@ -446,7 +447,7 @@ def test_cli_only_emits_a_full_pin_and_never_exposes_errors(
     monkeypatch.setattr(run, "execute", call)
     monkeypatch.setattr(sys, "argv", ["granite", str(root), LABEL, "--verify", pin])
     assert cli.main(42) == int(outcome != "valid")
-    call.assert_called_once_with(root, LABEL, pin)
+    call.assert_called_once_with(root, LABEL, pin, seq=False)
     if outcome in ("valid", "short"):
         io.write.assert_called_once_with(42, (pin + "\n").encode())
     else:
