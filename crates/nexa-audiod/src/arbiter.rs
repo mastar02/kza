@@ -141,8 +141,8 @@ impl RoomMaxima {
     }
 }
 
-/// A missing stamp invalidates only the silent-veto exception, never
-/// the recording. Keep the two latest clocks, not a timeline or audio.
+/// An unmeasured frame cannot prove separation from a silent veto or
+/// establish observed overlap. Keep the two latest clocks, never audio.
 #[derive(Debug, Clone, Copy)]
 struct MeasuredRun {
     decided: Instant,
@@ -151,6 +151,7 @@ struct MeasuredRun {
     // disable the exception, never establish a shorter time interval.
     frames: u8,
     quiet: bool,
+    no_lead: bool,
 }
 
 impl MeasuredRun {
@@ -171,7 +172,9 @@ impl MeasuredRun {
     }
 
     fn ends_at(self, end: FrameTime) -> bool {
-        self.frames > 1
+        // The silent-veto exception still requires a clean trigger.
+        self.no_lead
+            && self.frames > 1
             && end.measured
             && end.prefix.is_none()
             && self.arrived == end.arrived
@@ -233,6 +236,7 @@ struct RejectedVoice {
     level: f32,
     wins_tie: bool,
     nearby: bool,
+    intersected: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -439,6 +443,39 @@ impl Claim {
             })
             .max_by(|a, b| a.peak_rms.total_cmp(&b.peak_rms))
             .map(|c| c.room_id.as_str())
+    }
+
+    fn note_rejected_voice(&mut self, other: &Self) {
+        // A queued final decision can run after an unrelated new trigger.
+        // For a larger election require a direct intersection of observed
+        // post-trigger intervals, even if the third room only joins later.
+        let pair = self.peers == 1 && other.peers == 1;
+        let intersected = self.measured.zip(other.measured).is_some_and(|(a, b)| {
+            a.frames > 0
+                && b.frames > 0
+                && self.capture.trigger <= b.arrived
+                && other.capture.trigger <= a.arrived
+        });
+        if !pair && !intersected {
+            return;
+        }
+        let level = other.sustained_voice;
+        let wins_tie = other.tiebreak(self).is_gt();
+        // A pair-only witness cannot displace a direct one. Of equally
+        // strong rejections keep one that would have beaten this claim.
+        if let Some(prior) = &self.rejected_voice
+            && prior.intersected
+            && (prior.level > level || (prior.level == level && (prior.wins_tie || !wins_tie)))
+        {
+            return;
+        }
+        self.rejected_voice = Some(RejectedVoice {
+            room: other.room_id.clone(),
+            level,
+            wins_tie,
+            nearby: pair && close_starts(self, other),
+            intersected,
+        });
     }
 
     fn note_blocker(&mut self, other: &Self, silence: Option<FrameTime>) {
@@ -813,11 +850,12 @@ impl WakeArbiter {
             rejected_peaks,
             rejected_voice: None,
             silent_veto,
-            measured: (measured && prefix.is_none() && lead == [0.; 2]).then_some(MeasuredRun {
+            measured: measured.then_some(MeasuredRun {
                 decided: now,
                 arrived,
                 frames: 0,
                 quiet: true,
+                no_lead: prefix.is_none() && lead == [0.; 2],
             }),
             id,
             room_id: room_id.to_owned(),
@@ -906,13 +944,8 @@ impl WakeArbiter {
                 if withdrawn.sustained_voice > 0. && overlaps(candidate, &withdrawn) {
                     let veto = &mut candidate.silent_veto;
                     veto.retired_voice = veto.retired_voice.max(withdrawn.sustained_voice);
-                    if invalid_endpoint && candidate.peers == 1 && withdrawn.peers == 1 {
-                        candidate.rejected_voice = Some(RejectedVoice {
-                            room: withdrawn.room_id.clone(),
-                            level: withdrawn.sustained_voice,
-                            wins_tie: withdrawn.tiebreak(candidate).is_gt(),
-                            nearby: close_starts(candidate, &withdrawn),
-                        });
+                    if invalid_endpoint {
+                        candidate.note_rejected_voice(&withdrawn);
                     }
                 }
                 if invalid_endpoint && close_starts(candidate, &withdrawn) {
@@ -1038,13 +1071,13 @@ impl WakeArbiter {
         } else if let Some(room) = current.voice_veto(contenders.clone()) {
             (room.to_owned(), None, false)
         } else if let Some(peer) = &current.rejected_voice
-            && current.peers == 1
+            && (current.peers == 1 || peer.intersected)
             && current.sustained_voice > 0.
             && (peer.level > current.sustained_voice
                 || (peer.level == current.sustained_voice && peer.wins_tie))
         {
-            // Compare the final voice, not the level at withdrawal. A transient
-            // cannot turn a losing pair into an ordinary win by closing last.
+            // The final voice can still overtake a withdrawn leader. Only
+            // a pair can use this rejection for restricted recovery.
             (peer.room.clone(), None, peer.nearby)
         } else if let Some((peak, room)) = vetoes.strongest_except(&current.room_id)
             && *peak >= current.peak_rms
