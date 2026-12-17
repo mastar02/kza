@@ -13,6 +13,41 @@ async fn matching_study_reads_report_on() -> Result {
 }
 
 #[tokio::test]
+async fn different_wording_of_the_same_state_is_not_a_conflict() -> Result {
+    trial(
+        STUDY,
+        "Nexa, ¿cómo está la luz del escritorio?",
+        Some(State.reply()),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn no_second_read_keeps_the_single_engine_question() -> Result {
+    trial(STUDY, "", Some(State.reply())).await
+}
+
+#[tokio::test]
+async fn changing_only_the_device_is_a_conflict() -> Result {
+    trial(STUDY, "Nexa, ¿cómo está el aire del escritorio?", None).await
+}
+
+#[tokio::test]
+async fn quoting_an_otherwise_identical_question_does_not_confirm_it() -> Result {
+    trial(
+        STUDY,
+        "Nexa, «¿me decís cómo quedó la luz del escritorio?»",
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_punctuation_only_shadow_is_not_missing() -> Result {
+    trial(STUDY, "…", None).await
+}
+
+#[tokio::test]
 async fn matching_living_reads_report_off() -> Result {
     trial(LIVING_QUERY, LIVING_QUERY, Some("La luz está apagada.")).await
 }
