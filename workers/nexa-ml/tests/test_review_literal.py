@@ -40,6 +40,31 @@ async def lane(fakes, ort, observe=lambda *_: None):
         await handle.wait_closed()
 
 
+async def test_corrupt_resource_has_bounded_retries_and_closed_diagnostic(
+    ort, fakes, monkeypatch, clock, caplog
+):
+    calls = []
+    load = literal_probe._open
+
+    def inspect(root, stop):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("synthetic-sensitive-bundle-path")
+        return load(root, stop)
+
+    monkeypatch.setattr(literal_probe, "_open", inspect)
+    async with lane(fakes, ort) as (worker, probe):
+        for gap in (0, 59, 1):
+            clock.now += gap
+            q = grant()
+            v = await replay.transcribe(worker, fixture.signal(), q)
+            assert q.rates == replay.RATES and v.text == "review hola mundo"
+            assert (q.literal is not None) == (gap == 1) == probe.ready
+            assert len(calls) == 1 + int(gap == 1)
+    assert caplog.text.count("auxiliary model preparation failed reason=unavailable") == 1
+    assert "synthetic-sensitive" not in caplog.text
+
+
 def test_only_explicit_preparation_can_create_an_engine(ort):
     probe = ReviewLiteralProbe(ort.directory)
     assert not probe.ready

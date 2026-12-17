@@ -37,8 +37,9 @@ _TRIAL_REPLAY_MAX_S = 0.350
 _TRIAL_VOICE_MAX_S = 0.080
 _LITERAL_MAX_S = 0.900
 _PREPARE_MAX_S = 1.600
-# Leave nine seconds for the primary CPU decode, both views and response margin.
+# Reserve the primary CPU decode separately from replay and reply margins.
 _DECODE_RESERVE_S = 9.0
+_ASSET_RETRY_S = 60.0
 _REPLY_MARGIN_S = 0.1
 _OPTIONS = TranscribeOptions(language="es", beam_size=1, vad_filter=False, initial_prompt=None, hotwords=None)
 
@@ -75,6 +76,7 @@ class _Operation:
     """Last native submission under the review permit, even if its await is cancelled."""
 
     native: Future[Any] | None = None
+    literal_ready: bool = False
 
 
 class _MissingBundle(SlotUnavailableError):
@@ -129,6 +131,7 @@ class ReviewWhisper:
         self._wake = wake
         self._voice = voice
         self._literal = literal
+        self._literal_retry_at = 0.0
         self._executor: ThreadPoolExecutor | None = None
         self._model: Any = None
         self._permit = threading.Lock()
@@ -196,11 +199,12 @@ class ReviewWhisper:
             or replay.include_rates is not True
             or revoked is None
             or revoked.is_set()
+            or time.monotonic() < self._literal_retry_at
         ):
             return False
         remaining = replay.remaining()
         reserve = _PREPARE_MAX_S + _DECODE_RESERVE_S + _REPLAY_MAX_S + _REPLY_MARGIN_S
-        if remaining is None or not remaining >= reserve:
+        if remaining is None or not reserve <= remaining <= 18.0:
             return False
 
         # Only model bytes on the serial, low-priority lane. This is part
@@ -214,11 +218,20 @@ class ReviewWhisper:
         try:
             work.native = self._executor.submit(probe.prepare, stop=stop)
             ready = await asyncio.shield(asyncio.wrap_future(work.native))
-            return ready is True and probe.ready and not stop()
+            if ready is True and probe.ready and not stop():
+                return True
         except Exception:  # Preserve the ordinary read after optional setup failure.
-            return False
+            pass
         finally:
             stopped.set()
+        if not self._closed and not revoked.is_set():
+            # Do not rehash a damaged 355 MB bundle on every review. A
+            # valid session returned after the loader deadline stays warm.
+            if not probe.ready:
+                self._literal_retry_at = time.monotonic() + _ASSET_RETRY_S
+            reason = "late" if time.monotonic() >= deadline else "unavailable"
+            logger.warning("Private review auxiliary model preparation failed reason=%s", reason)
+        return False
 
     async def transcribe(
         self,
@@ -239,9 +252,8 @@ class ReviewWhisper:
                 await asyncio.shield(asyncio.wrap_future(work.native))
             if self._closed or self._model is None:
                 raise SlotUnavailableError("review unavailable")
-            prepared = False
             if replay is not None and replay.include_literal is True:
-                prepared = await self._prepare_literal(work, replay, len(audio))
+                work.literal_ready = await self._prepare_literal(work, replay, len(audio))
                 if self._closed:
                     raise SlotUnavailableError("review closed")
                 if replay.revoked is not None and replay.revoked.is_set():
@@ -266,7 +278,6 @@ class ReviewWhisper:
                     replay,
                     _REPLAY_MAX_S,
                     include_rates=replay.include_rates is True,
-                    prepared=prepared,
                 )
             return result
 
@@ -295,7 +306,6 @@ class ReviewWhisper:
         *,
         include_rates: bool = False,
         include_voice: bool = False,
-        prepared: bool = False,
     ) -> None:
         stopped = threading.Event()
         revoked = replay.revoked
@@ -375,7 +385,7 @@ class ReviewWhisper:
                 if len(views) == 2 and (remaining is None or remaining > _REPLY_MARGIN_S):
                     rates = RatePeaks(*views[0], *views[1])
                     if (
-                        prepared
+                        work.literal_ready
                         and replay.include_literal is True
                         and replay.include_voice is False
                         and revoked is not None
