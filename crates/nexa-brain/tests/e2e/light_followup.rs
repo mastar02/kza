@@ -446,7 +446,12 @@ async fn one_short_switch_after_confirmation_on_either_capture_path() -> Result 
     let (mut h, ha, mut events) = setup().await?;
     for (id, kind, score, text) in [
         ("fresh-wake", Kind::Command, 0.596, "Prendé la luz."),
-        ("room-wake", Kind::Command, 0.42, "Prendé el escritorio"),
+        (
+            "room-wake",
+            Kind::Command,
+            0.42,
+            "Prendé la luz del escritorio",
+        ),
         ("native", Kind::FollowUp, 0.0, "Encendé la luz"),
     ] {
         prime(&mut h, &mut events, &format!("open-{id}")).await?;
@@ -495,7 +500,11 @@ async fn one_short_switch_after_confirmation_on_either_capture_path() -> Result 
             .contains("confirmed_light_followup")
     );
     assert!(conversations.payload_json.contains("executed_status"));
-    assert!(!conversations.payload_json.contains("Prendé el escritorio"));
+    assert!(
+        !conversations
+            .payload_json
+            .contains("Prendé la luz del escritorio")
+    );
     assert!(!conversations.payload_json.contains("Encendé la luz"));
     h.stop().await?;
     assert_eq!(
@@ -597,13 +606,52 @@ async fn a_light_continuation_cannot_cross_rooms_or_route_ambiguous_speech() -> 
 }
 
 #[tokio::test]
+async fn an_unbound_desk_consumes_the_followup_without_operating_the_lamp() -> Result {
+    for (kind, score) in [(Kind::Command, 0.42), (Kind::FollowUp, 0.0)] {
+        let (mut h, ha, mut events) = setup().await?;
+        prime(&mut h, &mut events, "open-room").await?;
+        h.clock.advance(1);
+        h.capture_from(
+            "escritorio",
+            "room",
+            "Prendé el escritorio",
+            kind,
+            score,
+            "",
+        )
+        .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, "room").await?.payload_json)?;
+        assert_eq!(turn["admitted"], false, "{kind:?}: {turn}");
+        assert_eq!(turn["reason"], "unverified_light_followup");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        h.clock.advance(1);
+        h.capture_from(
+            "escritorio",
+            "after",
+            "Prendé la luz",
+            Kind::FollowUp,
+            0.0,
+            "",
+        )
+        .await?;
+        wait_for_expired_followup(&mut h).await?;
+        assert!(h.queries.try_recv().is_err());
+        assert!(h.spoken.try_recv().is_err());
+        h.stop().await?;
+        assert_eq!(posts(&ha).await, ["/api/services/light/turn_off"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn explicit_light_switches_reach_the_same_office_entity_without_a_secondary_recognizer()
 -> Result {
     let (mut h, ha, mut events) = setup().await?;
     for (index, phrase) in [
         "Nexa, apagá la luz del escritorio.",
         "Nexa, apagá la luz.",
-        "Nexa, apagá el escritorio.",
+        "Nexa. Apagá la luz del escritorio.",
     ]
     .into_iter()
     .enumerate()
@@ -614,6 +662,25 @@ async fn explicit_light_switches_reach_the_same_office_entity_without_a_secondar
         completed(&mut h, &mut events, &id, "Luz apagada en el escritorio.").await?;
         h.clock.advance(1);
     }
+    // The same room has a permitted lamp, but no configured Cosmos plan.
+    // Neither a fresh wake nor the preceding confirmations can replace it.
+    h.capture_from(
+        "escritorio",
+        "unbound",
+        "Nexa, apagá el escritorio.",
+        Kind::Command,
+        0.55,
+        "",
+    )
+    .await?;
+    completed(
+        &mut h,
+        &mut events,
+        "unbound",
+        "¿A qué dispositivo te referís?",
+    )
+    .await?;
+    assert!(h.queries.try_recv().is_err());
     h.stop().await?;
     assert_eq!(posts(&ha).await, vec!["/api/services/light/turn_off"; 3]);
     Ok(())
