@@ -171,6 +171,12 @@ impl Ticket {
 }
 
 impl Series {
+    // A missing view alone could still have an offer in flight. Reject
+    // impossible origins even before an opposite-channel read completes.
+    pub(super) fn live_only(&self) -> bool {
+        matches!(self.other, Attachment::Disabled) && self.views[OTHER].is_none()
+    }
+
     #[cfg(test)]
     pub(super) fn rw9_terminal(&self) -> bool {
         // A missing partner can still be eligible or in flight. Treat it as

@@ -1,4 +1,6 @@
 //! AC9. Same synthetic turns as TS48, through an independent projection.
+mod command_origin;
+
 use super::*;
 
 fn sample() -> Value {

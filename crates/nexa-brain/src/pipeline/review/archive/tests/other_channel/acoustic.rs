@@ -1,10 +1,12 @@
 //! Synthetic AC9 projections. The only measurements come from the stored row.
+mod command_origin;
+
 use super::super::{incomplete as dropped, signal_trials::paired};
 use super::*;
 use nexa_proto::v1::TrialVoice;
 
 fn acoustic(a: &Archive) -> Value {
-    a.acoustic_page(0, "living", 0, NOW).unwrap()
+    a.acoustic_page(0, "living", 0, NOW, false).unwrap()
 }
 
 fn trial(state: &str, signal: &str, margin: &str) -> Value {
@@ -201,6 +203,9 @@ async fn acoustic_coverage_survives_rejected_text_but_needs_the_actual_pair_meas
             ]
         }]});
         assert_eq!(acoustic(&a), expected);
+        let mut labeled = expected.clone();
+        labeled["rows"][0]["command_origin"] = json!("direct");
+        assert_eq!(a.acoustic_page(0, "living", 0, NOW, true), Some(labeled));
         let ordinary = a
             .private_page(0, "living", 0, NOW, Detail::SignalBands)
             .unwrap();
@@ -324,7 +329,7 @@ fn only_incomplete_can_keep_pending_trials_without_channel_metadata() {
             assert_eq!(row["pair_available"], false);
             if channels && matches!(kind, K::FollowUp | K::RecoveredCommand) {
                 a.rows[0].origin = "direct";
-                assert!(a.acoustic_page(0, "living", 0, NOW).is_none());
+                assert!(a.acoustic_page(0, "living", 0, NOW, false).is_none());
             }
             a.forget(&u.utterance_id);
             assert_eq!(acoustic(&a), json!({"rows":[]}));
@@ -340,11 +345,11 @@ fn a_malformed_last_row_invalidates_the_page() {
     assert_eq!(acoustic(&a)["rows"].as_array().unwrap().len(), 2);
     a.rows[0].kind = Source::Published(K::RecoveredCommand);
     a.rows[0].origin = "recovered";
-    assert!(a.acoustic_page(0, "living", 0, NOW).is_none());
+    assert!(a.acoustic_page(0, "living", 0, NOW, false).is_none());
     a.rows[0].kind = Source::Published(K::Command);
     a.rows[0].origin = "direct";
     a.rows[0].channels = None;
-    assert!(a.acoustic_page(0, "living", 0, NOW).is_none());
+    assert!(a.acoustic_page(0, "living", 0, NOW, false).is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -365,7 +370,7 @@ async fn acoustic_cursor_room_and_both_clocks_match_the_full_private_page() {
         (2, vec![1]),
         (1, vec![]),
     ] {
-        let doc = a.acoustic_page(0, "living", before, NOW).unwrap();
+        let doc = a.acoustic_page(0, "living", before, NOW, false).unwrap();
         let ordinary = a
             .private_page(0, "living", before, NOW, Detail::SignalBands)
             .unwrap();
@@ -399,7 +404,7 @@ async fn acoustic_cursor_room_and_both_clocks_match_the_full_private_page() {
     assert_eq!(acoustic(&a)["rows"][1]["index"], 23);
     let current = acoustic(&a);
     assert_eq!(
-        a.acoustic_page(0, "living", 0, u64::MAX).unwrap(),
+        a.acoustic_page(0, "living", 0, u64::MAX, false).unwrap(),
         json!({"rows":[]})
     );
     assert_eq!(a.rows.len(), 29);
