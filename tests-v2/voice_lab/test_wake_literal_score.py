@@ -157,6 +157,16 @@ def test_individual_losses_survive_equal_net_counts_and_repeated_votes(grid):
     b = main["agreement"]["ba15"]["total"]
     assert b["positive"] == b["retained"] == 1
     assert b["lost"] == 2 and b["outside_positive"] == 0
+    assert b["agreement_opposite"] == 2 and b["agreement_missing"] == 1
+    assert t["agreement_opposite"] == t["agreement_missing"] == 0
+
+
+def test_case_and_row_permutation_is_not_a_measurement(grid):
+    bank, *_ = grid
+    a, b = list(bank.cases)[:2]
+    bank.cases[a], bank.cases[b] = bank.cases[b], bank.cases[a]
+    with pytest.raises(Invalid, match="wn9_score_invalid"):
+        score.summarize(*grid)
 
 
 def test_wrong_object_even_with_same_direction_and_inputs_outside_grammar(grid):

@@ -149,6 +149,7 @@ def _choice(m, floor):
 def _metrics(w, floor, agreement):
     choice = _choice(w.masses, floor)
     sense = choice.partition("_")[0] if choice else None
+    veto = agreement and sense is not None and sense != w.old
     if agreement and sense != w.old:
         sense = choice = None
     closed = w.masses is not None
@@ -192,6 +193,8 @@ def _metrics(w, floor, agreement):
         both_abstained=closed and not prior and not yes,
         agreed=yes and sense == w.old,
         switched=yes and prior and sense != w.old,
+        agreement_opposite=veto and prior,
+        agreement_missing=veto and not prior,
         new=yes and not prior,
         removed=prior and not yes,
         gained_direction=hit and not old_hit,
@@ -249,7 +252,12 @@ def _rule(groups, floor, agreement):
 
 
 def summarize(bank, masses, votes):
-    """One pass in canonical order. Only the primary literal rule sets discard."""
+    """Only the primary literal rule sets discard for this narrow verification.
+
+    The new rule is not a replacement. Measure all losses versus WN6
+    separately. The five joint outcomes are post-veto. Distinguish a
+    vetoed conflict from absent WN6 support using the agreement counters.
+    """
     try:
         groups = _slots(bank, masses, votes)
         rules = {
