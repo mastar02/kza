@@ -23,6 +23,7 @@ enum Feedback {
     FortyWithStalePercent,
     HalfWithRequestedPercent,
     PercentOnly,
+    CorruptLevel,
 }
 
 async fn office(feedback: Feedback) -> Result<(Harness, MockServer)> {
@@ -42,6 +43,10 @@ async fn office(feedback: Feedback) -> Result<(Harness, MockServer)> {
                     Feedback::HalfWithRequestedPercent => attrs["brightness_pct"] = json!(40),
                     Feedback::PercentOnly => {
                         attrs = json!({"supported_color_modes":["brightness"],"brightness_pct":60});
+                    }
+                    Feedback::CorruptLevel => {
+                        attrs["brightness"] = json!(256);
+                        attrs["brightness_pct"] = json!(40);
                     }
                     _ => (),
                 }
@@ -318,7 +323,9 @@ async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
                     (Feedback::StillCooling, Change::ClimateOff)
                         | (Feedback::SceneAtHalf, Change::Reading)
                         | (
-                            Feedback::HalfWithRequestedPercent | Feedback::PercentOnly,
+                            Feedback::HalfWithRequestedPercent
+                                | Feedback::PercentOnly
+                                | Feedback::CorruptLevel,
                             Change::Forty
                         )
                 ) {
@@ -337,9 +344,10 @@ async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
         assert!(h.queries.try_recv().is_err(), "{text}");
     }
     let expected = match feedback {
-        Feedback::FortyWithStalePercent => Some(40),
-        Feedback::HalfWithRequestedPercent => Some(50),
-        Feedback::PercentOnly => Some(60),
+        Feedback::FortyWithStalePercent => Some(Some(40)),
+        Feedback::HalfWithRequestedPercent => Some(Some(50)),
+        Feedback::PercentOnly => Some(Some(60)),
+        Feedback::CorruptLevel => Some(None),
         _ => None,
     };
     if let Some(level) = expected {
@@ -358,7 +366,7 @@ async fn run_with(feedback: Feedback, steps: &[Step<'_>]) -> Result {
                 .find(|e| e.entity_id == id)
                 .ok_or("missing light")?;
             assert!(row.available && row.state == "on", "{id}");
-            assert_eq!(row.brightness_pct, Some(level), "{id}");
+            assert_eq!(row.brightness_pct, level, "{id}");
         }
     }
     drop(events);
@@ -408,6 +416,16 @@ async fn f53_echoed_request_cannot_hide_a_different_native_level() -> Result {
         Feedback::HalfWithRequestedPercent,
         "Mandé la orden.",
         "La luz está encendida al 50 por ciento.",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn f53_bad_native_level_cannot_promote_the_echoed_percentage() -> Result {
+    compare_level(
+        Feedback::CorruptLevel,
+        "Mandé la orden.",
+        "La luz está encendida.",
     )
     .await
 }

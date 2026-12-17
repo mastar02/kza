@@ -1218,6 +1218,55 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn f53_display_matches_native_rounding_and_rejects_invalid_values()
+    -> Result<(), serde_json::Error> {
+        let project = |attrs: Value| -> Result<Option<u32>, serde_json::Error> {
+            let state = serde_json::from_value(json!({
+                "entity_id":"light.fixture", "state":"on", "attributes":attrs
+            }))?;
+            Ok(extract_entity_attrs("light", &[], Some(&state)).brightness_pct)
+        };
+        for native in 0..=u8::MAX {
+            let expected = (100.0 * f64::from(native) / 255.0).round() as u32;
+            assert_eq!(
+                project(json!({"brightness":native,"brightness_pct":99}))?,
+                Some(expected),
+                "{native}"
+            );
+        }
+        for raw in [
+            json!(-1),
+            json!(256),
+            json!(102.4),
+            json!("102"),
+            json!(null),
+            json!(true),
+        ] {
+            assert_eq!(
+                project(json!({"brightness":raw, "brightness_pct":40}))?,
+                None
+            );
+        }
+        for alias in [
+            json!(-1),
+            json!(100.1),
+            json!(150),
+            json!("40"),
+            json!(null),
+            json!(true),
+        ] {
+            assert_eq!(project(json!({"brightness_pct":alias}))?, None);
+        }
+        assert_eq!(project(json!({}))?, None);
+        assert_eq!(project(json!({"brightness_pct":39.6}))?, Some(40));
+        assert_eq!(
+            project(json!({"brightness":102,"brightness_pct":"bad"}))?,
+            Some(40)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_room_qualified_recovery_cannot_activate_a_global_scene_with_a_similar_slug() {
         assert!(scene_matches_room("scene.living_lectura", "living"));
         assert!(scene_matches_room("scene.sala_lectura", "living"));
