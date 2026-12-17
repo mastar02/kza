@@ -1005,7 +1005,7 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         let choices = request.metadata().get_all("x-nexa-probe-coverage");
         let mut modes = choices.iter();
         let mode = modes.next().and_then(|v| v.to_str().ok());
-        if let Some(mode @ ("pc1" | "pc2" | "hf4" | "hf5" | "hf6" | "hf9")) = mode
+        if let Some(mode @ ("pc1" | "pc2" | "hf4" | "hf5" | "hf6" | "hf9" | "hf10")) = mode
             && modes.next().is_none()
             && request
                 .extensions()
@@ -1331,10 +1331,13 @@ fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<Priva
     if mode != "pc2" {
         counts.starts = None;
     }
-    if mode != "hf9"
+    if mode != "hf10"
         && let Some(floor) = &mut counts.channel_floor
     {
-        floor.soft = None;
+        floor.soft_voice = None;
+        if mode != "hf9" {
+            floor.soft = None;
+        }
     }
     match mode {
         "pc1" | "pc2" => counts.channel_floor = None,
@@ -1344,7 +1347,7 @@ fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<Priva
                 floor.early_voice = None;
             }
         }
-        "hf5" | "hf6" | "hf9" => {
+        "hf5" | "hf6" | "hf9" | "hf10" => {
             let floor = counts.channel_floor.as_mut()?;
             floor.peer_voice.as_ref()?;
             if mode == "hf5" {
@@ -1352,7 +1355,7 @@ fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<Priva
             } else {
                 floor.early_voice.as_ref()?;
             }
-            if mode == "hf9" {
+            if matches!(mode, "hf9" | "hf10") {
                 let soft = floor.soft.as_ref()?;
                 if floor.paired_frames == 0
                     || floor.paired_frames > counts.measured_frames
@@ -1361,6 +1364,17 @@ fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<Priva
                     || soft.peer_strong > soft.peer_raised
                 {
                     return None;
+                }
+                if mode == "hf10" {
+                    // Every window spends 25 different soft pairs. A
+                    // discontinuity can discard a partially filled window.
+                    let voice = floor.soft_voice.as_ref()?;
+                    if voice.opportunities > soft.frames / 25
+                        || voice.assessed > voice.opportunities
+                        || voice.speech_like > voice.assessed
+                    {
+                        return None;
+                    }
                 }
             }
         }
@@ -1527,6 +1541,128 @@ mod tests {
             counts.channel_floor.as_mut().unwrap().paired_frames = paired_frames;
             assert_eq!(project_coverage(counts, "hf9"), None);
         }
+    }
+
+    #[test]
+    fn hf10_discloses_only_the_requested_private_aggregate() {
+        use nexa_proto::v1::{PrivateChannelFloor, PrivatePeerVoice, PrivateSoftPairs};
+        let base = PrivateChannelFloor {
+            paired_frames: 650,
+            low_frames: 50,
+            peer_voice: Some(Default::default()),
+            early_voice: Some(Default::default()),
+            soft: Some(PrivateSoftPairs {
+                frames: 600,
+                peer_raised: 200,
+                peer_strong: 100,
+            }),
+            ..Default::default()
+        };
+        let counts = |floor| PrivateWakeCoverage {
+            measured_frames: 750,
+            starts: Some(Default::default()),
+            channel_floor: Some(floor),
+            ..Default::default()
+        };
+        assert_eq!(project_coverage(counts(base), "hf10"), None);
+        let candidate = |o, a, n| PrivateChannelFloor {
+            soft_voice: Some(PrivatePeerVoice {
+                opportunities: o,
+                assessed: a,
+                speech_like: n,
+            }),
+            ..base
+        };
+        for floor in [
+            candidate(0, 0, 0),
+            candidate(24, 24, 24),
+            candidate(20, 17, 3),
+            candidate(1, 0, 0),
+        ] {
+            assert_eq!(
+                project_coverage(counts(floor), "hf10"),
+                Some(PrivateWakeCoverage {
+                    starts: None,
+                    ..counts(floor)
+                })
+            );
+            for mode in ["pc1", "pc2", "hf4", "hf5", "hf6", "hf9", "unknown"] {
+                assert_eq!(
+                    project_coverage(counts(floor), mode),
+                    project_coverage(counts(base), mode)
+                );
+            }
+        }
+        let valid = candidate(24, 10, 2);
+        let zeros = PrivateChannelFloor {
+            soft: Some(Default::default()),
+            ..candidate(0, 0, 0)
+        };
+        assert_eq!(
+            project_coverage(counts(zeros), "hf10")
+                .unwrap()
+                .channel_floor,
+            Some(zeros)
+        );
+        for invalid in [
+            candidate(25, 0, 0),
+            candidate(1, 2, 0),
+            candidate(2, 1, 2),
+            candidate(u64::MAX, 0, 0),
+            PrivateChannelFloor {
+                soft: None,
+                ..valid
+            },
+            PrivateChannelFloor {
+                early_voice: None,
+                ..valid
+            },
+            PrivateChannelFloor {
+                peer_voice: None,
+                ..valid
+            },
+            PrivateChannelFloor {
+                paired_frames: 649,
+                ..valid
+            },
+            PrivateChannelFloor {
+                paired_frames: 751,
+                ..valid
+            },
+            PrivateChannelFloor {
+                paired_frames: 0,
+                ..zeros
+            },
+            PrivateChannelFloor {
+                soft: Some(PrivateSoftPairs {
+                    frames: 599,
+                    ..Default::default()
+                }),
+                ..valid
+            },
+            PrivateChannelFloor {
+                soft: Some(PrivateSoftPairs {
+                    frames: 600,
+                    peer_raised: 601,
+                    peer_strong: 0,
+                }),
+                ..valid
+            },
+            PrivateChannelFloor {
+                soft: Some(PrivateSoftPairs {
+                    frames: 600,
+                    peer_raised: 3,
+                    peer_strong: 4,
+                }),
+                ..valid
+            },
+        ] {
+            assert_eq!(project_coverage(counts(invalid), "hf10"), None);
+        }
+        assert_eq!(
+            project_coverage(PrivateWakeCoverage::default(), "hf10"),
+            None
+        );
     }
 
     #[test]
