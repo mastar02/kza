@@ -1,10 +1,12 @@
-//! HF5/HF6 races at the capture / private worker boundary. The signal, listener
+//! HF5/HF6/HF10 races at the capture / private worker boundary. The signal, listener
 //! and review grant are synthetic. Use the real encrypted ring and worker.
 use super::*;
 use crate::grpc::AmbientDemand;
 use crate::runtime::{AmbientStamp, PrimaryStep};
-use nexa_proto::v1::PrivatePeerVoice;
+use nexa_proto::v1::{PrivateChannelFloor, PrivatePeerVoice};
 use std::sync::mpsc as sync;
+
+mod soft;
 
 const GENERATION: u64 = 9;
 const PID: i32 = 123;
@@ -32,25 +34,40 @@ fn prior(ms: u64) -> AmbientStamp {
 struct InputFrames {
     tx: CaptureProducer,
     rx: CaptureConsumer,
-    source: Registration,
+    source: Arc<Registration>,
     _room: watch::Sender<bool>,
     demand: watch::Sender<AmbientDemand>,
     entered: mpsc::UnboundedReceiver<Gate>,
+    peer: i16,
     number: u64,
 }
 
 impl InputFrames {
     fn new() -> Self {
-        let (entered, pending) = mpsc::unbounded_channel();
+        let [only] = Self::install([(ROOM, 512)]);
+        only
+    }
+
+    // One hub and callback for all rooms. A distinct constant on the
+    // paired channel routes each authenticated read to its own barrier.
+    fn install<const COUNT: usize>(rooms: [(&str, i16); COUNT]) -> [Self; COUNT] {
+        let mut readers = Vec::new();
+        let pending = rooms.map(|(id, peer)| {
+            let (entered, pending) = mpsc::unbounded_channel();
+            readers.push((peer, entered));
+            (id, peer, pending)
+        });
         let hub = Hub {
             peer: Some(Arc::new(move |pcm, valid| {
                 assert!(valid());
                 assert_eq!(pcm.len(), 25 * N * 2);
+                let sample = i16::from_le_bytes(*pcm.first_chunk().unwrap());
+                let (_, entered) = readers.iter().find(|(level, _)| *level == sample).unwrap();
                 assert!(
                     pcm.as_chunks::<2>()
                         .0
                         .iter()
-                        .all(|x| *x == 512_i16.to_le_bytes())
+                        .all(|x| *x == sample.to_le_bytes())
                 );
                 let (tx, rx) = sync::channel();
                 entered.send(Gate(tx)).unwrap();
@@ -65,19 +82,22 @@ impl InputFrames {
             })),
             ..Default::default()
         };
-        let (mut tx, mut rx) = capture_ring();
-        let (room, closed) = watch::channel(false);
-        let source = hub.register(&mut tx, ROOM, 0, closed).unwrap();
-        rx.compare_during(Some(GENERATION));
-        Self {
-            tx,
-            rx,
-            source,
-            _room: room,
-            demand: watch::channel(AmbientDemand::for_test(GENERATION)).0,
-            entered: pending,
-            number: 0,
-        }
+        pending.map(|(id, peer, entered)| {
+            let (mut tx, mut rx) = capture_ring();
+            let (room, closed) = watch::channel(false);
+            let source = hub.register(&mut tx, id, 0, closed).unwrap();
+            rx.compare_during(Some(GENERATION));
+            Self {
+                tx,
+                rx,
+                source: Arc::new(source),
+                _room: room,
+                demand: watch::channel(AmbientDemand::for_test(GENERATION)).0,
+                entered,
+                peer,
+                number: 0,
+            }
+        })
     }
 
     // Hold the listener, open stream, status and keys for exactly this window.
@@ -101,6 +121,7 @@ impl InputFrames {
         let opened = prior(750);
         let mut permit = ReviewGrant {
             session: vec![nonce; 16],
+            room_ids: hub.sources.lock().unwrap().keys().cloned().collect(),
             since_unix_ms: opened.unix_ms - 1,
             issued_at_unix_ms: opened.unix_ms,
             ..grant()
@@ -110,9 +131,13 @@ impl InputFrames {
         (window, subscription, tx, output, state, keys)
     }
 
-    // Only the measured low streak needs stereo PCM. Other eligible frames
-    // advance the real permit, warm-up and block counter without a pair.
     fn frames(&mut self, n: usize, low: bool, bound: AmbientStamp) {
+        self.feed(n, low.then_some(0), bound);
+    }
+
+    // Only the measured streaks need stereo PCM. Other eligible frames
+    // advance the real permit, warm-up and block counter without a pair.
+    fn feed(&mut self, n: usize, sample: Option<i16>, bound: AmbientStamp) {
         let demand = self.demand.subscribe();
         for _ in 0..n {
             self.number += 1;
@@ -122,14 +147,19 @@ impl InputFrames {
                 bound,
             };
             let probe = self.source.probe(position, 0, GENERATION, &demand).unwrap();
-            if !low {
+            let Some(live) = sample else {
                 probe.finish(Some(bound), 0., Some(false));
                 continue;
-            }
+            };
             assert!(probe.active());
             let before = self.tx.stereo_snapshot(Some(0));
             self.tx
-                .try_push_compared(&[0.; N], [[0, 512]; N].as_flattened(), 0, before)
+                .try_push_compared(
+                    &[f32::from(live) / 32768.; N],
+                    [[live, self.peer]; N].as_flattened(),
+                    0,
+                    before,
+                )
                 .unwrap();
             assert_eq!(self.rx.try_read(&mut [0.; N]), N);
             let pair = self.rx.take_channels(Some(GENERATION)).unwrap();
@@ -139,7 +169,7 @@ impl InputFrames {
                 Some(false),
                 PrimaryStep::Idle,
                 true,
-                Some((pair.floor(true), pair, &self.source)),
+                Some((pair.floor(live.unsigned_abs() <= 1), pair, &self.source)),
             );
         }
     }
@@ -172,7 +202,21 @@ impl InputFrames {
     }
 
     fn closed(&self, frames: u64, early: [u64; 3], sustained: [u64; 3]) {
-        let current = self.source.hub.coverage(ROOM, 0, GENERATION).unwrap();
+        self.report(frames, early, sustained, [0; 3]);
+    }
+
+    fn report(
+        &self,
+        frames: u64,
+        early: [u64; 3],
+        sustained: [u64; 3],
+        soft: [u64; 3],
+    ) -> PrivateChannelFloor {
+        let current = self
+            .source
+            .hub
+            .coverage(&self.source.room, 0, GENERATION)
+            .unwrap();
         assert_eq!(current.measured_frames, frames);
         let floor = current.channel_floor.unwrap();
         let counts = |[opportunities, assessed, speech_like]: [u64; 3]| {
@@ -184,6 +228,8 @@ impl InputFrames {
         };
         assert_eq!(floor.early_voice, counts(early));
         assert_eq!(floor.peer_voice, counts(sustained));
+        assert_eq!(floor.soft_voice, counts(soft));
+        floor
     }
 }
 
