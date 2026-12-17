@@ -297,6 +297,14 @@ impl Series {
         self.views[OTHER] = Some(View::new());
     }
 
+    fn pair_measurement(&self, row: &Segment) -> Option<&PairMeasurement> {
+        let Attachment::Measured(measurement) = &self.other else {
+            return None;
+        };
+        self.both_measured(paired::samples(row)?)
+            .then_some(measurement)
+    }
+
     pub(super) fn card(&self, cipher: &Cipher, row: &Segment, detail: super::Detail) -> Value {
         let quality_reasons = detail != super::Detail::Basic;
         let mut card = json!({});
@@ -336,9 +344,7 @@ impl Series {
                 }
             }
         }
-        if let Attachment::Measured(measurement) = &self.other
-            && paired::samples(row).is_some_and(|n| self.both_measured(n))
-        {
+        if let Some(measurement) = self.pair_measurement(row) {
             // PW1 always describes the full pair. Only the opt-in contrast
             // uses a common interior and sums the two overlapping phases.
             let (windows, timing) = measurement.parts();
@@ -350,6 +356,56 @@ impl Series {
         }
         card
     }
+}
+
+// Only the stored attempt state and the presence of its measurements. This
+// projection deliberately has no cipher, transcript or preview dependency.
+#[derive(Clone, Copy, serde::Serialize)]
+pub(super) struct Coverage {
+    trial_state: &'static str,
+    trial_signal: &'static str,
+    trial_margin: &'static str,
+}
+
+const ABSENT: Coverage = Coverage {
+    trial_state: "absent",
+    trial_signal: "none",
+    trial_margin: "unknown",
+};
+
+pub(super) fn acoustic_coverage(row: &Segment) -> Option<([Coverage; 4], bool)> {
+    let Some(series) = row.signals.as_deref() else {
+        return Some(([ABSENT; 4], false));
+    };
+    if (row.channels.is_none() && !row.incomplete())
+        || (series.views[OTHER].is_some()
+            && row.kind != super::Source::Published(UtteranceKind::Command))
+    {
+        return None;
+    }
+    let mut coverage = [ABSENT; 4];
+    for (slot, view) in series.views.iter().enumerate() {
+        if slot == OTHER && view.is_none() {
+            continue;
+        }
+        let view = view.as_ref()?;
+        let (trial_signal, trial_margin) = match (&view.replay, &view.levels, &view.voice) {
+            (None, None, None) => ("none", "unknown"),
+            _ if matches!(view.check, Check::Ready | Check::Running) => return None,
+            (Some(_), None, None) => ("detector", "unknown"),
+            (Some(_), Some(levels), voice) => (
+                voice.as_ref().map_or("levels", Activity::trial_signal),
+                levels.trial_margin(),
+            ),
+            _ => return None,
+        };
+        coverage[slot] = Coverage {
+            trial_state: view.check.label(),
+            trial_signal,
+            trial_margin,
+        };
+    }
+    Some((coverage, series.pair_measurement(row).is_some()))
 }
 
 impl Archive {
