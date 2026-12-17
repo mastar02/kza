@@ -13,9 +13,9 @@ import raw_pairs_cross as raw
 from raw_pairs_cross import _varint as varint
 
 PINS = {
-    "validator": "acef78bddb32bbacbecc408a70f8cc3fa104a6e44c7d662c65a1f2911920b01e",
-    "schema": "2d5473c498dde38e66bd0f4543936bb9695aea1d1b365418108bb41292da6487",
-    "reader": "e0544edb1b74e2ce342d05391fe0a28b3f161958454f164873e393d87692a03c",
+    "validator": "889d4c91dd5a46334d11c06390253a68f191033f62f96e8417ed8fd993059760",
+    "schema": "091438f1ed22cd4e36dace830e008bb833bc845846673d807a2fa8b80ffe2840",
+    "reader": "33ebb97a7592433bd385135b612f1b38492367f1581ee47ac2d1f1661d171321",
 }
 # Outer scalar counters, then floor scalars, then fields 8..13 in wire
 # order. No optional fields are omitted except starts, absent in this mode.
@@ -40,7 +40,9 @@ fn main() {
 """
 
 
-def _sources():
+def _sources(*, voice_pairs=False):
+    if type(voice_pairs) is not bool:
+        raise ValueError("mode")
     reader, _ = raw._sources()
     g = raw.GRPC.read_bytes()
     body = g[g.index(b"fn valid_raw_pairs(") : g.index(b"fn millis_u32(")]
@@ -79,6 +81,9 @@ def _sources():
             return "None"
         fields = []
         for typ, key, _ in structs[name]:
+            if typ == "PrivateVoicePairs" and not voice_pairs:
+                fields.append(key + ": None")
+                continue
             value = build(typ)
             if typ not in ("uint64", "PrivateWakeStarts"):
                 value = "Some(" + value + ")"
@@ -86,9 +91,12 @@ def _sources():
         return name + "{" + ",".join(fields) + "}"
 
     block = build("PrivateWakeCoverage")
-    if block.count("numbers.next()") != SIZE:
+    if block.count("numbers.next()") != SIZE + (24 if voice_pairs else 0):
         raise ValueError("size")
-    return reader, (code + "}}" + _HARNESS.replace("CONSTRUCT", block)).encode() + body
+    harness = _HARNESS.replace("CONSTRUCT", block)
+    if voice_pairs:
+        harness = harness.replace('"hf16"', '"hf18"')
+    return reader, (code + "}}" + harness).encode() + body
 
 
 def _scalars(values):
