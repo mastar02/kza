@@ -302,6 +302,13 @@ def test_recheck_detects_changed_source_slot_and_read(replay, synthetic, monkeyp
     monkeypatch.setattr(lp5, "_collect", lambda *_: (data, []))
     got = reader.load(ROOT, blocks)
     reader.recheck(ROOT, blocks, got)
+    # JSON encoding alone flattens a list and a tuple to the same array.
+    for name in ("forward", "reverse", "slots", "pcm"):
+        changed = replace(got, **{name: tuple(getattr(got, name))})
+        with pytest.raises(Invalid, match="wn15_bank"):
+            reader.recheck(ROOT, blocks, changed)
+    with pytest.raises(Invalid, match="wn15_bank"):
+        reader.recheck(ROOT, blocks, replace(got, pcm=[]))
     with pytest.raises(Invalid, match="wn15_samples"):
         reader.recheck(ROOT, blocks, replace(got, pcm=[got.pcm[0].copy()]))
     corrupt = np.frombuffer(bytes(got.pcm[0].nbytes), dtype="<f4")

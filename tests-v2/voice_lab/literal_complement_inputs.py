@@ -225,7 +225,16 @@ def load(root: Path, blocks: list[str]) -> Bank:
 def recheck(root: Path, blocks: list[str], bank: Bank) -> None:
     """Reauthenticate the full bank and the four ledgers, with no inference."""
     with lp5.journey_run._evidence():
-        require(type(bank) is Bank and type(bank.pcm) is list, "wn15_bank")
+        require(
+            type(bank) is Bank
+            and type(bank.forward) is type(bank.reverse) is list
+            and type(bank.pcm) is type(bank.slots) is list
+            and len(bank.pcm) == len(bank.slots)
+            and len(bank.forward) == len(bank.reverse)
+            and all(type(w) is Wave for w in bank.forward + bank.reverse)
+            and all(type(slot) is tuple for slot in bank.slots),
+            "wn15_bank",
+        )
         for slot, x in zip(bank.slots, bank.pcm, strict=True):
             require(
                 type(x) is np.ndarray
