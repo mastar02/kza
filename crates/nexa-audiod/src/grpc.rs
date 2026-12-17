@@ -1006,7 +1006,8 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         let mut modes = choices.iter();
         let mode = modes.next().and_then(|v| v.to_str().ok());
         if let Some(
-            mode @ ("pc1" | "pc2" | "hf4" | "hf5" | "hf6" | "hf9" | "hf10" | "hf12" | "hf16"),
+            mode @ ("pc1" | "pc2" | "hf4" | "hf5" | "hf6" | "hf9" | "hf10" | "hf12" | "hf16"
+            | "hf18"),
         ) = mode
             && modes.next().is_none()
             && request
@@ -1493,12 +1494,52 @@ fn valid_mixed_voice(floor: &nexa_proto::v1::PrivateChannelFloor) -> bool {
     u128::from(mixed.opportunities) <= f.min(s).min((f + s) / 25)
 }
 
+// HF18 partitions assessments by live evidence. Each row must fit both
+// peer outcomes, including the unclassified live windows. Signed widening
+// makes negative residuals observable even with arbitrary u64 marginals.
+fn valid_voice_match(
+    voice: &nexa_proto::v1::PrivatePeerVoice,
+    pair: &nexa_proto::v1::PrivateVoiceMatch,
+) -> bool {
+    let [assessed, positive] = [voice.assessed, voice.speech_like].map(i128::from);
+    let [known, quiet, sustained, peer_known, peer_quiet, both] = [
+        pair.known,
+        pair.quiet,
+        pair.sustained,
+        pair.peer_known,
+        pair.peer_quiet,
+        pair.both,
+    ]
+    .map(i128::from);
+    [
+        (quiet, peer_quiet),
+        (sustained, both),
+        (known - quiet - sustained, peer_known - peer_quiet - both),
+        (assessed - known, positive - peer_known),
+    ]
+    .into_iter()
+    .all(|(total, with_peer)| 0 <= with_peer && with_peer <= total)
+}
+
 // Only project the requested extension of the shared private block.
 // An explicit empty peer message witnesses a measurement with zero opportunities.
 fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<PrivateWakeCoverage> {
-    // Validate the extension only on opt-in, then apply the complete HF12
-    // projection unchanged. Older views never see or depend on this field.
-    let mode = if mode == "hf16" {
+    // Each opt-in requires its full predecessor. Strip newer fields without
+    // validating them when an older view was requested.
+    if mode == "hf18" {
+        let f = counts.channel_floor.as_ref()?;
+        let p = f.voice_pairs.as_ref()?;
+        if !valid_voice_match(f.early_voice.as_ref()?, p.early.as_ref()?)
+            || !valid_voice_match(f.peer_voice.as_ref()?, p.sustained.as_ref()?)
+            || !valid_voice_match(f.soft_voice.as_ref()?, p.soft.as_ref()?)
+            || !valid_voice_match(f.mixed_voice.as_ref()?, p.mixed.as_ref()?)
+        {
+            return None;
+        }
+    } else if let Some(floor) = &mut counts.channel_floor {
+        floor.voice_pairs = None;
+    }
+    let mode = if matches!(mode, "hf16" | "hf18") {
         if !valid_hf16_block(&counts) || !valid_mixed_voice(counts.channel_floor.as_ref()?) {
             return None;
         }
@@ -1581,6 +1622,7 @@ mod tests {
     use nexa_config::Ma1260Connection;
 
     mod hf16;
+    mod hf18;
 
     #[test]
     fn peer_voice_requires_an_explicit_hf5_view_and_measurement() {
