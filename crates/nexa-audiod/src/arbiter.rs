@@ -225,6 +225,16 @@ impl SilentVeto {
     }
 }
 
+/// A rejected direct peer can still veto an ordinary selection. Its voice
+/// is never evidence for localization and is not inherited by a new claim.
+#[derive(Debug, Clone)]
+struct RejectedVoice {
+    room: String,
+    level: f32,
+    wins_tie: bool,
+    nearby: bool,
+}
+
 #[derive(Debug, Clone)]
 struct Claim {
     #[cfg(feature = "voice-lab")]
@@ -251,6 +261,7 @@ struct Claim {
     observed_rejections: u8,
     yielded_voices: RoomMaxima,
     rejected_peaks: RoomMaxima,
+    rejected_voice: Option<RejectedVoice>,
     silent_veto: SilentVeto,
     measured: Option<MeasuredRun>,
 }
@@ -329,6 +340,16 @@ impl SourceTrace {
 }
 
 impl Claim {
+    fn tiebreak(&self, other: &Self) -> std::cmp::Ordering {
+        self.wake_score.total_cmp(&other.wake_score).then_with(|| {
+            #[cfg(feature = "voice-lab")]
+            if let Some(order) = self.same_frame_rank(other) {
+                return order;
+            }
+            other.id.cmp(&self.id)
+        })
+    }
+
     /// Selecting one recording does not imply knowing which room to control.
     /// Compare every competing microphone, including those that yielded
     /// earlier. A dropout, unvoiced peak or missing evidence cannot make
@@ -790,6 +811,7 @@ impl WakeArbiter {
             observed_rejections: 0,
             yielded_voices,
             rejected_peaks,
+            rejected_voice: None,
             silent_veto,
             measured: (measured && prefix.is_none() && lead == [0.; 2]).then_some(MeasuredRun {
                 decided: now,
@@ -884,6 +906,14 @@ impl WakeArbiter {
                 if withdrawn.sustained_voice > 0. && overlaps(candidate, &withdrawn) {
                     let veto = &mut candidate.silent_veto;
                     veto.retired_voice = veto.retired_voice.max(withdrawn.sustained_voice);
+                    if invalid_endpoint && candidate.peers == 1 && withdrawn.peers == 1 {
+                        candidate.rejected_voice = Some(RejectedVoice {
+                            room: withdrawn.room_id.clone(),
+                            level: withdrawn.sustained_voice,
+                            wins_tie: withdrawn.tiebreak(candidate).is_gt(),
+                            nearby: close_starts(candidate, &withdrawn),
+                        });
+                    }
                 }
                 if invalid_endpoint && close_starts(candidate, &withdrawn) {
                     candidate.observed_rejections = candidate.observed_rejections.saturating_add(1);
@@ -967,14 +997,7 @@ impl WakeArbiter {
             a.won
                 .cmp(&b.won)
                 .then_with(|| level(a).total_cmp(&level(b)))
-                .then_with(|| a.wake_score.total_cmp(&b.wake_score))
-                .then_with(|| {
-                    #[cfg(feature = "voice-lab")]
-                    if sustained && let Some(order) = a.same_frame_rank(b) {
-                        return order;
-                    }
-                    b.id.cmp(&a.id)
-                })
+                .then_with(|| a.tiebreak(b))
         };
         let better = state
             .group
@@ -1014,6 +1037,15 @@ impl WakeArbiter {
             (other.room_id, Some(other.id), eligible)
         } else if let Some(room) = current.voice_veto(contenders.clone()) {
             (room.to_owned(), None, false)
+        } else if let Some(peer) = &current.rejected_voice
+            && current.peers == 1
+            && current.sustained_voice > 0.
+            && (peer.level > current.sustained_voice
+                || (peer.level == current.sustained_voice && peer.wins_tie))
+        {
+            // Compare the final voice, not the level at withdrawal. A transient
+            // cannot turn a losing pair into an ordinary win by closing last.
+            (peer.room.clone(), None, peer.nearby)
         } else if let Some((peak, room)) = vetoes.strongest_except(&current.room_id)
             && *peak >= current.peak_rms
             && !current.disjoint_silence(*peak, time, contenders.clone())

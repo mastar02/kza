@@ -299,3 +299,37 @@ fn neither_device_loss_nor_a_third_room_can_release_a_two_room_reserve() {
         );
     }
 }
+
+#[test]
+fn a_retired_pair_requires_explicit_rejection_and_a_current_reserve() {
+    for exit in ["cancel", "unmeasured", "new_wake", "deadline"] {
+        let arb = WakeArbiter::default();
+        let t = Instant::now();
+        let peer = voiced(&arb, LONG, t, STRONG.0);
+        let short = arb.begin(SHORT, t + Duration::from_millis(80), 0.80, 0.26);
+        for _ in 0..3 {
+            short.observe_frame(0.06, if exit == "unmeasured" { 0.3 } else { 0.9 }, 0.01);
+        }
+        if exit == "cancel" {
+            drop(peer);
+        } else {
+            peer.reject_endpoint();
+        }
+        let end = t + Duration::from_millis(5040);
+        let (decision, hold, source) = short.finish_capture(0.06, end, true);
+        if matches!(exit, "cancel" | "unmeasured") {
+            assert_eq!(decision, ArbitrationOutcome::Won);
+            assert!(hold.is_none() && source.ambiguous && !source.alone);
+            continue;
+        }
+        assert_eq!(decision, yielded_to(LONG));
+        let hold = hold.expect("explicitly rejected stronger voice");
+        let now = if exit == "new_wake" {
+            drop(arb.begin("hall", end, 0.81, 0.03));
+            end + Duration::from_millis(80)
+        } else {
+            end + Duration::from_millis(2500)
+        };
+        assert_eq!(hold.poll(now, false), Some(yielded_to(LONG)));
+    }
+}
