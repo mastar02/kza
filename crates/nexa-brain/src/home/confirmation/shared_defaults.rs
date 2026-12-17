@@ -490,7 +490,73 @@ async fn conflicting_spoken_alias_cannot_expand_another_rooms_plan() -> TestResu
         would_submit(b, "cocina", ROOM),
         Some(off("nexa_room.escritorio"))
     );
-    assert_eq!(would_submit(b, "cocina", "Nexa, apagá la oficina."), None);
+    // The utterance gate already rejected this wording. Independently
+    // prove the typed resolver cannot expand it either.
+    let turn = b.router.route(
+        "Nexa, apagá la oficina.",
+        RouteContext {
+            source_room: Some("cocina"),
+            acoustic_wake: true,
+            wake_score: 0.91,
+            rms: 0.04,
+            ..Default::default()
+        },
+    );
+    assert_eq!(b.room_lighting_utterance(&turn), Some(false));
+    let Route::Domotics(cmd) = turn.route else {
+        panic!("expected shorthand")
+    };
+    assert!(cmd.room_only);
+    assert_eq!(b.resolve_voice_action(&cmd, "cocina"), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_configured_alias_cannot_redirect_a_local_device_of_another_domain() -> TestResult {
+    let h = house(|cfg| {
+        let office = room(cfg, "living");
+        office.room_id = "oficina".into();
+        office.name = "Oficina".into();
+        office.default_climate = Some("climate.estudio".into());
+        room(cfg, "escritorio").default_climate = Some("climate.desk".into());
+    })
+    .await?;
+    let b = &h.brain;
+    let cooling = "Nexa, apagá el aire.";
+    assert_eq!(resolve(b, "oficina", cooling), None);
+    assert_eq!(resolve(b, "escritorio", cooling), Some(off("climate.desk")));
+    let mut cover = command(b, "oficina", LOCAL);
+    cover.domain = Domain::Cover;
+    cover.operation = nexa_nlu::grammar::Operation::CloseCover;
+    assert_eq!(b.resolve_voice_action(&cover, "oficina"), None);
+    assert_eq!(
+        b.resolve_voice_action(&cover, "escritorio"),
+        Some(EffectIntent {
+            entity_id: "cover.escritorio".into(),
+            operation: Operation::CloseCover,
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_names_for_one_device_do_not_break_a_unique_source() -> TestResult {
+    let h = house(|cfg| {
+        let desk = room(cfg, "escritorio");
+        desk.room_id = "oficina".into();
+        desk.name = "Escritorio".into();
+        desk.default_light = Some("light.ofi".into());
+        grant(cfg, "light.ofi");
+    })
+    .await?;
+    let b = &h.brain;
+    for (source, phrase) in [
+        ("oficina", LOCAL),
+        ("cocina", REMOTE),
+        ("cocina", "Nexa, apagá la luz de la oficina."),
+    ] {
+        assert_eq!(would_submit(b, source, phrase), Some(off("light.ofi")));
+    }
     Ok(())
 }
 
