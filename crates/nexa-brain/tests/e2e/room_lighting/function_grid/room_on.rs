@@ -167,7 +167,14 @@ async fn inject(
     Ok(turn)
 }
 
-fn check_verdict(expect: Expect, turn: &Value, spoken: Option<&str>, tails: usize, model: usize) {
+fn check_verdict(
+    expect: Expect,
+    turn: &Value,
+    spoken: Option<&str>,
+    tails: usize,
+    model: usize,
+    records: &[Value],
+) {
     if turn["admitted"] == false || expect == Expect::Repeat {
         assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
     }
@@ -182,32 +189,13 @@ fn check_verdict(expect: Expect, turn: &Value, spoken: Option<&str>, tails: usiz
             assert_eq!(model, 0);
             assert_eq!(spoken, None);
         }
-        Expect::NoChange => {
-            assert_eq!(turn["admitted"], false);
-            assert_eq!(turn["reason"], "non_immediate:negation");
-            assert_eq!(spoken, Some("No hice cambios en la casa."));
-            assert_eq!((tails, model), (0, 0));
-        }
-        Expect::Denied => {
-            assert_eq!(turn["admitted"], true);
-            assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM");
-            assert_eq!((tails, model), (1, 1));
-            assert_eq!(spoken, Some("No puedo ejecutar esa acción por voz."));
-        }
-        Expect::Decline => {
-            // A local refusal is safe too. Never require an extra model call.
-            assert_eq!(tails, 0);
-            assert!(model <= 1);
-            if model == 1 {
-                assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM");
-                assert_eq!(turn["admitted"], true);
-            }
-            assert!(matches!(
-                spoken,
-                None | Some(
-                    "No hice cambios en la casa." | "No puedo ejecutar esa acción por voz."
-                )
-            ));
+        Expect::NoChange | Expect::Denied | Expect::Decline => {
+            assert!(
+                authority::refusal(expect, turn, spoken, tails, model, records),
+                "unsupported refusal: {expect:?}, path={}, reason={}, tails={tails}, model={model}",
+                turn["path"],
+                turn["reason"]
+            );
         }
         _ => {
             let (goal, path) = match expect {
@@ -242,7 +230,10 @@ async fn receipts(h: &mut Harness) -> Result<Vec<v1::HomeActionReceipt>> {
 }
 
 async fn trial(label: &str, text: &str, signal: Signal, input: Input, expect: Expect) -> Result {
-    let goal = if matches!(expect, Expect::Plan(LightOn) | Expect::Proposal) {
+    let goal = if matches!(
+        expect,
+        Expect::Plan(LightOn) | Expect::Proposal | Expect::Denied
+    ) {
         LightOn
     } else {
         RoomOn
@@ -279,17 +270,22 @@ async fn trial(label: &str, text: &str, signal: Signal, input: Input, expect: Ex
         assert_eq!(h.config.ha_controls.allows(id, "turn_on"), granted);
     }
     assert!(signal.wake >= h.config.core.audio.wake_threshold);
+    let initial = if matches!(expect, Expect::Proposal | Expect::Denied) {
+        Some(catalog(&mut h).await?)
+    } else {
+        None
+    };
     offer_lamp(&ha).await;
     let mut events = room_events(&mut h).await?;
     h.clock.advance(10);
     let turn = inject(&mut h, &mut events, text, signal, input).await?;
     let admitted = turn["admitted"].as_bool().ok_or("no admission verdict")?;
-    let spoken = if admitted || expect == Expect::NoChange {
+    let spoken = if admitted || matches!(expect, Expect::NoChange | Expect::Decline) {
         Some(answer(&mut h, &mut events, TRIAL).await?)
     } else {
         None
     };
-    if admitted
+    let records: Vec<Value> = if admitted
         && matches!(expect, Expect::Decline | Expect::Denied)
         && turn["path"] == "PATH_TYPE_SLOW_LLM"
     {
@@ -301,12 +297,10 @@ async fn trial(label: &str, text: &str, signal: Signal, input: Input, expect: Ex
             })
             .await?
             .into_inner();
-        let rows: Vec<Value> = serde_json::from_str(&records.payload_json)?;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["conversation_id"], TRIAL);
-        assert_eq!(rows[0]["routing"]["executed_status"], "denied_action");
-        assert_eq!(rows[0]["routing"]["reply"].as_str(), spoken.as_deref());
-    }
+        serde_json::from_str(&records.payload_json)?
+    } else {
+        Vec::new()
+    };
     let receipts = receipts(&mut h).await?;
     let snapshot = catalog(&mut h).await?;
     let tails = h.tail.requests.clone();
@@ -362,13 +356,23 @@ async fn trial(label: &str, text: &str, signal: Signal, input: Input, expect: Ex
     );
     assert_eq!(receipts.len(), usize::from(plan.is_some()), "{label}");
     house::check_with(&snapshot, &state, goal, plan.is_some(), virtual_room)?;
+    if let Some(initial) = initial {
+        authority::compare_lamp(&initial, &snapshot, expect == Expect::Proposal);
+    }
     if let Some(plan) = plan {
         plan.check_receipt(&receipts[0]);
         if goal == RoomOn {
             assert_eq!(precedes_observation(&calls, LAMP, EFFECT), Some(false));
         }
     }
-    check_verdict(expect, &turn, spoken.as_deref(), tails.len(), model);
+    check_verdict(
+        expect,
+        &turn,
+        spoken.as_deref(),
+        tails.len(),
+        model,
+        &records,
+    );
     Ok(())
 }
 

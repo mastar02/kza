@@ -100,3 +100,135 @@ async fn an_ambient_read_never_enters_the_command_or_model_lane() -> Result {
     );
     Ok(())
 }
+
+// Compare both grant arms against their own observed lamp and neighbours.
+// A missing, unavailable or duplicated fixture is not an unchanged device.
+pub(super) fn compare_lamp(
+    initial: &v1::HomeCatalogSnapshot,
+    final_state: &v1::HomeCatalogSnapshot,
+    switched: bool,
+) {
+    fn states(snapshot: &v1::HomeCatalogSnapshot) -> [Option<&str>; 5] {
+        assert!(!snapshot.stale);
+        [LIGHT, LAMP, EFFECT, LIVING, AIR].map(|id| {
+            let mut rows = snapshot.entities.iter().filter(|e| e.entity_id == id);
+            let e = rows.next()?;
+            (e.available && rows.next().is_none()).then_some(e.state.as_str())
+        })
+    }
+    let mut expected = states(initial);
+    assert_eq!(expected, [Some("off"); 5]);
+    if switched {
+        expected[..2].fill(Some("on"));
+    }
+    assert_eq!(states(final_state), expected);
+}
+
+const NO_CHANGE: &str = "No hice cambios en la casa.";
+const DENIED: &str = "No puedo ejecutar esa acción por voz.";
+
+// A refusal has two distinct sources. Only the named lamp offer actually
+// reaches the permission check. An earlier refusal must not claim that it did.
+pub(super) fn refusal(
+    expect: Expect,
+    turn: &Value,
+    spoken: Option<&str>,
+    tails: usize,
+    model: usize,
+    records: &[Value],
+) -> bool {
+    if model == 0 {
+        return matches!(expect, Expect::NoChange | Expect::Decline)
+            && turn["admitted"] == false
+            && turn["path"] == "PATH_TYPE_REJECTED"
+            && turn["reason"] == "non_immediate:negation"
+            && tails == 0
+            && spoken == Some(NO_CHANGE)
+            && records.is_empty();
+    }
+    let [record] = records else { return false };
+    let route = &record["routing"];
+    model == 1
+        && turn["admitted"] == true
+        && turn["path"] == "PATH_TYPE_SLOW_LLM"
+        && turn.get("reason") == Some(&Value::Null)
+        && record["conversation_id"] == TRIAL
+        && route["executed_status"] == "denied_action"
+        && route["reply"].as_str() == spoken
+        && match expect {
+            Expect::Denied => {
+                tails == 1
+                    && spoken == Some(DENIED)
+                    && route["executed_entity"] == LIGHT
+                    && route["executed_operation"] == "turn_on"
+            }
+            Expect::Decline => {
+                tails == 0
+                    && spoken == Some(NO_CHANGE)
+                    && route["executed_entity"].is_null()
+                    && route["executed_operation"].is_null()
+            }
+            _ => false,
+        }
+}
+
+#[test]
+fn a_missing_or_fabricated_refusal_cannot_pass_the_verdict() {
+    let local =
+        json!({"admitted":false,"path":"PATH_TYPE_REJECTED","reason":"non_immediate:negation"});
+    let slow = json!({"admitted":true,"path":"PATH_TYPE_SLOW_LLM","reason":null});
+    let denied = json!({"conversation_id":TRIAL,"routing":{"executed_status":"denied_action","reply":NO_CHANGE}});
+    let declined = |turn: &Value, reply, calls, history: &[Value]| {
+        refusal(Expect::Decline, turn, reply, 0, calls, history)
+    };
+    assert!(declined(&local, Some(NO_CHANGE), 0, &[]));
+    assert!(!declined(&local, None, 0, &[]));
+    assert!(!declined(&slow, Some(NO_CHANGE), 0, &[]));
+    for reason in [
+        Value::Null,
+        json!("queue_full"),
+        json!("missing_permission"),
+    ] {
+        let mut failed = local.clone();
+        failed["reason"] = reason;
+        assert!(!declined(&failed, Some(NO_CHANGE), 0, &[]));
+    }
+    assert!(declined(
+        &slow,
+        Some(NO_CHANGE),
+        1,
+        std::slice::from_ref(&denied)
+    ));
+    assert!(!declined(&slow, Some(NO_CHANGE), 1, &[]));
+    assert!(!declined(
+        &slow,
+        Some(DENIED),
+        1,
+        std::slice::from_ref(&denied)
+    ));
+    for status in ["confirmed", "failed", "low_confidence"] {
+        let mut failed = denied.clone();
+        failed["routing"]["executed_status"] = json!(status);
+        assert!(!declined(&slow, Some(NO_CHANGE), 1, &[failed]));
+    }
+    let mut fake = denied.clone();
+    // Denying a permission that was never checked is not this veto, even
+    // when the same incorrect reason was both recorded and spoken.
+    fake["routing"]["reply"] = json!(DENIED);
+    assert!(!declined(
+        &slow,
+        Some(DENIED),
+        1,
+        std::slice::from_ref(&fake)
+    ));
+    assert!(!refusal(
+        Expect::Denied,
+        &slow,
+        Some(DENIED),
+        1,
+        1,
+        std::slice::from_ref(&fake)
+    ));
+    fake["routing"]["reply"] = json!("Listo, encendí la luz.");
+    assert!(!declined(&slow, Some("Listo, encendí la luz."), 1, &[fake]));
+}
