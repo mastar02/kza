@@ -1,6 +1,9 @@
 use std::pin::{Pin, pin};
-use std::task::{Context, Waker};
+use std::sync::Arc;
+use std::task::{Context, Wake, Waker};
 
+use futures_util::FutureExt;
+use tokio::sync::Notify;
 use tokio::time;
 
 use super::*;
@@ -8,11 +11,34 @@ use crate::arbiter::{ArbitrationOutcome, OVERLAP_WINDOW, WakeArbiter, WakeClaim}
 
 const EPOCH: u64 = 9;
 
-fn assert_pending(task: Pin<&mut impl Future<Output = ()>>) {
-    assert!(
-        task.poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
-    );
+// Observe the registered waker independently of the next poll of the
+// future. A blind repoll could read the new value even after a lost wake.
+struct Signal(Notify);
+
+impl Signal {
+    fn fired(&self) -> bool {
+        self.0.notified().now_or_never().is_some()
+    }
+}
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+fn assert_pending(task: Pin<&mut impl Future<Output = ()>>) -> Arc<Signal> {
+    let signal = Arc::new(Signal(Notify::new()));
+    let waker = Waker::from(Arc::clone(&signal));
+    assert!(task.poll(&mut Context::from_waker(&waker)).is_pending());
+    assert!(!signal.fired());
+    signal
+}
+
+async fn history_origin() -> Instant {
+    let t = time::Instant::now().into_std();
+    time::advance(Duration::from_secs(7)).await;
+    t
 }
 
 fn blocked(proof: QuietProof, epoch: u64) {
@@ -53,11 +79,15 @@ fn delayed(arb: &WakeArbiter, time: FrameTime) -> WakeClaim {
 }
 
 fn yielded(claim: WakeClaim, end: FrameTime) {
+    yielded_to(claim, end, "a");
+}
+
+fn yielded_to(claim: WakeClaim, end: FrameTime, room: &str) {
     let (decision, reserve, evidence) = claim.finish_capture(1.0, end, true);
     assert_eq!(
         decision,
         ArbitrationOutcome::Yielded {
-            winner_room: "a".into()
+            winner_room: room.into()
         }
     );
     assert!(reserve.is_none());
@@ -71,9 +101,9 @@ fn won(claim: WakeClaim, end: FrameTime) {
     assert!(evidence.alone);
 }
 
-#[test]
-fn a_primary_in_the_last_verification_gap_wins_even_if_withdrawn() {
-    let t = Instant::now() - Duration::from_secs(7);
+#[tokio::test(start_paused = true)]
+async fn a_primary_in_the_last_verification_gap_wins_even_if_withdrawn() {
+    let t = history_origin().await;
     let arb = WakeArbiter::default();
     let proof = secondary(&arb, t);
     assert!(proof.current());
@@ -101,11 +131,11 @@ fn proof_needs_a_real_capture_matching_the_open_epoch_and_the_full_wait() {
     assert!(secondary(&arb, t).reserve("a", EPOCH, at).is_some());
 }
 
-#[test]
-fn a_send_is_not_a_vote_and_a_failed_send_spends_nothing() {
+#[tokio::test(start_paused = true)]
+async fn a_send_is_not_a_vote_and_a_failed_send_spends_nothing() {
+    let t = history_origin().await;
     for sent in [true, false] {
         let arb = WakeArbiter::default();
-        let t = Instant::now() - Duration::from_secs(7);
         let mut one = None;
         let result = secondary(&arb, t).send_if_current("a", EPOCH, || {
             // Re-entry demonstrates that broadcast holds no arbitration lock.
@@ -125,6 +155,8 @@ fn a_send_is_not_a_vote_and_a_failed_send_spends_nothing() {
 #[tokio::test(start_paused = true)]
 async fn the_verifier_and_the_commit_recheck_share_the_same_deadline() {
     let arb = WakeArbiter::default();
+    let arrived = time::Instant::now().into_std();
+    time::advance(Duration::from_millis(80)).await;
     let start = time::Instant::now();
     let t = start.into_std();
     // The trigger arrived before inference. Both a deadline based on its
@@ -132,7 +164,7 @@ async fn the_verifier_and_the_commit_recheck_share_the_same_deadline() {
     let open = || {
         arb.quiet_proof(t, Duration::ZERO)
             .unwrap()
-            .with_capture(FrameTime::new(t, t - Duration::from_millis(80)).in_epoch(EPOCH))
+            .with_capture(FrameTime::new(t, arrived).in_epoch(EPOCH))
     };
     let (mut early, mut edge, mut ready) = (open(), open(), open());
     blocked(open(), EPOCH);
@@ -142,6 +174,7 @@ async fn the_verifier_and_the_commit_recheck_share_the_same_deadline() {
         proof.extend_capture(FrameTime::new(last, last).in_epoch(EPOCH));
         assert_eq!(proof.through(), t + Duration::from_millis(1500));
     }
+    // Exercise the shared deadline, without running any verifier model.
     let mut wait = pin!(time::sleep_until(ready.through().into()));
     assert_pending(wait.as_mut());
     time::advance(Duration::from_millis(1259)).await;
@@ -153,6 +186,7 @@ async fn the_verifier_and_the_commit_recheck_share_the_same_deadline() {
         ready.through() - time::Instant::now().into_std(),
         Duration::from_nanos(1)
     );
+    assert_pending(wait.as_mut());
     blocked(edge, EPOCH);
     assert!(arb.state.lock().unwrap().deliveries.0.is_empty());
     time::advance(Duration::from_nanos(1)).await;
@@ -166,29 +200,73 @@ async fn the_verifier_and_the_commit_recheck_share_the_same_deadline() {
 
 #[tokio::test(start_paused = true)]
 async fn extension_cannot_create_a_capture_or_rebind_its_epoch() {
+    let t = history_origin().await;
     let arb = WakeArbiter::default();
-    let t = time::Instant::now().into_std() - Duration::from_secs(7);
     let mut absent = arb.quiet_proof(t, Duration::ZERO).unwrap();
     absent.extend_capture(frame(t, 2200));
     blocked(absent, EPOCH);
 
     let mut original = secondary(&arb, t);
-    original.extend_capture(frame(t, 2280).in_epoch(EPOCH + 1));
+    original.extend_capture(frame(t, 4160).in_epoch(EPOCH + 1));
     blocked(original, EPOCH + 1);
     assert!(arb.state.lock().unwrap().deliveries.0.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_foreign_extension_can_only_widen_the_original_duplicate_veto() {
+    let t = history_origin().await;
+    // process_frames fixes one epoch. Even if a synthetic extension breaks
+    // that invariant, only the right edge grows conservatively. No prefix
+    // or permission to publish in the foreign epoch is transferred.
+    let extra = frame(t, 4160)
+        .in_epoch(EPOCH + 1)
+        .with_preroll(Some((frame(t, 100).arrived, frame(t, 200).arrived)));
+    for (extend, offset, epoch, veto) in [
+        (false, 4160, EPOCH, false),
+        (true, 4160, EPOCH, true),
+        (true, 4161, EPOCH, false),
+        (true, 4160, EPOCH + 1, false),
+        (true, 100, EPOCH, false),
+    ] {
+        let arb = WakeArbiter::default();
+        let mut proof = secondary(&arb, t);
+        if extend {
+            proof.extend_capture(extra);
+        }
+        assert_eq!(
+            proof.send_if_current("a", EPOCH, || Ok::<_, ()>(1)),
+            Some(Ok(1))
+        );
+        let at = frame(t, offset).in_epoch(epoch);
+        let claim = delayed(&arb, at);
+        if veto {
+            yielded(claim, at);
+        } else {
+            won(claim, at);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_regressing_extension_cannot_erase_a_measured_or_fallback_end() {
-    let t = time::Instant::now().into_std() - Duration::from_secs(7);
+    let t = history_origin().await;
     let stop = frame(t, 4160);
     let fallback = FrameTime::captured(stop.decided, None, stop.arrived).in_epoch(EPOCH);
     assert!(!fallback.measured);
-    for (end, later) in [(stop, false), (fallback, false), (stop, true)] {
+    let earlier = frame(t, 4080);
+    let missing = FrameTime::captured(earlier.decided, None, earlier.arrived).in_epoch(EPOCH);
+    for (end, regression, later) in [
+        (stop, earlier, false),
+        (stop, earlier, true),
+        (fallback, earlier, false),
+        (fallback, earlier, true),
+        (stop, missing, false),
+        (stop, missing, true),
+    ] {
         let arb = WakeArbiter::default();
         let mut proof = secondary(&arb, t);
         proof.extend_capture(end);
-        proof.extend_capture(frame(t, 4080));
+        proof.extend_capture(regression);
         assert_eq!(
             proof.send_if_current("a", EPOCH, || Ok::<_, ()>(())),
             Some(Ok(()))
@@ -213,23 +291,30 @@ async fn a_regressing_extension_cannot_erase_a_measured_or_fallback_end() {
 #[cfg(panic = "unwind")]
 #[tokio::test(start_paused = true)]
 async fn unwind_during_send_leaves_a_terminal_duplicate_veto() {
-    let arb = WakeArbiter::default();
-    let t = time::Instant::now().into_std() - Duration::from_secs(7);
-    let mut entered = false;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        secondary(&arb, t).send_if_current("a", EPOCH, || -> Result<(), ()> {
-            entered = true;
-            panic!("synthetic failure after entering broadcast")
-        })
-    }));
-    assert!(entered && result.is_err());
-    let claim = delayed(&arb, frame(t, 2100));
-    assert!(claim.in_flight.is_none());
-    yielded(claim, frame(t, 2180));
+    let t = history_origin().await;
+    for offset in [2100, 4160] {
+        let arb = WakeArbiter::default();
+        let mut entered = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            secondary(&arb, t).send_if_current("a", EPOCH, || -> Result<(), ()> {
+                entered = true;
+                panic!("synthetic failure after entering broadcast")
+            })
+        }));
+        assert!(entered && result.is_err());
+        let claim = delayed(&arb, frame(t, offset));
+        assert!(claim.in_flight.is_none());
+        if offset == 2100 {
+            yielded(claim, frame(t, 2180));
+        } else {
+            won(claim, frame(t, 4240));
+        }
+    }
 }
 
-#[test]
-fn only_the_original_capture_and_its_voiced_prefix_count() {
+#[tokio::test(start_paused = true)]
+async fn only_the_original_capture_and_its_voiced_prefix_count() {
+    let t = history_origin().await;
     for (trigger, last, prefix, expected) in [
         (0, 1999, None, false),
         (0, 2000, None, true),
@@ -240,7 +325,6 @@ fn only_the_original_capture_and_its_voiced_prefix_count() {
         (4000, 4010, Some((100, 150)), false),
         (5000, 5500, None, false),
     ] {
-        let t = Instant::now() - Duration::from_secs(7);
         let arb = WakeArbiter::default();
         assert_eq!(
             secondary(&arb, t).send_if_current("a", EPOCH, || Ok::<_, ()>(1)),
@@ -258,10 +342,10 @@ fn only_the_original_capture_and_its_voiced_prefix_count() {
     }
 }
 
-#[test]
-fn a_late_secondary_can_have_a_voiced_prefix_before_its_trigger() {
+#[tokio::test(start_paused = true)]
+async fn a_late_secondary_can_have_a_voiced_prefix_before_its_trigger() {
+    let t = history_origin().await;
     for last in [199, 200] {
-        let t = Instant::now() - Duration::from_secs(7);
         let arb = WakeArbiter::default();
         let start =
             frame(t, 2500).with_preroll(Some((frame(t, 200).arrived, frame(t, 300).arrived)));
@@ -284,9 +368,9 @@ fn a_late_secondary_can_have_a_voiced_prefix_before_its_trigger() {
     }
 }
 
-#[test]
-fn one_room_and_new_epochs_keep_their_own_boundaries() {
-    let t = Instant::now() - Duration::from_secs(7);
+#[tokio::test(start_paused = true)]
+async fn one_room_and_new_epochs_keep_their_own_boundaries() {
+    let t = history_origin().await;
     for (room, epoch) in [("a", EPOCH), ("b", EPOCH + 1)] {
         let arb = WakeArbiter::default();
         assert_eq!(
@@ -302,8 +386,8 @@ fn one_room_and_new_epochs_keep_their_own_boundaries() {
 
 #[tokio::test(start_paused = true)]
 async fn settle_allows_a_concurrent_failure_without_waiting_for_the_timeout() {
+    let t = history_origin().await;
     let now = time::Instant::now();
-    let t = now.into_std() - Duration::from_secs(7);
     let arb = WakeArbiter::default();
     let permit = pending(&arb, t);
     let mut claim = delayed(&arb, frame(t, 2100));
@@ -313,67 +397,119 @@ async fn settle_allows_a_concurrent_failure_without_waiting_for_the_timeout() {
         let mut wait = pin!(claim.settle_delivery(end));
         assert_pending(wait.as_mut());
         time::advance(Duration::from_millis(19)).await;
-        assert_pending(wait.as_mut());
+        let registered = assert_pending(wait.as_mut());
+        // Keep the channel open to isolate cancellation from sender closure.
+        let open = permit.0.clone();
         drop(permit);
-        wait.await;
+        assert_eq!(*open.borrow(), Outcome::Cancelled);
+        assert!(registered.fired());
+        assert!(wait.now_or_never().is_some());
     }
     assert_eq!(now.elapsed(), Duration::from_millis(19));
     won(claim, end);
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_unresolved_handoff_cannot_authorize_a_second_delivery() {
-    let now = time::Instant::now();
-    let t = now.into_std() - Duration::from_secs(7);
-    let arb = WakeArbiter::default();
-    // The two reservations are 2 s apart, but each overlaps the primary.
-    // Resolving the first at 19 ms must leave just 1 ms for the other.
-    let first = arb
-        .quiet_proof(t, Duration::ZERO)
-        .unwrap()
-        .with_capture(frame(t, 0))
-        .reserve("c", EPOCH, now.into_std())
-        .unwrap();
-    let permit = pending(&arb, t);
-    let mut claim = delayed(&arb, frame(t, 1000));
-    assert_eq!(claim.in_flight.as_ref().unwrap().pending.len(), 2);
-    let end = frame(t, 1080);
-    {
-        let mut wait = pin!(claim.settle_delivery(end));
-        assert_pending(wait.as_mut());
-        time::advance(Duration::from_millis(19)).await;
-        assert_pending(wait.as_mut());
-        drop(first);
-        assert_pending(wait.as_mut());
-        time::advance(Duration::from_millis(1)).await;
-        time::timeout(Duration::from_secs(1), wait).await.unwrap();
+async fn commit_wakes_at_contact_with_the_trigger_or_its_prefix_before_sender_drop() {
+    let t = history_origin().await;
+    for (prefix, edge) in [(None, 2000), (Some((200, 300)), 200)] {
+        let arb = WakeArbiter::default();
+        let now = time::Instant::now();
+        let start = frame(t, 2000)
+            .with_preroll(prefix.map(|(x, y)| (frame(t, x).arrived, frame(t, y).arrived)));
+        let permit = secondary(&arb, t)
+            .with_capture(start)
+            .reserve("a", EPOCH, now.into_std())
+            .unwrap();
+        let mut claim = delayed(&arb, frame(t, 0));
+        let end = frame(t, edge);
+        {
+            let mut wait = pin!(claim.settle_delivery(end));
+            let registered = assert_pending(wait.as_mut());
+            time::advance(Duration::from_millis(19)).await;
+            assert!(!registered.fired());
+            assert_eq!(permit.0.send_replace(Outcome::Sent), Outcome::Pending);
+            // Closing the channel must not mask a missing change notification.
+            assert!(registered.fired());
+            assert!(wait.now_or_never().is_some());
+        }
+        assert_eq!(now.elapsed(), Duration::from_millis(19));
+        yielded(claim, end);
+        drop(permit);
     }
-    assert_eq!(now.elapsed(), Duration::from_millis(20));
-    yielded(claim, end);
-    drop(permit);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unresolved_handoff_cannot_authorize_a_second_delivery() {
+    let t = history_origin().await;
+    for sent in [false, true] {
+        let now = time::Instant::now();
+        let arb = WakeArbiter::default();
+        // The two reservations are 2 s apart, but each overlaps the primary.
+        // Resolving the first at 19 ms must leave just 1 ms for the other.
+        let first = arb
+            .quiet_proof(t, Duration::ZERO)
+            .unwrap()
+            .with_capture(frame(t, 0))
+            .reserve("c", EPOCH, now.into_std())
+            .unwrap();
+        let permit = pending(&arb, t);
+        let mut claim = delayed(&arb, frame(t, 1000));
+        assert_eq!(claim.in_flight.as_ref().unwrap().pending.len(), 2);
+        let end = frame(t, 1080);
+        {
+            let mut wait = pin!(claim.settle_delivery(end));
+            assert_pending(wait.as_mut());
+            time::advance(Duration::from_millis(19)).await;
+            let registered = assert_pending(wait.as_mut());
+            if sent {
+                assert_eq!(first.0.send_replace(Outcome::Sent), Outcome::Pending);
+            } else {
+                drop(first);
+            }
+            assert!(registered.fired());
+            let deadline = assert_pending(wait.as_mut());
+            // Leave the handoff parked. Only the timer can signal it now.
+            // This timeout is a hang guard on the paused clock.
+            time::timeout(Duration::from_secs(1), deadline.0.notified())
+                .await
+                .unwrap();
+            assert_eq!(now.elapsed(), Duration::from_millis(20));
+            assert!(wait.now_or_never().is_some());
+        }
+        assert_eq!(now.elapsed(), Duration::from_millis(20));
+        yielded_to(claim, end, if sent { "c" } else { "a" });
+        drop(permit);
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn cancelling_the_wait_does_not_cancel_the_sender() {
+    let t = history_origin().await;
     let now = time::Instant::now();
-    let t = now.into_std() - Duration::from_secs(7);
     let arb = WakeArbiter::default();
-    let permit = pending(&arb, t);
-    let mut claim = delayed(&arb, frame(t, 2100));
-    let end = frame(t, 2180);
-    {
-        let mut wait = pin!(claim.settle_delivery(end));
-        assert_pending(wait.as_mut());
-    }
+    let status = || arb.state.lock().unwrap().deliveries.0[0].status();
+    let sent = secondary(&arb, t).send_if_current("a", EPOCH, || {
+        let mut claim = delayed(&arb, frame(t, 2100));
+        let end = frame(t, 2180);
+        {
+            let mut wait = pin!(claim.settle_delivery(end));
+            assert_pending(wait.as_mut());
+        }
+        assert!(claim.in_flight.is_none());
+        assert_eq!(status(), Outcome::Pending);
+        yielded(claim, end);
+        Ok::<_, ()>(1)
+    });
+    assert_eq!(sent, Some(Ok(1)));
+    assert_eq!(status(), Outcome::Sent);
     assert_eq!(now.elapsed(), Duration::ZERO);
-    yielded(claim, end);
-    drop(permit);
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_earlier_nonoverlapping_capture_does_not_wait_for_a_pending_send() {
+    let t = history_origin().await;
     let now = time::Instant::now();
-    let t = now.into_std() - Duration::from_secs(7);
     let arb = WakeArbiter::default();
     let permit = pending(&arb, t);
     // At begin, the eventual endpoint could still reach the secondary.
