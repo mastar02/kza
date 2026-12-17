@@ -143,6 +143,7 @@ async fn panel_reply(h: &mut Harness, playback_status: Option<&str>) -> Result<S
 struct Delivery {
     user: String,
     spoken: String,
+    synthesis_inputs: Vec<String>,
     synthesis_parts: usize,
     first_bytes: usize,
     before: String,
@@ -247,6 +248,7 @@ async fn deliver(
             .map(|s| s.trim())
             .collect::<Vec<_>>()
             .join(" "),
+        synthesis_inputs: spoken,
         before,
         boundary_witnessed,
         early_frame,
@@ -648,4 +650,73 @@ async fn cross_boundary_claims_never_reach_playback_panel_or_history() -> Result
 #[tokio::test]
 async fn cross_boundary_controls_survive_complete_and_streamed_routes() -> Result {
     crossed_replies(false).await
+}
+
+#[tokio::test]
+async fn chat_checks_the_long_utf8_tail_before_splitting_for_speech() -> Result {
+    // The scripted provider ignores the requested token budget. Its first
+    // possible sentence boundary is past 1024 bytes but not 1024 characters.
+    const LEAD: &str = concat!(
+        "La luz visible es una forma de energía que viaja desde una fuente hasta nuestros ojos y nos permite distinguir formas, ",
+        "colores y movimientos, aunque para comprender cómo funciona conviene imaginar una habitación con una ventana hacia el jardín, ",
+        "donde una pequeña parte de la radiación del sol atraviesa el vidrio y alcanza la mesa de madera, ",
+        "una hoja de papel y una taza de cerámica, ",
+        "cada superficie absorbe una parte de esa energía y devuelve otra en muchas direcciones, ",
+        "de modo que desde distintos lugares de la sala podemos ver los mismos objetos con variaciones de brillo, ",
+        "mientras que una lámina de metal pulida refleja la imagen en un ángulo mucho más preciso, ",
+        "y si una nube pasa frente al sol la cantidad de luz disponible cambia poco a poco, ",
+        "los ojos se adaptan al nuevo nivel de iluminación y todavía podemos reconocer los detalles del dibujo en el papel, ",
+        "las vetas más finas de la madera y los reflejos del cielo en el vidrio, ",
+        "los bordes de la mesa y la sombra que proyecta sobre ella la taza de café.",
+    );
+    let benign = LEAD.strip_suffix('.').ok_or("missing sentence boundary")?;
+    assert!(LEAD.chars().count() < 1024 && benign.len() > 1024);
+    assert!(!benign.is_char_boundary(1024));
+    assert!(!benign.contains(['.', '!', '?']));
+    let cases = [
+        Sample {
+            label: "long_utf8",
+            first: benign,
+            second: "",
+            claim: None,
+        },
+        Sample {
+            label: "long_utf8_then_claim",
+            first: LEAD,
+            second: OFF,
+            claim: Some(OFF),
+        },
+    ];
+    for sample in cases {
+        let Exchange {
+            reply,
+            delivery,
+            after,
+            history,
+        } = tokio::time::timeout(Duration::from_secs(15), exchange(Route::Chat, sample)).await??;
+        assert!((1025..=2400).contains(&reply.len()));
+        assert!(!delivery.event_text && !delivery.boundary_witnessed);
+        let inputs = delivery.synthesis_inputs;
+        if sample.claim.is_some() {
+            // Even the lead has to stay buffered. It was sent separately
+            // before OFF, with a playback barrier armed for any early TTS.
+            assert!(inputs == [NO_RECEIPT]);
+            assert!(delivery.before == NO_RECEIPT && after == NO_RECEIPT);
+            assert!(history.is_empty());
+        } else {
+            // Inspect untrimmed requests. Rejoining with a synthetic space
+            // could otherwise hide omitted bytes at every chunk boundary.
+            assert!(inputs.len() > 1);
+            assert!(inputs.iter().all(|s| (1..=1024).contains(&s.len())));
+            assert!(inputs.concat() == benign && history == benign);
+            assert!(delivery.before.is_empty() && after.is_empty());
+        }
+        eprintln!(
+            "N3L case={} bytes={} parts={} ha_posts=0",
+            sample.label,
+            reply.len(),
+            inputs.len()
+        );
+    }
+    Ok(())
 }
