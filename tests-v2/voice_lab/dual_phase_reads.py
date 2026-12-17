@@ -236,7 +236,7 @@ def run(root, label, pin, order, out, seal=None, *, reader=None):
     require(_body(out, sha(body)) == (body, columns), "sfw2_published")
     # Keep tables in actual inference order, including the order of clips
     # within a case. Only the scorer may normalize complete groups of rows.
-    return cases, events, columns, record
+    return cases, events, {arm: columns[arm] for arm in events}, record
 
 
 def main(argv=None):
