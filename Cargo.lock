@@ -1505,6 +1505,7 @@ dependencies = [
  "chrono-tz",
  "futures-util",
  "hyper-util",
+ "nexa-audiod",
  "nexa-config",
  "nexa-ha",
  "nexa-household",
