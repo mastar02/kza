@@ -10,10 +10,12 @@ use ring::{
     aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, Tag, UnboundKey},
     rand::{SecureRandom, SystemRandom},
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use super::{FRAME_SAMPLES, Frame, Totals};
 
+mod credential;
+use credential::{Access, Credential, View};
 mod live;
 
 const CAPACITY: usize = 150;
@@ -153,7 +155,7 @@ pub(crate) struct SealedLive {
 struct State {
     // A revoked/expired opaque lease remains spent, even on a late refresh.
     lease: u64,
-    key: Zeroizing<[u8; 32]>,
+    key: Option<Arc<Credential>>,
     counter: u64,
     window: Option<(Instant, Clock)>,
     slots: Vec<Slot>,
@@ -162,9 +164,12 @@ struct State {
 impl State {
     fn discard(&mut self) {
         self.window = None;
-        // This can run on the producer when a lease has expired. Erase
-        // the only long-lived key and drop encrypted slots in constant time.
-        self.key.zeroize();
+        // Revocation is visible to any operation already in progress.
+        // The only long-lived strong handle is here. A synchronous AEAD
+        // borrower drops its handle before returning, never in a queue.
+        if let Some(key) = self.key.take() {
+            key.retire();
+        }
         self.slots.clear();
     }
 
@@ -179,7 +184,7 @@ impl State {
         }
     }
 
-    // One sequence per key, shared by peer fragments and live windows.
+    // One sequence per key for peer fragments (zero nonce prefix).
     // Once claimed, a nonce stays spent even if the operation fails.
     fn next_counter(&mut self) -> Option<u64> {
         self.counter = self.counter.checked_add(1)?;
@@ -187,9 +192,7 @@ impl State {
     }
 
     fn cipher(&self) -> Option<LessSafeKey> {
-        Some(LessSafeKey::new(
-            UnboundKey::new(&CHACHA20_POLY1305, &*self.key).ok()?,
-        ))
+        self.key.as_ref()?.cipher()
     }
 }
 
@@ -198,6 +201,7 @@ struct Inner {
     attached: AtomicBool,
     incarnation: AtomicU64,
     state: Mutex<State>,
+    live: Mutex<Option<View>>,
 }
 
 #[derive(Clone, Default)]
@@ -266,22 +270,26 @@ impl OtherRing {
                     *slot = Slot::empty();
                 }
             }
+            state.publish(&self.0.live);
             return true;
         }
         state.discard();
         self.invalidate();
         state.lease = lease;
-        if self.incarnation().is_none()
-            || state.slots.try_reserve_exact(CAPACITY).is_err()
-            || SystemRandom::new().fill(&mut *state.key).is_err()
-        {
+        if self.incarnation().is_none() || state.slots.try_reserve_exact(CAPACITY).is_err() {
             state.discard();
             return false;
         }
+        let Some(key) = Credential::fresh() else {
+            state.discard();
+            return false;
+        };
+        state.key = Some(key);
         state.counter = 0;
         state.slots.resize_with(CAPACITY, Slot::empty);
         let now = Clock::now();
         state.window = Some((now.monotonic, now));
+        state.publish(&self.0.live);
         true
     }
 

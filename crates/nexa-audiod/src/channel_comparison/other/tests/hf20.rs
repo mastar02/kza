@@ -32,14 +32,18 @@ fn in_place_across_renewal_and_interleaved_fragments_on_both_channels() {
         let pcm = active();
         let ptr = pcm.as_ptr();
         let first = ring.seal_live(t, LEASE, pcm).unwrap();
-        assert_eq!(first.counter, 26);
+        assert_eq!(first.counter, 1);
+        assert_ne!(
+            live::live_nonce(first.counter).as_ref(),
+            nonce(first.counter).as_ref()
+        );
         assert!(
             std::ptr::eq(first.bytes.as_ptr(), ptr)
                 && first.bytes.as_slice() != active().as_slice()
         );
         assert!(ring.grant(LEASE));
 
-        // Two further seals of the same peer frame use counters 27, 28.
+        // The independent peer sequence continues with counters 26, 27.
         for n in [319, N - 319] {
             let before = tx.stereo_snapshot(Some(0));
             tx.try_push_compared(&[123. / 32768.; N][..n], &stereo[..2 * n], live, before)
@@ -48,7 +52,7 @@ fn in_place_across_renewal_and_interleaved_fragments_on_both_channels() {
         assert_eq!(rx.try_read(&mut [0.; N]), N);
         let next = totals(&[rx.take_channels(DEMAND).unwrap()]);
         let second = ring.seal_live(t, LEASE, active()).unwrap();
-        assert_eq!(second.counter, 29);
+        assert_eq!(second.counter, 2);
         assert!(first.bytes.as_slice() != second.bytes.as_slice());
         assert!(ring.open_live(t, LEASE, second).unwrap().as_slice() == active().as_slice());
         let plain = ring.open_live(t, LEASE, first).unwrap();
@@ -58,9 +62,9 @@ fn in_place_across_renewal_and_interleaved_fragments_on_both_channels() {
         );
         assert!(ring.read(next, LEASE).unwrap().as_slice() == (-87_i16).to_le_bytes().repeat(N));
         let state = ring.0.state.lock().unwrap();
-        assert_eq!(state.counter, 29);
+        assert_eq!(state.counter, 27);
         assert_eq!(state.slots.len(), CAPACITY);
-        assert_eq!(state.slots[26].counter, 28);
+        assert_eq!(state.slots[26].counter, 27);
     }
 }
 
@@ -128,7 +132,7 @@ fn payload_tag_nonce_and_issuance_are_authenticated() {
             .cipher()
             .unwrap()
             .open_in_place_separate_tag(
-                nonce(s.counter),
+                live::live_nonce(s.counter),
                 block.aad(),
                 s.tag,
                 s.bytes.as_mut_slice(),
@@ -163,7 +167,8 @@ fn no_crossing_between_intervals_generations_leases_or_keys() {
     assert!(ring.open_live(fresh, LEASE + 1, s).is_none());
     assert!(ring.seal_live(t, LEASE + 1, active()).is_none());
     let s = ring.seal_live(fresh, LEASE + 1, active()).unwrap();
-    ring.0.state.lock().unwrap().key[0] ^= 1;
+    let different = Credential::fresh().unwrap();
+    ring.0.live.lock().unwrap().as_mut().unwrap().key = Arc::downgrade(&different);
     assert!(ring.open_live(fresh, LEASE + 1, s).is_none());
 }
 
@@ -184,10 +189,14 @@ fn invalidation_revoke_and_paused_permission_fail_closed() {
     assert!(ring.grant(LEASE + 1));
     let t = interval(&mut tx, &mut rx);
     let s = ring.seal_live(t, LEASE + 1, active()).unwrap();
-    ring.0.state.lock().unwrap().window.as_mut().unwrap().1.wall -= Duration::from_secs(1);
+    {
+        let mut state = ring.0.state.lock().unwrap();
+        state.window.as_mut().unwrap().1.wall -= Duration::from_secs(1);
+        state.publish(&ring.0.live);
+    }
     assert!(ring.open_live(t, LEASE + 1, s).is_none());
     assert!(!ring.grant(LEASE + 1));
-    assert!(ring.0.state.lock().unwrap().key.iter().all(|&v| v == 0));
+    assert!(ring.0.state.lock().unwrap().key.is_none());
     assert!(ring.grant(LEASE + 2));
     let t = interval(&mut tx, &mut rx);
     let s = ring.seal_live(t, LEASE + 2, active()).unwrap();
@@ -196,6 +205,7 @@ fn invalidation_revoke_and_paused_permission_fail_closed() {
         let (_, refreshed) = state.window.as_mut().unwrap();
         refreshed.monotonic -= TTL;
         refreshed.wall -= TTL;
+        state.publish(&ring.0.live);
     }
     assert!(ring.open_live(t, LEASE + 2, s).is_none());
     assert!(!ring.grant(LEASE + 2));
@@ -223,17 +233,19 @@ fn neither_a_refresh_nor_a_clock_discrepancy_buys_more_time() {
     let s = {
         let mut state = ring.0.state.lock().unwrap();
         state.window.as_mut().unwrap().0 -= deadline;
+        state.publish(&ring.0.live);
+        let access = ring.access(LEASE).unwrap();
         let mut issued = Clock::now();
         issued.monotonic -= deadline;
         issued.wall -= deadline;
-        let counter = state.next_counter().unwrap();
+        let counter = access.key.reserve().unwrap();
         let mut bytes = active();
         let tag = state
             .cipher()
             .unwrap()
             .seal_in_place_separate_tag(
-                nonce(counter),
-                state.live_aad(&t, issued).unwrap(),
+                live::live_nonce(counter),
+                access.live_aad(&t, issued).unwrap(),
                 bytes.as_mut_slice(),
             )
             .unwrap();
@@ -255,18 +267,66 @@ fn contention_and_counter_exhaustion_never_rewind_or_consume_peer_slots() {
     let t = interval(&mut tx, &mut rx);
     let s = ring.seal_live(t, LEASE, active()).unwrap();
     {
-        let mut state = ring.0.state.lock().unwrap();
+        let _busy = ring.0.live.lock().unwrap();
         assert!(ring.seal_live(t, LEASE, active()).is_none());
         assert!(ring.open_live(t, LEASE, s).is_none());
-        assert_eq!(state.counter, 26);
-        state.counter = u64::MAX - 1;
+        let state = ring.0.state.lock().unwrap();
+        assert_eq!(state.counter, 25);
+        state.key.as_ref().unwrap().set_counter(u64::MAX - 1);
     }
     let last = ring.seal_live(t, LEASE, active()).unwrap();
     assert_eq!(last.counter, u64::MAX);
     assert!(ring.grant(LEASE));
     assert!(ring.seal_live(t, LEASE, active()).is_none());
-    assert!(write(&mut tx, &mut rx, -87).other.is_none());
-    assert_eq!(ring.0.state.lock().unwrap().counter, u64::MAX);
+    assert!(write(&mut tx, &mut rx, -87).other.is_some());
+    assert_eq!(ring.0.state.lock().unwrap().counter, 26);
     assert!(ring.open_live(t, LEASE, last).unwrap().as_slice() == active().as_slice());
     assert!(ring.read(t, LEASE).is_some());
+}
+
+#[test]
+fn an_in_flight_borrow_is_invalidated_even_if_the_view_is_busy() {
+    let (ring, mut tx, mut rx) = setup();
+    let t = interval(&mut tx, &mut rx);
+    let access = ring.access(LEASE).unwrap();
+    let packet = ring.seal_live(t, LEASE, active()).unwrap();
+    let weak = Arc::downgrade(&access.key);
+    assert!(access.current(&ring, &t).is_some());
+    let _busy = ring.0.live.lock().unwrap();
+    ring.clear();
+    assert!(access.key.cipher().is_none());
+    assert!(access.current(&ring, &t).is_none());
+    // A missed announcement cannot hold up the producer or restore access.
+    assert!(ring.grant(LEASE + 1));
+    let new = interval(&mut tx, &mut rx);
+    assert!(ring.read(new, LEASE + 1).is_some());
+    drop(_busy);
+    assert!(ring.open_live(t, LEASE, packet).is_none());
+    assert!(ring.seal_live(new, LEASE + 1, active()).is_none());
+    drop(access);
+    assert!(weak.upgrade().is_none());
+    assert!(ring.grant(LEASE + 1));
+    let next = ring.seal_live(new, LEASE + 1, active()).unwrap();
+    assert_eq!(next.counter, 1);
+    assert!(ring.open_live(new, LEASE + 1, next).is_some());
+}
+
+#[test]
+fn producer_expiry_without_rekey_retires_all_reset_access() {
+    let (ring, mut tx, mut rx) = setup();
+    let t = interval(&mut tx, &mut rx);
+    let packet = ring.seal_live(t, LEASE, active()).unwrap();
+    let access = ring.access(LEASE).unwrap();
+    {
+        let mut state = ring.0.state.lock().unwrap();
+        let refresh = &mut state.window.as_mut().unwrap().1;
+        refresh.monotonic -= TTL;
+        refresh.wall -= TTL;
+    }
+    assert!(ring.snapshot(0).is_none());
+    assert!(ring.still_current(&t));
+    assert!(access.key.cipher().is_none());
+    assert!(ring.open_live(t, LEASE, packet).is_none());
+    assert!(ring.seal_live(t, LEASE, active()).is_none());
+    assert!(!ring.grant(LEASE));
 }

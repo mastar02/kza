@@ -1,5 +1,5 @@
 //! HF20. A single in-place operation on caller-verified active S16. Keep
-//! the key inside the lease lock, never across scheduling or inference.
+//! each synchronous use of the key local, never across scheduling or inference.
 //! The caller separately checks consent and age from the actual frame end.
 use super::*;
 
@@ -17,7 +17,15 @@ impl Clock {
     }
 }
 
-impl State {
+// A fixed, nonzero prefix separates this sequence from every peer fragment
+// even if both counters are equal. The lease key is unchanged on renewal.
+pub(super) fn live_nonce(counter: u64) -> Nonce {
+    let mut n = *b"HF20........";
+    n[4..].copy_from_slice(&counter.to_le_bytes());
+    Nonce::assume_unique_for_key(n)
+}
+
+impl Access {
     pub(super) fn live_aad(&self, totals: &Totals, issued: Clock) -> Option<Aad<[u8; 77]>> {
         let span = totals.other?;
         if totals.frames != FRAMES || totals.live > 1 || totals.generation == 0 {
@@ -31,7 +39,7 @@ impl State {
             generation: totals.generation,
             live: totals.live,
         };
-        let age = issued.monotonic.checked_duration_since(self.window?.0)?;
+        let age = issued.monotonic.checked_duration_since(self.opened)?;
         let wall = issued.wall.duration_since(SystemTime::UNIX_EPOCH).ok()?;
         let mut aad = [0; 77];
         aad[..8].copy_from_slice(b"hf20live");
@@ -45,11 +53,6 @@ impl State {
 }
 
 impl OtherRing {
-    fn live_clock(&self, state: &mut State, totals: &Totals, lease: u64) -> Option<Clock> {
-        let now = state.current()?;
-        (lease != 0 && state.lease == lease && self.still_current(totals)).then_some(now)
-    }
-
     pub(crate) fn seal_live(
         &self,
         totals: Totals,
@@ -59,16 +62,17 @@ impl OtherRing {
         if pcm.len() != LENGTH {
             return None;
         }
-        let mut state = self.0.state.try_lock().ok()?;
-        let issued = self.live_clock(&mut state, &totals, lease)?;
-        let aad = state.live_aad(&totals, issued)?;
-        let counter = state.next_counter()?;
-        let tag = state
+        let access = self.access(lease)?;
+        let issued = access.current(self, &totals)?;
+        let aad = access.live_aad(&totals, issued)?;
+        let counter = access.key.reserve()?;
+        let tag = access
+            .key
             .cipher()?
-            .seal_in_place_separate_tag(nonce(counter), aad, pcm.as_mut_slice())
+            .seal_in_place_separate_tag(live_nonce(counter), aad, pcm.as_mut_slice())
             .ok()?;
         // invalidate() is lock-free, including during either AEAD operation.
-        if !issued.live_at(self.live_clock(&mut state, &totals, lease)?) {
+        if !issued.live_at(access.current(self, &totals)?) {
             return None;
         }
         Some(SealedLive {
@@ -88,28 +92,23 @@ impl OtherRing {
         if sealed.bytes.len() != LENGTH {
             return None;
         }
-        let mut state = self.0.state.try_lock().ok()?;
-        if !sealed
-            .issued
-            .live_at(self.live_clock(&mut state, &totals, lease)?)
-        {
+        let access = self.access(lease)?;
+        if !sealed.issued.live_at(access.current(self, &totals)?) {
             return None;
         }
-        let aad = state.live_aad(&totals, sealed.issued)?;
-        state
+        let aad = access.live_aad(&totals, sealed.issued)?;
+        access
+            .key
             .cipher()?
             .open_in_place_separate_tag(
-                nonce(sealed.counter),
+                live_nonce(sealed.counter),
                 aad,
                 sealed.tag,
                 sealed.bytes.as_mut_slice(),
                 0..,
             )
             .ok()?;
-        if !sealed
-            .issued
-            .live_at(self.live_clock(&mut state, &totals, lease)?)
-        {
+        if !sealed.issued.live_at(access.current(self, &totals)?) {
             return None;
         }
         Some(sealed.bytes)
