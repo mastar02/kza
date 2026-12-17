@@ -6,6 +6,88 @@ use nexa_proto::v1::ReviewIncomplete;
 const SINCE: u64 = 1_000;
 const NOW: u64 = 14_000;
 
+#[test]
+fn cap_levels_are_bound_to_the_row_and_cannot_change_the_audio_or_quota() {
+    let mut a = Archive::new().unwrap();
+    let pcm = bytes();
+    let size = pcm.len() + 3 * MAX_TEXT + ROW_OVERHEAD + super::super::signal_trials::RESERVATION;
+    a.max_bytes = 8 * size;
+    let sample = [0, 25, 0];
+    assert!(a.insert_capped(0, SINCE, &meta(1), &pcm, Some(&sample), NOW));
+    assert_eq!(a.used, size);
+    assert!(!a.insert_capped(0, SINCE, &meta(2), &pcm, Some(&sample), NOW));
+    assert_eq!((a.skipped, a.evicted), (1, 0));
+    let row = &a.rows[0];
+    let raw = row.cap_levels.as_ref().unwrap();
+    assert!(raw.reserved_bytes() <= CAP_BYTES);
+    assert!(
+        a.cipher
+            .open(row.index + 1, 0, Part::CapLevels, raw)
+            .is_none()
+    );
+    assert!(a.cipher.open(row.index, 1, Part::CapLevels, raw).is_none());
+    assert!(a.cipher.open(row.index, 0, Part::Audio, raw).is_none());
+    assert!(row.read_cap_levels(&Cipher::new().unwrap()).is_none());
+    let (id, request) = a.next("es").unwrap();
+    // The second reader pads 250 ms at either end. The comparison
+    // consumes the unmodified signal, without either pad.
+    let padded = &request.pcm_f32le;
+    assert_eq!(padded.len(), pcm.len() + 32_000);
+    assert!(padded[..16_000].iter().all(|&x| x == 0));
+    assert!(padded[16_000..16_000 + pcm.len()] == pcm);
+    assert!(padded[16_000 + pcm.len()..].iter().all(|&x| x == 0));
+    a.finish(id, Err(Failure::Operation));
+    let (_, review) = a.comparison(20_000).unwrap();
+    assert!(review.pcm_f32le == pcm);
+    assert!(review.include_literal_probe);
+    assert_eq!(a.used, size);
+    a.forget(&meta(1).utterance_id);
+    assert!(a.rows.is_empty() && a.used == 0);
+}
+
+#[test]
+fn cap_levels_never_open_on_an_older_projection_or_acoustic_counts() {
+    let mut a = Archive::new().unwrap();
+    assert!(a.insert_capped(0, SINCE, &meta(1), &bytes(), Some(&[0, 25, 142]), NOW));
+    let full = a
+        .private_page(0, "fixture", 0, NOW, Detail::CapLevels)
+        .unwrap();
+    assert_eq!(
+        full["rows"][0]["evaluation"]["cap_levels"],
+        serde_json::json!({"live":0,"ch0_dbfs":-24,"ch1_dbfs":-141})
+    );
+    a.rows[0].cap_levels = Some(Zeroizing::new(
+        a.cipher.seal(2, 0, Part::CapLevels, &[0, 25, 142]).unwrap(),
+    ));
+    assert!(
+        a.private_page(0, "fixture", 0, NOW, Detail::CapLevels)
+            .is_none()
+    );
+    let prior = a
+        .private_page(0, "fixture", 0, NOW, Detail::LiteralProbe)
+        .unwrap();
+    assert!(!prior.to_string().contains("cap_levels"));
+    for origin in [true, false] {
+        let counts = a.acoustic_page(0, "fixture", 0, NOW, origin).unwrap();
+        assert!(!counts.to_string().contains("cap_levels"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cap_levels_expire_with_the_earliest_sample_under_either_clock() {
+    let until = meta(1).audio_start_bound_unix_ms + LIFETIME.as_millis() as u64;
+    for monotonic in [true, false] {
+        let mut a = Archive::new().unwrap();
+        assert!(a.insert_capped(0, SINCE, &meta(1), &bytes(), Some(&[0, 25, 0]), NOW));
+        assert!(a.rows[0].cap_levels.is_some());
+        if monotonic {
+            tokio::time::advance(Duration::from_millis(until - NOW)).await;
+        }
+        assert!(a.purge(if monotonic { NOW } else { until }));
+        assert!(a.rows.is_empty() && a.used == 0);
+    }
+}
+
 pub(super) fn meta(id: u64) -> ReviewIncomplete {
     ReviewIncomplete {
         room_id: "fixture".into(),

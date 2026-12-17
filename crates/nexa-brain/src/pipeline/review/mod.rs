@@ -529,6 +529,8 @@ struct PageRequest {
     command_origin: bool,
     #[serde(default, deserialize_with = "explicit_detail")]
     literal_probe: bool,
+    #[serde(default, deserialize_with = "explicit_detail")]
+    cap_levels: bool,
 }
 
 fn explicit_detail<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -734,10 +736,13 @@ impl Review {
             || (q.acoustic_only && !q.signal_bands)
             || (q.command_origin && !q.acoustic_only)
             || (q.literal_probe && (!q.signal_bands || q.acoustic_only || q.command_origin))
+            || (q.cap_levels && !q.literal_probe)
         {
             return Err(invalid());
         }
-        let detail = if q.literal_probe {
+        let detail = if q.cap_levels {
+            archive::Detail::CapLevels
+        } else if q.literal_probe {
             archive::Detail::LiteralProbe
         } else if q.signal_bands {
             archive::Detail::SignalBands

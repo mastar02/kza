@@ -36,6 +36,7 @@ async fn exchange(h: &Harness, epoch: Option<u64>) -> Result<Link> {
         .try_send(ReviewFrame {
             body: Some(Frame::Hello(ReviewHello {
                 capture_epoch: epoch,
+                cap_levels: false,
             })),
         })
         .map_err(|_| tonic::Status::internal("fixture greeting"))?;

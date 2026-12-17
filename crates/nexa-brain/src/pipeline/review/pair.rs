@@ -174,12 +174,20 @@ impl Review {
                 since_unix_ms: now,
                 room_ids,
                 incomplete_keys: Vec::new(),
+                cap_levels: false,
             },
         })
     }
 }
 
 impl Session {
+    /// Opt in only on the authenticated private stream. An old greeting
+    /// leaves the serialized grants and the capped mono payload unchanged.
+    pub(crate) fn with_cap_levels(mut self, advertised: bool) -> Self {
+        self.grant.cap_levels = advertised;
+        self
+    }
+
     fn current(&self, state: &super::State) -> bool {
         !self.cancelled.is_cancelled()
             && state.private_ready()
