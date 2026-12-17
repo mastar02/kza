@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::capture_seal::running_epoch;
 
 #[cfg(test)]
-mod probe_tails;
+pub(crate) mod probe_tails;
 
 pub(crate) const FRAMES: u8 = 24;
 const PENDING: Duration = Duration::from_millis(2500);

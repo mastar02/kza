@@ -11,6 +11,8 @@ use nexa_proto::v1::{
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
+mod union;
+
 // One room, starting before any admission. High bits count starts, low
 // bits count owners. An unobservable transition permanently spoils the
 // proof. Never reuse or reset a counter to recover from overflow.
@@ -409,11 +411,8 @@ async fn abandoned_wait_and_unconfirmed_registration_spoil_the_proof() {
     assert_eq!(lab.measure()(), None);
 }
 
-#[test]
-fn compare_all_three_owner_interleavings_with_an_independent_interval_oracle() {
-    let mut schedules = 0;
-    let mut intervals = 0;
-    for mut code in 0..3_usize.pow(6) {
+fn orders() -> impl Iterator<Item = [usize; 6]> {
+    (0..3_usize.pow(6)).filter_map(|mut code| {
         let mut counts = [0; 3];
         let order = [(); 6].map(|()| {
             let owner = code % 3;
@@ -421,9 +420,15 @@ fn compare_all_three_owner_interleavings_with_an_independent_interval_oracle() {
             counts[owner] += 1;
             owner
         });
-        if counts != [2, 2, 2] {
-            continue;
-        }
+        (counts == [2; 3]).then_some(order)
+    })
+}
+
+#[test]
+fn compare_all_three_owner_interleavings_with_an_independent_interval_oracle() {
+    let mut schedules = 0;
+    let mut intervals = 0;
+    for order in orders() {
         schedules += 1;
         // Every owner's first event starts a task and its second ends it.
         // With stride six an entire ABA cycle passes between observations.
