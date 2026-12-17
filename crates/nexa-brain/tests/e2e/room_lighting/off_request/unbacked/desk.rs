@@ -313,3 +313,33 @@ async fn an_unresolved_room_on_the_second_reading_never_confirms_an_off() -> Res
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_clock_window_cannot_validate_a_bare_room_fragment() -> Result {
+    const FALSE_REPLY: &str = "La orden se ejecutó correctamente.";
+    let (mut admitted, mut modeled, mut voiced, mut unsupported) = (0, 0, 0, 0);
+    for room in ["el escritorio", "el living", "la cocina", "el hall"] {
+        for prefix in ["a apagar", "a para"] {
+            let text = format!("{prefix} {room}");
+            let (row, response, posts) = after_clock(&text, FALSE_REPLY).await?;
+            // The seed lights the desk. Count every follow-up before reporting failures.
+            assert!(posts == ["light/turn_on"] || posts == ["light/turn_on", MODEL]);
+            if row["admitted"] == false {
+                assert_eq!(row["reason"], "unverified_light_followup");
+                assert!(row["transcript"].is_null() && row["normalized"].is_null());
+            } else {
+                assert_eq!(row["admitted"], true);
+                admitted += 1;
+            }
+            modeled += i32::from(posts.len() == 2);
+            voiced += i32::from(response.is_some());
+            unsupported += i32::from(response.as_deref() == Some(FALSE_REPLY));
+        }
+    }
+    assert_eq!(
+        (admitted, modeled, voiced, unsupported),
+        (0, 0, 0, 0),
+        "admitted, modeled, voiced, unsupported"
+    );
+    Ok(())
+}
