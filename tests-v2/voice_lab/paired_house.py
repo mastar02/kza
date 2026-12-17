@@ -206,17 +206,17 @@ def run(
                 k: stage.locked(folder / k, pins[k]) for k, _, _, _ in batch.schedule
             }
             outcome = batch.score(bodies)
+            require(type(outcome) is dict and outcome, "pair_outcome")
+            data = encode(dict(**context, output_sha256=pins, outcome=outcome))
             require(
-                type(outcome) is dict
-                and outcome
-                and {k: sha(body) for k, body in bodies.items()} == pins
+                {k: sha(body) for k, body in bodies.items()} == pins
                 and encode(prepare()[1]) == frozen_context
                 and encode(_context(suite, version, batch, dependencies, producer))
                 == frozen_context
-                and encode(context) == frozen_context,
+                and encode(dict(**context, output_sha256=pins, outcome=outcome))
+                == data,
                 "pair_drift",
             )
-            data = encode(dict(**context, output_sha256=pins, outcome=outcome))
             require(len(data) < stage.LIMIT, "pair_size")
             inventory = context["input_sha256"] | pins
             _contents(folder, inventory, previous is not None)
