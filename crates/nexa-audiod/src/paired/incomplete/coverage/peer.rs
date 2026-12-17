@@ -82,12 +82,10 @@ impl PrivateProbe {
 impl Registration {
     fn peer_source(&self, probe: &PrivateProbe) -> Option<(OtherRing, u64)> {
         let grant = probe.permit()?;
-        let rooms = self.hub.sources.try_lock().ok()?;
-        let source = rooms.get(&self.room)?;
-        let lease = source.lease?;
+        let source = grant.source.upgrade()?;
+        let lease = source.lease;
         (Arc::ptr_eq(&self.identity, &source.identity)
-            && grant.grant.capture_epoch == Some(source.epoch)
-            && lease.epoch == source.epoch
+            && grant.grant.capture_epoch == Some(lease.epoch)
             && lease.nonce == grant.grant.session.as_slice()
             && lease.since == grant.grant.since_unix_ms)
             .then(|| (source.ring.clone(), lease.number))

@@ -132,11 +132,54 @@ struct Source {
     identity: Arc<()>,
     ring: OtherRing,
     incomplete: incomplete::Lane,
-    lease: Option<Lease>,
+    lease: Option<Arc<BoundSource>>,
     slots: [Option<Slot>; pair::IN_FLIGHT_PER_ROOM],
 }
 
+// The directory owns the one long-lived reference. The private probe has
+// a weak route to its source alone. No lookup in another room's critical
+// section, and no permission or PCM in the job after the route is revoked.
+struct BoundSource {
+    identity: Arc<()>,
+    ring: OtherRing,
+    lease: Lease,
+}
+
 impl Source {
+    fn current_lease(&self) -> Option<Lease> {
+        Some(self.lease.as_ref()?.lease)
+    }
+
+    fn unbind(&mut self) {
+        self.lease = None;
+        self.incomplete.clear();
+        self.ring.clear();
+        self.slots.fill_with(|| None);
+    }
+
+    fn bind(&mut self, lease: Lease) -> Option<()> {
+        if self.epoch != lease.epoch {
+            return None;
+        }
+        if self
+            .current_lease()
+            .is_some_and(|previous| previous != lease)
+        {
+            // Renew only the complete session, epoch and lower bound.
+            // Equal low 64 bits are not enough to reuse the ring key.
+            self.unbind();
+        }
+        self.ring.grant(lease.number).then_some(())?;
+        self.lease.get_or_insert_with(|| {
+            Arc::new(BoundSource {
+                identity: self.identity.clone(),
+                ring: self.ring.clone(),
+                lease,
+            })
+        });
+        Some(())
+    }
+
     fn discard_expired(&mut self, now: Instant) {
         for slot in &mut self.slots {
             if slot.as_ref().is_some_and(|s| s.expires <= now) {
@@ -264,7 +307,9 @@ impl Hub {
         let Some(source) = rooms.get_mut(&u.room_id) else {
             return;
         };
-        let Some(lease) = source.lease else { return };
+        let Some(lease) = source.current_lease() else {
+            return;
+        };
         let samples = u.pcm_f32le.len() / 4;
         if u.capture_epoch != lease.epoch
             || source.epoch != lease.epoch
@@ -375,12 +420,11 @@ impl Window {
         let mut bound = 0;
         for (id, source) in rooms.iter_mut() {
             if source.epoch == self.epoch && grant.room_ids.contains(id) {
-                if !source.ring.grant(lease.number) {
-                    return None;
-                }
-                source.lease = Some(lease);
+                source.bind(lease)?;
                 if let Some(sink) = &self.incomplete {
-                    source.incomplete.renew(&grant, sink, received);
+                    source
+                        .incomplete
+                        .renew(&grant, sink, received, source.lease.as_ref()?);
                 } else {
                     source.incomplete.clear();
                 }
@@ -415,7 +459,7 @@ impl Window {
         let (ring, slot) = {
             let mut sources = self.hub.sources.lock().ok()?;
             let source = sources.get_mut(&request.room_id)?;
-            if source.lease != Some(lease) || source.epoch != self.epoch {
+            if source.current_lease() != Some(lease) || source.epoch != self.epoch {
                 return None;
             }
             let slot = source.slots.iter_mut().find(|s| {
@@ -444,11 +488,11 @@ impl Drop for Window {
         if let Some(lease) = self.lease
             && let Ok(mut rooms) = self.hub.sources.lock()
         {
-            for source in rooms.values_mut().filter(|s| s.lease == Some(lease)) {
-                source.slots.fill_with(|| None);
-                source.lease = None;
-                source.incomplete.clear();
-                source.ring.clear();
+            for source in rooms
+                .values_mut()
+                .filter(|s| s.current_lease() == Some(lease))
+            {
+                source.unbind();
             }
         }
         if self.bound > 0 {

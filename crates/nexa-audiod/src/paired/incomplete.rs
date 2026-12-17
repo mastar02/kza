@@ -121,6 +121,7 @@ pub(super) fn outgoing(
 }
 
 struct Permit {
+    source: Weak<super::BoundSource>,
     scope: Option<Scope>,
     coverage: Arc<Mutex<coverage::Meter>>,
     grant: Arc<ReviewGrant>,
@@ -191,7 +192,13 @@ impl Lane {
         self.current = None;
     }
 
-    pub(super) fn renew(&mut self, grant: &Arc<ReviewGrant>, sink: &Sink, received: AmbientStamp) {
+    pub(super) fn renew(
+        &mut self,
+        grant: &Arc<ReviewGrant>,
+        sink: &Sink,
+        received: AmbientStamp,
+        source: &Arc<super::BoundSource>,
+    ) {
         if !matches!(self.closed.has_changed(), Ok(false)) || *self.closed.borrow() {
             self.clear();
             return;
@@ -209,6 +216,7 @@ impl Lane {
             .as_ref()
             .map_or(received, |bound| bound.0.opened);
         let next = Arc::new(Permit {
+            source: Arc::downgrade(source),
             scope: sink.scope.clone(),
             coverage: coverage::new_meter(self.previous.as_ref()),
             grant: Arc::clone(grant),
