@@ -69,6 +69,9 @@ pub(crate) struct FreezeCheck {
     retry: RecoveryBackoff,
     task: JoinSet<Option<Instant>>,
     corroborated: Option<FrozenSignal>,
+    // Amount already queued at the first complete corroborating frame.
+    // New arrivals cannot keep moving this boundary on a saturated ring.
+    drain: Option<usize>,
 }
 
 impl FreezeCheck {
@@ -78,15 +81,38 @@ impl FreezeCheck {
             retry: RecoveryBackoff::default(),
             task: JoinSet::new(),
             corroborated: None,
+            drain: None,
         }
     }
 
     pub(crate) fn clear(&mut self) {
+        self.drain = None;
         self.corroborated = None;
         self.retry = RecoveryBackoff::default();
         if !self.task.is_empty() {
             self.task = JoinSet::new();
         }
+    }
+
+    /// Normally process the entire backlog before using the GPIO reply.
+    /// If the ring keeps filling after we drained that snapshot, compare
+    /// every subsequently queued sample in place. A fast producer need
+    /// not become idle to recover. Return a witness for the final recheck.
+    pub(crate) fn on_capture(
+        &mut self,
+        signal: FrozenSignal,
+        idle: bool,
+        consumer: &mut crate::ring::CaptureConsumer,
+        frame: &[f32; FRAME_SAMPLES],
+    ) -> Option<usize> {
+        let pending = consumer.pending_samples();
+        let checking = idle && !self.task.is_empty();
+        self.drain = checking.then(|| {
+            self.drain
+                .map_or(pending, |n| n.saturating_sub(FRAME_SAMPLES))
+        });
+        let current = self.drain == Some(0) && consumer.repeats_through_tail(frame, pending);
+        self.on_frozen(signal, idle, current).then_some(pending)
     }
 
     /// The block starting a GPIO check can never authorize its own retirement.
