@@ -33,6 +33,7 @@ pub(super) enum Panel {
     TurnSignals,
     VoiceBounds,
     SignalBands,
+    LiteralProbe,
     AcousticOnly,
     CommandOrigin,
 }
@@ -59,7 +60,11 @@ impl Panel {
     }
 
     fn supports_voice_bounds(self) -> bool {
-        self.acoustic() || matches!(self, Self::VoiceBounds | Self::SignalBands)
+        self == Self::VoiceBounds || self.supports_signal_bands()
+    }
+
+    fn supports_signal_bands(self) -> bool {
+        self.acoustic() || matches!(self, Self::SignalBands | Self::LiteralProbe)
     }
 
     /// The four original capabilities only affect the Web projection.
@@ -82,8 +87,11 @@ impl Panel {
         if self.supports_voice_bounds() {
             body["voice_bounds"] = json!(true);
         }
-        if self.acoustic() || self == Self::SignalBands {
+        if self.supports_signal_bands() {
             body["signal_bands"] = json!(true);
+        }
+        if self == Self::LiteralProbe {
+            body["literal_probe"] = json!(true);
         }
         if self.acoustic() {
             body["acoustic_only"] = json!(true);
@@ -120,7 +128,12 @@ pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
             _ => return Err(INVALID),
         }
     }
-    Ok(current)
+    // Literal comparisons and acoustic-only reviews branch at SignalBands.
+    match fields.remove("literal_probe") {
+        None => Ok(current),
+        Some(Value::Bool(true)) if current == Panel::SignalBands => Ok(Panel::LiteralProbe),
+        _ => Err(INVALID),
+    }
 }
 
 /// No search text, room or revision may go in a URL. Check the actual RPC
@@ -218,6 +231,14 @@ impl Replay {
                 ms > 0 && ms.is_multiple_of(80) && ms / 80 <= duration_ms.div_ceil(80) + 10
             })
     }
+}
+
+// A local measurement on the third pass, independent of any intent or admission.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct LiteralProbe {
+    label: u8,
+    band: u8,
 }
 
 // Indices are one-based in the emitted view, after its own silent prefix.
@@ -412,6 +433,8 @@ struct Evaluation {
     replay: Option<Replay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rate_replay: Option<RateReplay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    literal_probe: Option<LiteralProbe>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     first: Option<Guess>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
@@ -447,6 +470,12 @@ impl Evaluation {
                 .rate_replay
                 .as_ref()
                 .is_none_or(|rates| self.replay.is_some() && rates.valid(row.duration_ms))
+            && self.literal_probe.as_ref().is_none_or(|probe| {
+                panel == Panel::LiteralProbe
+                    && self.rate_replay.is_some()
+                    && (320..=7000).contains(&row.duration_ms)
+                    && matches!((probe.label, probe.band), (0, 0) | (1..=4, 1..=3))
+            })
             && [
                 (&self.first, &row.text),
                 (&self.second, &row.alternative),
@@ -501,11 +530,14 @@ impl Row {
         let Some(evaluation) = raw.get("evaluation").and_then(Value::as_object) else {
             return false;
         };
-        // A rate pair and its required base must both be named objects.
+        // Require named objects for measurements and their dependencies.
         // Neither serde's positional structs nor explicit null denote omission.
         if evaluation.get("rate_replay").is_some_and(|rates| {
             !rates.is_object() || !evaluation.get("replay").is_some_and(Value::is_object)
-        }) {
+        }) || evaluation
+            .get("literal_probe")
+            .is_some_and(|probe| !probe.is_object())
+        {
             return false;
         }
         if self.kind != "incomplete" {
@@ -827,6 +859,10 @@ mod tests {
         bounds["voice_bounds"] = json!(true);
         let mut bands = bounds.clone();
         bands["signal_bands"] = json!(true);
+        let mut literal = bands.clone();
+        literal["literal_probe"] = json!(true);
+        assert!(authorize_query(&actor, false, &literal).is_err());
+        assert_eq!(take_panel(&mut literal).ok(), Some(Panel::LiteralProbe));
         let mut acoustic = bands.clone();
         acoustic["acoustic_only"] = json!(true);
         assert!(authorize_query(&actor, false, &acoustic).is_err());
@@ -839,6 +875,7 @@ mod tests {
         assert_eq!(take_panel(&mut turns).ok(), Some(Panel::TurnSignals));
         assert!(authorize_query(&actor, false, &full).is_err());
         assert_eq!(take_panel(&mut full).ok(), Some(Panel::TrialVoice));
+        assert_eq!(literal, bands);
         assert_eq!(acoustic, bands);
         assert_eq!(bands, bounds);
         assert_eq!(bounds, turns);
