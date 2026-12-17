@@ -19,8 +19,14 @@ def main(fd):
         parser.add_argument("root", type=Path)
         parser.add_argument("label")
         parser.add_argument("--verify")
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument("--seq", action="store_true")
+        mode.add_argument("--vx", action="store_true")
         args = parser.parse_args()
-        pin = execute(args.root, args.label, args.verify)
+        options = dict(seq=args.seq)
+        if args.vx:
+            options["vx"] = True
+        pin = execute(args.root, args.label, args.verify, **options)
         if type(pin) is str and acquisition.HEX.fullmatch(pin):
             return int(os.write(fd, (pin + "\n").encode("ascii")) != 65)
     except (Exception, SystemExit):
