@@ -23,7 +23,7 @@ pub(super) struct Trace {
     origin: OnceLock<(Instant, i64)>,
     rows: Mutex<Vec<Value>>,
     active: AtomicUsize,
-    count: AtomicUsize,
+    commands: Mutex<Vec<String>>,
 }
 
 impl Trace {
@@ -64,8 +64,12 @@ impl Trace {
         Ok(rows.clone())
     }
 
-    pub(super) fn commands(&self) -> usize {
-        self.count.load(Ordering::SeqCst)
+    pub(super) fn commands(&self) -> Result<Vec<String>> {
+        Ok(self
+            .commands
+            .lock()
+            .map_err(|_| "invalid list of publications")?
+            .clone())
     }
 
     fn inbound(&self, mut u: v1::AudioUtterance) -> Result<v1::AudioUtterance> {
@@ -74,7 +78,10 @@ impl Trace {
             u.kind(),
             v1::UtteranceKind::Ambient | v1::UtteranceKind::FollowUp
         ) {
-            self.count.fetch_add(1, Ordering::SeqCst);
+            self.commands
+                .lock()
+                .map_err(|_| "invalid list of publications")?
+                .push(u.utterance_id.clone());
         }
         let captured = u.captured_at_unix_ms;
         let lower = u.audio_start_bound_unix_ms;

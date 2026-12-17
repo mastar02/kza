@@ -128,7 +128,11 @@ impl Events {
             }
             "turn"
         } else if kind == Event::Tts {
-            if body["status"].as_str().is_some_and(|s| s != "started") {
+            // Closing an observation is distinct from proving successful playback.
+            if matches!(
+                body["status"].as_str(),
+                Some("completed" | "cancelled" | "unconfirmed")
+            ) {
                 self.ended.insert(id.clone());
             }
             "tts"
@@ -139,8 +143,8 @@ impl Events {
         Ok(())
     }
 
-    fn observed(&self, n: usize) -> bool {
-        self.turns.len() >= n && self.accepted.is_subset(&self.ended)
+    fn observed(&self, commands: &[String]) -> bool {
+        commands.iter().all(|id| self.turns.contains(id)) && self.accepted.is_subset(&self.ended)
     }
 }
 
@@ -167,7 +171,7 @@ async fn listen(
     let mut grace = Instant::now() + Duration::from_millis(275);
     loop {
         let now = Instant::now();
-        let complete = events.observed(trace.commands());
+        let complete = events.observed(&trace.commands()?);
         if complete && now >= grace {
             return Ok((report, false));
         }
@@ -290,21 +294,25 @@ fn completion_needs_a_matching_response_and_every_turn() -> Result {
         payload_json: payload.to_string(),
         ..Default::default()
     };
-    assert!(events.observed(0));
-    assert!(!events.observed(1));
+    let first = String::from("a");
+    let one = std::slice::from_ref(&first);
+    assert!(events.observed(&[]));
+    assert!(!events.observed(one));
     events.note(&trace, record("a", Event::Turn, json!({"admitted":true})))?;
     events.note(&trace, record("a", Event::Tts, json!({"status":"started"})))?;
     events.note(
         &trace,
         record("b", Event::Tts, json!({"status":"completed"})),
     )?;
-    assert!(!events.observed(1));
+    events.note(&trace, record("a", Event::Tts, json!({"status":"unknown"})))?;
+    assert!(!events.observed(one));
     events.note(
         &trace,
         record("a", Event::Tts, json!({"status":"cancelled"})),
     )?;
-    assert!(events.observed(1));
-    assert!(!events.observed(2));
-    assert_eq!(trace.finish()?.len(), 4);
+    assert!(events.observed(one));
+    assert!(!events.observed(&["b".to_owned()]));
+    assert!(!events.observed(&[first, "b".to_owned()]));
+    assert_eq!(trace.finish()?.len(), 5);
     Ok(())
 }
