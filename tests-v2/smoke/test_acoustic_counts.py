@@ -55,6 +55,11 @@ class Socket:
         return SimpleNamespace(wait=lambda timeout: self.pong)
 
 
+def envelope(request):
+    event, ticket, nonce = (str(UUID(int=10 * request + i)) for i in range(3))
+    return dict(event_id=event, receipt=dict(ticket=ticket, nonce=nonce))
+
+
 class Local:
     def __init__(self, *extra):
         self.status = dict(
@@ -96,11 +101,10 @@ class Local:
             snap = dict(
                 channel=ac.CHANNEL,
                 rows=batch,
-                event_id=ID,
                 next_cursor=None,
                 observed_at=NOW,
                 expires_at=NOW + 90,
-                receipt=dict(ticket=ID, nonce=NONCE),
+                **envelope(len(self.requests)),
             )
         reply = dict(
             connection_id=LIVE, channel=ac.CHANNEL, snapshot=snap, next_cursor=None
@@ -133,11 +137,9 @@ def test_scans_two_identical_inventories_and_emits_only_summary():
     )
     assert b["other_neutral_compared"] == a["hp100_compared"] == 0
     assert a["peak_compared"] == 1 and not a["peak_gain_sustained"]
-    assert (
-        lab.ws.sent[-1]
-        == lab.ws.sent[-2]
-        == dict(type="live_ack", receipts=[dict(ticket=ID, nonce=NONCE)])
-    )
+    assert lab.ws.sent[2:] == [
+        dict(type="live_ack", receipts=[envelope(n)["receipt"]]) for n in (2, 6)
+    ]
     assert all(
         type(n) is int
         for room in counts.values()
@@ -147,6 +149,8 @@ def test_scans_two_identical_inventories_and_emits_only_summary():
     output = json.dumps(counts)
     for value in [
         CANARY,
+        envelope(2)["event_id"],
+        *envelope(6)["receipt"].values(),
         ID,
         LIVE,
         NONCE,
@@ -182,6 +186,33 @@ def test_multiple_pages_preserve_all_crops_without_treating_a_gap_as_silence():
     assert group["other_neutral_done_without_replay"] == 1
     assert [i for room, i in lab.requests if room == "living"] == [0, 28, 4] * 2
     assert len(lab.ws.sent) == 8
+
+
+@pytest.mark.parametrize("field", ["event_id", "ticket", "nonce", "snapshot"])
+@pytest.mark.parametrize("same_pass", [False, True])
+def test_repeated_delivery_is_not_independent_confirmation(field, same_pass, capsys):
+    lab = Local(*(row() | dict(index=i) for i in range(25 if same_pass else 2, 2, -1)))
+    first = None
+
+    def repeat(reply):
+        nonlocal first
+        page = reply["snapshot"]
+        if first is None:
+            first = deepcopy(page)
+            return
+        if field == "snapshot":
+            reply["snapshot"] = first
+        elif field == "event_id":
+            page[field] = first[field]
+        else:
+            page["receipt"][field] = first["receipt"][field]
+
+    lab.alter = repeat
+    with pytest.raises(ac.Changed) as error:
+        lab.read()
+    assert not error.value.args and capsys.readouterr() == ("", "")
+    assert lab.counter == (1 if same_pass else 2)
+    assert len(lab.ws.sent) == 3
 
 
 def test_two_empty_snapshots_and_a_single_unclassified_ambient_clip():

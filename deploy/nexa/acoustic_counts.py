@@ -167,9 +167,10 @@ def _time(x):
 
 
 class _Scan:
-    def __init__(self, window, live):
+    def __init__(self, window, live, deliveries):
         self.window = window
         self.live = live
+        self.deliveries = deliveries
         self.expires = math.inf
         self.seen = set()
         self.sessions = 0
@@ -201,13 +202,18 @@ class _Scan:
             and snap["channel"] == CHANNEL
             and snap["next_cursor"] is None
         )
-        _uuid(snap["event_id"])
+        event = _uuid(snap["event_id"])
         start, stop = _time(snap["observed_at"]), _time(snap["expires_at"])
         _need(start <= now < stop <= start + 300)
         self.expires = min(self.expires, stop)
         ack = snap["receipt"]
         _need(ack.keys() == {"ticket", "nonce"})
         result = dict(ticket=_uuid(ack["ticket"]), nonce=_uuid(ack["nonce"]))
+        # Receipt::new issues all three UUIDs afresh for every nonempty
+        # page. Identical row contents count twice only with fresh delivery.
+        for key in (event, result["ticket"], result["nonce"]):
+            _need(key not in self.deliveries)
+            self.deliveries.add(key)
         rows = snap["rows"]
         _need(type(rows) is list and 1 <= len(rows) <= PAGE)
         previous = cursor or UPPER
@@ -283,8 +289,9 @@ def collect(api, ws, *, clock=time.time, monotonic=time.monotonic):
         begin, started = clock(), monotonic()
         window = _status(api())
         live = _open(ws)
-        first, end, _ = _Scan(window, live).read(api, ws, clock)
-        second, deadline, counts = _Scan(window, live).read(api, ws, clock)
+        deliveries = set()
+        first, end, _ = _Scan(window, live, deliveries).read(api, ws, clock)
+        second, deadline, counts = _Scan(window, live, deliveries).read(api, ws, clock)
         now = clock()
         elapsed = monotonic() - started
         _need(
