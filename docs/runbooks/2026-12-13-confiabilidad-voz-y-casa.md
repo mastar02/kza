@@ -2336,6 +2336,82 @@ Pruebas reproducibles en `nexa-brain/tests/e2e/voice_evaluation.rs`,
 una interpretación con gramática y casa simulada. Este modo no acredita
 admisión normal, ejecución de una acción ni audibilidad en un parlante.
 
+### Separar voz tenue, competencia entre salas y cierre del turno
+
+Estado propuesto para 2.5.52, 17 de diciembre de 2026 UTC. La
+[comparación de laboratorio](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2552)
+distingue simulación, pruebas nativas y observación del servidor. El
+cambio no baja los umbrales de activación. No admite conversaciones
+como vía de despacho.
+
+1. Antes de intervenir, comprobar la vigencia del consentimiento, la
+   pausa de visitas y la disponibilidad del inventario privado. Registrar
+   únicamente totales. Desglosar pedidos, seguimientos, tomas incompletas
+   y conversaciones. Las lecturas de revisión pendientes, interrumpidas,
+   sin texto o rechazadas por calidad no prueban que un micrófono estuviera
+   en silencio. Una comparación de relleno después del turno tampoco es
+   otro pedido. El programador puede reanudar la revisión al vencer una
+   reserva de voz sin esperar el siguiente período completo. La voz en
+   directo conserva prioridad.
+2. Mirar la edad de trama y los contadores al principio y al final del
+   intervalo. Separar un fallo de frescura de un rechazo de arranque por
+   muy bajo nivel. Con PCM idéntico se comprueba también la cola de
+   captura. Si llegó contenido distinto, una fracción de cuadro o una
+   discontinuidad, se descarta la sospecha anterior antes de usar una
+   respuesta del DSP. No se renueva el plazo de 250 ms de dicha respuesta.
+   No reiniciar el bus USB por una sola lectura de nivel.
+3. Para ver las rachas que alternan entre piso y señal tenue, usar el
+   lector de esta versión de `deploy/nexa/watch_audio.py` con el modo
+   único `private-mixed-voice` y el entorno de ejecución local de Nexa.
+   En [HF16](../../tests-v2/voice_lab/PEER_EDGE.md) el primer cuadro de
+   la banda nueva cierra los 25 anteriores. No se lo cuenta dos veces.
+   Comparar `mixed_opportunities`, `mixed_assessed` y `mixed_speech_like`.
+   Una oportunidad sin evaluación queda sin resultado.
+4. Para estudiar una discrepancia, el cliente local de confianza puede
+   invocar `private_coverage(connect, reset_pairs=True)` en la cuenta de
+   ejecución. Usar el lector íntegro de esta versión y el socket privado
+   de audio. Es una opción de la función, sin argumento de línea de
+   comandos. No combinar modos ni reenviar los campos al panel. Un
+   retorno 1 invalida la consulta y un 3 indica que faltan salas. No
+   completar con datos de una consulta anterior.
+5. [HF18](../../tests-v2/voice_lab/VOICE_PAIRS.md) distingue ventanas de
+   actividad sostenida, breve, sin pico y sin lectura válida. Separar
+   las cuatro bandas. El activo conserva el contexto del detector. Para
+   comparar con igual estado inicial, usar el subconjunto
+   [HF20](../../tests-v2/voice_lab/PEER_RESET.md). En cada banda y fila
+   calcular `peer_known − both` y `active − both` entre parejas con
+   `known`. Son positivos de un solo canal. No sumarlos a los de HF18.
+   La banda mixta queda fuera de HF20. La revisión se pierde si la
+   concesión deja de ser válida mientras se consulta su estado. No
+   prolongar el permiso ni cambiar de entrada a partir de esos totales.
+6. Si se entendió el texto pero no se resolvió la habitación, revisar
+   las señales de ambigüedad. Cuando otra sala ya reúne dos cuadros
+   de voz capaces de disputar la ventaja al cierre, el origen puede
+   dejar de ser inequívoco. No se otorga la orden al competidor ni se
+   vuelve a publicar. Un pedido sin destino que requiere aclaración
+   no debe ejecutar la acción. Comprobar por separado la dirección
+   del pedido, el destinatario, los desacuerdos entre lecturas, el
+   estado de la cola de voz y los recibos de la casa. Una respuesta de
+   estado retirada o contradictoria no debe revelar el estado.
+7. En 2.5.52 una lectura como «Nexa, a apagar el escritorio» puede
+   producir una aclaración local. Es un fragmento ambiguo. No utilizar
+   el verbo de una lectura y el destino de otra. En seguimiento puede
+   quedar en silencio con el código `unverified_light_followup`.
+   La aclaración no demuestra una orden enviada. Verificar el recibo
+   y los efectos de cada paso antes de atribuir un cambio a Nexa.
+   Para reproducir el caso sin dispositivos, ejecutar las pruebas
+   `room_lighting::off_request::unbacked::desk` con la casa simulada.
+
+Antes de instalar o volver, verificar los contrastes aún útiles, la
+cola privada, el respaldo de configuración y la versión anterior. El
+reinicio destruye la clave y las tomas de la ventana. Si hay una
+regresión, volver con la cuenta de ejecución y el instalador KZA mediante
+`/opt/nexa/deploy/install-release.sh --user rollback v2.5.51`. Revalidar
+la captura de hardware, la única suscripción de órdenes y la edad en
+cada una de las cuatro salas. El retorno elimina los contrastes nuevos
+y las correcciones de arbitraje y lenguaje. No probar la reversión
+con acciones físicas.
+
 ### Recuperación del proceso de voz
 
 Si el cerebro se detiene, comprobar el estado de la unidad y el contador de
