@@ -200,6 +200,43 @@ def test_different_model_order_constant_predictions_and_no_call_on_abstention(
     assert "order_changed" in run.compare(runs)["blockers"]
 
 
+@pytest.mark.parametrize("family", ["wn5", "wn6"])
+def test_one_changed_verdict_only_in_reverse_fails_replay(
+    tmp_path, monkeypatch, family
+):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    cases, seen = _synthetic(monkeypatch)
+    pins = []
+    for i, name in enumerate(run.OUTPUTS, 1):
+        raw = encode(run.result(root, "cpu", i, CACHE, WEIGHTS))
+        run.store.publish(root / name, raw)
+        pins.append(sha(raw))
+
+    assert not run.verify(root, "cpu", pins, CACHE, WEIGHTS)["changed"]
+    # A model that yields one different decision in just the opposite order.
+    # The receipts are unchanged and valid. Only recomputation can catch it.
+    seen.clear()
+    literal = list(cases).index(LITERAL)
+    n = 2 * (len(cases) - 1)
+    mod = run.wn6.fit.model if family == "wn6" else run.wn6.old.fit.model
+    original = mod.classify
+    changes = []
+
+    def drift(*args):
+        p = original(*args)
+        if len(seen) > n and seen[-1] == (family, literal):
+            changes.append(p)
+            return ON
+        return p
+
+    monkeypatch.setattr(mod, "classify", drift)
+    with pytest.raises(Invalid, match="wn7_rebuild"):
+        run.verify(root, "cpu", pins, CACHE, WEIGHTS)
+    assert changes == [OFF if family == "wn6" else REJECT]
+    assert len(seen) == 2 * n
+
+
 @pytest.mark.parametrize(
     "field,wrong",
     [("n", True), ("n", 1203), ("p50", -1), ("p99", float("inf")), ("p95", 0)],
