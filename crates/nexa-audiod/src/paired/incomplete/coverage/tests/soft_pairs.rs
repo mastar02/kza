@@ -7,6 +7,8 @@ use crate::ring::capture_ring;
 use crate::signal_watchdog::SignalWatchdog;
 use nexa_proto::v1::PrivateChannelFloor;
 
+mod timing;
+
 #[derive(Clone, Copy)]
 struct Pair {
     level: Floor,
