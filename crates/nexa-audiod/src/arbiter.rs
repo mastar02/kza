@@ -28,6 +28,9 @@ const RETENTION_WINDOW: Duration = Duration::from_secs(15);
 // Never wait on the normal path. A completed second microphone can only
 // outlive the other endpoint for a bounded time, without stopping capture.
 const RESERVE_WINDOW: Duration = Duration::from_millis(2_500);
+// More than four complete turnovers of the installation within one
+// reserve window. Lose confidence, not a competing voice, under pressure.
+const REPLACEMENT_LIMIT: usize = 16;
 
 /// Trigger and endpoint have two clocks. Only decision time can age an
 /// election. Arrival at the PCM queue provides an additional duplicate veto.
@@ -265,12 +268,14 @@ struct Claim {
     #[cfg(feature = "voice-lab")]
     trial: Option<Box<synthetic_rank::Entry>>,
     id: u64,
+    epoch: u64,
     room_id: String,
     started_at: Instant,
     completed_at: Option<Instant>,
     capture: CaptureWindow,
     // Keep a witnessed winner even if it ages out during a stalled endpoint.
     captured_by: Option<String>,
+    replaced: Option<Vec<(CaptureWindow, f32)>>,
     transfers: delivery::Witnesses,
     peak_rms: f32,
     last_voice: [f32; 2],
@@ -309,6 +314,7 @@ struct SourceTrace {
     winner_voiced: bool,
     tied: bool,
     unfinished_lead: bool,
+    replaced_voice: bool,
 }
 
 impl SourceTrace {
@@ -318,6 +324,8 @@ impl SourceTrace {
             "solo"
         } else if !source.ambiguous {
             "clear_lead"
+        } else if self.replaced_voice {
+            "replaced_voice"
         } else if !self.winner_voiced {
             "winner_unvoiced"
         } else if accounted != self.peers {
@@ -414,6 +422,7 @@ impl Claim {
             winner_voiced: self.sustained_voice > 0.,
             tied: self.sustained_voice == strongest,
             unfinished_lead: false,
+            replaced_voice: false,
         };
         (SourceEvidence { alone, ambiguous }, trace)
     }
@@ -440,6 +449,30 @@ impl Claim {
         {
             source.ambiguous = true;
             trace.unfinished_lead = true;
+        }
+        // The reserve lost its right to publish, not its measured voice.
+        // Recheck the final span: a queued trigger may have preceded it.
+        // Do this only after selection. This observation can never rank a
+        // room, release a reserve or provide a missing peer for localization.
+        let Some(replaced) = &self.replaced else {
+            trace.replaced_voice = !source.ambiguous;
+            return (
+                SourceEvidence {
+                    alone: false,
+                    ambiguous: true,
+                },
+                trace,
+            );
+        };
+        for &(span, level) in replaced {
+            if self.capture.overlaps(span) {
+                source.alone = false;
+                if !Group::clear_lead(self.sustained_voice, level) {
+                    trace.replaced_voice = !source.ambiguous;
+                    source.ambiguous = true;
+                    break;
+                }
+            }
         }
         (source, trace)
     }
@@ -604,6 +637,8 @@ struct State {
     claims: Vec<Claim>,
     deliveries: delivery::History,
     reserve: Option<Reserve>,
+    replaced: Vec<ReplacedVoice>,
+    overflow_until: Option<Instant>,
     group: Option<Group>,
 }
 
@@ -712,6 +747,50 @@ enum Exit {
 }
 
 impl State {
+    /// A third room may begin after the first two claims left the list
+    /// but before the next standby poll. Keep the evidence available to
+    /// the fourth room too, even if the third room drops before it begins.
+    fn supersede(
+        &mut self,
+        room: &str,
+        epoch: u64,
+        now: Instant,
+        capture: CaptureWindow,
+    ) -> Option<Vec<(CaptureWindow, f32)>> {
+        self.replaced.retain(|r| now < r.expires);
+        if let Some(r) = self.reserve.take()
+            && now < r.expires
+            && r.candidate.sustained_voice > 0.
+        {
+            let old = r.candidate;
+            if self.replaced.len() == REPLACEMENT_LIMIT {
+                self.overflow_until = Some(
+                    self.overflow_until
+                        .map_or(r.expires, |at| at.max(r.expires)),
+                );
+                return None;
+            }
+            self.replaced.push(ReplacedVoice {
+                room: old.room_id,
+                epoch: old.epoch,
+                expires: r.expires,
+                span: old.capture,
+                level: old.sustained_voice,
+            });
+        }
+        if self.overflow_until.is_some_and(|until| now < until) {
+            return None;
+        }
+        Some(
+            self.replaced
+                .iter()
+                .filter(|r| r.epoch == epoch && r.room != room)
+                .filter(|r| capture.trigger <= r.span.last || capture.overlaps(r.span))
+                .map(|r| (r.span, r.level))
+                .collect(),
+        )
+    }
+
     fn cancel_group(&mut self) {
         self.group = None;
         if self.reserve.as_ref().is_some_and(|r| r.candidate.peers > 1) {
@@ -722,6 +801,17 @@ impl State {
     fn note_activity(&mut self, now: Instant) {
         self.last_activity = Some(self.last_activity.map_or(now, |t| t.max(now)));
     }
+}
+
+// No audio, delivery handle or trial state. The original deadline limits
+// new observations. A snapshot already taken survives through the endpoint.
+#[derive(Debug)]
+struct ReplacedVoice {
+    room: String,
+    epoch: u64,
+    expires: Instant,
+    span: CaptureWindow,
+    level: f32,
 }
 
 // There is only one reserve across the entire arbiter. No samples are shared.
@@ -872,7 +962,7 @@ impl WakeArbiter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         prune(&mut state.claims, now);
         // A newer activation, in any room, always supersedes a deferred one.
-        state.reserve = None;
+        let replaced = state.supersede(room_id, epoch, now, capture);
         state.next_id = state.next_id.wrapping_add(1).max(1);
         state.note_activity(now);
         let id = state.next_id;
@@ -917,11 +1007,13 @@ impl WakeArbiter {
                 no_lead: prefix.is_none() && lead == [0.; 2],
             }),
             id,
+            epoch,
             room_id: room_id.to_owned(),
             started_at: now,
             completed_at: None,
             capture,
             captured_by,
+            replaced,
             transfers,
             peak_rms: sanitize(initial_rms),
             last_voice: lead.map(sanitize),
@@ -1437,6 +1529,7 @@ mod tests {
     mod closing_frame;
     mod localization;
     mod range_matrix;
+    mod replaced_voice;
     mod retrigger;
     #[cfg(feature = "voice-lab")]
     mod stable_rank;
