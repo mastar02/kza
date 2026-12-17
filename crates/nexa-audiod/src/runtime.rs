@@ -2731,6 +2731,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         if let Some((mut endpoint, mut recording, mut claim)) = current.take() {
             let remaining = endpoint.remaining().as_millis() as usize * SAMPLE_RATE as usize / 1000;
             let used = remaining.min(frame.len());
+            let cap = incomplete::Tail::capture(&recording, used, origin.as_ref(), &ambient_clock);
             recording.append_stamped(&frame[..used], origin);
             claim.observe_frame_at(rms, speech, endpoint.level_threshold(), Some(frame_time));
             // A second peak can keep a just-started word intact. It cannot
@@ -2845,6 +2846,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         AmbientStamp::now(),
                     )
                 {
+                    let clip = clip.with_cap(cap, &ambient_clock);
                     let _ = source.review_incomplete(clip);
                 }
             }
