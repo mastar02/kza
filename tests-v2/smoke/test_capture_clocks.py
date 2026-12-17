@@ -357,7 +357,9 @@ def test_observe_outputs_only_aggregates(monkeypatch, capsys):
     assert {D.owner, str(D.owner), BASE, str(BASE), "2000000.000000000"}.isdisjoint(
         scalars(s)
     )
-    assert s["schema"] == "nexa-alsa-counters-v2"
+    assert s["schema"] == "nexa-alsa-counters-v3"
+    for row in s["rooms"].values():
+        assert row["pointer_rereads"] == row["max_reread_skew_frames"] == 0
     assert s["counter_anomaly"] is False
     assert s["rounds"] == 151 and s["seconds"] == 30
     assert s["production_authorized_by_report"] is False
@@ -493,6 +495,64 @@ def test_failure_in_the_middle_does_not_publish_a_partial_report(
     assert 300 < len(order) <= 304
     result = capsys.readouterr()
     assert not result.out and result.err == f"PR9 {issue}\n"
+
+
+@pytest.mark.parametrize("skew", [1, 16, 320, -16, -320])
+def test_one_incoherent_proc_read_is_observed_and_never_fit(monkeypatch, skew):
+    attempts = []
+
+    def reading(room, index, count):
+        if room == "living" and index >= 7 and not attempts:
+            attempts.append(count)
+            # A stale availability can be behind or ahead. The counters
+            # themselves never regress, even across the immediate reread.
+            return raw(count, appl_ptr=count - 400, avail=400 + skew, delay=800)
+        return raw(count)
+
+    order = setup_observation(monkeypatch, reading=reading)
+    report = w.observe(30)
+    assert len(attempts) == 1 and len(order) == 605
+    assert report["round_ns"]["max"] == 5000
+    for room, row in report["rooms"].items():
+        assert row["pointer_rereads"] == (1 if room == "living" else 0)
+        assert row["max_reread_skew_frames"] == (abs(skew) if room == "living" else 0)
+        assert row["delay_frames"]["max"] == 96
+        assert row["available_frames"]["max"] == 80
+
+
+@pytest.mark.parametrize(
+    "fault, reason, reads",
+    [
+        ("large", "levels", 1),
+        ("reversed_first", "reversed", 1),
+        ("twice", "levels", 2),
+        ("reopened", "reopened", 2),
+        ("reversed", "reversed", 2),
+        ("bad_read", "incomplete", 2),
+    ],
+)
+def test_mismatch_cannot_hide_a_fault(monkeypatch, capsys, fault, reason, reads):
+    attempts = []
+
+    def reading(room, index, count):
+        if room != "hall" or index < 15:
+            return raw(count)
+        attempts.append(count)
+        if len(attempts) == 1:
+            hw = count - w.RATE if fault == "reversed_first" else count
+            return raw(hw, avail=401 if fault == "large" else 64)
+        if fault == "bad_read":
+            raise OSError("/private/canary")
+        if fault == "reopened":
+            return raw(count, owner_pid=33)
+        if fault == "reversed":
+            return raw(attempts[0] - 1)
+        return raw(count, avail=64)
+
+    setup_observation(monkeypatch, reading=reading)
+    assert w.main(["30"]) == 1 and len(attempts) == reads
+    result = capsys.readouterr()
+    assert not result.out and result.err == f"PR9 {reason}\n"
 
 
 def test_cli_errors_are_discrete(monkeypatch, capsys):

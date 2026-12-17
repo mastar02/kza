@@ -159,13 +159,15 @@ def resolve():
     return pid, tuple(found[r] for r in ROOMS)
 
 
-def sample(device, before, after, raw, prev):
+def _point(device, before, after, raw, prev):
     values = fields(raw)
     need(identity(values) == (device.owner, device.start_ns), "reopened")
     levels = ("hw_ptr", "appl_ptr", "avail", "delay")
     need(all(k in values for k in levels), "levels")
     hw, app, pending, delay = (count(values[k]) for k in levels)
-    need(0 <= hw - app == pending < BUFFER and delay <= BUFFER + 320, "levels")
+    need(
+        0 <= hw - app < BUFFER and pending < BUFFER and delay <= BUFFER + 320, "levels"
+    )
     need(device.start_ns <= before <= after and after - before <= 10_000_000, "read")
     mid = (before + after) // 2
     if prev is not None:
@@ -179,6 +181,30 @@ def sample(device, before, after, raw, prev):
         delay,
         device.start_ns + hw * SAMPLE_NS - mid,
     )
+
+
+def sample(device, before, after, raw, prev):
+    point = _point(device, before, after, raw, prev)
+    need(point.hw - point.app == point.pending, "levels")
+    return point
+
+
+def read_point(device, prev):
+    # procfs may print availability and pointers from distinct instants.
+    # Never fit a mismatched point. Retry at most one period of skew once,
+    # retaining identity, chronology and the original round deadline.
+    start = time.monotonic_ns()
+    raw = device.status.read_text()
+    end = time.monotonic_ns()
+    first = _point(device, start, end, raw, prev)
+    skew = abs(first.hw - first.app - first.pending)
+    if not skew:
+        return first, 0
+    need(skew <= 320, "levels")
+    start = time.monotonic_ns()
+    raw = device.status.read_text()
+    end = time.monotonic_ns()
+    return sample(device, start, end, raw, first), skew
 
 
 def q(values):
@@ -287,6 +313,7 @@ def observe(seconds):
     need(type(seconds) is int and seconds in (30, 1200), "duration")
     pid, devices = resolve()
     series = {r: [] for r in ROOMS}
+    rereads = {r: [] for r in ROOMS}
     durations = []
     starts = []
     steps = seconds * SECOND // STEP_NS
@@ -302,17 +329,22 @@ def observe(seconds):
         for j in range(4):
             d = devices[(i + j) % 4]
             t = series[d.room]
-            start = time.monotonic_ns()
-            raw = d.status.read_text()
-            end = time.monotonic_ns()
-            t.append(sample(d, start, end, raw, t[-1] if t else None))
+            point, skew = read_point(d, t[-1] if t else None)
+            if skew:
+                rereads[d.room].append(skew)
+            t.append(point)
         duration = time.monotonic_ns() - before
         need(0 <= duration <= 10_000_000, "round")
         durations.append(duration)
     need(resolve() == (pid, devices), "changed")
     triggers = [d.start_ns for d in devices]
+    metrics = summary(series)
+    for room, errors in rereads.items():
+        metrics["rooms"][room].update(
+            pointer_rereads=len(errors), max_reread_skew_frames=max(errors, default=0)
+        )
     return dict(
-        schema="nexa-alsa-counters-v2",
+        schema="nexa-alsa-counters-v3",
         seconds=seconds,
         rounds=steps + 1,
         nominal_hz=RATE,
@@ -320,7 +352,7 @@ def observe(seconds):
         start_lateness_ns=q(starts),
         round_ns=q(durations),
         production_authorized_by_report=False,
-        **summary(series),
+        **metrics,
     )
 
 

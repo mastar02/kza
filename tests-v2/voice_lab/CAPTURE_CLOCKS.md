@@ -100,3 +100,27 @@ conserva el JSON completo y comunica `PR9 counter_anomaly` por stderr.
 Estos límites distinguen anomalías grandes de contador. La inmovilidad
 del puntero no mide ausencia de habla y el avance tampoco prueba que la
 señal sea útil ni que los canales estén sincronizados.
+
+## Relectura acotada de disponibilidad
+
+La versión 2 invalidó dos intentos por contadores incompatibles. En una
+comprobación independiente de 3.101 consultas por sala, dos de las
+12.404 lecturas discreparon entre disponibilidad y diferencia de punteros,
+una por 16 y otra por 320 muestras. Ninguna tenía el búfer lleno o demora
+fuera del límite. Se desconoce si el origen fue una lectura no atómica de
+`status`. No se deduce un fallo del dispositivo.
+
+La versión 3 permite **una** segunda lectura inmediata únicamente si
+la discrepancia absoluta es de 1 a 320 muestras, un período como máximo.
+Ambas observaciones deben tener punteros y disponibilidad dentro de los
+límites, misma identidad y orden temporal, sin retroceder entre ellas.
+La segunda debe satisfacer la igualdad exacta. La ronda completa sigue
+teniendo un presupuesto de 10 ms. Ninguna otra condición admite reintento.
+La regresión usa sólo el punto medio de la lectura coherente.
+
+Registrar por sala `pointer_rereads` y `max_reread_skew_frames`.
+No equiparar una serie con relecturas a una sin incidencias. La alerta
+sostenida exige dos ventanas consecutivas en la misma dirección. Los
+saltos alternados pueden quedar sólo en los contadores individuales.
+Una parada prolongada con bordes parciales puede generar tanto
+`stalled` como `slow` en diferentes ventanas de la misma serie.
