@@ -443,3 +443,29 @@ def test_maximum_budget_uses_full_minutes_and_a_single_reader():
     assert counters["measured_frames"] == 15000
     assert counters["samples"] == len(rig.times) == 560
     assert rig.now == 1201 and rig.entered == rig.closed == rig.summaries == 1
+
+
+@pytest.mark.parametrize(
+    "raw,band,prefix,valid",
+    [
+        (False, "sustained", "", (4, 1, 0)),
+        (False, "early", "early_", (6, 1, 0)),
+        (True, "sustained", "", (4, 1, 0)),
+        (True, "early", "early_", (6, 1, 0)),
+        (True, "soft", "soft_", (40, 14, 2)),
+    ],
+)
+def test_new_positive_without_an_assessment_is_not_a_valid_delta(
+    raw, band, prefix, valid
+):
+    # Rust increments assessed and speech_like under one lock, even if the
+    # opportunity belongs to an earlier block. Both endpoints pass watch.
+    left = _block(1, raw)
+    right = _block(2, raw, **{band: valid})
+    good = lab.delta(watch, left, right, raw)
+    assert good[prefix + "speech_like"] == good[prefix + "assessed"] == 0
+    impossible = (*valid[:2], valid[2] + 1)
+    bad = _block(2, raw, **{band: impossible})
+    assert bad == right | {prefix + "speech_like": left[prefix + "speech_like"] + 1}
+    with pytest.raises(ValueError):
+        lab.delta(watch, left, bad, raw)
