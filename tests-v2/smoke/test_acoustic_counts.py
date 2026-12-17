@@ -79,7 +79,7 @@ class Local:
         if origins:
             for r in self.rows:
                 r.setdefault("command_origin", "not_command")
-        self.by_room = {"living": self.rows}
+        self.by_room = None
         self.counter = 0
         self.requests = []
         self.alter = lambda x: None
@@ -95,9 +95,11 @@ class Local:
         room = query["room_id"]
         assert room in ac.ROOMS
         self.requests.append((room, query["before"]))
+        # A single-room test can replace the whole list before scanning.
+        inventory = self.by_room if self.by_room is not None else {"living": self.rows}
         rows = [
             r
-            for r in self.by_room.get(room, ())
+            for r in inventory.get(room, ())
             if r["index"] < (query["before"] or ac.UPPER)
         ]
         snap = None
