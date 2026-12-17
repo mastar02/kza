@@ -7,6 +7,7 @@ use crate::ring::capture_ring;
 use crate::signal_watchdog::SignalWatchdog;
 use nexa_proto::v1::PrivateChannelFloor;
 
+mod mixed;
 mod timing;
 
 #[derive(Clone, Copy)]
@@ -325,6 +326,7 @@ fn hf10_mixed_block_matches_a_disjoint_window_oracle_on_both_channels() {
         assert_eq!(closed.early_voice, unassessed(5));
         assert_eq!(closed.peer_voice, unassessed(3));
         assert_eq!(closed.soft_voice, unassessed(18));
+        assert_eq!(closed.mixed_voice, unassessed(0));
     }
 }
 
