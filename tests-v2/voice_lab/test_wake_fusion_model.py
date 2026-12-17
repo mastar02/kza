@@ -163,6 +163,36 @@ def test_repeated_letter_and_blank_restart_have_distinct_evidence(th):
     assert th.allclose(features[0, :, 0], (p[0, :, 0] + 1e-6).sqrt() - 0.001)
 
 
+def test_repeated_event_needs_one_more_step_even_at_the_boundary():
+    target = (1, 5, 5, 8)
+    with pytest.raises(Invalid, match="wn14m_alignment"):
+        m._rows([(_x(16), target)], 1)
+    assert m._rows([(_x(17), target)], 1)[0].direction == 2
+
+
+def test_cut_uses_the_original_double_precision_softmax(th):
+    # Exactly one representable input logit below the ideal 99:1 ratio.
+    high = np.float32(math.log(99.0))
+    if float(high) > math.log(99.0):
+        high = np.nextafter(high, np.float32(-np.inf))
+
+    class Boundary:
+        training = False
+
+        def __call__(self, *_):
+            direction = th.tensor([[float(high), 0.0, -99.0]], dtype=th.float32)
+            events = th.full((1, 4, 13), -90.0)
+            for t, i in enumerate((1, 4, 8, 0)):
+                events[0, t, i] = 40.0
+            return direction, events
+
+    result = m.classify(th, Boundary(), _scale(), _x(16))
+    exact = math.exp(float(high)) / (math.exp(float(high)) + 1.0)
+    assert 0.9899999 < exact < 0.99 <= float(np.float32(exact))
+    assert abs(result["both"][0] - exact) < 1e-15
+    assert result["direction"][0] < 0.99
+
+
 def test_single_f64_vote_cannot_rescue_an_opposite_event_path(th):
     class Controlled:
         training = False
