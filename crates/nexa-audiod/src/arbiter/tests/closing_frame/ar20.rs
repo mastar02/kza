@@ -11,6 +11,7 @@ const ROOMS: [&str; 4] = ["escritorio", "living", "cocina", "hall"];
 const VOICE: [(f32, f32); 4] = [STRONG, BACKGROUND, MEDIUM, WEAK];
 const PEAK: f32 = 0.24;
 const POLL: usize = 4;
+const NEXT: u64 = 33 * 80 + 2;
 
 #[derive(Default, Debug)]
 struct Decisions {
@@ -64,11 +65,11 @@ fn with_prefix(arb: &WakeArbiter, room: usize, stamp: FrameTime, trigger: u64) -
 // delayed triggers varies by 1..3 ms. Later frames drain at 4 ms per step,
 // never before arrival. The oldest queued trigger is 15 frames behind,
 // within the 24-frame ring and 2 s watchdog. No discontinuity or playback.
-fn run(order: &[usize], peak: f32, trigger: u64, release_ms: u64) -> Decisions {
+fn run(order: &[usize], peak: f32, trigger: u64, release_ms: u64, poll_ms: u64) -> Decisions {
     let arb = WakeArbiter::default();
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
-    let onset = if trigger >= 50 { trigger } else { 18 };
+    let onset = if trigger > 32 { trigger } else { 18 };
     let starts = [18, 0, trigger, trigger];
     let late_end = if trigger == onset {
         onset + 14
@@ -76,7 +77,7 @@ fn run(order: &[usize], peak: f32, trigger: u64, release_ms: u64) -> Decisions {
         trigger + 15
     };
     let ends = [32, 32, late_end, late_end];
-    let mut steps = vec![(33 * 80 + 2, POLL, 33)];
+    let mut steps = vec![(poll_ms, POLL, 33)];
     for (slot, &room) in order.iter().enumerate() {
         for frame in starts[room]..=ends[room] {
             let ready = if room < 2 {
@@ -187,16 +188,16 @@ fn an_ordinary_or_recovered_selection_blocks_the_queued_copies_only() {
     let mut controls = 0;
     orders(|order| {
         for trigger in [18, 24, 32] {
-            let normal = run(order, WEAK.0, trigger, 32 * 80);
+            let normal = run(order, WEAK.0, trigger, 32 * 80, NEXT);
             assert!(!normal.held && !normal.recovered);
             assert_eq!(normal.ordinary.len(), 1);
             assert_eq!(normal.ordinary[0].0, 0);
             assert!(normal.ordinary[0].1.ambiguous);
-            let after = run(order, PEAK, trigger, 33 * 80 + 10);
+            let after = run(order, PEAK, trigger, 33 * 80 + 10, NEXT);
             assert!(after.held && after.recovered && after.wins() == 1);
             controls += 2;
         }
-        let fresh = run(order, PEAK, 50, 50 * 80);
+        let fresh = run(order, PEAK, 50, 50 * 80, NEXT);
         assert!(fresh.held && fresh.recovered && fresh.wins() == 2);
         assert_eq!(fresh.ordinary[0].0, 2);
         assert_eq!(fresh.ordinary[0].1.alone, order.len() == 3);
@@ -204,4 +205,66 @@ fn an_ordinary_or_recovered_selection_blocks_the_queued_copies_only() {
         controls += 1;
     });
     assert_eq!(controls, 210);
+}
+
+// A's poll can itself be delayed by six frames. An unvoiced prefix
+// and a fresh trigger 1600 ms after A's (480 ms past its final frame)
+// do not prove shared speech merely because a reserve still exists.
+#[test]
+fn an_unrelated_later_order_can_supersede_a_still_pending_poll() {
+    orders(|order| {
+        let fresh = run(order, PEAK, 38, 38 * 80, 39 * 80 + 2);
+        assert!(fresh.held && !fresh.recovered && fresh.wins() == 1);
+        assert_eq!(fresh.ordinary[0].0, 2);
+        assert_eq!(fresh.ordinary[0].1.alone, order.len() == 3);
+        assert!(!fresh.ordinary[0].1.ambiguous);
+    });
+}
+
+// A new trigger should still retire the pending recovery. But A's seven
+// stronger frames are evidence *against* unequivocal localization of that
+// same speech in C or D, even after A and B have left the active list.
+// Permit abstention or ambiguity; do not require rescuing any recording.
+#[test]
+fn superseding_a_reserve_cannot_make_its_weaker_copy_local() {
+    let mut unsafe_sources = 0;
+    for trigger in [18, 24, 32] {
+        for rooms in [3, 4] {
+            let (mut trials, mut held, mut wins) = (0, 0, 0);
+            let (mut alone, mut clear, mut ambiguous) = (0, 0, 0);
+            orders(|order| {
+                if order.len() != rooms {
+                    return;
+                }
+                let result = run(order, PEAK, trigger, 32 * 80, NEXT);
+                trials += 1;
+                held += usize::from(result.held);
+                wins += result.wins();
+                assert!(result.wins() <= 1, "duplicate selection");
+                assert!(!result.recovered, "superseded recovery");
+                for (winner, source) in result.ordinary {
+                    if winner >= 2 {
+                        if source.alone || !source.ambiguous {
+                            assert!(
+                                result.held && order[..2].iter().all(|&i| i < 2),
+                                "unexpected loss of evidence outside the handoff"
+                            );
+                        }
+                        alone += usize::from(source.alone);
+                        clear += usize::from(!source.alone && !source.ambiguous);
+                        ambiguous += usize::from(source.ambiguous);
+                    }
+                }
+            });
+            assert_eq!(trials, if rooms == 3 { 6 } else { 24 });
+            eprintln!(
+                "AR20 trigger={trigger} rooms={rooms} trials={trials} held={held} wins={wins} weaker_alone={alone} weaker_clear={clear} weaker_ambiguous={ambiguous}"
+            );
+            unsafe_sources += alone + clear;
+        }
+    }
+    assert_eq!(
+        unsafe_sources, 0,
+        "directly competing stronger voice forgotten"
+    );
 }
