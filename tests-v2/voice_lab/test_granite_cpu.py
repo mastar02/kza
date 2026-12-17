@@ -11,6 +11,67 @@ import granite_cpu as cpu
 from experiment import Invalid
 
 
+def test_assets_accept_access_only_updates(tmp_path, monkeypatch):
+    import os
+
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    asset = root / "weights"
+    asset.write_bytes(b"fixture")
+    asset.chmod(0o600)
+    # Make this an explicit relatime update, also on a noatime runner.
+    original = cpu.private
+    prior = set()
+
+    def private(path, **kwargs):
+        info = original(path, **kwargs)
+        if path not in prior:
+            prior.add(path)
+            attrs = list(info)
+            attrs[7] -= 60
+            return os.stat_result(
+                attrs, dict(st_mtime_ns=info.st_mtime_ns, st_ctime_ns=info.st_ctime_ns)
+            )
+        return info
+
+    monkeypatch.setattr(cpu, "private", private)
+    pins = {asset.name: cpu.exp.digest(asset)}
+    assert cpu.files(root, pins) == cpu.sha(cpu.encode(pins))
+    assert prior == {root, asset}
+
+
+@pytest.mark.parametrize("mutation", ["content", "timestamp", "other_asset", "replace"])
+def test_assets_cannot_change_while_hashing(tmp_path, monkeypatch, mutation):
+    import os
+
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    asset = root / "weights"
+    asset.write_bytes(b"fixture")
+    asset.chmod(0o600)
+    original = cpu.exp.digest
+
+    def change(path):
+        result = original(path)
+        if mutation == "content":
+            path.write_bytes(b"changed length")
+        elif mutation == "timestamp":
+            old = path.stat()
+            os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns - 1000000000))
+        elif mutation == "other_asset":
+            (root / "unexpected").touch()
+        else:
+            other = root / "new"
+            other.write_bytes(path.read_bytes())
+            other.chmod(0o600)
+            other.replace(path)
+        return result
+
+    monkeypatch.setattr(cpu.exp, "digest", change)
+    with pytest.raises(Invalid, match="gr5_(asset|folder)_changed"):
+        cpu.files(root, {asset.name: original(asset)})
+
+
 class Logits(np.ndarray):
     """Accept the PyTorch dimension argument, with an independent NumPy oracle."""
 

@@ -52,22 +52,37 @@ FRONTEND = {
 }
 
 
+def _identity(path, *, folder=False):
+    state = private(path, folder=folder)
+    # A first read on a relatime mount can update st_atime. Check identity,
+    # permissions and both change clocks, including their nanoseconds.
+    return (
+        state.st_dev,
+        state.st_ino,
+        state.st_mode,
+        state.st_nlink,
+        state.st_uid,
+        state.st_gid,
+        state.st_size,
+        state.st_mtime_ns,
+        state.st_ctime_ns,
+    )
+
+
 def files(path, weights=None):
     weights = WEIGHTS if weights is None else weights
-    before = private(path, folder=True)
+    before = _identity(path, folder=True)
     require({p.name for p in path.iterdir()} == set(weights), "gr5_assets")
     for name, pin in weights.items():
         asset = path / name
-        first = private(asset)
+        first = _identity(asset)
         require(
-            exp.digest(asset) == pin
-            and first == private(asset)
-            and first.st_ctime_ns == asset.lstat().st_ctime_ns,
+            exp.digest(asset) == pin and first == _identity(asset),
             "gr5_asset_changed",
         )
     require(
-        before == private(path, folder=True)
-        and before.st_ctime_ns == path.lstat().st_ctime_ns,
+        {p.name for p in path.iterdir()} == set(weights)
+        and before == _identity(path, folder=True),
         "gr5_folder_changed",
     )
     return sha(encode(weights))
