@@ -3,6 +3,7 @@
 //! invalidates only diagnostics, never the live mono path.
 
 mod other;
+pub(crate) mod s16;
 use other::Span;
 pub(crate) use other::{OtherRing, Ticket};
 
@@ -20,6 +21,7 @@ pub(crate) struct Frame {
     voice: bool,
     background: bool,
     other: Option<Span>,
+    raw: Option<s16::Reading>,
 }
 
 /// A single coarsened comparison, never a level or a retained PCM buffer.
@@ -37,11 +39,19 @@ impl Frame {
 
     /// The writer has verified each S16 sample against the active input.
     pub(crate) fn floor(self, active_low: bool) -> Floor {
-        if active_low {
+        let level = if active_low {
             self.peer_floor()
         } else {
             Floor::Above
-        }
+        };
+        // S16 zero must agree with the original sums. A disagreement
+        // with the independent watchdog bit remains a measurable outcome.
+        debug_assert!(self.s16(level).is_none_or(|reading| {
+            let live = usize::from(self.live);
+            (reading.live.floor == s16::S16Floor::Zero) == (self.energy[live] == 0)
+                && (reading.peer.floor == s16::S16Floor::Zero) == (self.energy[1 - live] == 0)
+        }));
+        level
     }
 
     /// HF9 is restricted to frames outside the instantaneous digital floor.
@@ -66,20 +76,36 @@ impl Frame {
         }
     }
 
-    fn add(&mut self, mono: &[f32], stereo: &[[i16; 2]], generation: u64, live: usize) -> bool {
+    fn add(
+        &mut self,
+        mono: &[f32],
+        stereo: &[[i16; 2]],
+        generation: u64,
+        live: usize,
+        meter: &mut s16::Meter,
+    ) -> bool {
         if self.generation != generation || usize::from(self.live) != live {
             return false;
         }
-        for (transmitted, pair) in mono.iter().zip(stereo) {
-            // A delayed or misaligned channel must not describe the live clip.
-            if transmitted.to_bits() != (f32::from(pair[live]) / 32768.).to_bits() {
-                return false;
+        // A read may end inside a 320-sample block, or cross several.
+        let mut start = 0;
+        while start < mono.len() {
+            let end = (start + meter.remaining()).min(mono.len());
+            for (transmitted, pair) in mono[start..end].iter().zip(&stereo[start..end]) {
+                // A delayed or misaligned channel must not describe the live clip.
+                if transmitted.to_bits() != (f32::from(pair[live]) / 32768.).to_bits() {
+                    return false;
+                }
+                for (i, &sample) in pair.iter().enumerate() {
+                    let magnitude = sample.unsigned_abs();
+                    let value = u64::from(magnitude);
+                    self.energy[i] += value * value;
+                    self.clipped[i] += u16::from(value >= 32_441);
+                    meter.sample(i, sample, magnitude);
+                }
             }
-            for (i, sample) in pair.iter().enumerate() {
-                let value = u64::from(sample.unsigned_abs());
-                self.energy[i] += value * value;
-                self.clipped[i] += u16::from(value >= 32_441);
-            }
+            meter.advance(end - start, self.energy);
+            start = end;
         }
         true
     }
@@ -88,6 +114,9 @@ impl Frame {
         if echo || !(0.0..=1.0).contains(&vad) {
             return None;
         }
+        // HF12 belongs only to the current private coverage observation.
+        // No per-frame summary follows the stamp into pre-roll or recordings.
+        self.raw = None;
         self.voice = vad >= 0.5;
         self.background = vad < 0.2;
         Some(self)
@@ -105,7 +134,7 @@ pub(crate) struct Writer {
     ready: Producer<Completed>,
     next: u64,
     anchor: u64,
-    partial: Option<Frame>,
+    partial: Option<(Frame, s16::Meter)>,
 }
 
 #[derive(Debug)]
@@ -170,17 +199,20 @@ impl Writer {
         while begin < mono.len() {
             let offset = ((self.next - anchor) % FRAME_SAMPLES as u64) as usize;
             if offset == 0 {
-                self.partial = Some(Frame {
-                    generation,
-                    live: live as u8,
-                    ..Frame::default()
-                });
+                self.partial = Some((
+                    Frame {
+                        generation,
+                        live: live as u8,
+                        ..Frame::default()
+                    },
+                    s16::Meter::default(),
+                ));
             }
             let count = (FRAME_SAMPLES - offset).min(mono.len() - begin);
             let end = begin + count;
-            if let Some(frame) = &mut self.partial {
+            if let Some((frame, meter)) = &mut self.partial {
                 let chunk = &pairs[begin..end];
-                if frame.add(&mono[begin..end], chunk, generation, live) {
+                if frame.add(&mono[begin..end], chunk, generation, live, meter) {
                     frame.other = other.and_then(|(ring, ticket)| {
                         ring.save(ticket, frame, self.next, offset, chunk)
                     });
@@ -190,8 +222,9 @@ impl Writer {
             }
             self.next += count as u64;
             if offset + count == FRAME_SAMPLES
-                && let Some(frame) = self.partial.take()
+                && let Some((mut frame, meter)) = self.partial.take()
             {
+                frame.raw = meter.finish();
                 // Full queue: drop just this measurement. Its missing end index
                 // cannot shift the next measurement onto the wrong frame.
                 let _ = self.ready.push(Completed {
@@ -326,7 +359,8 @@ mod tests {
                     &[1. / 32768.; FRAME_SAMPLES],
                     &[pair; FRAME_SAMPLES],
                     0,
-                    usize::from(live)
+                    usize::from(live),
+                    &mut s16::Meter::default(),
                 ));
                 assert_eq!(frame.floor(true), expected);
                 assert_eq!(frame.floor(false), Above);
