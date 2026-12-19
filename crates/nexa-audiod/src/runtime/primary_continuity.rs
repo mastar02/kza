@@ -1,10 +1,12 @@
 //! A change of ambient subscriber can cover part of the frame being read,
 //! and frames already queued behind it. Their physical start was known
 //! before renewal. Keep *only* continuity evidence for the ordinary wake
-//! prefix. A gap in review timing must still invalidate the entire review.
+//! prefix and its 240 ms live voice window. A gap in review timing must
+//! still invalidate the entire review.
 
 use super::{
-    AmbientStamp, CAPTURE_RING_FRAMES, PrerollFrame, VecDeque, WAKE_LOOKBACK_FRAMES, consecutive,
+    AmbientStamp, CAPTURE_RING_FRAMES, FrameOrigin, PrerollFrame, VecDeque, WAKE_LOOKBACK_FRAMES,
+    consecutive,
 };
 
 const QUEUED: usize = CAPTURE_RING_FRAMES + 1; // plus one partial frame
@@ -89,24 +91,43 @@ impl PrimaryContinuity {
         let Some(first) = trigger.checked_sub((history.len() - start) as u64) else {
             return false;
         };
-        // The suffix must still end immediately before this trigger, even
-        // if a delivered secondary consumed the older prefix.
-        let mut supplemented = false;
+        history.range(start..).any(|f| f.2.is_none())
+            && self.continuous((first..trigger).zip(history.range(start..).map(|f| f.2)))
+    }
+
+    /// Require the stressed syllable to include the trigger itself. It too
+    /// may have been in the queue when the review subscriber changed.
+    pub(super) fn through_trigger(
+        &self,
+        history: &VecDeque<PrerollFrame>,
+        start: usize,
+        trigger: u64,
+        at: Option<FrameOrigin>,
+    ) -> bool {
+        if start >= history.len() {
+            return false;
+        }
+        let Some(first) = trigger.checked_sub((history.len() - start) as u64) else {
+            return false;
+        };
+        let stamps = history.range(start..).map(|f| f.2).chain([at]);
+        self.continuous((first..=trigger).zip(stamps))
+    }
+
+    // The suffix must line up with this exact trigger even if a secondary
+    // delivery consumed earlier frames. A bad stamp is never repairable.
+    fn continuous(&self, frames: impl Iterator<Item = (u64, Option<FrameOrigin>)>) -> bool {
         let mut proof = self.marks.iter().peekable();
-        let valid = consecutive(history.range(start..).zip(first..trigger).map(
-            |((_, _, origin), index)| {
-                if let Some(stamp) = origin {
-                    return (stamp.index == index).then_some((index, stamp.bound));
-                }
-                while proof.peek().is_some_and(|(i, _)| *i < index) {
-                    proof.next();
-                }
-                let &(i, bound) = proof.next()?;
-                supplemented = true;
-                (i == index).then_some((i, bound))
-            },
-        ));
-        valid && supplemented
+        consecutive(frames.map(|(index, origin)| {
+            if let Some(stamp) = origin {
+                return (stamp.index == index).then_some((index, stamp.bound));
+            }
+            while proof.peek().is_some_and(|(i, _)| *i < index) {
+                proof.next();
+            }
+            let &(i, bound) = proof.next()?;
+            (i == index).then_some((i, bound))
+        }))
     }
 }
 
@@ -114,8 +135,7 @@ impl PrimaryContinuity {
 mod tests {
     use super::*;
     use crate::runtime::{
-        FRAME_SAMPLES, FRAME_TIMEOUT, FrameOrigin, continuous_prefix, late_voice_level,
-        primary_preroll_start,
+        FRAME_SAMPLES, FRAME_TIMEOUT, continuous_prefix, late_voice_level, primary_preroll_start,
     };
     use std::time::Duration;
 

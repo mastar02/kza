@@ -27,6 +27,7 @@ fn at(t: AmbientStamp, n: u64) -> AmbientStamp {
 }
 
 struct Prefix {
+    clock: AmbientClock,
     samples: VecDeque<PrerollFrame>,
     start: usize,
     trigger: Option<FrameOrigin>,
@@ -120,6 +121,7 @@ fn prefix(edge: Edge, peak: f32) -> Prefix {
         clock.primary.confirms(&history, k, clock.frame)
     });
     Prefix {
+        clock,
         samples: history,
         start,
         trigger,
@@ -162,12 +164,64 @@ fn a_handoff_keeps_the_onset_but_never_reissues_a_consent_stamp() {
                 assert_eq!(bound, 0);
             }
             Edge::Jump => {
+                // A new stamp after the jump cannot prove a connection
+                // with the frame pending before it. Only the VAD-only
+                // fallback (15 ordinary plus five onset frames) survives.
+                assert!(!p.trigger.unwrap().bound.same_clock(p.renewed));
+                assert_eq!(p.samples.len() - p.start, WAKE_HISTORY_FRAMES);
+                assert_eq!(
+                    voice_lead(&p.clock, &p.samples, p.start, [true; 2], p.trigger, 0.002),
+                    [0.; 2]
+                );
                 assert_eq!(p.start, 4);
                 assert_eq!(bound, 0);
             }
-            Edge::Loss => assert_eq!(rec.samples.len(), FRAME_SAMPLES),
+            Edge::Loss => {
+                assert_eq!(rec.samples.len(), FRAME_SAMPLES);
+                assert_eq!(p.start, 0);
+                assert!(p.samples.is_empty());
+                // A full new frame after reset may be stamped. No pre-loss
+                // audio survives, so the only possible bound is its own.
+                let fresh = p.trigger.expect("first frame in the new span");
+                assert!(fresh.bound.at >= p.renewed.at);
+                assert_eq!(bound, fresh.bound.source_bound_ms);
+                assert_eq!(
+                    voice_lead(&p.clock, &p.samples, 0, [true; 2], p.trigger, 0.002),
+                    [0.; 2]
+                );
+            }
         }
     }
+}
+
+#[test]
+fn a_queued_trigger_only_credits_the_proved_strong_suffix() {
+    let mut p = prefix(Edge::PartialTrigger, NEAR);
+    let end = p.samples.len();
+    let lead = |p: &Prefix, strong| {
+        voice_lead(&p.clock, &p.samples, p.start, strong, p.trigger, NEAR / 2.)
+    };
+    assert_eq!(lead(&p, [true; 2]), [2., 2.]);
+    assert_eq!(lead(&p, [true, false]), [0.; 2]);
+    assert_eq!(lead(&p, [false, true]), [0., 2.]);
+    let last = p.samples[end - 1].2.unwrap();
+    let older = p.samples[end - 2].2;
+    p.samples[end - 2].2 = None;
+    assert_eq!(lead(&p, [true; 2]), [0., 2.]);
+    p.samples[end - 2].2 = older;
+    p.samples[end - 1].2.as_mut().unwrap().index -= 1;
+    assert_eq!(lead(&p, [true; 2]), [0.; 2]);
+    p.samples[end - 1].2 = Some(last);
+    p.samples[end - 1].2.as_mut().unwrap().bound.unix_ms -= 5;
+    assert_eq!(lead(&p, [true; 2]), [0.; 2]);
+    p.samples[end - 1].2 = Some(last);
+    // An inconsistent real origin cannot be overwritten by a mark
+    // for the correct frame. Nor can a mark move to another trigger.
+    p.trigger = Some(last);
+    assert_eq!(lead(&p, [true; 2]), [0.; 2]);
+    p.trigger = None;
+    p.clock.frame += 1;
+    assert_eq!(lead(&p, [true; 2]), [0.; 2]);
 }
 
 struct Contender {
@@ -194,7 +248,9 @@ fn contender(arb: &WakeArbiter, room: &str, epoch: Instant, peak: f32, edge: Edg
     assert!(!guard.clipped_speech(kept));
     let endpoint = PostWakeEndpoint::with_preroll_speech(0.002, true);
     let threshold = endpoint.level_threshold();
-    let lead = voice_lead(&p.samples, p.start, [true; 2], p.trigger, threshold);
+    let lead = voice_lead(
+        &p.clock, &p.samples, p.start, [true; 2], p.trigger, threshold,
+    );
     let trigger = time(epoch, 0).with_preroll(times.take(kept));
     let claim = arb.begin_with_floor(room, trigger, 0.8, peak, lead, 1.);
     claim.observe_frame_at(peak, 0.95, threshold, Some(trigger));
@@ -269,7 +325,7 @@ fn renewal_must_not_move_a_clear_source_to_a_weaker_microphone() {
                 Edge::PartialTrigger,
             ] {
                 let outcome = vote(edge);
-                if outcome == ("living", false) {
+                if outcome != ("escritorio", false) {
                     changes.push((edge, begin_near, finish_near, outcome));
                 }
             }

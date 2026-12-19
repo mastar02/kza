@@ -1139,6 +1139,7 @@ fn primary_preroll_start(
 /// Seed only the still-open, contiguous portion of a 240 ms voice window.
 /// Different microphone triggers can straddle the same stressed syllable.
 fn voice_lead(
+    clock: &AmbientClock,
     history: &VecDeque<PrerollFrame>,
     start: usize,
     strong: [bool; 2],
@@ -1146,17 +1147,17 @@ fn voice_lead(
     threshold: f32,
 ) -> [f32; 2] {
     let mut result = [0.; 2];
-    let Some(mut next) = at else { return result };
-    for ((pcm, voiced, older), (slot, confirmed)) in history
+    for (offset, ((pcm, voiced, _), (slot, confirmed))) in history
         .range(start..)
         .rev()
         .zip(result.iter_mut().zip(strong).rev())
+        .enumerate()
     {
-        let Some(prev) = older else { break };
         if !voiced
             || !confirmed
-            || prev.index.checked_add(1) != Some(next.index)
-            || !next.bound.accepts(prev.bound)
+            || !clock
+                .primary
+                .through_trigger(history, history.len() - 1 - offset, clock.frame, at)
         {
             break;
         }
@@ -1165,7 +1166,6 @@ fn voice_lead(
             break;
         }
         *slot = rms / threshold;
-        next = *prev;
     }
     result
 }
@@ -3017,6 +3017,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             recording.onset_samples = (interruption_frames + boundary - start) * FRAME_SAMPLES;
             let lead = if !speaking && interruption_frames == 0 && !recording.leading_speech_cut {
                 voice_lead(
+                    &ambient_clock,
                     &preroll,
                     start,
                     strong_lead,
@@ -3811,6 +3812,12 @@ mod onset_tests {
             ([0.125; FRAME_SAMPLES], true, at(2)),
             ([0.25; FRAME_SAMPLES], true, at(3)),
         ]);
+        let (_, demand) = watch::channel(AmbientDemand::for_test(1));
+        let mut clock = AmbientClock::new(demand);
+        clock.frame = 4;
+        let voice_lead = |history: &VecDeque<_>, start, strong, at, threshold| {
+            super::voice_lead(&clock, history, start, strong, at, threshold)
+        };
         let lead = |h: &VecDeque<_>| voice_lead(h, 0, [true; 2], at(4), 0.0625);
         assert_eq!(lead(&history), [2., 4.]);
         assert_eq!(voice_lead(&history, 3, [true; 2], at(4), 0.0625), [0.; 2]);
