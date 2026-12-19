@@ -1001,28 +1001,35 @@ impl Brain {
     // Keep the exact same RPC and timeout armed while retiring anonymous
     // speaker centers. They are not inputs to transcription. A new command,
     // pause, shutdown or removal still preempts this entire future.
-    async fn with_label_expiry<F: Future>(&self, generation: &str, rpc: F) -> F::Output {
+    async fn with_label_expiry<F: Future>(&self, generation: &str, rpc: F) -> Option<F::Output> {
         tokio::pin!(rpc);
         loop {
             let due = {
                 let mut state = self.review.lock();
-                if state.generation == generation {
-                    state
-                        .window
-                        .as_mut()
-                        .and_then(|w| w.archive.as_mut())
-                        .and_then(|a| a.retire_labels(self.now()))
-                } else {
-                    None
+                // A revocation between polling the outer waiter and entering
+                // here is not the same as an empty set of speaker labels.
+                if state.generation != generation || !state.stable() || self.shutdown.is_cancelled()
+                {
+                    return None;
                 }
+                let window = state.window.as_mut()?;
+                if window.closed.is_cancelled() {
+                    return None;
+                }
+                window
+                    .archive
+                    .as_mut()
+                    .and_then(|a| a.retire_labels(self.now()))
             };
             // Storing a new conversation wakes the outer change waiter.
             // Without any existing center there is no timer to arm.
-            let Some(at) = due else { return rpc.await };
+            let Some(at) = due else {
+                return Some(rpc.await);
+            };
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(at) => {}
-                response = &mut rpc => return response,
+                response = &mut rpc => return Some(response),
             }
         }
     }
@@ -1088,25 +1095,42 @@ impl Brain {
             } else {
                 ACTIVE_RPC
             };
-            let mut result = tokio::select! {
+            let response = tokio::select! {
                 biased;
                 _ = self.shutdown.cancelled()=>break,
-                _ = changed => {
-                    let mut state=self.review.lock();
-                    if state.generation==generation && let Some(w)=state.window.as_mut() {
-                        match purpose {
-                            Purpose::Padding{profile,..}=>w.interrupted(id,profile),
-                            Purpose::Transcript=>if let Some(archive)=w.archive.as_mut(){archive.interrupted(id)},
-                            Purpose::Comparison=>if let Some(archive)=w.archive.as_mut(){archive.defer_comparison(id,false)},
-                            Purpose::Signal(ticket)=>if let Some(archive)=w.archive.as_mut(){
-                                archive.finish_signal(id,ticket,Err(archive::Failure::Interrupted))
-                            },
-                        }
-                    }
-                    continue;
-                }
+                _ = changed => None,
                 result = self.with_label_expiry(&generation,
                     tokio::time::timeout(timeout,self.ml.transcribe(input)))=>result,
+            };
+            let Some(mut result) = response else {
+                let mut state = self.review.lock();
+                if state.generation == generation
+                    && let Some(w) = state.window.as_mut()
+                {
+                    match purpose {
+                        Purpose::Padding { profile, .. } => w.interrupted(id, profile),
+                        Purpose::Transcript => {
+                            if let Some(archive) = w.archive.as_mut() {
+                                archive.interrupted(id)
+                            }
+                        }
+                        Purpose::Comparison => {
+                            if let Some(archive) = w.archive.as_mut() {
+                                archive.defer_comparison(id, false)
+                            }
+                        }
+                        Purpose::Signal(ticket) => {
+                            if let Some(archive) = w.archive.as_mut() {
+                                archive.finish_signal(
+                                    id,
+                                    ticket,
+                                    Err(archive::Failure::Interrupted),
+                                )
+                            }
+                        }
+                    }
+                }
+                continue;
             };
             let response = archive::classify(&result);
             match purpose {
