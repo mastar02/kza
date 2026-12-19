@@ -267,18 +267,21 @@ async fn rw17_revocation_between_the_outer_waiter_and_the_rpc_prevents_first_pol
     let rpc = || async {
         polls.set(polls.get() + 1);
     };
-    let _ = brain.with_label_expiry(&generation, rpc()).await;
+    assert_eq!(brain.with_label_expiry(&generation, rpc()).await, Some(()));
     assert_eq!(polls.get(), 1);
-    let _ = brain.with_label_expiry("obsolete", rpc()).await;
+    assert_eq!(brain.with_label_expiry("obsolete", rpc()).await, None);
     assert_eq!(polls.get(), 1);
     let transition = brain.review.register_change().unwrap();
-    let _ = brain.with_label_expiry(&generation, rpc()).await;
+    assert_eq!(brain.with_label_expiry(&generation, rpc()).await, None);
     assert_eq!(polls.get(), 1);
     drop(transition);
-    let _ = brain.with_label_expiry(&generation, rpc()).await;
+    assert_eq!(brain.with_label_expiry(&generation, rpc()).await, Some(()));
+    let window = brain.review.lock().window.take().unwrap();
+    assert_eq!(brain.with_label_expiry(&generation, rpc()).await, None);
+    brain.review.lock().window = Some(window);
     assert_eq!(polls.get(), 2);
     brain.shutdown.cancel();
-    let _ = brain.with_label_expiry(&generation, rpc()).await;
+    assert_eq!(brain.with_label_expiry(&generation, rpc()).await, None);
     assert_eq!(polls.get(), 2);
     Ok(())
 }
