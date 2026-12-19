@@ -308,26 +308,39 @@ impl Archive {
         self.rows.len()
     }
 
-    /// A label is stamped near the start of its segment, before ingestion.
-    /// Its civil cutoff can free a parked comparison several seconds before
-    /// fresh_until. Limit only an idle sleep, never grant a new work budget.
-    pub(super) fn idle_wait(&self, now: u64, limit: Duration) -> Duration {
+    /// Speaker centers may expire during an unrelated review. Arm the same
+    /// two deadlines both while idle and while an RPC is in flight.
+    fn next_label(&self, now: u64, clock: Instant) -> Option<Instant> {
         self.talks
             .values()
-            .fold(limit, |wait, t| wait.min(label_remaining(now, t.last_at)))
+            .map(|t| t.fresh_until.min(clock + label_remaining(now, t.last_at)))
+            .min()
+    }
+
+    pub(super) fn idle_wait(&self, now: u64, limit: Duration) -> Duration {
+        let clock = Instant::now();
+        self.next_label(now, clock)
+            .map_or(limit, |at| at.saturating_duration_since(clock).min(limit))
+    }
+
+    pub(super) fn retire_labels(&mut self, now: u64) -> Option<Instant> {
+        let clock = Instant::now();
+        self.talks
+            .retain(|_, t| t.fresh_until > clock && !label_remaining(now, t.last_at).is_zero());
+        self.next_label(now, clock)
     }
 
     #[cfg(test)]
     pub(super) fn rw7_running(&self, now: u64) -> bool {
-        // The vault checks row and label deadlines. Also honor the civil
-        // label cutoff and the forgotten-ID retention checked in purge().
+        // Preserve RW7's original eligibility for its synthetic overlap,
+        // including the label reservation from before independent expiry.
         self.rows
             .iter()
             .any(|r| r.comparison.check == Check::Running)
-            && self
-                .talks
-                .values()
-                .all(|t| !label_remaining(now, t.last_at).is_zero())
+            && self.talks.values().all(|t| {
+                t.fresh_until > Instant::now() + super::COMPARISON_RPC
+                    && !label_remaining(now, t.last_at).is_zero()
+            })
             && self.erased.iter().all(|(until, _)| *until > Instant::now())
     }
 
@@ -341,9 +354,8 @@ impl Archive {
     #[must_use = "interrupt a concurrent read if any audio expired"]
     pub(super) fn purge(&mut self, now: u64) -> bool {
         let before = self.rows.len();
+        let _ = self.retire_labels(now);
         let clock = Instant::now();
-        self.talks
-            .retain(|_, t| t.fresh_until > clock && !label_remaining(now, t.last_at).is_zero());
         self.erased.retain(|(until, _)| *until > clock);
         self.rows.retain(|row| {
             let keep = row.deadline > clock && row.until > now;
@@ -373,6 +385,8 @@ impl Archive {
         });
     }
 
+    // This reservation is strictly for audio. Speaker centers have a
+    // separate timer on the consumer even during a long comparison.
     pub(super) fn next_deadline(&self, now: u64, clock: Instant) -> Option<Instant> {
         self.rows
             .iter()
@@ -380,7 +394,6 @@ impl Archive {
                 let left = Duration::from_millis(r.until.saturating_sub(now));
                 r.deadline.min(clock + left.min(LIFETIME))
             })
-            .chain(self.talks.values().map(|t| t.fresh_until))
             .min()
     }
 

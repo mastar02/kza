@@ -84,7 +84,12 @@ async fn rw14_earliest_civil_label_wakes_a_parked_queue_without_shortening_an_rp
         Duration::from_millis(1)
     );
     assert_eq!(archive.idle_wait(70_000, bound), Duration::ZERO);
-    assert_eq!(archive.next_deadline(69_999, first), Some(first + MINUTE));
+    assert_eq!(
+        archive.next_label(69_999, first),
+        Some(first + Duration::from_millis(1))
+    );
+    assert_eq!(archive.next_label(1, first), Some(first + MINUTE));
+    assert!(archive.next_deadline(69_999, first).unwrap() > first + MINUTE);
     assert!(!archive.purge(70_000));
     assert_eq!(archive.talks.len(), 1);
     assert_eq!(

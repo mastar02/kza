@@ -58,7 +58,7 @@ fn commands(brain: &Brain, expected: &str) -> Vec<u64> {
     }
 }
 
-async fn rotation(rooms: usize, cycles: usize, expected: &str) -> Result<(), BrainError> {
+async fn rotation(rooms: usize, cycles: usize) -> Result<(), BrainError> {
     // Repeated lengths identify the two classes in Lane; private indices
     // identify individual commands, including the one that leaves storage.
     // Every synthetic RPC fits MIN_GAP. After IDLE, 9 dispatches fit in
@@ -103,15 +103,19 @@ async fn rotation(rooms: usize, cycles: usize, expected: &str) -> Result<(), Bra
                 // A 4 s talk was captured 3.92 s before admission. Renewal
                 // after 56 s beats the earlier civil cutoff by 80 ms.
                 let state = brain.review.lock();
-                let end = state
-                    .window
+                let vault = state.window.as_ref().unwrap();
+                let ready = state.last_live + IDLE;
+                assert!(vault.next_expiry(brain.now()).unwrap() > ready + COMPARISON_RPC);
+                let wait = vault
+                    .archive
                     .as_ref()
                     .unwrap()
-                    .next_expiry(brain.now())
-                    .unwrap();
-                let horizon = end - (state.last_live + IDLE);
+                    .idle_wait(brain.now(), PERIOD * 4);
+                // Both clocks are active. The earlier civil cutoff is
+                // 3.92 s before the former monotonic scheduling limit.
+                let horizon = (Instant::now() + wait) - ready;
                 assert_eq!(
-                    horizon,
+                    horizon + Duration::from_millis(BACKGROUND.ms - 80),
                     Duration::from_secs(if rooms == 4 { 13 } else { 27 })
                 );
             }
@@ -120,14 +124,14 @@ async fn rotation(rooms: usize, cycles: usize, expected: &str) -> Result<(), Bra
             if i + 1 == FULL - 100 {
                 let snapshot = brain.review.snapshot(brain.now());
                 assert_eq!(snapshot.archive_evicted, 0);
-                let ids = commands(&brain, expected);
+                let ids = commands(&brain, "done");
                 assert_eq!(ids.len(), orders);
                 assert_eq!(ids.last(), Some(&5));
             }
         }
         sleep_until(start + PERIOD * cycles as u32).await;
         let snapshot = brain.review.snapshot(brain.now());
-        let ids = commands(&brain, expected);
+        let ids = commands(&brain, "done");
         let mut counts = [[0_usize; 4]; 2];
         for call in lane.calls.lock().unwrap().iter() {
             counts[call.row][call.stage] += 1;
@@ -146,13 +150,8 @@ async fn rotation(rooms: usize, cycles: usize, expected: &str) -> Result<(), Bra
             inserted as u32
         );
         assert_eq!(snapshot.saved_requests as usize, ids.len());
-        if expected == "pending" {
-            assert_eq!(counts[0], [0, cycles, 3, 9]);
-            assert_eq!(counts[1], [orders * 2, orders, 0, 0]);
-        } else {
-            assert_eq!(counts[0], [0, cycles, cycles, 3 * cycles]);
-            assert_eq!(counts[1], [orders * 2, orders, orders, 4 * orders]);
-        }
+        assert_eq!(counts[0], [0, cycles, cycles, 3 * cycles]);
+        assert_eq!(counts[1], [orders * 2, orders, orders, 4 * orders]);
         if cycles == FULL {
             assert!(snapshot.archive_evicted > 0);
             assert_eq!(ids.len(), orders - 1);
@@ -172,13 +171,79 @@ async fn rotation(rooms: usize, cycles: usize, expected: &str) -> Result<(), Bra
 async fn rw17_command_and_other_channel_finish_while_labels_rotate() -> Result<(), BrainError> {
     // Check the private page during replenishment. A successful drain
     // after the conversations stop cannot establish progress under load.
-    rotation(3, 12, "done").await?;
-    rotation(4, 12, "done").await
+    rotation(3, 12).await?;
+    rotation(4, 12).await
 }
 
 #[tokio::test(start_paused = true)]
 #[ignore = "RW17 full 768 MiB synthetic archive, aggregate counters only"]
-async fn rw17_rotating_labels_hold_a_command_until_eviction() -> Result<(), BrainError> {
-    rotation(3, FULL, "done").await?;
-    rotation(4, FULL, "pending").await
+async fn rw17_rotating_labels_no_longer_hold_a_command_until_eviction() -> Result<(), BrainError> {
+    rotation(3, FULL).await?;
+    rotation(4, FULL).await
+}
+
+/// Observe the consumer without status calls, renewals or other work at
+/// the cutoff. The original CPU dispatch must survive the label's expiry,
+/// with its original timeout, and without retaining the speaker center.
+async fn cross_label_deadline(cost: u64, expected: &str) -> Result<(), BrainError> {
+    let clips = rw14::first_pair(37);
+    let lane = Arc::new(Lane {
+        clips: clips.to_vec(),
+        cost: [215, 215, cost, 290],
+        residual: false,
+        calls: Mutex::default(),
+    });
+    let dir = tempfile::tempdir()?;
+    let brain = open(dir.path(), lane.clone()).await?;
+    let clear = AmbientControlStatus::default();
+    let mut session = brain.review.pair_session(0, brain.now(), clear).unwrap();
+    advance(Duration::from_secs(10)).await;
+    let start = Instant::now();
+    let ms = |offset| start + Duration::from_millis(offset);
+    let feed = async {
+        for second in 0..=37 {
+            sleep_until(start + Duration::from_secs(second)).await;
+            let grant = session.renew(&clear, brain.now()).unwrap();
+            if let Some(i) = clips.iter().position(|c| c.due == second) {
+                admit(&brain, &mut session, &grant, i, clips[i]);
+            }
+        }
+        let label_remaining = || {
+            let state = brain.review.lock();
+            let archive = state.window.as_ref().unwrap().archive.as_ref().unwrap();
+            assert_eq!(archive.retained_rows(), 2);
+            archive.idle_wait(brain.now(), PERIOD)
+        };
+        let check_cpu = |result: &str, finish: Option<Instant>| {
+            let calls = lane.calls.lock().unwrap();
+            let mut cpu = calls.iter().filter(|c| c.row == 1 && c.stage == CPU);
+            let call = cpu.next().unwrap();
+            assert!(cpu.next().is_none());
+            assert_eq!(call.start, ms(45000));
+            assert_eq!(call.result, result);
+            if let Some(instant) = finish {
+                assert_eq!(call.end, instant);
+            }
+        };
+        sleep_until(ms(53600)).await;
+        assert_eq!(label_remaining(), Duration::from_millis(80));
+        check_cpu("running", None);
+        sleep_until(ms(53700)).await;
+        // If the old entry were still present, idle_wait would be zero.
+        assert_eq!(label_remaining(), PERIOD);
+        check_cpu("running", None);
+        let end = ms(45000) + Duration::from_millis(cost).min(COMPARISON_RPC);
+        sleep_until(end + Duration::from_millis(10)).await;
+        check_cpu(expected, Some(end));
+        brain.shutdown();
+    };
+    tokio::join!(biased; feed, brain.run_command_review());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw17_purge_centers_during_a_single_read_and_preserve_its_timeout() -> Result<(), BrainError>
+{
+    cross_label_deadline(12_000, "done").await?;
+    cross_label_deadline(20_000, "dropped").await
 }

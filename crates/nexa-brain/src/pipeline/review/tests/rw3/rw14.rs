@@ -3,7 +3,7 @@
 //! notifications. The live producer is the only source of new work.
 use super::*;
 
-fn first_pair(due: u64) -> [Clip; 2] {
+pub(super) fn first_pair(due: u64) -> [Clip; 2] {
     [
         Clip {
             ms: 6_400,
@@ -45,14 +45,9 @@ async fn check_start(due: u64) -> Result<(), BrainError> {
     let monotonic = origin + Duration::from_secs(60);
     let civil = monotonic - Duration::from_millis(talk.ms - 80);
     let slot = command[2].start + MIN_GAP;
-    // An earlier civil wake must not become another veto on a pass
-    // which already fits the mandatory reservation before fresh_until.
-    let expected = if slot + COMPARISON_RPC < monotonic {
-        assert!(slot + COMPARISON_RPC > civil);
-        slot
-    } else {
-        slot.max(civil)
-    };
+    // The in-flight label timer makes the first audio-safe slot usable,
+    // even if a center will expire during the reserved CPU interval.
+    assert!(slot + COMPARISON_RPC > civil);
     let cpu = &command[3];
     let millis = |at: Instant| (at - origin).as_millis();
     eprintln!(
@@ -64,7 +59,7 @@ async fn check_start(due: u64) -> Result<(), BrainError> {
         millis(cpu.end),
         millis(command[4].start),
     );
-    assert_eq!(cpu.start, expected);
+    assert_eq!(cpu.start, slot);
     if slot < civil {
         assert!(cpu.end < monotonic && command[4].start < monotonic);
     }
@@ -85,15 +80,17 @@ async fn rw14_command_after_civil_purge_gets_its_first_cpu_slot() -> Result<(), 
 }
 
 #[tokio::test(start_paused = true)]
-async fn rw14_parked_command_rechecks_the_civil_label_cutoff() -> Result<(), BrainError> {
-    // CPU first becomes due at +45 s. With only 15 s until the monotonic
-    // cutoff the 18 s reservation cannot start yet. Recheck at +53.68 s.
+async fn rw14_command_no_longer_waits_for_an_unrelated_label_cutoff() -> Result<(), BrainError> {
+    // CPU first becomes due at +45 s. The 18 s reservation crosses
+    // both label deadlines but neither audio deadline.
     check_start(37).await
 }
 
 #[tokio::test(start_paused = true)]
 async fn rw14_live_before_or_during_the_recovered_slot_still_wins() -> Result<(), BrainError> {
-    for (due, interrupts) in [(53, false), (55, true)] {
+    // Keep the two former arrival times, and also interrupt either side
+    // of the earlier CPU start at 45 s.
+    for (due, interrupts) in [(44, false), (46, true), (53, false), (55, false)] {
         let mut clips = first_pair(37).to_vec();
         clips.push(Clip::new(2, TALK, due));
         let run = simulate(clips, 100, 4300, 290, true).await?;
@@ -112,7 +109,12 @@ async fn rw14_live_before_or_during_the_recovered_slot_still_wins() -> Result<()
             .filter(|c| c.row == 1 && c.stage == CPU)
             .collect::<Vec<_>>();
         assert_eq!(resumed.len(), 1);
-        assert!(resumed[0].start >= event + IDLE);
+        if due < 49 {
+            assert!(resumed[0].start >= event + IDLE);
+        } else {
+            assert!(resumed[0].end < event);
+            assert_eq!(resumed[0].start, run.arrivals[0] + Duration::from_secs(45));
+        }
     }
     Ok(())
 }
