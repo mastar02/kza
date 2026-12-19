@@ -1,6 +1,9 @@
 //! HF31-B. Conditional replay of cut_follow_window.rs from audiod. The audio
 //! double sends zeroes of the retained lengths and the two STT reads are
 //! scripted. This exercises Brain admission, not detection or STT accuracy.
+#[path = "hf31e/mod.rs"]
+mod hf31e;
+
 use super::*;
 use nexa_household::Clock;
 
