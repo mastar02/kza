@@ -1170,11 +1170,20 @@ fn voice_lead(
     result
 }
 
+// Keep the original stamp-only computation as a negative control. Neither
+// channel analysis nor a secondary activation can use the primary clock.
+#[cfg(test)]
 fn late_voice_level(history: &VecDeque<PrerollFrame>, start: usize, quiet: bool) -> f32 {
-    if !quiet
-        || start >= history.len().saturating_sub(WAKE_PREROLL_FRAMES)
-        || !continuous_prefix(history, start)
-    {
+    late_primary_level(history, start, quiet, || continuous_prefix(history, start))
+}
+
+fn late_primary_level(
+    history: &VecDeque<PrerollFrame>,
+    start: usize,
+    quiet: bool,
+    through_trigger: impl FnOnce() -> bool,
+) -> f32 {
+    if !quiet || start >= history.len().saturating_sub(WAKE_PREROLL_FRAMES) || !through_trigger() {
         return 0.;
     }
     recent_voice_level(history)
@@ -2928,14 +2937,23 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             });
             // Only a proved late trigger, already past the loud syllable,
             // may bring earlier energy to a normal multi-room election.
-            let voiced_level = late_voice_level(
+            // This can rank the PCM. It does not seed any of the three
+            // strong voice frames required to localize a contested source.
+            let voiced_level = late_primary_level(
                 &preroll,
                 start,
                 !speaking
                     && interrupted.frames.is_empty()
-                    && origin.is_some()
                     && rms < (floor * 1.8).max(0.006)
                     && speech < PREROLL_VAD_THRESHOLD,
+                || {
+                    ambient_clock.primary.through_trigger(
+                        &preroll,
+                        start,
+                        ambient_clock.frame,
+                        origin,
+                    )
+                },
             );
             let preroll_voiced_frames = preroll
                 .range(boundary..)

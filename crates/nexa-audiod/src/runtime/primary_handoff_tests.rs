@@ -224,6 +224,46 @@ fn a_queued_trigger_only_credits_the_proved_strong_suffix() {
     assert_eq!(lead(&p, [true; 2]), [0.; 2]);
 }
 
+#[test]
+fn only_a_proved_late_primary_can_rank_pcm_across_a_handoff() {
+    for edge in [
+        Edge::Empty,
+        Edge::Queued,
+        Edge::Partial,
+        Edge::QueuedTrigger,
+        Edge::PartialTrigger,
+        Edge::Jump,
+        Edge::Loss,
+    ] {
+        let mut p = prefix(edge, NEAR);
+        let rank = |p: &Prefix, quiet, first| {
+            late_primary_level(&p.samples, first, quiet, || {
+                p.clock
+                    .primary
+                    .through_trigger(&p.samples, first, p.clock.frame, p.trigger)
+            })
+        };
+        assert_eq!(rank(&p, false, p.start), 0.);
+        assert_eq!(
+            rank(
+                &p,
+                true,
+                p.samples.len().saturating_sub(WAKE_PREROLL_FRAMES)
+            ),
+            0.
+        );
+        if matches!(edge, Edge::Jump | Edge::Loss) {
+            assert_eq!(rank(&p, true, p.start), 0.);
+            continue;
+        }
+        assert_eq!(rank(&p, true, p.start), NEAR);
+        // A hole at the far end of the retained prefix must still veto
+        // this comparison, even if the loud pair itself is intact.
+        p.samples[p.start].2 = None;
+        assert_eq!(rank(&p, true, p.start), 0.);
+    }
+}
+
 struct Contender {
     claim: WakeClaim,
     endpoint: PostWakeEndpoint,
