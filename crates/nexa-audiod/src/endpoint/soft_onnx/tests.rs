@@ -102,18 +102,19 @@ fn all_profiles_keep_the_original_prefix_and_retain_nonuniform_speech() {
 }
 
 #[test]
-fn the_mark_and_the_following_twenty_four_frames_can_veto_a_gain() {
+fn the_closing_frame_and_the_entire_tail_can_veto_a_gain() {
+    const AFTER: usize = FRAMES as usize;
     let mut tail = [Frame {
         rms: 0.0029,
         vad: 0.02,
-    }; 25];
+    }; AFTER + 1];
     assert!(quiet(&tail));
-    assert!(!quiet(&tail[..24]));
+    assert!(!quiet(&tail[..AFTER]));
     tail[0].vad = 0.9;
     tail[1].vad = 0.9;
     assert!(!quiet(&tail));
     tail[1].vad = 0.02;
-    tail[24].vad = 0.9;
+    tail[AFTER].vad = 0.9;
     assert!(!quiet(&tail));
 }
 
@@ -166,4 +167,19 @@ fn only_disjoint_voices_and_script_keys_enter_the_two_partitions() {
         }
     }
     assert_eq!(counts, [54, 486, 612]);
+}
+
+#[test]
+#[should_panic(expected = "missing trigger or pre-roll")]
+fn a_short_prefix_is_rejected_before_indexing_the_trigger() {
+    let (mut case, pcm) = fixture();
+    case.onset = 10 * N;
+    measure(&case, &pcm, 400, Mix::SoftRaised, &mut Marker::default());
+}
+
+#[test]
+#[should_panic(expected = "marker outside window")]
+fn a_marker_beyond_the_last_frame_is_rejected_before_inference() {
+    let (case, pcm) = fixture();
+    measure(&case, &pcm, 8_000, Mix::SoftRaised, &mut Marker::default());
 }

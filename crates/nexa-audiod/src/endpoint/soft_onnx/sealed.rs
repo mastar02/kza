@@ -26,6 +26,36 @@ fn sha(data: &[u8]) -> String {
     hex(digest(&SHA256, data).as_ref())
 }
 
+// Paths in the report are exactly the paths hashed at compile time.
+// Include the normal-room fixture as a reference, not as an input wave.
+fn sources() -> BTreeMap<&'static str, String> {
+    macro_rules! sources {
+        ($($path:literal),+ $(,)?) => {
+            BTreeMap::from([$(
+                ($path, sha(include_bytes!(concat!("../../../../../", $path)))),
+            )+])
+        };
+    }
+    sources!(
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/nexa-audiod/Cargo.toml",
+        "crates/nexa-audiod/src/endpoint.rs",
+        "crates/nexa-audiod/src/endpoint/soft_onnx.rs",
+        "crates/nexa-audiod/src/endpoint/soft_onnx/candidate.rs",
+        "crates/nexa-audiod/src/endpoint/soft_onnx/sealed.rs",
+        "crates/nexa-audiod/src/endpoint/soft_onnx/tests.rs",
+        "crates/nexa-audiod/src/command_tail.rs",
+        "crates/nexa-audiod/src/command_tail/probe_tails.rs",
+        "crates/nexa-audiod/src/prefix_guard.rs",
+        "crates/nexa-audiod/src/dsp.rs",
+        "crates/nexa-audiod/src/traits.rs",
+        "crates/nexa-audiod/src/hw/onnx/mod.rs",
+        "crates/nexa-audiod/src/runtime.rs",
+        "crates/nexa-audiod/tests/room_pipeline/primary_peak.rs",
+    )
+}
+
 fn missing(path: &Path) -> bool {
     path.symlink_metadata()
         .is_err_and(|e| e.kind() == ErrorKind::NotFound)
@@ -120,7 +150,7 @@ pub(super) fn run<V: VadEngine>(
     };
     assert!(matches!(order, "forward" | "reverse"));
     let bank = root.join("ba15-bank-a");
-    let dest = root.join(format!("hf30-{part}-{order}.json"));
+    let dest = root.join(format!("hf30-v2-{part}-{order}.json"));
     let identity = (private(root), private(&bank));
     assert!(missing(&dest));
     let mut cases = inventory(&bank);
@@ -176,18 +206,23 @@ pub(super) fn run<V: VadEngine>(
     let mut file = tempfile::NamedTempFile::new_in(root).unwrap();
     assert_eq!(file.as_file().metadata().unwrap().mode() & 0o777, 0o600);
     let report = json!({
-        "schema":"hf30-v1", "part":part, "bank_sha256":MANIFEST,
-        "model_sha256":SILERO, "ort_sha256":ORT,
-        "endpoint_sha256":sha(include_bytes!("../../endpoint.rs")),
-        "experiment_sha256":sha(include_bytes!("../soft_onnx.rs")),
-        "input_sha256":sha(include_bytes!("sealed.rs")),
+        "schema":"hf30-v2", "part":part,
+        "ba15_manifest_sha256":MANIFEST,
+        "silero_vad_onnx_sha256":SILERO,
+        "onnxruntime_so_sha256":ORT,
+        "source_sha256":sources(),
+        "post_close_frames":crate::command_tail::FRAMES,
         "stats":stats, "rows":rows,
     });
     let bytes = serde_json::to_vec(&report).unwrap();
     file.write_all(&bytes).unwrap();
     file.as_file().sync_all().unwrap();
     file.persist_noclobber(dest).unwrap();
-    println!("HF30 {part} {} {}", sha(&bytes), report["stats"]);
+    println!(
+        "HF30-V2 {part} report_sha256={} stats={}",
+        sha(&bytes),
+        report["stats"]
+    );
 }
 
 #[test]
@@ -206,4 +241,15 @@ fn unsealed_or_linked_bytes_cannot_enter_the_benchmark() {
     assert!(catch_unwind(|| checked(&link, &pin, 7)).is_err());
     fs::hard_link(&path, root.join("duplicate")).unwrap();
     assert!(catch_unwind(|| checked(&path, &pin, 7)).is_err());
+}
+
+#[test]
+fn the_source_inventory_distinguishes_reference_and_candidate() {
+    let seals = sources();
+    assert_eq!(seals.len(), 16);
+    assert!(seals.values().all(|pin| pin.len() == 64));
+    assert_ne!(
+        seals["crates/nexa-audiod/src/endpoint.rs"],
+        seals["crates/nexa-audiod/src/endpoint/soft_onnx/candidate.rs"]
+    );
 }

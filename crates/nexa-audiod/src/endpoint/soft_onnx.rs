@@ -2,6 +2,7 @@
 //! One Silero pass per stimulus. No audio device, recognizer, Brain or action.
 #![allow(clippy::unwrap_used)]
 
+mod candidate;
 mod sealed;
 mod tests;
 
@@ -155,8 +156,24 @@ struct Row {
 }
 
 fn measure(case: &Case, pcm: &[f32], mark_ms: usize, mode: Mix, vad: &mut impl VadEngine) -> Row {
-    let first = (case.onset + mark_ms * 16).div_ceil(N);
-    let edge = first * N;
+    assert_eq!(case.samples, pcm.len());
+    assert!(
+        case.onset < case.end && case.end <= pcm.len(),
+        "invalid BA15 span"
+    );
+    let mark = case
+        .onset
+        .checked_add(mark_ms.checked_mul(16).unwrap())
+        .unwrap();
+    let first = mark.div_ceil(N);
+    let start = first
+        .checked_sub(1 + 15)
+        .unwrap_or_else(|| panic!("missing trigger or pre-roll"));
+    let edge = first.checked_mul(N).unwrap();
+    assert!(
+        edge < pcm.len() && start * N <= case.onset,
+        "marker outside window"
+    );
     let pcm = mix(pcm, edge, &case.profile, mode);
     let (trace, trace_sha256) = scan(vad, &pcm);
     let trigger = trace[first - 1];
@@ -173,7 +190,6 @@ fn measure(case: &Case, pcm: &[f32], mark_ms: usize, mode: Mix, vad: &mut impl V
     }
     // The markers are at most 720 ms into the utterance. The ordinary
     // 1.2 s prefix covers the annotation even without any onset extension.
-    let start = first - 1 - 15;
     let preroll_voice_frames = trace[start..first - 1]
         .iter()
         .filter(|f| f.vad >= 0.35)
@@ -181,13 +197,12 @@ fn measure(case: &Case, pcm: &[f32], mark_ms: usize, mode: Mix, vad: &mut impl V
     let floor = floor.floor();
     let available = !guard.clipped_speech(15);
     let replay = |enabled| {
-        let mut ep = PostWakeEndpoint::with_preroll_speech(floor, preroll_voice_frames >= 3)
-            .with_primary_voice(enabled, trigger.rms, trigger.vad);
-        let armed = available && ep.soft_primary;
+        let base = PostWakeEndpoint::with_preroll_speech(floor, preroll_voice_frames >= 3);
+        let mut ep = candidate::Candidate::new(base, enabled, trigger.rms, trigger.vad);
+        let armed = available && ep.armed;
         for (i, f) in trace.iter().enumerate().skip(first) {
-            let n = N.min(ep.remaining().as_millis() as usize * 16);
-            let decision =
-                ep.observe_primary(f.rms, Some(f.vad), frame_duration(n), available, || false);
+            let n = N.min(ep.base.remaining().as_millis() as usize * 16);
+            let decision = ep.observe(f.rms, Some(f.vad), frame_duration(n), available);
             let label = match decision {
                 EndpointDecision::Listening => continue,
                 EndpointDecision::Complete => "complete",
@@ -212,9 +227,10 @@ fn measure(case: &Case, pcm: &[f32], mark_ms: usize, mode: Mix, vad: &mut impl V
     let longest = |level: bool| {
         trace[first..baseline.stop / N]
             .split(|f| {
-                f.vad < super::SOFT_VOICE_VAD
+                f.vad < candidate::SOFT_VOICE_VAD
                     || (level
-                        && !(super::SOFT_VOICE_LEVEL..super::VAD_AGC_MIN_PEAK_RMS).contains(&f.rms))
+                        && !(candidate::SOFT_VOICE_LEVEL..super::VAD_AGC_MIN_PEAK_RMS)
+                            .contains(&f.rms))
             })
             .map(<[_]>::len)
             .max()
