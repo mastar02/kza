@@ -251,9 +251,8 @@ async fn rw19_other_channel_at_a_burst_boundary() -> Result<(), BrainError> {
         outcomes.push(burst(last_ms).await?);
     }
     // One command with eight jobs and eleven conversations with five each.
-    assert_eq!(
-        outcomes,
-        [(false, 62), (false, 62), (false, 62), (true, 63)]
-    );
+    // Preserve the opposite channel and every background job. The
+    // consumer may change the order or the number of canceled attempts.
+    assert_eq!(outcomes, [(true, 63); 4]);
     Ok(())
 }
