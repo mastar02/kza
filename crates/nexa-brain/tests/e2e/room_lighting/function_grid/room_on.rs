@@ -58,6 +58,7 @@ enum Expect {
     Decline,
     Denied,
     NoChange,
+    Withdrawn,
 }
 
 const UNVERIFIED: Expect = Expect::Silent("unverified_room_lighting");
@@ -204,6 +205,14 @@ fn check_verdict(
             assert_eq!(turn["wake_gate"], "conflicting_address");
             assert_eq!((tails, model, spoken), (0, 0, None));
         }
+        Expect::Withdrawn => {
+            assert_eq!(turn["admitted"], true);
+            assert_eq!(turn["path"], "PATH_TYPE_FAST_HOUSEHOLD");
+            assert_eq!(turn["reason"], "withdrawn_light_switch");
+            assert_eq!((tails, model), (0, 0));
+            assert_eq!(spoken, Some("No hice cambios en la casa."));
+            assert!(records.is_empty());
+        }
         Expect::NoChange | Expect::Denied | Expect::Decline => {
             assert!(
                 authority::refusal(expect, turn, spoken, tails, model, records),
@@ -320,22 +329,23 @@ async fn trial_with_goal(
     };
     // Read history even on a rejected turn. An empty result must be
     // observed, not inferred from the admission flag.
-    let records: Vec<Value> =
-        if matches!(expect, Expect::Decline | Expect::Denied | Expect::NoChange)
-            || (goal == LightOff && !admitted)
-        {
-            let records = h
-                .client
-                .list_conversations(v1::ListConversationsRequest {
-                    actor: Some(actor(Role::Operator, &[P::ConversationsRead])),
-                    ..Default::default()
-                })
-                .await?
-                .into_inner();
-            serde_json::from_str(&records.payload_json)?
-        } else {
-            Vec::new()
-        };
+    let records: Vec<Value> = if matches!(
+        expect,
+        Expect::Decline | Expect::Denied | Expect::NoChange | Expect::Withdrawn
+    ) || (goal == LightOff && !admitted)
+    {
+        let records = h
+            .client
+            .list_conversations(v1::ListConversationsRequest {
+                actor: Some(actor(Role::Operator, &[P::ConversationsRead])),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        serde_json::from_str(&records.payload_json)?
+    } else {
+        Vec::new()
+    };
     if goal == LightOff && !admitted {
         assert!(records.is_empty(), "{label}");
     }
@@ -488,10 +498,17 @@ async fn quoted_withdrawn_or_uncertain_room_speech_is_not_an_order() -> Result {
         ("title", "Nexa, el título es «Encendé el escritorio»."),
         ("dictation", "Nexa, escribí «encendé el escritorio»."),
         ("question", "Nexa, ¿encender el escritorio?"),
-        ("withdrawn", "Nexa, encendé el escritorio. Mejor no."),
     ] {
         trial(label, text, HIGH, Input::Primary, Expect::Decline).await?;
     }
+    trial(
+        "withdrawn",
+        "Nexa, encendé el escritorio. Mejor no.",
+        HIGH,
+        Input::Primary,
+        Expect::Withdrawn,
+    )
+    .await?;
     trial(
         "negative",
         "Nexa, no enciendas el escritorio.",

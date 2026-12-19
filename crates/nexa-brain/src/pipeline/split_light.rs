@@ -3,6 +3,9 @@
 //! Its local fallback never opens a continuation, and an explicit alias review
 //! grants no extra follow-up rights. A punctuated exact name is an ordinary
 //! direct request only after verification.
+mod retracted;
+pub(super) use retracted::withdrawn_switch;
+
 use nexa_nlu::{
     grammar::{self, CommandGrammar, Domain, GrammarMatch, HomeCommand, Operation},
     normalize::{fold, without_terminal_courtesy},

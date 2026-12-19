@@ -98,6 +98,26 @@ async fn trial(label: &str, text: &str, on: bool, model: Model, goal: Goal) -> R
         receipts,
         records,
     } = evidence(&mut h, &mut events, FRESH).await?;
+    if matches!(goal, Goal::Withdrawn) {
+        assert_eq!(turn["path"], "PATH_TYPE_FAST_HOUSEHOLD");
+        assert_eq!(turn["reason"], "withdrawn_light_switch");
+        assert!(records.is_empty());
+        // No listening window after a refusal, even with a fresh named child.
+        h.clock.advance(3);
+        h.capture_clip(
+            "Nexa, prendé la luz",
+            v1::AudioUtterance {
+                utterance_id: "child".into(),
+                room_id: DESK.into(),
+                capture_epoch: 7,
+                follow_up_of: FRESH.into(),
+                kind: Kind::FollowUp.into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        wait_for_expired_followup(&mut h).await?;
+    }
     let switched = matches!(goal, Goal::Switch);
     let mut spoken = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
     let mut reads = std::mem::replace(&mut h.modes, tokio::sync::mpsc::unbounded_channel().1);
