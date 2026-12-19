@@ -111,6 +111,49 @@ fn retry_margins(run: &Run) -> Vec<u128> {
         .collect()
 }
 
+// A successful comparison never appears in retry_margins. Use its actual
+// duration and that of a pending ambient read to test both orders offline.
+// Another short job (e.g. a signal) may actually run after the comparison.
+fn served_pair_margin_ms(run: &Run) -> u128 {
+    let cpu = run
+        .calls
+        .iter()
+        .find(|c| c.row == COMMAND && c.stage == CPU && c.result == "done")
+        .unwrap();
+    let read = run
+        .calls
+        .iter()
+        .find(|c| {
+            run.clips[c.row].kind == TALK
+                && c.stage == 1
+                && c.result == "done"
+                && run.arrivals[c.row] <= cpu.start
+                && c.start >= cpu.end
+        })
+        .unwrap();
+    let next = *run.arrivals.iter().find(|&&at| at > cpu.start).unwrap();
+    let budget = next - cpu.start;
+    let long = cpu.end - cpu.start;
+    let short = read.end - read.start;
+    let cpu_first = long.max(MIN_GAP) + short;
+    let read_first = short.max(MIN_GAP) + long;
+    assert!(cpu_first < budget && budget < read_first);
+    let spare = (budget - cpu_first).as_millis();
+    let last = run
+        .calls
+        .iter()
+        .filter(|c| c.start >= cpu.start && c.start < next)
+        .max_by_key(|c| c.end)
+        .unwrap();
+    eprintln!(
+        "RW19 pair_ms cpu_first_spare={spare} read_first_overrun={} observed_last={} observed_spare={}",
+        (read_first - budget).as_millis(),
+        STAGES[last.stage],
+        (next - last.end).as_millis()
+    );
+    spare
+}
+
 #[tokio::test(start_paused = true)]
 async fn rw19_one_command_during_fixed_refill_and_after_drain() -> Result<(), BrainError> {
     const ROWS: usize = 44;
@@ -143,12 +186,14 @@ async fn rw19_one_command_during_fixed_refill_and_after_drain() -> Result<(), Br
                 assert_eq!(command.before[CPU] + background.before[CPU], 0);
                 assert!(margins.is_empty());
             }
-            // With a 425 ms margin, a preempted command comparison fits
-            // before the next short read. Check every job after draining.
+            // Check the capacity for both jobs and the actual service
+            // separately. No need to reproduce an unsuccessful retry.
             10 => {
                 let headroom =
                     Duration::from_secs(period) - IDLE - Duration::from_millis(CPU_MS + 215);
-                assert!(margins.iter().all(|&ms| ms <= headroom.as_millis()));
+                let served = served_pair_margin_ms(&run);
+                let largest = margins.into_iter().fold(served, u128::max);
+                assert!(largest <= headroom.as_millis());
                 assert_eq!(background.before[1], background.jobs[1]);
                 assert_eq!(command.before, command.jobs);
                 assert_eq!(command.lost, [0; 4]);

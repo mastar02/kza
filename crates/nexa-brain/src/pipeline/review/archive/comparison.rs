@@ -1,6 +1,9 @@
 //! One optional, unprompted comparison on the very same PCM. No new audio
 //! store. A canceled native decoder can finish but its output loses authority
 //! even to update this archive on pause, expiry, erasure or replacement.
+#[cfg(test)]
+mod rw19;
+
 use super::{
     Archive, Check, Cipher, LIFETIME, Part, Sealed, Segment, SttMode, TranscribeRequest,
     TranscribeResponse, Value, preview, readable,
