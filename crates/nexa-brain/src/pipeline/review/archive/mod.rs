@@ -904,12 +904,16 @@ impl Archive {
         // A short retry after the first read can finish before a long
         // background comparison. Waiting for both passes can repeatedly
         // put the same signal at the very end of a brief quiet interval.
-        let early_retry = passes == 1
-            && self.order.transcripts_since_comparison > 0
-            && self.first_signal_retry(now, expiry);
-        let signal_first =
-            passes >= 4 || ((passes >= 2 || early_retry) && !self.rows.iter().any(fresh_request));
-        if signal_first && let Some(job) = self.next_signal(now, expiry) {
+        let early = passes == 1 && self.order.transcripts_since_comparison > 0;
+        let due = passes >= 4 || ((passes >= 2 || early) && !self.rows.iter().any(fresh_request));
+        // Authorize and open the same slot. A second scan could see a
+        // different winner as the first one crosses its deadline.
+        let slot = due
+            .then(|| self.signal_slot(now, expiry))
+            .flatten()
+            .filter(|pick| !early || pick.first_retry);
+        let attempted = slot.is_some();
+        if let Some(job) = slot.and_then(|pick| self.take_signal(pick)) {
             self.order.passes_since_signal = 0;
             return Some(job);
         }
@@ -921,7 +925,7 @@ impl Archive {
         .or_else(|| {
             // A failed read of a sealed blob can change its state. Never
             // attempt a second signal selection in this scheduling tick.
-            if signal_first {
+            if attempted || (due && !early) {
                 None
             } else {
                 self.next_signal(now, expiry)

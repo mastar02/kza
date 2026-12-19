@@ -414,10 +414,18 @@ pub(super) fn acoustic_coverage(row: &Segment) -> Option<([Coverage; 4], bool)> 
     Some((coverage, series.pair_measurement(row).is_some()))
 }
 
+/// Valid only during one scheduling decision with the archive locked.
+pub(super) struct SignalSlot {
+    row: usize,
+    slot: usize,
+    waiting_ambient: bool,
+    pub(super) first_retry: bool,
+}
+
 impl Archive {
     /// Only a row that finished its own two earlier passes may enter here.
     /// Let other clips proceed when the ML queue or live audio interrupts us.
-    fn signal_slot(&self, now: u64, expiry: Instant) -> Option<(usize, usize, bool)> {
+    pub(super) fn signal_slot(&self, now: u64, expiry: Instant) -> Option<SignalSlot> {
         let clock = Instant::now();
         if expiry <= clock + ACTIVE_RPC {
             return None;
@@ -436,7 +444,7 @@ impl Archive {
         let prefer_original = self.order.original_signals < 3;
         let prefer_ambient_original = self.order.ambient_originals < 3;
         let mut waiting_ambient = false;
-        let (row, slot) = self
+        let (row, slot, first_retry) = self
             .rows
             .iter()
             .enumerate()
@@ -468,28 +476,30 @@ impl Archive {
                     (slot == 0) != original,
                     r.idle_position(view.attempts),
                 );
-                Some((key, i, slot))
+                Some((key, i, slot, r.request() && view.attempts == 1))
             })
             .min_by_key(|x| x.0)
-            .map(|(_, r, i)| (r, i))?;
-        Some((row, slot, waiting_ambient))
-    }
-
-    pub(super) fn first_signal_retry(&self, now: u64, expiry: Instant) -> bool {
-        let Some((i, slot, _)) = self.signal_slot(now, expiry) else {
-            return false;
-        };
-        let row = &self.rows[i];
-        row.request()
-            && row
-                .signals
-                .as_ref()
-                .and_then(|v| v.views[slot].as_ref())
-                .is_some_and(|view| view.attempts == 1)
+            .map(|(_, r, i, retry)| (r, i, retry))?;
+        Some(SignalSlot {
+            row,
+            slot,
+            waiting_ambient,
+            first_retry,
+        })
     }
 
     pub(super) fn next_signal(&mut self, now: u64, expiry: Instant) -> Option<Work> {
-        let (i, slot, waiting_ambient) = self.signal_slot(now, expiry)?;
+        let pick = self.signal_slot(now, expiry)?;
+        self.take_signal(pick)
+    }
+
+    pub(super) fn take_signal(&mut self, pick: SignalSlot) -> Option<Work> {
+        let SignalSlot {
+            row: i,
+            slot,
+            waiting_ambient,
+            ..
+        } = pick;
         let row = &mut self.rows[i];
         // Charge a contested slot even if opening its single ciphertext
         // fails. No debt accumulates while only one class is ready.
