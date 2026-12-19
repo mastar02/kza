@@ -462,6 +462,9 @@ impl PostWakeEndpoint {
     }
 }
 
+#[cfg(all(test, feature = "hardware", feature = "voice-lab", unix))]
+mod soft_onnx;
+
 #[cfg(test)]
 mod tests {
     use super::*;
