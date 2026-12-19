@@ -2,6 +2,8 @@
 
 use super::*;
 
+#[path = "channels/cut_follow_window.rs"]
+mod cut_follow_window;
 #[path = "channels/grant_prefix.rs"]
 mod grant_prefix;
 
