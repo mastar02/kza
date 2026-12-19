@@ -52,6 +52,47 @@ pub(super) async fn initial(h: &mut Harness, ha: &MockServer) -> Result<Value> {
     Ok(before)
 }
 
+// Preserve exactly the submitted settings, including when the double refused
+// the request. This fixture exposes on/off states only, never setting values.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceBody {
+    entity_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rgb_color: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    brightness_pct: Option<u8>,
+}
+
+impl ServiceBody {
+    fn has_settings(&self) -> bool {
+        self.rgb_color.is_some() || self.brightness_pct.is_some()
+    }
+
+    fn checked(service: &str, raw: &[u8]) -> Result<Self> {
+        // Decode the original bytes to reject duplicate keys. The round trip
+        // also rejects positional arrays and explicit nulls masquerading as
+        // absent options. Keep the offending input out of the error.
+        let body: Self = serde_json::from_slice(raw).map_err(|_| "invalid HF31 service body")?;
+        let valid = match (service, body.entity_id.as_str()) {
+            ("light/turn_on", LAMP) => {
+                body.rgb_color != Some([0; 3])
+                    && body
+                        .brightness_pct
+                        .is_none_or(|pct| (1..=100).contains(&pct))
+            }
+            ("light/turn_off", LAMP) | ("switch/turn_on" | "switch/turn_off", EFFECT) => {
+                !body.has_settings()
+            }
+            _ => false,
+        };
+        if !valid || serde_json::to_value(&body)? != serde_json::from_slice::<Value>(raw)? {
+            return Err("unexpected HF31 service or body".into());
+        }
+        Ok(body)
+    }
+}
+
 pub(super) async fn finish(
     ha: &MockServer,
     history: Vec<v1::HomeActionReceipt>,
@@ -63,6 +104,7 @@ pub(super) async fn finish(
     let mut other = 0;
     let mut posts = Vec::new();
     let mut submitted = Vec::new();
+    let mut settings = false;
     for req in ha.received_requests().await.ok_or("missing fixture log")? {
         if req.method != "POST" {
             continue;
@@ -70,17 +112,17 @@ pub(super) async fn finish(
         let path = req.url.path();
         if !seed {
             if path != "/api/services/light/turn_on"
-                || req.body_json::<Value>()? != json!({"entity_id":LAMP})
+                || ServiceBody::checked("light/turn_on", &req.body)?.has_settings()
             {
                 return Err("invalid panel seed POST".into());
             }
             seed = true;
         } else if let Some(service) = path.strip_prefix("/api/services/") {
-            let body = req.body_json::<Value>()?;
-            let entity = body["entity_id"].as_str().ok_or("unknown fixture POST")?;
+            let body = ServiceBody::checked(service, &req.body)?;
             let (_, op) = service.split_once('/').ok_or("unknown HA service")?;
-            submitted.push((entity.to_owned(), op.to_owned()));
-            posts.push(json!({"path":service,"body":{"entity_id":entity}}));
+            settings |= body.has_settings();
+            submitted.push((body.entity_id.clone(), op.to_owned()));
+            posts.push(json!({"path":service,"body":body}));
         } else if path.starts_with("/fast/") {
             models[0] += 1;
         } else if path.starts_with("/cloud/") {
@@ -120,7 +162,7 @@ pub(super) async fn finish(
     }
     submitted.sort_unstable();
     observed.sort_unstable();
-    out["confirmed"] = json!(confirmed && submitted == observed);
+    out["confirmed"] = json!(confirmed && !settings && submitted == observed);
     out["changed"] = json!(out["before"] != after);
     out["after"] = after;
     out["posts"] = json!(posts);
@@ -171,4 +213,105 @@ pub(super) fn audio(h: &mut Harness, c: &Clip, out: &mut Value) {
         "replies": replies, "frames": frames, "completed_streams": finished,
         "foreign_frames": foreign, "cancel_calls": cancelled
     });
+}
+
+#[test]
+fn hf31e_rejects_ambiguous_bodies_and_wrong_targets() {
+    for body in [
+        json!({}),
+        json!([LAMP, null, 40]),
+        json!({"entity_id":[LAMP]}),
+        json!({"entity_id":LIGHT}),
+        json!({"entity_id":EFFECT}),
+        json!({"entity_id":LAMP,"brightness":102}),
+        json!({"entity_id":LAMP,"rgb_color":[255,255,0],"extra":"unexpected"}),
+        json!({"entity_id":LAMP,"rgb_color":null}),
+        json!({"entity_id":LAMP,"rgb_color":"yellow"}),
+        json!({"entity_id":LAMP,"rgb_color":[255,255]}),
+        json!({"entity_id":LAMP,"rgb_color":[255,255,0,0]}),
+        json!({"entity_id":LAMP,"rgb_color":[255,255,false]}),
+        json!({"entity_id":LAMP,"rgb_color":[0,0,0]}),
+        json!({"entity_id":LAMP,"rgb_color":[256,255,0]}),
+        json!({"entity_id":LAMP,"brightness_pct":null}),
+        json!({"entity_id":LAMP,"brightness_pct":true}),
+        json!({"entity_id":LAMP,"brightness_pct":"40"}),
+        json!({"entity_id":LAMP,"brightness_pct":40.0}),
+        json!({"entity_id":LAMP,"brightness_pct":0}),
+        json!({"entity_id":LAMP,"brightness_pct":101}),
+    ] {
+        assert!(ServiceBody::checked("light/turn_on", body.to_string().as_bytes()).is_err());
+    }
+    let repeated = br#"{"entity_id":"light.fixture","brightness_pct":40,"brightness_pct":90}"#;
+    assert!(ServiceBody::checked("light/turn_on", repeated).is_err());
+    for (service, body) in [
+        ("light/toggle", json!({"entity_id":LAMP})),
+        (
+            "light/turn_off",
+            json!({"entity_id":LAMP,"brightness_pct":40}),
+        ),
+        ("switch/turn_on", json!({"entity_id":LAMP})),
+        (
+            "switch/turn_on",
+            json!({"entity_id":EFFECT,"rgb_color":[255,255,0]}),
+        ),
+        (
+            "switch/turn_off",
+            json!({"entity_id":EFFECT,"brightness_pct":40}),
+        ),
+    ] {
+        assert!(ServiceBody::checked(service, body.to_string().as_bytes()).is_err());
+    }
+}
+
+#[tokio::test]
+async fn hf31e_observes_exact_settings_even_when_the_fixture_refuses_them() -> Result {
+    // The room grants only on/off. After Brain shuts down, exercise the
+    // recorder directly against that same double, without adding any grants.
+    let (h, ha, events) = lit_desk().await?;
+    drop(events);
+    h.stop().await?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let url = format!("{}/api/services/light/turn_on", ha.uri());
+    let mut expected = Vec::new();
+    let mut history = Vec::new();
+    for body in [
+        json!({"entity_id":LAMP,"rgb_color":[255,255,0]}),
+        json!({"entity_id":LAMP,"brightness_pct":40}),
+        json!({"entity_id":LAMP,"rgb_color":[255,255,0],"brightness_pct":40}),
+        json!({"entity_id":LAMP,"rgb_color":[19,61,207],"brightness_pct":1}),
+        json!({"entity_id":LAMP,"brightness_pct":100}),
+    ] {
+        let response = client.post(&url).json(&body).send().await?;
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        expected.push(json!({"path":"light/turn_on","body":body}));
+        // An on/off receipt and an already lit fixture cannot confirm RGB or dimming.
+        history.push(v1::HomeActionReceipt {
+            status: "confirmed".into(),
+            effects: vec![v1::HomeEffectReceipt {
+                entity_id: LAMP.into(),
+                operation: "turn_on".into(),
+                status: "confirmed".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    let mut out = json!({"admitted":true,"before":state(&ha).await?});
+    finish(&ha, history, &mut out).await?;
+    assert_eq!(out["posts"], json!(expected));
+    assert_eq!(out["changed"], false);
+    assert_eq!(out["confirmed"], false);
+
+    client
+        .post(&url)
+        .json(&json!({"entity_id":LAMP,"extra":1}))
+        .send()
+        .await?;
+    let mut rejected = json!({});
+    assert!(finish(&ha, vec![], &mut rejected).await.is_err());
+    assert_eq!(rejected, json!({}));
+    Ok(())
 }

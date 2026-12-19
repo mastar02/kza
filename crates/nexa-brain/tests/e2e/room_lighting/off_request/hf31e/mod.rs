@@ -4,6 +4,8 @@
 //! Run the ignored test with NEXA_HF31_INPUT and a new NEXA_HF31_OUTPUT.
 //! Times are relative to the first closure. The input digest covers the
 //! entire JSONL. Each row starts again with only the panel seed.
+//! Output schema nexa-hf31e-v2 keeps only the observed service parameters
+//! for the two room devices. Unknown fields invalidate the row before writing.
 //!
 //! Admission can include conversation, even after a correction. Observe
 //! model calls and TTS separately from service POSTs, confirmed effects
@@ -176,6 +178,7 @@ async fn observe(h: &mut Harness, ha: &MockServer, mut events: Events, c: &Clip)
     h.capture.send(Ok(clip)).await?;
     let (turn, skip) = timeout(Duration::from_secs(12), verdict(h, &mut events)).await??;
     let mut out = json!({
+        "schema":"nexa-hf31e-v2",
         "id":c.id,"clip":c.clip,"kind":c.kind,"parent":c.parent,"start":c.start,"samples":c.samples,
         "leading_speech_cut":c.leading_speech_cut,"first_reason":veto["reason"],
         "turn":!turn.is_null(),"skip":skip,"admitted":turn["admitted"] == true,
@@ -228,5 +231,34 @@ async fn hf31e_synthetic_after_cut() -> Result {
         file.write_all(b"\n")?;
     }
     file.flush()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hf31e_room_keeps_lamp_and_cosmos_in_service_order() -> Result {
+    let clip: Clip = serde_json::from_value(json!({
+        "schema":"nexa-synthetic-v1","id":"blind-40-000-0","clip":1,
+        "kind":Kind::Command as i32,"parent":false,"start":0,"samples":32*FRAME,
+        "score":0.95,"solo":true,"rms":0.08,"shadow":"","leading_speech_cut":false,
+        "command_tail":"quiet","reads":[{"text":"Nexa, prendé el escritorio.",
+            "avg_logprob":-0.1,"no_speech_prob":0.01,"compression_ratio":1.1}]
+    }))?;
+    let out = run(&clip).await?;
+    assert_eq!(out["schema"], "nexa-hf31e-v2");
+    assert_eq!(out["id"], clip.id);
+    assert_eq!(out["clip"], clip.clip);
+    assert_eq!(out["missing_read"], false);
+    assert_eq!(out["confirmed"], true);
+    assert_eq!(
+        out["after"],
+        json!({"light":"on","group":"on","cosmos":"on"})
+    );
+    assert_eq!(
+        out["posts"],
+        json!([
+            {"path":"light/turn_on","body":{"entity_id":LAMP}},
+            {"path":"switch/turn_on","body":{"entity_id":EFFECT}}
+        ])
+    );
     Ok(())
 }
