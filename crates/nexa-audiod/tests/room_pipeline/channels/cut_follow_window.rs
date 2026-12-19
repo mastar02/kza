@@ -1,4 +1,5 @@
-//! HF31. Characterize what audiod publishes, without inferring Brain admission.
+//! HF31. A cropped parent cannot lend context to a later utterance.
+//! Check audiod publication only. Brain admission remains independent.
 //! A real monotonic window, synthetic stereo samples and independent rooms.
 
 use super::*;
@@ -208,13 +209,17 @@ async fn run(
         );
         assert_ne!(u.utterance_id, parent);
         let (prefix, tail, score, link) = match expected {
+            Command if cut => (5, 8, 0.55, ""),
             Command => (5, 8, 0.55, parent.as_str()),
             MultiRateWake => (6, 15, 0.95, ""),
             FollowUp => (4, 0, 0., parent.as_str()),
             Ambient => (6, 0, 0., ""),
             _ => unreachable!(),
         };
-        assert_eq!(u.follow_up_of, link);
+        assert!(
+            u.follow_up_of == link,
+            "{prior:?}/{hit:?} gap={gap} wrong parent"
+        );
         assert_eq!(u.wake_score, score);
         assert_eq!(
             u.parakeet_shadow_text,
@@ -269,7 +274,7 @@ async fn run(
 }
 
 #[tokio::test]
-async fn hf31_cut_parent_still_suppresses_secondary_inside_the_follow_up_window() {
+async fn hf31_cropped_wake_leaves_the_next_utterance_independent() {
     use Hit::*;
     use Prior::*;
     tokio::time::timeout(Duration::from_secs(16), async {
@@ -277,18 +282,20 @@ async fn hf31_cut_parent_still_suppresses_secondary_inside_the_follow_up_window(
         for (active, gap) in [(0, 8), (1, 12)] {
             for (prior, hit, expected) in [
                 (Absent, Secondary, MultiRateWake),
-                (Cut, Secondary, FollowUp),
+                // A fresh hit must still pass the ordinary wake route. Without
+                // one, only ambient subscribers may receive the second clip.
+                (Cut, Secondary, MultiRateWake),
                 (Intact, Secondary, FollowUp),
-                (LateCut, Secondary, FollowUp),
+                (LateCut, Secondary, MultiRateWake),
                 (LateIntact, Secondary, FollowUp),
                 (ShortWindow, Secondary, MultiRateWake),
                 (Cut, Primary, Command),
                 (Intact, Primary, Command),
                 // Same subthreshold primary score (0.39), no secondary hit.
                 (Absent, Below, Ambient),
-                (Cut, Below, FollowUp),
+                (Cut, Below, Ambient),
                 (Absent, Neither, Ambient),
-                (Cut, Neither, FollowUp),
+                (Cut, Neither, Ambient),
                 (Intact, Neither, FollowUp),
                 (ShortWindow, Neither, Ambient),
             ] {
@@ -297,7 +304,7 @@ async fn hf31_cut_parent_still_suppresses_secondary_inside_the_follow_up_window(
             // No ambient demand. Ordinary subscribers never receive Ambient.
             for (prior, expected) in [
                 (Absent, Ambient),
-                (Cut, FollowUp),
+                (Cut, Ambient),
                 (Intact, FollowUp),
                 (ShortWindow, Ambient),
             ] {
