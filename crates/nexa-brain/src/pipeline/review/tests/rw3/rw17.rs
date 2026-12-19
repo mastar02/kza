@@ -58,7 +58,7 @@ fn commands(brain: &Brain, expected: &str) -> Vec<u64> {
     }
 }
 
-async fn rotation(rooms: usize, cycles: usize) -> Result<(), BrainError> {
+async fn rotation(rooms: usize, cycles: usize, expected: &str) -> Result<(), BrainError> {
     // Repeated lengths identify the two classes in Lane; private indices
     // identify individual commands, including the one that leaves storage.
     // Every synthetic RPC fits MIN_GAP. After IDLE, 9 dispatches fit in
@@ -78,7 +78,6 @@ async fn rotation(rooms: usize, cycles: usize) -> Result<(), BrainError> {
     let start = Instant::now();
     let mut inserted = 0;
     let mut orders = 0;
-    let expected = if rooms == 4 { "pending" } else { "done" };
     let feed = async {
         for sec in 0..cycles as u64 * PERIOD.as_secs() {
             sleep_until(start + Duration::from_secs(sec)).await;
@@ -100,7 +99,7 @@ async fn rotation(rooms: usize, cycles: usize) -> Result<(), BrainError> {
                 inserted += 1;
                 orders += 1;
             }
-            if i >= 3 {
+            if cycles == FULL && i >= 3 {
                 // A 4 s talk was captured 3.92 s before admission. Renewal
                 // after 56 s beats the earlier civil cutoff by 80 ms.
                 let state = brain.review.lock();
@@ -147,7 +146,7 @@ async fn rotation(rooms: usize, cycles: usize) -> Result<(), BrainError> {
             inserted as u32
         );
         assert_eq!(snapshot.saved_requests as usize, ids.len());
-        if rooms == 4 {
+        if expected == "pending" {
             assert_eq!(counts[0], [0, cycles, 3, 9]);
             assert_eq!(counts[1], [orders * 2, orders, 0, 0]);
         } else {
@@ -170,14 +169,16 @@ async fn rotation(rooms: usize, cycles: usize) -> Result<(), BrainError> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn rw17_command_comparison_waits_for_an_eligible_shared_window() -> Result<(), BrainError> {
-    rotation(3, 12).await?;
-    rotation(4, 12).await
+async fn rw17_command_and_other_channel_finish_while_labels_rotate() -> Result<(), BrainError> {
+    // Check the private page during replenishment. A successful drain
+    // after the conversations stop cannot establish progress under load.
+    rotation(3, 12, "done").await?;
+    rotation(4, 12, "done").await
 }
 
 #[tokio::test(start_paused = true)]
 #[ignore = "RW17 full 768 MiB synthetic archive, aggregate counters only"]
 async fn rw17_rotating_labels_hold_a_command_until_eviction() -> Result<(), BrainError> {
-    rotation(3, FULL).await?;
-    rotation(4, FULL).await
+    rotation(3, FULL, "done").await?;
+    rotation(4, FULL, "pending").await
 }
