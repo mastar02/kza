@@ -207,8 +207,8 @@ async fn pair(
 }
 
 #[tokio::test]
-async fn shifting_the_crossing_by_one_frame_can_lose_the_entire_soft_request() {
-    use ResultKind::*;
+async fn a_soft_request_survives_both_crossings_at_the_end_of_the_name() {
+    use ResultKind::Published;
     tokio::time::timeout(Duration::from_secs(20), async {
         let mut runs = tokio::task::JoinSet::new();
         for (id, floor, raised) in ROOMS {
@@ -217,15 +217,10 @@ async fn shifting_the_crossing_by_one_frame_can_lose_the_entire_soft_request() {
             // even after VAD ends. A one-frame earlier crossing leaves a
             // strong syllable of the name in the endpoint's own evidence.
             for pause in [0, 3, 6] {
-                for (bg, peak, last) in [
-                    (floor, 256, Published),
-                    (raised, 256, Incomplete),
-                    (raised, 262, Incomplete),
-                    (raised, 263, Published),
-                ] {
+                for (bg, peak) in [(floor, 256), (raised, 256), (raised, 262), (raised, 263)] {
                     runs.spawn(async move {
                         let seen = pair(id, floor, bg, pause, Signal::Request(peak)).await;
-                        (seen != [Published, last]).then_some((id, bg, pause, peak, seen))
+                        (seen != [Published; 2]).then_some((id, bg, pause, peak, seen))
                     });
                 }
             }
