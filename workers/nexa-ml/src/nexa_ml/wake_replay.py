@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import stat
@@ -20,15 +21,15 @@ RECIPE = "oww-p12-v1"
 _FRAME = 1280
 _LEAD = 30
 _TAIL = 10
-# Only this set of CPU exports has been checked for repeatable zero-prefix
-# outputs. Requalify replacements before including them here.
-_WARMUP_PINS = {
+_PINS = {
     "melspectrogram.onnx": "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f",
     "embedding_model.onnx": "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f",
     "nexa.onnx": "9d72210e285f2b6b940b7ebd686154552fa02d70d8084b72289674d5421fac11",
     "probe-12.onnx": "9085e274c6232e4c0467ff44ed3675bd0319f0cb3460a482388ab2048d2e2184",
 }
-_PINS = _WARMUP_PINS.copy()
+# RW18-B qualifies one exact manifest independently of the active model pins.
+# Change only after repeating the parity and timing checks for the new exports.
+_WARMUP_MANIFEST_SHA256 = "799104e74316b7db2d5ca9e10c377593edce834ec257648c40cf2ef58a30c414"
 Stop = Callable[[], bool]
 
 
@@ -145,7 +146,12 @@ def _rate_frames(pcm: np.ndarray, rate: int, stop: Stop) -> Iterator[np.ndarray]
         frames.fill(0)
 
 
-def _verified(path: Path) -> bytes:
+def _warmup_qualified(pins: dict[str, str]) -> bool:
+    manifest = json.dumps(pins, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(manifest).hexdigest() == _WARMUP_MANIFEST_SHA256
+
+
+def _verified(path: Path, expected_sha256: str) -> bytes:
     """Reject links in every component. ORT receives the bytes that passed the pin."""
     reject_remote_source(str(path))
     if path.anchor != "/" or ".." in path.parts:
@@ -171,7 +177,7 @@ def _verified(path: Path) -> bytes:
             data = f.read(info.st_size + 1)
     finally:
         os.close(fd)
-    if len(data) != info.st_size or hashlib.sha256(data).hexdigest() != _PINS[path.name]:
+    if len(data) != info.st_size or hashlib.sha256(data).hexdigest() != expected_sha256:
         raise ValueError
     return data
 
@@ -220,11 +226,13 @@ class _Models:
 
     @classmethod
     def open(cls, root: Path, stop: Stop) -> _Models:
+        # Use one snapshot for both verification and the optional shortcut.
+        pins = _PINS.copy()
         blobs = {}
-        for name in _PINS:
+        for name, expected in pins.items():
             _check(stop)
             base = root.parent / "review-models" if name == "probe-12.onnx" else root / "wakeword"
-            blobs[name] = _verified(base / name)
+            blobs[name] = _verified(base / name, expected)
         _check(stop)
         import onnxruntime as ort  # noqa: PLC0415 - optional, private model lane only
 
@@ -246,7 +254,7 @@ class _Models:
             load("embedding_model.onnx"),
             _Head.open(load("nexa.onnx")),
             _Head.open(load("probe-12.onnx")),
-            _reuse_warmup=_PINS == _WARMUP_PINS,
+            _reuse_warmup=_warmup_qualified(pins),
         )
 
     @contextmanager

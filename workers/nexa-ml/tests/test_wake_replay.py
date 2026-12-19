@@ -216,6 +216,61 @@ def test_every_hash_is_verified_before_ort_and_failure_is_cached(ort, name):
     assert ort.telemetry and not ort.loaded
 
 
+def test_rw18_qualification_covers_all_names_and_all_digest_digits():
+    assert wr._warmup_qualified(dict(reversed(wr._PINS.items())))
+    for name, pin in wr._PINS.items():
+        for i, digit in enumerate(pin):
+            changed = pin[:i] + ("0" if digit != "0" else "1") + pin[i + 1 :]
+            assert not wr._warmup_qualified(wr._PINS | {name: changed})
+        renamed = wr._PINS.copy()
+        renamed[name + ".other"] = renamed.pop(name)
+        assert not wr._warmup_qualified(renamed)
+
+
+@pytest.mark.parametrize(
+    "change", ["one_pin", "swapped_heads", "added_file", "restore_before_read", "restore_during_open"]
+)
+def test_rw18_new_verified_manifest_keeps_full_replay_only(ort, monkeypatch, change):
+    # Independent seal for the synthetic fixture whose files contain their own names.
+    monkeypatch.setattr(
+        wr, "_WARMUP_MANIFEST_SHA256", "fd23f0555b6f7fb3c8c57aafcc96818a0835a6522b327bc7d2032b8c7f0f70fb"
+    )
+    qualified = wr._PINS.copy()
+    assert wr._Models.open(ort.root, lambda: False)._reuse_warmup
+    ort.loaded.clear()
+
+    replacements = {"probe-12.onnx": b"nexa.onnx"}
+    if change == "swapped_heads":
+        replacements["nexa.onnx"] = b"probe-12.onnx"
+    elif change == "added_file":
+        replacements = {"extra.onnx": b"extra"}
+    elif change == "restore_during_open":
+        # Restoring the old pins after verification cannot qualify the new bytes.
+        ort.before_load = lambda: wr._PINS.update(qualified)
+    for name, data in replacements.items():
+        path = ort.files.get(name, ort.root / "wakeword" / name)
+        path.write_bytes(data)
+        wr._PINS[name] = hashlib.sha256(data).hexdigest()
+
+    def stop():
+        if change == "restore_before_read":
+            wr._PINS.update(qualified)
+        return False
+
+    lane = wr._Models.open(ort.root, stop)
+    assert not lane._reuse_warmup
+    assert wr.valid_base(lane.evaluate(np.zeros(1280, np.float32), lambda: False), 1280)
+    assert ort.names.count("melspectrogram.onnx") == ort.names.count("embedding_model.onnx") == 41
+    assert all(not b.any() for b in ort.buffers)
+
+    # The extra file also has to pass verification before any session starts.
+    ort.loaded.clear()
+    path.write_bytes(b"corrupt")
+    with pytest.raises(ValueError):
+        wr._Models.open(ort.root, lambda: False)
+    assert not ort.loaded
+
+
 def test_ort_receives_same_verified_bytes_even_if_file_is_replaced(ort):
     ort.before_load = lambda: ort.files["nexa.onnx"].write_bytes(b"changed")
     assert wr.WakeReplay(ort.root).evaluate(np.zeros(1280, np.float32)) is not None
