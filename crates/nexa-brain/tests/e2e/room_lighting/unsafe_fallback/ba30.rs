@@ -98,10 +98,7 @@ async fn trial(label: &str, text: &str, on: bool, model: Model, goal: Goal) -> R
         receipts,
         records,
     } = evidence(&mut h, &mut events, FRESH).await?;
-    if matches!(goal, Goal::Withdrawn) {
-        assert_eq!(turn["path"], "PATH_TYPE_FAST_HOUSEHOLD");
-        assert_eq!(turn["reason"], "withdrawn_light_switch");
-        assert!(records.is_empty());
+    if matches!(goal, Goal::Withdrawn) && turn["reason"] == "withdrawn_light_switch" {
         // No listening window after a refusal, even with a fresh named child.
         h.clock.advance(3);
         h.capture_clip(
@@ -182,6 +179,9 @@ async fn trial(label: &str, text: &str, on: bool, model: Model, goal: Goal) -> R
     match goal {
         Goal::Withdrawn => {
             assert!(admitted);
+            assert_eq!(turn["path"], "PATH_TYPE_FAST_HOUSEHOLD");
+            assert_eq!(turn["reason"], "withdrawn_light_switch");
+            assert!(records.is_empty());
             assert_eq!(replies, [NOTICE]);
             assert_eq!(models, 0);
             assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
@@ -314,6 +314,30 @@ async fn an_interrogative_is_not_a_statement_of_withdrawal() -> Result {
         true,
         Model::Null(ANSWER),
         Goal::Chat,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_opening_courtesy_does_not_hide_a_final_withdrawal() -> Result {
+    trial(
+        "courtesy",
+        "Nexa, por favor, apagá la luz, mejor no.",
+        true,
+        Model::Null(CLAIM),
+        Goal::Withdrawn,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_complete_beneficiary_request_can_be_retracted_after_its_question_mark() -> Result {
+    trial(
+        "beneficiary",
+        "Nexa, ¿me podés apagar la luz? Mejor no.",
+        true,
+        Model::Null(CLAIM),
+        Goal::Withdrawn,
     )
     .await
 }
