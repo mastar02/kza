@@ -2965,16 +2965,6 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 floor,
                 preroll_voiced_frames >= PREROLL_MIN_VOICED_FRAMES,
             )
-            .with_primary_voice(
-                !speaking
-                    && monitored.is_none()
-                    && interrupted.stream.is_none()
-                    && interrupted.frames.is_empty()
-                    && !follow_up_window_open
-                    && !follow_up_segment_active,
-                rms,
-                speech,
-            )
             .with_late_onset_allowed(
                 !speaking
                     && interrupted.frames.is_empty()
