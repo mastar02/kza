@@ -189,7 +189,14 @@ async fn replay(gap: usize, text: &str, shadow: &str, expect: Expect) -> Result 
     h.capture.send(Ok(clip.clone())).await?;
     let off = matches!(expect, Verified | Primary);
     if expect == Expired {
+        // Expiry is counted before dispatch, so there is no Turn receipt.
+        // Reserving its ID must still block a replay.
         wait_for_expired_followup(&mut h).await?;
+        duplicate(&mut h, clip).await?;
+        let status = h.client.get_health(v1::Empty {}).await?.into_inner();
+        for expected in ["expired_followups=1", "voice_admitted=0"] {
+            assert!(status.detail.split("; ").any(|item| item == expected));
+        }
     } else {
         let row = turn(&mut events, NEXT).await?;
         assert_eq!(row["kind"], kind.as_str_name());
@@ -200,6 +207,13 @@ async fn replay(gap: usize, text: &str, shadow: &str, expect: Expect) -> Result 
         if expect != Unconfigured {
             assert_eq!(h.modes.try_recv(), Ok(SttMode::Command));
             duplicate(&mut h, clip).await?;
+        } else {
+            // Configuration is checked before reserving the capture ID.
+            // A replay must get another refusal without reaching STT.
+            h.capture.send(Ok(clip)).await?;
+            let retry = turn(&mut events, NEXT).await?;
+            assert_eq!(retry["admitted"], false);
+            assert_eq!(retry["reason"], "multi_rate_not_configured");
         }
         match expect {
             Verified => {
