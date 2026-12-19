@@ -20,12 +20,15 @@ RECIPE = "oww-p12-v1"
 _FRAME = 1280
 _LEAD = 30
 _TAIL = 10
-_PINS = {
+# Only this set of CPU exports has been checked for repeatable zero-prefix
+# outputs. Requalify replacements before including them here.
+_WARMUP_PINS = {
     "melspectrogram.onnx": "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f",
     "embedding_model.onnx": "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f",
     "nexa.onnx": "9d72210e285f2b6b940b7ebd686154552fa02d70d8084b72289674d5421fac11",
     "probe-12.onnx": "9085e274c6232e4c0467ff44ed3675bd0319f0cb3460a482388ab2048d2e2184",
 }
+_PINS = _WARMUP_PINS.copy()
 Stop = Callable[[], bool]
 
 
@@ -213,6 +216,7 @@ class _Models:
     embedding: Any
     primary: _Head
     probe: _Head
+    _reuse_warmup: bool = False
 
     @classmethod
     def open(cls, root: Path, stop: Stop) -> _Models:
@@ -242,6 +246,7 @@ class _Models:
             load("embedding_model.onnx"),
             _Head.open(load("nexa.onnx")),
             _Head.open(load("probe-12.onnx")),
+            _reuse_warmup=_PINS == _WARMUP_PINS,
         )
 
     @contextmanager
@@ -270,26 +275,37 @@ class _Models:
             signal *= 32767
             np.trunc(signal, out=signal)
             # A single spectrogram for the full clip changes low-level peaks.
-            # Match the native calls, including the initial all-ones history.
+            # Match the streaming windows, including the initial all-ones history.
             history = scratch(np.ones((76, 32), np.float32))
             vectors = scratch(np.empty((count, 96), np.float32))
+            lead = _LEAD * rate // 10 if self._reuse_warmup else 0
             for i in range(count):
                 _check(stop)
-                offset = i * _FRAME
-                frame = x[None, offset : offset + 480 + _FRAME]
-                (mel,) = self.mel.run(None, {"input": frame})
-                try:
-                    if mel.dtype != np.float32 or mel.shape[-1] != 32 or mel.size != 8 * 32:
-                        raise ValueError
-                    if not np.isfinite(mel).all():
-                        raise ValueError
+                if 0 < i < lead:
+                    # Only synthetic zero windows. Shifting leaves the previous
+                    # eight transformed mel rows in place to append again.
                     history[:-8] = history[8:]
-                    np.divide(mel.reshape(8, 32), 10, out=history[-8:])
-                    history[-8:] += 2
-                finally:
-                    if mel.flags.writeable:
-                        mel.fill(0)
+                else:
+                    offset = i * _FRAME
+                    frame = x[None, offset : offset + 480 + _FRAME]
+                    (mel,) = self.mel.run(None, {"input": frame})
+                    try:
+                        if mel.dtype != np.float32 or mel.shape[-1] != 32 or mel.size != 8 * 32:
+                            raise ValueError
+                        if not np.isfinite(mel).all():
+                            raise ValueError
+                        history[:-8] = history[8:]
+                        np.divide(mel.reshape(8, 32), 10, out=history[-8:])
+                        history[-8:] += 2
+                    finally:
+                        if mel.flags.writeable:
+                            mel.fill(0)
                 _check(stop)
+                if 10 <= i < lead:
+                    # The tenth shift has replaced all 76 initial rows. Each
+                    # subsequent zero window has the very same embedding input.
+                    vectors[i] = vectors[i - 1]
+                    continue
                 (vector,) = self.embedding.run(None, {"input_1": history[None, ..., None]})
                 try:
                     if vector.dtype != np.float32 or vector.size != 96 or not np.isfinite(vector).all():
