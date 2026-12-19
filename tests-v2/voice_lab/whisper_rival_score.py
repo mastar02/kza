@@ -90,7 +90,15 @@ def _validate(bank, keys, matrices):
 
 def _project(bank, readings, columns, matrices, reverse):
     proposals = {name: {arm: {} for arm in ARMS} for name in RULES}
-    stats = {arm: Counter() for arm in ARMS}
+    # Keep zeroes explicit when an arm has no eligible hypotheses.
+    fields = (
+        "delivered",
+        "finished",
+        "eligible",
+        "anchored",
+        *("ctc_" + v for v in rival.VIEWS),
+    )
+    stats = {arm: Counter(dict.fromkeys(fields, 0)) for arm in ARMS}
     # A crop may be used in several arms. Reuse a decision only for the
     # identical interval, neutral text and traversal of the frozen decoders.
     cache = {}

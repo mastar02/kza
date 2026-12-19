@@ -32,6 +32,16 @@ def test_preserve_candidate_as_a_unit_and_report_every_stage():
     assert all(stats["ctc_" + v] == 1 for v in score.rival.VIEWS)
 
 
+def test_no_eligible_hypotheses_has_the_same_explicit_denominators():
+    columns = {arm: {} for arm in score.ARMS}
+    _, counts = score._project(None, {}, columns, [], True)
+    expected = {"delivered", "finished", "eligible", "anchored"} | {
+        "ctc_" + view for view in score.rival.VIEWS
+    }
+    for arm in score.ARMS:
+        assert counts[arm] == dict.fromkeys(expected, 0)
+
+
 @pytest.mark.parametrize("source", [0, 1, 2, 3])
 @pytest.mark.parametrize(
     "bad",

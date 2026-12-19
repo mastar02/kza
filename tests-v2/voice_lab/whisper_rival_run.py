@@ -54,7 +54,11 @@ def _source():
 
 
 def _score(bank, decoded, decoder, keys, matrices):
-    require(set(decoded) == set(acoustic.ORDERS), "wla5_orders")
+    require(
+        acoustic.ORDERS == ("forward", "reverse")
+        and set(decoded) == set(acoustic.ORDERS),
+        "wla5_orders",
+    )
     passes = {
         order: score.summarize(bank, decoded[order], keys, matrices, reverse=i == 1)
         for i, order in enumerate(acoustic.ORDERS)
