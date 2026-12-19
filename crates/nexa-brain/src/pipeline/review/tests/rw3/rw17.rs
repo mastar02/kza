@@ -1,0 +1,183 @@
+//! RW17. Exercise the real review consumer with recurring conversation
+//! labels. Only the source room changes between the two calendars.
+use super::*;
+
+const PERIOD: Duration = Duration::from_secs(14);
+const COMMAND_EVERY: usize = 60;
+const FULL: usize = 3_000;
+const COMMAND: Clip = Clip {
+    kind: DIRECT,
+    room: 1,
+    ms: 800,
+    due: 0,
+};
+const BACKGROUND: Clip = Clip {
+    kind: TALK,
+    room: 0,
+    ms: 4_000,
+    due: 0,
+};
+
+// Follow the normal cursor even when the first command has scrolled off
+// the newest page. Check the sealed partner's own status for each command.
+fn commands(brain: &Brain, expected: &str) -> Vec<u64> {
+    let revision = brain.review.lock().generation.clone();
+    let mut before = 0;
+    let mut indices = Vec::new();
+    loop {
+        let query = json!({
+            "view":"private_review", "room_id":ROOMS[COMMAND.room],
+            "revision":revision, "before":before
+        });
+        let page = brain
+            .review
+            .transcript_page(&query.to_string(), brain.now())
+            .unwrap();
+        let document: Value = serde_json::from_str(&page).unwrap();
+        let rows = document["rows"].as_array().unwrap();
+        for row in rows {
+            let index = row["index"].as_u64().unwrap();
+            assert!(before == 0 || index < before);
+            before = index;
+            if row["kind"] == DIRECT {
+                // The fixture's audio bound is 80 ms before capture.
+                let bound = row["at_ms"].as_u64().unwrap() - 80;
+                let lifetime = u64::from(vault::MAX_HOURS) * 3600 - 60;
+                assert_eq!(row["expires_at"], bound / 1000 + lifetime);
+                assert_eq!(row["check"], "done");
+                assert_eq!(row["evaluation"]["status"], expected);
+                for view in ["neutral", "other_neutral", "peak", "hp100"] {
+                    assert_eq!(row["signal_trials"][view]["status"], expected);
+                }
+                indices.push(index);
+            }
+        }
+        if !rows.last().is_some_and(|row| row["older"] == true) {
+            return indices;
+        }
+    }
+}
+
+async fn rotation(rooms: usize, cycles: usize) -> Result<(), BrainError> {
+    // Repeated lengths identify the two classes in Lane; private indices
+    // identify individual commands, including the one that leaves storage.
+    // Every synthetic RPC fits MIN_GAP. After IDLE, 9 dispatches fit in
+    // each period. A talk needs 5, and a command adds 8 once in 60 periods.
+    // Keep the actual 18 s reservation, regardless of the observed cost.
+    let lane = Arc::new(Lane {
+        clips: vec![BACKGROUND, COMMAND],
+        cost: [215, 215, 900, 383],
+        residual: false,
+        calls: Mutex::default(),
+    });
+    let dir = tempfile::tempdir()?;
+    let brain = open(dir.path(), lane.clone()).await?;
+    let control = AmbientControlStatus::default();
+    let mut session = brain.review.pair_session(0, brain.now(), control).unwrap();
+    advance(Duration::from_secs(10)).await;
+    let start = Instant::now();
+    let mut inserted = 0;
+    let mut orders = 0;
+    let expected = if rooms == 4 { "pending" } else { "done" };
+    let feed = async {
+        for sec in 0..cycles as u64 * PERIOD.as_secs() {
+            sleep_until(start + Duration::from_secs(sec)).await;
+            let grant = session.renew(&control, brain.now()).unwrap();
+            assert!(nexa_proto::pair::incomplete::enabled(&grant));
+            if !sec.is_multiple_of(PERIOD.as_secs()) {
+                continue;
+            }
+            let i = (sec / PERIOD.as_secs()) as usize;
+            let talk = Clip {
+                room: i % rooms,
+                ..BACKGROUND
+            };
+            admit(&brain, &mut session, &grant, inserted, talk);
+            inserted += 1;
+            if i % COMMAND_EVERY == 3 {
+                assert_ne!(talk.room, COMMAND.room);
+                admit(&brain, &mut session, &grant, inserted, COMMAND);
+                inserted += 1;
+                orders += 1;
+            }
+            if i >= 3 {
+                // A 4 s talk was captured 3.92 s before admission. Renewal
+                // after 56 s beats the earlier civil cutoff by 80 ms.
+                let state = brain.review.lock();
+                let end = state
+                    .window
+                    .as_ref()
+                    .unwrap()
+                    .next_expiry(brain.now())
+                    .unwrap();
+                let horizon = end - (state.last_live + IDLE);
+                assert_eq!(
+                    horizon,
+                    Duration::from_secs(if rooms == 4 { 13 } else { 27 })
+                );
+            }
+            // The oldest command is still available 100 periods before
+            // the full run ends. Verify its progress before eviction.
+            if i + 1 == FULL - 100 {
+                let snapshot = brain.review.snapshot(brain.now());
+                assert_eq!(snapshot.archive_evicted, 0);
+                let ids = commands(&brain, expected);
+                assert_eq!(ids.len(), orders);
+                assert_eq!(ids.last(), Some(&5));
+            }
+        }
+        sleep_until(start + PERIOD * cycles as u32).await;
+        let snapshot = brain.review.snapshot(brain.now());
+        let ids = commands(&brain, expected);
+        let mut counts = [[0_usize; 4]; 2];
+        for call in lane.calls.lock().unwrap().iter() {
+            counts[call.row][call.stage] += 1;
+            assert_eq!(call.result, "done");
+        }
+        eprintln!(
+            "RW17 rooms={rooms} cycles={cycles} elapsed_s={} calls={counts:?} orders={orders} retained={} evicted={}",
+            start.elapsed().as_secs(),
+            ids.len(),
+            snapshot.archive_evicted
+        );
+        assert_eq!(snapshot.archive_skipped, 0);
+        assert_eq!(snapshot.archive_unreadable, 0);
+        assert_eq!(
+            snapshot.rechecked + snapshot.archive_evicted,
+            inserted as u32
+        );
+        assert_eq!(snapshot.saved_requests as usize, ids.len());
+        if rooms == 4 {
+            assert_eq!(counts[0], [0, cycles, 3, 9]);
+            assert_eq!(counts[1], [orders * 2, orders, 0, 0]);
+        } else {
+            assert_eq!(counts[0], [0, cycles, cycles, 3 * cycles]);
+            assert_eq!(counts[1], [orders * 2, orders, orders, 4 * orders]);
+        }
+        if cycles == FULL {
+            assert!(snapshot.archive_evicted > 0);
+            assert_eq!(ids.len(), orders - 1);
+            assert!(!ids.contains(&5));
+        } else {
+            assert_eq!(ids, [5]);
+            sleep_until(start + PERIOD * cycles as u32 + Duration::from_secs(180)).await;
+            assert_eq!(commands(&brain, "done"), [5]);
+        }
+        brain.shutdown();
+    };
+    tokio::join!(biased; feed, brain.run_command_review());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw17_command_comparison_waits_for_an_eligible_shared_window() -> Result<(), BrainError> {
+    rotation(3, 12).await?;
+    rotation(4, 12).await
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "RW17 full 768 MiB synthetic archive, aggregate counters only"]
+async fn rw17_rotating_labels_hold_a_command_until_eviction() -> Result<(), BrainError> {
+    rotation(3, FULL).await?;
+    rotation(4, FULL).await
+}
