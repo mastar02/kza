@@ -247,3 +247,38 @@ async fn rw17_purge_centers_during_a_single_read_and_preserve_its_timeout() -> R
     cross_label_deadline(12_000, "done").await?;
     cross_label_deadline(20_000, "dropped").await
 }
+
+#[tokio::test(start_paused = true)]
+async fn rw17_revocation_between_the_outer_waiter_and_the_rpc_prevents_first_poll()
+-> Result<(), BrainError> {
+    let dir = tempfile::tempdir()?;
+    let brain = open(
+        dir.path(),
+        Arc::new(Lane {
+            clips: vec![],
+            cost: [215, 215, 12_000, 290],
+            residual: false,
+            calls: Mutex::default(),
+        }),
+    )
+    .await?;
+    let generation = brain.review.lock().generation.clone();
+    let polls = std::cell::Cell::new(0);
+    let rpc = || async {
+        polls.set(polls.get() + 1);
+    };
+    let _ = brain.with_label_expiry(&generation, rpc()).await;
+    assert_eq!(polls.get(), 1);
+    let _ = brain.with_label_expiry("obsolete", rpc()).await;
+    assert_eq!(polls.get(), 1);
+    let transition = brain.review.register_change().unwrap();
+    let _ = brain.with_label_expiry(&generation, rpc()).await;
+    assert_eq!(polls.get(), 1);
+    drop(transition);
+    let _ = brain.with_label_expiry(&generation, rpc()).await;
+    assert_eq!(polls.get(), 2);
+    brain.shutdown.cancel();
+    let _ = brain.with_label_expiry(&generation, rpc()).await;
+    assert_eq!(polls.get(), 2);
+    Ok(())
+}
