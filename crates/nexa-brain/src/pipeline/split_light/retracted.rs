@@ -1,19 +1,14 @@
 //! A veto on generative replies only. The prefix is never routed, resolved
 //! against a room or compared with an earlier switch that might be in flight.
 
-use super::{direct_switch, fold, without_terminal_courtesy};
+use super::{direct_switch, fold, local_question, without_terminal_courtesy};
 
 /// Inspect the complete punctuation-preserving normalized primary. In
-/// particular a question, quote or a bare trailing "no" is not a withdrawal.
-pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
+/// particular a quoted request, "¿mejor no?" or a bare trailing "no"
+/// is not a withdrawal.
+pub(in crate::pipeline) fn withdrawn_switch(text: &str, room: &str) -> bool {
     let text = text.strip_prefix('¡').unwrap_or(text);
-    let Some(body) = text
-        .strip_prefix("nexa")
-        .and_then(|s| s.strip_prefix([' ', ',', '.', '!']))
-    else {
-        return false;
-    };
-    let body = without_terminal_courtesy(body.trim_start());
+    let body = without_terminal_courtesy(text);
     let body = body.strip_suffix(['.', '!']).unwrap_or(body);
     let Some(head) = body
         .strip_suffix("mejor no")
@@ -24,12 +19,28 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
     };
     // Require a real boundary. Keep any punctuation inside the instruction.
     let trimmed = head.trim_end();
-    let request = match trimmed.strip_suffix([',', '.', '!', ';', '…']) {
+    if trimmed.ends_with('?') {
+        // Only an already recognized beneficiary request followed by an
+        // independent withdrawal. Never remove a '?' to infer an imperative.
+        return local_question(trimmed, room).is_some();
+    }
+    let named = match trimmed.strip_suffix([',', '.', '!', ';', '…']) {
         Some(request) => request.trim_end(),
         None if head.len() != trimmed.len() => trimmed,
         None => return false,
     };
-    let Some((verb, target)) = without_terminal_courtesy(request).split_once(' ') else {
+    let Some(request) = named
+        .strip_prefix("nexa")
+        .and_then(|s| s.strip_prefix([' ', ',', '.', '!']))
+    else {
+        return false;
+    };
+    let request = request.trim_start();
+    let body = ["por favor, ", "porfa, ", "por favor ", "porfa "]
+        .into_iter()
+        .find_map(|lead| request.strip_prefix(lead))
+        .unwrap_or_else(|| without_terminal_courtesy(request));
+    let Some((verb, target)) = body.split_once(' ') else {
         return false;
     };
     (direct_switch(&fold(verb)).is_some() || matches!(verb, "apagad" | "prended" | "encended"))
@@ -59,8 +70,14 @@ mod tests {
             "Nexa prendé las luces mejor no",
             "Nexa, encendé la luz de la cocina… mejor no, por favor.",
             "Nexa, prende la luz del escritorio,cancela",
+            "Nexa. Por favor, prendeme la luz. Mejor no.",
+            "Nexa, ¿me podés apagar la luz? Mejor no.",
+            "Nexa, ¿me prendés la luz del escritorio? Cancelá.",
         ] {
-            assert!(withdrawn_switch(&normalize_utterance(text)), "{text}");
+            assert!(
+                withdrawn_switch(&normalize_utterance(text), "escritorio"),
+                "{text}"
+            );
         }
     }
 
@@ -69,6 +86,10 @@ mod tests {
         for text in [
             "Nexa, apagá la luz, ¿mejor no?",
             "Nexa, ¿apagá la luz? Mejor no.",
+            "Nexa, ¿me podés apagar la luz? ¿Mejor no?",
+            "Nexa, ¿me podés decir si está prendida la luz? Mejor no.",
+            "Nexa, ¿podés apagar la luz? Mejor no.",
+            "Nexa, ¿me prendés la luz del living? Mejor no.",
             "Nexa, apagá la luz, no.",
             "Nexa, apagá la luz, mejor no la del hall.",
             "Nexa, apagá la luz, mejor no, prendela.",
@@ -84,7 +105,10 @@ mod tests {
             "Alexa, apagá la luz, mejor no.",
             "Apagá la luz, mejor no.",
         ] {
-            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
+            assert!(
+                !withdrawn_switch(&normalize_utterance(text), "escritorio"),
+                "{text}"
+            );
         }
     }
 }
