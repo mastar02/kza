@@ -2412,6 +2412,48 @@ cada una de las cuatro salas. El retorno elimina los contrastes nuevos
 y las correcciones de arbitraje y lenguaje. No probar la reversión
 con acciones físicas.
 
+### Evaluar la coincidencia de una frase sin activar la casa
+
+La candidata 2.5.53 quedó en laboratorio el 19 de diciembre de 2026 UTC.
+Al preparar su paquete se mantuvo 2.5.52 en el servidor. Consultar siempre
+el destino real de `current` y la huella del manifiesto. Una etiqueta de Git,
+un directorio de pruebas o una pantalla de desarrollo no confirman qué
+versión está respondiendo.
+
+1. Antes de cualquier reinicio, comprobar la pausa para visitas, el estado
+   de persistencia de la preferencia, el modo de ensayo y la vigencia de
+   cada muestra en la revisión privada. Si cambió la revisión o el número
+   de tomas durante la consulta, repetir el recuento sin unir páginas de
+   dos ventanas. No recuperar claves ni copiar el audio para alargar el plazo.
+2. Comparar la lectura original, la segunda con ajuste y la tercera de
+   Whisper large-v3 en CPU. Para ver el efecto de la ganancia de pico,
+   el filtro de 100 Hz y el otro canal, exigir el mismo intervalo y
+   distinguir datos pendientes, descartados y completos. Una lectura de
+   seguimiento no demuestra que el pedido anterior haya sido admitido.
+3. Si la versión en servicio admite la sonda y está instalada con los
+   pesos locales verificados, abrir **Frase completa · Comparación local**
+   sólo en el panel privado. Es una comparación del recorte con cuatro
+   expresiones de encendido y apagado de luz o escritorio. La banda es un
+   límite inferior de puntaje. Una abstención, una ausencia de lectura
+   y una coincidencia son resultados distintos. La ausencia puede deberse
+   al tipo de toma, la duración, el plazo o el motor. Nunca usar el
+   resultado para emitir una orden ni llenar las palabras que faltan.
+4. Si hay un inicio recortado, contrastar el disparo y la publicación.
+   Una sala que perdió la elección puede no tener la segunda observación.
+   Al llegar al máximo con medio cuadro puede faltar la comparación
+   estéreo del final. No deducir que ese canal estuvo mudo.
+5. Verificar los recibos sólo contra la casa simulada. No confundir el
+   pedido de una luz del escritorio con el del grupo y Cosmos. Un rechazo
+   o una aclaración tampoco autoriza a convertir el turno siguiente en
+   una orden de otra clase. Consultar los
+   [resultados y límites](../research/2026-12-15-nexa-laboratorio-de-voz.md#mediciones-de-la-candidata-2553).
+
+En un ensayo de instalación aislado, conservar el paquete previo,
+verificar ambos `SHA256SUMS` y probar el regreso a `v2.5.52` con
+`install-release.sh`. Mantener Home Assistant y los conectores físicos
+fuera del ensayo. La reversión de una versión no restaura la ventana
+cifrada perdida al detener el proceso.
+
 ### Recuperación del proceso de voz
 
 Si el cerebro se detiene, comprobar el estado de la unidad y el contador de

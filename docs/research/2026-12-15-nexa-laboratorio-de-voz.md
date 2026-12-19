@@ -7374,6 +7374,404 @@ captura física. Las pruebas posteriores de nuevos detectores, de otras
 respuestas del modelo y de arbitraje con rechazo en dos salas pertenecen
 a la investigación siguiente. No se atribuyen a esta versión.
 
+## Mediciones de la candidata 2.5.53
+
+Estado propuesto el 17 de diciembre de 2026 UTC sobre `ea1c8c80`.
+Estas pruebas separan el disparo, la publicación de audio, la lectura
+de un mandato, la autorización y el resultado de la casa. Una onda puede
+tener varios disparos. Un disparo puede concluir sin publicar. Una frase
+puede parecer completa en un recorte al que le falta el principio. Los
+recuentos de las siguientes secciones no comparten denominador.
+
+### Qué cambió al ocultar el final de la señal
+
+[WE5](../../tests-v2/voice_lab/WAKE_POSTFIX.md) buscó un primer indicio
+de actividad precedido por cinco cuadros de baja probabilidad de voz.
+En una copia del detector de ritmo se conservaron los 800 ms siguientes
+y se reemplazaron hasta 400 ms por aquel fondo. Se conservaron intactos
+la primaria y el detector de actividad. Se pudo intervenir en 924 de las
+1.152 ondas de BA15. Las dos direcciones de reproducción coincidieron.
+
+| Ondas | N | Con intervención posible | Sólo la copia cruzó | Sólo cruzó la referencia | Antes en la copia | Después en la copia |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pedidos | 192 | 147 | 7 | 0 | 7 | 6 |
+| Controles | 960 | 777 | 15 | 3 | 15 | 14 |
+| De los pedidos, apagar la luz literal | 16 | 14 | 0 | 0 | 1 | 3 |
+| De los anteriores, de corrido sin superposición | 8 | 7 | 0 | 0 | 1 | 2 |
+
+Con la unión de detectores los cruces a tiempo de pedidos pasaron de
+94 a 101. En los ocho apagados de corrido se conservaron siete en ambos
+casos. En 45 controles hubo al menos un cuadro de cruce exclusivo de la
+copia, aun en ondas que ya tenían otro cruce. Se descarta. El cambio
+puede obedecer a la discontinuidad de la señal. El ensayo no ubica por
+sí solo el borde de la palabra Nexa.
+
+[WT6](../../tests-v2/voice_lab/TAIL_ABLATION.md) hizo otra intervención
+después de publicar. Entre 224 ondas de BA15 y MA1 hubo 88 primeras
+entregas, de las cuales 82 tenían 320 ms de margen después de la voz
+anotada y el eco previsto. Se pusieron a cero sólo esas últimas 5.120
+muestras. Se mantuvieron el largo y el resto del contenido. La etiqueta
+de fin usada para el ensayo no se conoce en vivo.
+
+En las 82 entregas elegibles la lectura inicial de Turbo tuvo en ambos
+casos 49 nombres iniciales, 34 verbos literales, 41 textos exactos y WER
+de 17,62 %. Cambiaron palabras en nueve y hubo una alerta. En los ocho
+apagados elegibles de BA15 hubo dos textos exactos y WER de 34,38 % en
+ambos. En los nueve de MA1 quedaron cinco exactos y el WER pasó de
+27,78 % a 33,33 %. En la relectura que ya incluye silencio adicional,
+los aciertos exactos de los 82 siguieron en 42. El coste inicial p50 /
+p95 / p99 fue 190,70 / 204,61 / 212,01 ms con el original y 189,72 /
+202,02 / 210,37 ms con la cola anulada. No se habilita esta sustitución.
+
+### Nivel de la señal y estructura del canal alternativo
+
+[RC3](../../tests-v2/voice_lab/REVIEW_PEAK.md) comparó el lector de
+revisión en ocho pedidos y ocho controles con y sin ajuste de pico a
+24.576 unidades, amplificación máxima de cuatro veces. Dos órdenes de
+reproducción y dos niveles por onda, original y atenuado en unos 24 dB.
+En ninguno de los cuatro brazos hubo un rechazo de pedido por el primer
+control de calidad que recuperar. Siempre hubo siete nombres iniciales
+y cinco lecturas exactas. WER de 16,28 % al nivel original y 13,95 %
+al tenue, igual con y sin ajuste dentro de cada nivel. Cambió un texto
+de pedido tenue en ambos recorridos. No hay evidencia de que se recupere
+la voz que no entregó el micrófono. La atenuación digital no representa
+el comportamiento de un arreglo real a mayor distancia.
+
+[HF22](../../tests-v2/voice_lab/PEER_STRUCTURE.md) intentó comprobar si
+una estructura temporal de 20 ms en el otro canal podía revelar más
+habla que Silero reiniciado. Las 328 ventanas sintéticas se verificaron
+en ambos órdenes. La regla encontró 21 de 48 principales, todas también
+detectadas por Silero. Perdió dos de los doce pedidos, dos de las doce
+menciones, once de las doce señales sin el nombre y las doce conversaciones.
+No hubo marcas en las familias de control sin voz. Se descarta por la
+pérdida y por ausencia de detecciones adicionales. Silero tampoco sirve
+como referencia de intención.
+
+### Adaptación de la lectura sobre el mismo intervalo
+
+[WLA4](../../tests-v2/voice_lab/WHISPER_RESIDUAL.md) descontó del
+adaptador el cambio que inducía al recibir silencio. Se midieron las
+primeras entregas del brazo ordinario de BA15. Un texto exacto incluye
+todas las palabras esperadas. El riesgo léxico es un indicador de texto.
+Cada columna de riesgo se cuenta por separado en los controles.
+
+| Lector | Exactos y WER de 90 pedidos | Exactos y WER de 9 apagados literales | Riesgo léxico / 252 controles | Perdió «no» | Perdió «cancelá» |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Referencia | 37 · 19,82 % | 2 · 41,67 % | 1 | 4 | 11 |
+| Con veto | 40 · 17,97 % | 2 · 41,67 % | 1 | 3 | 10 |
+| Residual | 56 · 12,90 % | 0 · 52,78 % | 4 | 11 | 48 |
+| WLA2 | 73 · 5,76 % | 8 · 2,78 % | 12 | 2 | 25 |
+
+El WER global de los pedidos habría favorecido WLA2. También aumentó el
+riesgo en los controles y se alcanzó el límite de tokens en el ensayo.
+Se descartan los cambios. Los nueve apagados son el subconjunto publicado
+de dieciséis. El resto de las ondas no aparece en esos WER.
+
+| Resultado sintético | SHA-256 del informe verificado |
+| --- | --- |
+| WE5 | `e48ea4fa85acbbea3b7f19b0271395a157761e0d3059db4a91b4d5fa061aa297` |
+| WT6 | `6d97bd752977a5b1f136eba5e159d1acd3eee4d2980b2e9b2e2c418bd59a8c8e` |
+| RC3 | `799eea0b3fafbc77b71e0e2e4a2fc5093cfca01aa29c8709aff4597a852a2f51` |
+| HF22 | `007a510d088729267f506b69fb442923b130bc5c441a1bc2cc10909b385c2b05` |
+| WLA4 | `2b57579dc20de1869fdfd88b8ac4992e05f76c09fe7749a77f79e758347d2c36` |
+
+### Por qué una coincidencia adicional queda en la revisión privada
+
+En [los resultados de transferencia](../../tests-v2/voice_lab/WAKE_TRANSFER_RESULTS.md)
+quedaron la procedencia de las entradas y los recibos de WN1 a WN13.
+La comparación de 2.740 señales, incluidas las que no cerraron, descartó
+el codificador congelado de Turbo, la votación con los lectores anteriores
+y la detección de sucesos en secuencia. En 270 mandatos de interruptor el
+primero acertó el sentido con cobertura completa en 147. También propuso
+un sentido en 93 señales ajenas al grupo. La regla que pidió coincidencia
+de dos detectores y una masa de frase de 0,1 quedó sin exposiciones a
+costa de conservar sólo 31 aciertos. Todos estos resultados son sintéticos.
+
+Con el intervalo que realmente recibió el lector ordinario de BA15 y
+exigiendo además el objeto, el texto histórico tuvo 13 aciertos completos
+en 64 mandatos literales. El comparador por caracteres con masa al menos
+0,1 ganó ocho y perdió tres. En dieciséis apagados de luz pasó de dos a
+tres. Exigir además el acuerdo de dos adaptadores y los vetos de contexto
+conservó dos y siguió perdiendo otros mandatos. Los dos recorridos de
+WN13 coincidieron. No se eligió un sustituto de la lectura en vivo.
+
+[WN10](../../tests-v2/voice_lab/PRIVATE_LITERAL.md) permite comparar esas
+cuatro fórmulas con las lecturas de una misma toma durante la revisión
+autorizada. Comprueba primero el tamaño y la identidad de los pesos en
+el búfer entregado a ONNX Runtime. No usa Internet. Un resultado cifrado
+incluye sólo la fórmula y la banda. No llega a la interpretación,
+a la lista de posibles omisiones ni al carril de órdenes.
+
+En [la carga inicial](../../tests-v2/voice_lab/PRIVATE_LITERAL_START.md)
+el proceso H completó las dos primeras series, pero al comenzar por el
+intervalo más largo, de 6.560 ms, el lector frío ocupó 1.816,05 ms y la
+repetición llegó a 2.008 ms. Se perdió la medición adicional. Se descarta
+aumentar ese plazo. En [WN10-J](../../tests-v2/voice_lab/PRIVATE_LITERAL_PREPARE.md)
+la primera solicitud elegible puede preparar los pesos sin audio antes de
+la lectura. Requiere al menos 12,7 segundos restantes del plazo de 18 y
+reserva 1,6 para preparar, 9 para decodificar, 2 para repetir y 0,1 de
+margen. Dentro de los dos segundos el comparador dispone de 900 ms.
+Una operación nativa que continúa tras el plazo ocupa la ranura hasta
+terminar y se desecha su resultado.
+
+Se compararon dos procesos a través de un socket local del laboratorio,
+con y sin el lector opcional. Se usaron las mismas 28 ventanas y una
+repetición. Ninguna ejecución usó audio de la casa. La preparación se
+mide una vez por proceso. En la cuarta serie se invirtió el orden de
+los procesos con la ventana más larga al inicio.
+
+| Serie de rc53wn10j2 | Pares coincidentes | Preparación ms | Lector p50 / p95 / p99 ms | Repetición con lector p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 29 / 29 | 967,81 | 321,33 / 744,59 / 762,93 | 1.185 |
+| 2 | 29 / 29 | 903,61 | 348,82 / 772,07 / 822,95 | 1.248 |
+| 3 | 29 / 29 | 914,37 | 338,37 / 787,47 / 795,47 | 1.222 |
+| 4 | 29 / 29 | 957,03 | 344,34 / 801,51 / 820,53 | 1.249 |
+
+Los cuatro informes verificados de la comparación son
+`422b38cf17540bbfd4c1158c465b79eef26f1a8e4772ccf63eefc4b87b82173a`,
+`0d0d8855f733c2c740e63e9f29e173326d4aefa0ebccaf44873b68dc7687c82b`,
+`83a0c49ed5f3a95c55ef0050ea0c57170d92c5f8be37ce32ba586a51c3ed249c`,
+`419ab0e02cc5f643bb708af5418dbd76d4023fec23ebdcceaef11b7d5648a400`.
+Es una prueba de paridad y tiempo dentro de ese protocolo. Una solicitud
+con menos margen, una interrupción u otra carga puede perder el dato.
+
+### Qué sala queda en pie si dos se retiran
+
+Las pruebas del árbitro inyectan cuadros con reloj de adquisición y de
+entrega separados. Un retiro de la publicación no borra el hecho de que
+otra sala oyó voz sobre el mismo tramo. Se ensayaron retrasos, empates,
+reemplazos, cambios de generación y cortes justo en el límite temporal.
+Una sala ambigua no autoriza por sí sola una luz local.
+
+| Prueba que reprodujo el defecto | Pasaron antes | Resultado incorrecto aislado |
+| --- | ---: | --- |
+| AR17 | 0 / 1 | Una voz débil ascendía por el orden del rechazo |
+| AR18 | 2 / 3 | Una tercera sala eludía el veto de la primera |
+| AR19 | 3 / 4 | El rechazo tardío de una pareja bloqueaba una captura medida después |
+| AR20 | 2 / 3 | El reemplazo de la reserva perdía la ventaja de la voz retirada |
+| AR24 | 2 / 5 | La pérdida de la reserva dejaba un origen aparentemente único |
+| AR25 | 0 / 3 | El prefijo ya adquirido perdía la evidencia en el cuadro del borde |
+
+AR24 repitió dos veces el fallo. En las dos familias con 54 órdenes
+posibles y dos niveles de fondo hubo 66 atribuciones claras incorrectas
+sobre 216. El cambio de `566c3967` conserva las voces de la pareja
+perdida sólo hasta el vencimiento original. Exige solapamiento directo,
+sin encadenar voces de salas que no se solaparon. No vuelve a publicar
+el audio retirado. Las 144 pruebas del grupo del árbitro pasaron dos
+veces en `rc53ar25g1`. Los controles incluyen una frase independiente,
+otra generación, una ventaja clara y el último cuadro en común.
+
+En AR21 y AR22 se hizo subir el fondo de una sala mientras el percentil
+20 de diez segundos aún conservaba el denominador bajo. Las dieciséis
+atribuciones de ese escenario favorecieron la sala equivocada. Al exigir
+que incluso el menor de los últimos 32 niveles de reposo alcance el doble
+de la potencia de referencia antes de limitar la ventaja, las dieciséis
+pasaron a ambiguas. Se conservaron dieciséis elecciones claras con ventaja
+estable y ocho salas únicas. El ajuste afecta sólo el orden entre salas.
+Los 32 niveles se cuentan por observación y pueden no ser consecutivos en
+tiempo de pared. La detección y el audio entregado conservan su escala.
+
+AR23 mostró el límite de usar sólo el nivel. A iguales medidas del fondo
+y energía total, la señal que realmente sobresale puede cambiar de sala.
+En el contraste simétrico de dieciséis casos, una preferencia por nivel
+aportó ocho ganancias y ocho pérdidas. Conservar la ambigüedad evita
+atribuir esa certeza al micrófono. Falta una referencia de proximidad
+independiente para medir acierto en la casa.
+
+### Qué se conserva de un pedido y de una página de revisión
+
+[PX2](../../tests-v2/voice_lab/PREFIX_TRACE.md) distingue al comienzo
+del disparo continuidad, cláusula previa y cola disputada. PX3 permite
+comprobar por separado el origen de la publicación que sí llegó a Brain
+en la vista acústica privada. Los disparos que perdieron el arbitraje
+carecen de esa segunda observación. Un alta inicial limpia tampoco
+certifica que el pedido empezó dentro del recorte.
+
+En RW16 la reanudación de variantes después de llenar una página podía
+elegir una toma fuera de la página y dejar pendiente otra que seguía
+visible. Se reprodujeron dos fallos de tres escenarios. El cambio de
+`60e2db22` omite las tomas que ya no caben al elegir las variantes.
+Pasaron los seis casos dirigidos, dos de extremo a extremo y 271 del
+grupo de revisión en `rc53rw16g1`. El permiso, caducidad, cifrado y
+límite de capacidad se mantienen.
+
+HF23 separó los pares en silencio de los huecos por renovación del
+permiso. HF24 comprobó un límite adicional en las tomas incompletas.
+Al llegar exactamente al tope de duración a mitad de un cuadro, en 50 de
+50 casos sintéticos faltó la comparación de canales de ese cierre. El
+último bloque de 640 muestras no es un cuadro de 1.280. En esta versión
+la comparación ausente no debe interpretarse como silencio.
+
+### Cuando se pidió una luz y cuando se pidió el escritorio
+
+BA21 comprobó el caso «Nexa, apagá, por favor, la luz» con voz primaria.
+En la primera ejecución de 15 casos hubo seis fallos. El cambio de
+`0630e1e0` admite una cortesía intercalada entre un imperativo y un
+objeto completo. Verifica por separado el verbo, el objeto y el lugar.
+Conserva la entrada original en los controles de dirección, conflicto
+y final de la orden. No aplica esta transformación a la salida del
+modelo. En `rc52ba21a2` pasaron 2 pruebas de análisis, 9 de cortesía,
+41 de variantes, 334 del grupo rápido y 356 de iluminación. Los grupos
+se superponen.
+
+BA22 y BA23 volvieron a ejecutar dos estados previos del intérprete de
+2.5.52 frente a BA16. En cada repetición, 72 condiciones de 408 entradas
+produjeron 29.376 pares con la casa simulada. Se contaron 521 ondas
+distintas publicadas entre 1.152, incluidas las condiciones de los otros
+brazos. No contar los pares como órdenes independientes.
+
+| Informe | Ondas con cambio de decisión | Ondas con cambio de envío | SHA-256 |
+| --- | ---: | ---: | --- |
+| BA22 | 0 | 0 | `165b1e6666fbc52896a052c3484951ae3d905c96b423b3e327ce061edbd56f44` |
+| BA23 | 1 | 0 | `6cd747d811394b4081bb319556a9f713a3423ead7a7a24366acd91bda48f6ebf` |
+
+En las 72 apariciones de esa onda se evitó llamar al modelo y se llegó
+a la aclaración `weak_named_fragment`. En ambos lados del contraste de
+BA23 se mantuvieron once exposiciones según el criterio del banco.
+No hubo nuevas exposiciones ni pérdida de resultados. La prueba no
+cubrió conversación libre ni dispositivos reales. Esta comparación
+reconstruye la referencia anterior a los cambios de sala que siguen.
+
+| Ensayo en la casa simulada | Reproducción | Comprobación después del cambio |
+| --- | --- | --- |
+| BA24, misma luz predeterminada en más de una sala | 2 de 6 pasaron dos veces | 6 de 6 dos veces |
+| BA25, alias y plan con otra sala implícita | 8 de 13 pasaron dos veces | 15 de 15 dos veces |
+| BA26, grupo sin Cosmos y preguntas con lugar expreso | 19 de 23 pasaron dos veces | 37 de 37 dos veces |
+| BA27, dos destinos nombrados con la misma lámpara | 15 de 17 en integración | 17 de 17 y 22 controles específicos |
+| BA29, seguimiento de escritorio sin plan | 2 expectativas antiguas incompatibles con el grupo | 3 de 3 dos veces |
+
+En BA25 uno de los cinco fallos iniciales era una expectativa de prueba
+incorrecta. La orden abreviada con alias ya se rechazaba. Los otros
+cuatro casos sí demostraron desvíos. Las correcciones comprueban también
+las salas implícitas y el destino físico. BA27 encontró una regresión de
+la primera restricción. Si se piden expresamente dos salas que comparten
+la misma luz predeterminada, se comprueban ambos destinos, los permisos
+y la misma operación antes de consolidarla. Se comprueban de nuevo al
+enviar. Una tercera sala implícita o dos operaciones incompatibles no
+heredan esa comprobación.
+
+En BA26, «¿me apagás la luz del escritorio?» puede conservar la sala
+nombrada cuando es la del origen y concuerda con la lectura directa.
+«Apagá el escritorio» exige el plan completo, incluso en seguimiento.
+Si falta el vínculo con Cosmos, el permiso de la lámpara no basta. En
+BA29 se sustituyeron dos expectativas que presuponían ese permiso y
+se verificó por separado que una orden de lámpara explícita conserva
+su semántica. Se comprobó que el pedido rechazado no se guarda como
+conversación. El ajuste de BA29 es exclusivamente de pruebas.
+
+### Qué puede afirmar una respuesta hablada
+
+Los cambios `07149ff9` y `4cc18591` comprueban afirmaciones de envío
+o finalización de una operación doméstica sin recibo, incluso cuando
+la operación y su resultado se dividen entre frases consecutivas.
+Los controles incluyen intenciones, citas, negaciones y referencias a
+otros ámbitos. Es una protección acotada del habla generada. No prueba
+que toda paráfrasis posible quede cubierta.
+
+AI7, AI8 y AI9 repitieron tres veces sus grupos de 9, 14 y 9 casos en
+Linux. Separan la denegación por política, el audio de interrupción, el
+veto de inicio incompleto y el seguimiento. AI10 hizo proponer ambas
+polaridades de una acción tras cinco entradas con negación, retractación
+o alternativas. Se exige la negativa en los recibos, el historial y la
+respuesta hablada. Los controles positivos preservan la diferencia
+entre un apagado directo y una propuesta del modelo. Son dobles
+instrumentados de la casa y del altavoz.
+
+### Observación de 2.5.52 entre el 17 y el 19 de diciembre
+
+La versión instalada al medir era `ea1c8c80`. En el intervalo de
+18:22:06 UTC del día 17 a 22:14:00 UTC del 19 había cuatro XVF3800 y siete
+unidades de Nexa activas al cierre. No se observó un reinicio automático
+en sus contadores. El sondeo local tuvo una discontinuidad. No atribuir
+51 h 51 min 54 s de disponibilidad continua a una foto del final.
+
+Se contaron 3.744 resoluciones del enrutador en los registros disponibles.
+Hubo 2.481 en escritorio, 621 en hall, 371 en cocina y 271 en living.
+**Ninguna quedó admitida**. El primer motivo fue la falta de verificación
+del nombre en 2.219, el inicio recortado en 1.345, la activación secundaria
+sin verificar en 111 y la recuperación sin verificar en 69. Una coincidencia
+entre lectores tampoco garantiza admisión. Hubo 14. Estos eventos incluyen
+falsos disparos y carecen de un inventario de órdenes reales. No permiten
+medir detección, tasa de ejecución o falsos positivos por hora.
+
+| Clase de RPC de voz | Completas | Canceladas registradas | p50 / p95 / p99 completas en ms |
+| --- | ---: | ---: | ---: |
+| Comando | 3.744 | 0 | 204 / 319 / 414 |
+| Ambiente | 15.313 | 360 | 212 / 348 / 494 |
+| Comparación en CPU | 9.553 | 2.575 | 4.355 / 6.006 / 6.957 |
+| Variante de señal | 22.003 | 227 | 289 / 370 / 410 |
+
+También se registraron ocho respuestas por falta de recursos en la
+comparación. Una llamada completa puede tener una sonda auxiliar ocupada
+o producir texto incorrecto. Las llamadas son operaciones, no muestras
+distintas. Durante el corte siguiente de la revisión privada había
+4.816 variantes pendientes de 7.455 en 2.923 filas. Se observaron
+pendientes de más de seis horas. La ventana de 24 h es un máximo.
+El límite de capacidad puede expulsar antes una muestra todavía pendiente.
+No copiar las conversaciones o los clips para conservar un banco mayor.
+
+### Resultado completo de 2.5.53 en la casa simulada
+
+Se repitió FJ2-R con `b52c9eaf`. El comparador rechazó primero el binario
+desconocido. Se verificaron el origen y el SHA-256 de la compilación de
+laboratorio y se agregó el par exacto a la lista en `231455fe`. Se mantuvo
+el rechazo del resto. Los recorridos `rc53fj253f1` y `rc53fj253r1` usaron
+las mismas 80 ondas positivas y el mismo criterio de primera entrega
+que en 2.5.52. Se conserva la proyección por pedido de la tabla anterior.
+
+- En ambos sentidos quedaron 36 sin detección y 44 con publicación y
+  cobertura completas. En esas 44 hubo 30 inicios con el nombre,
+  22 lecturas exactas y 34 ediciones sobre 194 palabras, WER 17,53 %.
+- Hubo 20 denegaciones, cinco fragmentos, una derivación al modelo y
+  18 resultados completos. Se observaron once planes con efecto. No hubo
+  duplicados ni confirmaciones falsas en este grupo de positivos.
+- Para apagar la luz y apagar el escritorio se publicaron cuatro de
+  seis por fórmula. En cada fórmula hubo cero primeras lecturas exactas
+  y cero resultados completos. Las frases escritas de la sección anterior
+  no bastan para probar el reconocimiento de voz.
+- Coincidieron los indicadores por onda y las rutas de las dos versiones
+  en ambos sentidos. Las RPC de reconocimiento dieron 194,89 / 366,63 /
+  405,02 ms en la ida y 204,40 / 386,14 / 398,24 ms en la vuelta.
+  Los máximos residentes del hijo fueron 2.755.320 y 2.759.212 KiB.
+  No se atribuye una mejora de tiempo entre campañas.
+
+| Comparación FJ2-R | SHA-256 de la comparación reconstruida |
+| --- | --- |
+| De 2.5.52 a 2.5.53, ida | `1f5ceb2fad4df043b16bb1c7e49471a0191138dca33a68cf165f57921a507580` |
+| De 2.5.52 a 2.5.53, vuelta | `cb70da399c869c5499b6060dd65cacd7496b0c7d13a7eb2a2a125d234a608c8c` |
+| Ambos sentidos de 2.5.53 | `f490dda0a1cf3018fbe4a750f77c3f023d0703c547b6b5f8c42e58945c2cc410` |
+
+### Integración de la candidata 2.5.53
+
+En Linux como `yo` sobre `b52c9eaf`, las ejecuciones completas
+`rc53g7` y `rc53g8` terminaron el 17 de diciembre UTC. Los conjuntos
+se solapan. No sumar sus recuentos. El sellado adicional del comparador
+y esta documentación se hicieron después. No cambian el ejecutable.
+
+| Conjunto | Correctas | Omitidas |
+| --- | ---: | ---: |
+| Nextest del espacio de trabajo | 2.397 | 49 |
+| Nextest con hardware | 767 | 21 |
+| Nextest de web | 144 | 0 |
+| Pruebas generales de Python | 17.418 | 47 |
+| Laboratorio de voz | 16.880 | 47 |
+| Trabajador de inferencia | 723 | 1 |
+| Vitest | 450 | 0 |
+| Chromium | 45 | 0 |
+| Casos optativos | 3 | 0 |
+
+El análisis estático de Svelte terminó sin avisos ni errores. En
+`rc53rel1` se comprobó el enlace de ALSA y el identificador de hardware.
+Las 201 aperturas emparejadas dieron 201 / 211 / 346 µs a p50 / p95 / p99.
+Cien mediciones de bandas dieron 1,760 / 2,018 / 2,271 ms. En cien
+interrupciones simuladas se necesitaron 240 / 320 / 320 ms de audio.
+La ráfaga acelerada tardó 291 / 575 / 617 µs hasta el recibo.
+Son dos relojes distintos. Falta medir la respuesta acústica real.
+
+Se conserva la candidata para comparación y ensayo de reversión.
+Se difiere la promoción a la casa. No se ganó un solo acierto completo
+en FJ2-R y la revisión ya acumula trabajo antes de añadir otro lector.
+
 ## Límites estadísticos
 
 Una frase repetida a diferentes distancias no representa varias personas
