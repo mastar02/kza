@@ -1,8 +1,27 @@
-//! HF28. A reader renewal must not move a primary command to another room.
+//! HF28 / HF29. A reader renewal must not move a primary command to another room.
 use super::*;
 use nexa_audiod::arbiter::WakeArbiter;
 
+#[path = "leader/late.rs"]
+mod late;
+
 const ROOMS: [(&str, i16); 2] = [("escritorio", 3072), ("living", 1024)];
+
+struct Pattern {
+    level: fn(i16, usize) -> i16,
+    first: [usize; 2],
+    winner: usize,
+    end: usize,
+    ambiguous: bool,
+}
+
+const ON_TIME: Pattern = Pattern {
+    level,
+    first: [W0 - 15; 2], // Ordinary 1.2 s prefix.
+    winner: 0,
+    end: END,
+    ambiguous: false,
+};
 
 // Only the three-frame window ending on the trigger distinguishes the rooms.
 fn level(peak: i16, i: usize) -> i16 {
@@ -44,6 +63,7 @@ impl WakeEngine for Trigger {
 
 struct Input {
     peak: i16,
+    level: fn(i16, usize) -> i16,
     writer: CaptureProducer,
     pending: usize,
     seen: mpsc::UnboundedReceiver<Option<i16>>,
@@ -51,14 +71,14 @@ struct Input {
 }
 
 impl Input {
-    fn begin_pre_trigger_frame(&mut self) {
-        push(&mut self.writer, self.peak, PERIOD);
+    fn begin_frame(&mut self, at: usize) {
+        push(&mut self.writer, (self.level)(self.peak, at), PERIOD);
         self.pending = PERIOD;
     }
 
     async fn frames(&mut self, range: std::ops::Range<usize>) {
         for i in range {
-            let sample = level(self.peak, i);
+            let sample = (self.level)(self.peak, i);
             let sent = std::mem::take(&mut self.pending);
             push(&mut self.writer, sample, FRAME_SAMPLES - sent);
             assert_eq!(self.seen.recv().await, Some(Some(sample)));
@@ -66,7 +86,13 @@ impl Input {
     }
 }
 
-async fn election(change: Change, trigger: usize, finish: usize) -> AudioUtterance {
+async fn election(
+    pattern: &Pattern,
+    at: usize,
+    change: Change,
+    trigger: usize,
+    finish: usize,
+) -> AudioUtterance {
     let (_, service) = services();
     let mut commands = subscribe(&service, false).await;
     let mut review = subscribe(&service, true).await;
@@ -95,6 +121,7 @@ async fn election(change: Change, trigger: usize, finish: usize) -> AudioUtteran
         assert_eq!(seen.recv().await, Some(None));
         inputs.push(Input {
             peak,
+            level: pattern.level,
             writer,
             pending: 0,
             seen,
@@ -104,12 +131,12 @@ async fn election(change: Change, trigger: usize, finish: usize) -> AudioUtteran
     let start = inputs[0].writer.comparison_generation().unwrap();
     for input in &mut inputs {
         assert_eq!(input.writer.comparison_generation(), Some(start));
-        input.frames(0..W0 - 1).await;
+        input.frames(0..at).await;
     }
     // Split the same frame even in controls. Both workers see any renewal,
     // but only escritorio can have a period pending at the boundary.
     if change == Change::Inside {
-        inputs[0].begin_pre_trigger_frame();
+        inputs[0].begin_frame(at);
     }
     if change != Change::Stable {
         review = renew(&service, &inputs[0].writer, review).await;
@@ -120,15 +147,15 @@ async fn election(change: Change, trigger: usize, finish: usize) -> AudioUtteran
         }
     }
     if change != Change::Inside {
-        inputs[0].begin_pre_trigger_frame();
+        inputs[0].begin_frame(at);
     }
     // Each detector ack proves the previous frame was processed. Include
     // one quiet frame after the voice window and one after the endpoint.
     for i in [trigger, 1 - trigger] {
-        inputs[i].frames(W0 - 1..W0 + 5).await;
+        inputs[i].frames(at..W0 + 5).await;
     }
     for i in [finish, 1 - finish] {
-        inputs[i].frames(W0 + 5..END + 1).await;
+        inputs[i].frames(W0 + 5..pattern.end + 1).await;
     }
     for input in &inputs {
         let generation = input.writer.comparison_generation().unwrap();
@@ -172,25 +199,29 @@ async fn election(change: Change, trigger: usize, finish: usize) -> AudioUtteran
     u
 }
 
-async fn check(changes: &[Change]) {
+async fn check(pattern: &Pattern, at: usize, changes: &[Change]) {
     tokio::time::timeout(Duration::from_secs(10), async {
-        // Full ordinary 1.2 s prefix, trigger and 13 post-trigger frames.
-        let expected = ROOMS.map(|(_, peak)| {
-            (W0 - 15..END)
+        let expected = [0, 1].map(|i| {
+            let (_, peak) = ROOMS[i];
+            (pattern.first[i]..pattern.end)
                 .flat_map(|i| {
-                    (f32::from(level(peak, i)) / 32768.)
+                    (f32::from((pattern.level)(peak, i)) / 32768.)
                         .to_le_bytes()
                         .repeat(FRAME_SAMPLES)
                 })
                 .collect::<Vec<_>>()
         });
+        let wanted = ROOMS[pattern.winner].0;
         let mut failures = Vec::new();
         for &change in changes {
             for trigger in 0..2 {
                 for finish in 0..2 {
-                    let u = election(change, trigger, finish).await;
+                    let u = election(pattern, at, change, trigger, finish).await;
                     let pcm = expected.iter().position(|bytes| *bytes == u.pcm_f32le);
-                    if u.room_id != ROOMS[0].0 || u.ambiguous_source || pcm != Some(0) {
+                    if u.room_id != wanted
+                        || u.ambiguous_source != pattern.ambiguous
+                        || pcm != Some(pattern.winner)
+                    {
                         failures.push((
                             change,
                             trigger,
@@ -205,8 +236,10 @@ async fn check(changes: &[Change]) {
         }
         assert!(
             failures.is_empty(),
-            "expected clear escritorio, PCM 0 (0=escritorio, 1=living). \
-             (change, trigger, finish, room, ambiguous, PCM): {failures:?}"
+            "frame {at}, expected {wanted}, ambiguous={}, PCM {} (0=escritorio, 1=living). \
+             (change, trigger, finish, room, ambiguous, PCM): {failures:?}",
+            pattern.ambiguous,
+            pattern.winner
         );
     })
     .await
@@ -215,10 +248,10 @@ async fn check(changes: &[Change]) {
 
 #[tokio::test]
 async fn stable_and_between_frame_readers_keep_the_clear_leader() {
-    check(&[Change::Stable, Change::Between]).await;
+    check(&ON_TIME, W0 - 1, &[Change::Stable, Change::Between]).await;
 }
 
 #[tokio::test]
 async fn renewing_during_the_leaders_last_pre_trigger_frame_keeps_the_clear_leader() {
-    check(&[Change::Inside]).await;
+    check(&ON_TIME, W0 - 1, &[Change::Inside]).await;
 }
