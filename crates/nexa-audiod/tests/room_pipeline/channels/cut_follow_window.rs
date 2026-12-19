@@ -291,9 +291,13 @@ async fn hf31_cropped_wake_leaves_the_next_utterance_independent() {
                 (ShortWindow, Secondary, MultiRateWake),
                 (Cut, Primary, Command),
                 (Intact, Primary, Command),
+                (LateCut, Primary, Command),
+                (LateIntact, Primary, Command),
                 // Same subthreshold primary score (0.39), no secondary hit.
                 (Absent, Below, Ambient),
                 (Cut, Below, Ambient),
+                (LateCut, Below, Ambient),
+                (LateIntact, Below, FollowUp),
                 (Absent, Neither, Ambient),
                 (Cut, Neither, Ambient),
                 (Intact, Neither, FollowUp),
