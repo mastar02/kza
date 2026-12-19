@@ -83,6 +83,7 @@ mod quiet_trigger;
 #[derive(Clone)]
 enum Observation {
     Cache(inference_cache::Cursor),
+    AfterCut(ambient::after_cut::Input),
     Quiet(quiet_trigger::Cursor),
 }
 
@@ -114,7 +115,12 @@ async fn tail_state(
     }
 }
 
-struct Pcm(Arc<[f32]>, Option<cadence::Cadence>);
+struct Pcm {
+    samples: Arc<[f32]>,
+    clock: Option<cadence::Cadence>,
+    #[cfg(feature = "voice-lab")]
+    after_cut: bool,
+}
 
 impl CaptureSource for Pcm {
     async fn start(&mut self) -> Result<(), AudioError> {
@@ -127,8 +133,18 @@ impl CaptureSource for Pcm {
         _: Arc<CaptureCounters>,
     ) -> Result<(), AudioError> {
         let start = tokio::time::Instant::now();
-        for (i, frame) in self.0.as_chunks::<FRAME_SAMPLES>().0.iter().enumerate() {
-            let due = if self.1.is_some() {
+        for (i, frame) in self
+            .samples
+            .as_chunks::<FRAME_SAMPLES>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            #[cfg(feature = "voice-lab")]
+            if self.after_cut && ambient::after_cut::PACED.contains(&i) {
+                tokio::time::sleep(cadence::PERIOD).await;
+            }
+            let due = if self.clock.is_some() {
                 Some(cadence::Cadence::wait(start, i).await)
             } else {
                 None
@@ -137,7 +153,7 @@ impl CaptureSource for Pcm {
                 .push(frame)
                 .await
                 .map_err(|_| AudioError::Unavailable)?;
-            if let (Some(clock), Some(due)) = (&self.1, due) {
+            if let (Some(clock), Some(due)) = (&self.clock, due) {
                 clock.published(due);
             }
         }
@@ -174,6 +190,7 @@ impl<T: VadEngine> VadEngine for Engine<T> {
         if let Some(cursor) = &self.cursor {
             match cursor {
                 Observation::Cache(cache) => cache.reset_vad(),
+                Observation::AfterCut(input) => input.cache.reset_vad(),
                 Observation::Quiet(q) => q.reset_vad(),
             }
         }
@@ -186,6 +203,7 @@ impl<T: VadEngine> VadEngine for Engine<T> {
         if let Some(cursor) = &self.cursor {
             return match cursor {
                 Observation::Cache(cache) => cache.vad(samples, infer),
+                Observation::AfterCut(input) => input.vad(samples),
                 Observation::Quiet(q) => {
                     let value = infer()?;
                     q.vad(samples, value);
@@ -266,6 +284,7 @@ impl<W: WakeEngine, P: WakeEngine> WakeEngine for Measured<W, P> {
         if let Some(cursor) = &self.cursor {
             match cursor {
                 Observation::Cache(cache) => cache.reset_wake(),
+                Observation::AfterCut(input) => input.cache.reset_wake(),
                 Observation::Quiet(q) => q.reset_wake(),
             }
         }
@@ -286,6 +305,7 @@ impl<W: WakeEngine, P: WakeEngine> WakeEngine for Measured<W, P> {
         #[cfg(feature = "voice-lab")]
         let raw = match &self.cursor {
             Some(Observation::Cache(cache)) => cache.wake(samples, || self.infer(samples))?,
+            Some(Observation::AfterCut(input)) => input.wake(samples)?,
             Some(Observation::Quiet(_)) | None => self.infer(samples)?,
         };
         #[cfg(not(feature = "voice-lab"))]
@@ -389,10 +409,25 @@ impl<W: WakeEngine + 'static> Lab<W> {
             .into_inner();
         let (stop, shutdown) = watch::channel(false);
         let trace = Arc::new(Mutex::new(Vec::new()));
-        let paced = clock.is_some();
+        let grace = clock.as_ref().map(|_| Duration::from_millis(2100));
+        #[cfg(feature = "voice-lab")]
+        let after_cut = matches!(cursor, Some(Observation::AfterCut(_)));
+        #[cfg(feature = "voice-lab")]
+        // HF31-C drains through the 1.8 s verifier budget without reaching
+        // the 2 s idle device timeout after the last accelerated frame.
+        let grace = if after_cut {
+            Some(Duration::from_millis(1900))
+        } else {
+            grace
+        };
         let pipe = RoomPipeline::new(
             &room(),
-            Pcm(pcm.clone(), clock),
+            Pcm {
+                samples: pcm.clone(),
+                clock,
+                #[cfg(feature = "voice-lab")]
+                after_cut,
+            },
             Engine {
                 model: self.vad.clone(),
                 #[cfg(feature = "voice-lab")]
@@ -444,9 +479,11 @@ impl<W: WakeEngine + 'static> Lab<W> {
                 // Some drops can precede selection. In the paced trial only,
                 // a disputed balance must outlive a final verifier (1.8 s)
                 // and the quiet proof, while still consuming publications.
-                let settled = if paced && complete && w.selected > w.published {
-                    drain_since.get_or_insert_with(Instant::now).elapsed()
-                        >= Duration::from_millis(2100)
+                let settled = if let Some(grace) = grace
+                    && complete
+                    && w.selected > w.published
+                {
+                    drain_since.get_or_insert_with(Instant::now).elapsed() >= grace
                 } else {
                     drain_since = None;
                     true
