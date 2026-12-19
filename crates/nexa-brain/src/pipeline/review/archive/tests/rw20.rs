@@ -271,8 +271,57 @@ async fn rw20_reserved_slots_do_not_accumulate_or_displace_a_neutral() -> Result
             bypassed += 1;
         }
     }
+    assert_eq!(dense.len() + 1, 36);
     assert_eq!(count, 144);
     assert!(bypassed > 1 && bypassed <= count / 8);
     eprintln!("RW20 eligible=36 overtakes={bypassed} charged={count}");
+    Ok(())
+}
+
+// Present a contested turn repeatedly. A failed neutral, or a second
+// interruption on the same variant, must yield it to the ordinary order.
+#[tokio::test(start_paused = true)]
+async fn rw20_no_priority_on_incomplete_neutral_or_second_retry() -> Result {
+    for failed in [false, true] {
+        let mut a = Archive::new().ok_or("archive")?;
+        stage(&mut a, 1, K::Command, Peaks::Neither)?;
+        stage(&mut a, 2, K::Command, Peaks::Both)?;
+        let expiry = a.next_deadline(NOW, Instant::now()).ok_or("expiry")?;
+        a.order.variant_position = 7;
+        for id in 1..=2 {
+            let j = a.next_signal(NOW, expiry).ok_or("neutral")?;
+            assert_eq!(j.id, id);
+            assert_eq!(a.order.variant_position, 7);
+            let Purpose::Signal(t) = j.purpose else {
+                return Err("signal");
+            };
+            if failed && id == 2 {
+                a.finish_signal(id, t, Err(Failure::Quality));
+            } else {
+                a.finish_signal(id, t, Ok(&trials::result(TEXT)));
+            }
+        }
+        if !failed {
+            for fail in [Failure::Interrupted, Failure::Busy] {
+                a.order.variant_position = 7;
+                let j = a.next_signal(NOW, expiry).ok_or("variant")?;
+                assert_eq!(j.id, 2);
+                assert_eq!(a.order.variant_position, 0);
+                let Purpose::Signal(t) = j.purpose else {
+                    return Err("signal");
+                };
+                a.finish_signal(j.id, t, Err(fail));
+            }
+        }
+        a.order.variant_position = 7;
+        let ordinary = a.next_signal(NOW, expiry).ok_or("FIFO")?;
+        assert_eq!(ordinary.id, 1);
+        assert_eq!(a.order.variant_position, 0);
+        let Purpose::Signal(t) = ordinary.purpose else {
+            return Err("signal");
+        };
+        a.finish_signal(ordinary.id, t, Ok(&trials::result(TEXT)));
+        assert_eq!(a.next_signal(NOW, expiry).ok_or("unused turn")?.id, 1);
+    }
     Ok(())
 }

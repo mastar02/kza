@@ -256,7 +256,10 @@ impl Comparison {
         let (Some(primary), Some(rates)) = (&self.replay, &self.rate_replay) else {
             return false;
         };
-        self.check == Check::Done
+        // RateReplay::checked accepts at most 12 s. Floor the scaled
+        // duration so the final block must lie entirely in the crop.
+        (1..=12_000).contains(&duration_ms)
+            && self.check == Check::Done
             && primary.primary_peak < 0.40
             && rates.peak_11 >= 0.55
             && rates.peak_12 >= 0.55
