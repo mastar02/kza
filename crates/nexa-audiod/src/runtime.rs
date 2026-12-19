@@ -45,6 +45,8 @@ mod onset_debt;
 mod prefix_time;
 mod primary_continuity;
 #[cfg(test)]
+mod primary_handoff_tests;
+#[cfg(test)]
 mod probe_queue;
 pub(crate) mod reset;
 #[cfg(feature = "voice-lab")]
