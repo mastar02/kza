@@ -417,7 +417,7 @@ pub(super) fn acoustic_coverage(row: &Segment) -> Option<([Coverage; 4], bool)> 
 impl Archive {
     /// Only a row that finished its own two earlier passes may enter here.
     /// Let other clips proceed when the ML queue or live audio interrupts us.
-    pub(super) fn next_signal(&mut self, now: u64, expiry: Instant) -> Option<Work> {
+    fn signal_slot(&self, now: u64, expiry: Instant) -> Option<(usize, usize, bool)> {
         let clock = Instant::now();
         if expiry <= clock + ACTIVE_RPC {
             return None;
@@ -438,8 +438,9 @@ impl Archive {
         let mut waiting_ambient = false;
         let (row, slot) = self
             .rows
-            .iter_mut()
-            .filter_map(|r| {
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
                 if r.until <= until
                     || r.deadline <= deadline
                     || !matches!(r.check, Check::Done | Check::Failed(_))
@@ -467,10 +468,29 @@ impl Archive {
                     (slot == 0) != original,
                     r.idle_position(view.attempts),
                 );
-                Some((key, r, slot))
+                Some((key, i, slot))
             })
             .min_by_key(|x| x.0)
             .map(|(_, r, i)| (r, i))?;
+        Some((row, slot, waiting_ambient))
+    }
+
+    pub(super) fn first_signal_retry(&self, now: u64, expiry: Instant) -> bool {
+        let Some((i, slot, _)) = self.signal_slot(now, expiry) else {
+            return false;
+        };
+        let row = &self.rows[i];
+        row.request()
+            && row
+                .signals
+                .as_ref()
+                .and_then(|v| v.views[slot].as_ref())
+                .is_some_and(|view| view.attempts == 1)
+    }
+
+    pub(super) fn next_signal(&mut self, now: u64, expiry: Instant) -> Option<Work> {
+        let (i, slot, waiting_ambient) = self.signal_slot(now, expiry)?;
+        let row = &mut self.rows[i];
         // Charge a contested slot even if opening its single ciphertext
         // fails. No debt accumulates while only one class is ready.
         let ambient = row.session.is_some();

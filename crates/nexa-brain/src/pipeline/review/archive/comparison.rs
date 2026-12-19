@@ -357,6 +357,20 @@ impl Archive {
                 ready = true;
             }
         }
+        // A brief idle interval may fit a slow comparison followed by a
+        // transcript but not the reverse, because every short dispatch
+        // reserves MIN_GAP. Swap only a single waiting background read
+        // with the first preemption retry selected by the rotation.
+        // A backlog, fresh request or busy retry keeps its normal order.
+        if wait == MIN_GAP
+            && self.order.transcripts_since_comparison == 0
+            && self
+                .comparison_candidate(finish_by, deadline)
+                .and_then(|i| self.rows.get(i))
+                .is_some_and(|r| r.comparison.interruptions == 1 && r.comparison.busy == 0)
+        {
+            return true;
+        }
         // A fresh command may be waiting behind a deferred read or a
         // background rotation. Reserve early dispatch for the actual winner.
         ready

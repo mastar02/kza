@@ -143,13 +143,17 @@ async fn rw19_one_command_during_fixed_refill_and_after_drain() -> Result<(), Br
                 assert_eq!(command.before[CPU] + background.before[CPU], 0);
                 assert!(margins.is_empty());
             }
-            // A complete long call and a short call fit, with room left
-            // for both. Report losses without requiring them to persist.
+            // With a 425 ms margin, a preempted command comparison fits
+            // before the next short read. Check every job after draining.
             10 => {
                 let headroom =
                     Duration::from_secs(period) - IDLE - Duration::from_millis(CPU_MS + 215);
                 assert!(margins.iter().all(|&ms| ms <= headroom.as_millis()));
                 assert_eq!(background.before[1], background.jobs[1]);
+                assert_eq!(command.before, command.jobs);
+                assert_eq!(command.lost, [0; 4]);
+                assert_eq!(background.lost, [0; 4]);
+                assert!(background.before[CPU] > 0);
             }
             _ => {
                 assert_eq!(command.before, command.jobs);

@@ -901,7 +901,14 @@ impl Archive {
                         && row.comparison_fits(finish_by, deadline)
                         && row.fresh_comparison()))
         };
-        let signal_first = passes >= 4 || (passes >= 2 && !self.rows.iter().any(fresh_request));
+        // A short retry after the first read can finish before a long
+        // background comparison. Waiting for both passes can repeatedly
+        // put the same signal at the very end of a brief quiet interval.
+        let early_retry = passes == 1
+            && self.order.transcripts_since_comparison > 0
+            && self.first_signal_retry(now, expiry);
+        let signal_first =
+            passes >= 4 || ((passes >= 2 || early_retry) && !self.rows.iter().any(fresh_request));
         if signal_first && let Some(job) = self.next_signal(now, expiry) {
             self.order.passes_since_signal = 0;
             return Some(job);
