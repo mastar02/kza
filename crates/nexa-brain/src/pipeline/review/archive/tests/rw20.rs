@@ -282,7 +282,14 @@ async fn rw20_reserved_slots_do_not_accumulate_or_displace_a_neutral() -> Result
 // interruption on the same variant, must yield it to the ordinary order.
 #[tokio::test(start_paused = true)]
 async fn rw20_no_priority_on_incomplete_neutral_or_second_retry() -> Result {
-    for failed in [false, true] {
+    use Failure::{Busy, Interrupted};
+    for failures in [
+        None,
+        Some([Busy, Busy]),
+        Some([Interrupted, Interrupted]),
+        Some([Interrupted, Busy]),
+        Some([Busy, Interrupted]),
+    ] {
         let mut a = Archive::new().ok_or("archive")?;
         stage(&mut a, 1, K::Command, Peaks::Neither)?;
         stage(&mut a, 2, K::Command, Peaks::Both)?;
@@ -295,14 +302,14 @@ async fn rw20_no_priority_on_incomplete_neutral_or_second_retry() -> Result {
             let Purpose::Signal(t) = j.purpose else {
                 return Err("signal");
             };
-            if failed && id == 2 {
+            if failures.is_none() && id == 2 {
                 a.finish_signal(id, t, Err(Failure::Quality));
             } else {
                 a.finish_signal(id, t, Ok(&trials::result(TEXT)));
             }
         }
-        if !failed {
-            for fail in [Failure::Interrupted, Failure::Busy] {
+        if let Some(pair) = failures {
+            for fail in pair {
                 a.order.variant_position = 7;
                 let j = a.next_signal(NOW, expiry).ok_or("variant")?;
                 assert_eq!(j.id, 2);
@@ -321,7 +328,50 @@ async fn rw20_no_priority_on_incomplete_neutral_or_second_retry() -> Result {
             return Err("signal");
         };
         a.finish_signal(ordinary.id, t, Ok(&trials::result(TEXT)));
-        assert_eq!(a.next_signal(NOW, expiry).ok_or("unused turn")?.id, 1);
+        for (id, name) in [(1, "hp100"), (2, "peak"), (2, "hp100")] {
+            let next = a.next_signal(NOW, expiry).ok_or("unused turn")?;
+            assert_eq!(next.id, id);
+            let Purpose::Signal(t) = next.purpose else {
+                return Err("signal");
+            };
+            a.finish_signal(id, t, Ok(&trials::result(TEXT)));
+            let r = &a.rows[id as usize - 1];
+            let card = r
+                .signals
+                .as_ref()
+                .ok_or("views")?
+                .card(&a.cipher, r, Detail::TurnSignals);
+            assert_eq!(card[name]["status"], "done");
+            assert_eq!(
+                card["neutral"]["status"] == "done",
+                id == 1 || failures.is_some()
+            );
+        }
+        assert!(a.next_signal(NOW, expiry).is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw20_only_complete_tempo_blocks_inside_a_checked_crop() -> Result {
+    let mut a = Archive::new().ok_or("archive")?;
+    stage(&mut a, 1, K::Command, Peaks::Both)?;
+    let c = &a.rows[0].comparison;
+    // 11 and 12 complete derived blocks both require 800 ms.
+    for (duration, eligible) in [
+        (0, false),
+        (1, false),
+        (799, false),
+        (800, true),
+        (12_000, true),
+        (12_001, false),
+        (u32::MAX, false),
+    ] {
+        assert_eq!(
+            c.tempo_disagreement(duration),
+            eligible,
+            "duration={duration}"
+        );
     }
     Ok(())
 }
