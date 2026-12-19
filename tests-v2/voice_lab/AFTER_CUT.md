@@ -75,3 +75,31 @@ y con cobertura completa). Revisar también todos los cambios de tipo, padre,
 frontera, descarte o veto, incluso sin ganancia neta. La aparición de controles
 requiere revisión y una diferencia en `intact` cuestiona la atribución a HF31.
 Una publicación no acredita admisión ni permiso.
+
+## HF31-D · Comparador offline
+
+La comparación registrada usa A `c05fb96a` sin HF31 y B `fc695bb2` con HF31,
+ambas con el mismo ensayo. Pasar directorios absolutos privados como los de
+arriba. Cada uno contiene `revision`, `$MODE.jsonl` y `$MODE.jsonl.cache.json`.
+
+```sh
+python3 -B tests-v2/voice_lab/after_cut_score.py "$L" --mode cut-pilot --a "$A" --b "$B"
+python3 -B tests-v2/voice_lab/after_cut_score.py "$L" --mode cut --a "$A" --b "$B" --repeat "$B2" "$A2"
+```
+
+Repetir con `intact-pilot` e `intact`. La opción de réplica recibe B y A en
+orden inverso y exige igualdad por onda salvo los tiempos. El orden temporal
+real se documenta al ejecutar. Se comprueban los pines originales y las 1.152
+ondas, incluso las omitidas por el piloto. La huella `observation_sha256`
+excluye los tiempos. `evidence` identifica los archivos leídos. Un error de
+integridad o de réplica termina con código 2 sin emitir el informe.
+
+El JSON en stdout cuenta ondas por categoría. `off_literal` es el guion 0 y
+`local_off` comprende 0–3. `independent` cuenta cualquier primaria o secundaria
+sin padre. `complete` exige además el criterio de cobertura y vetos de arriba.
+`transitions` y `changed_indices` usan índices desde cero. `new_control_clips`
+y `lost_control_clips` comparan por tipo, intervalo y SHA del PCM, sin descartar
+controles parciales. `first_independent_wave` indica ausencia de publicación
+independiente del otro lado. `previously_linked` identifica el mismo recorte
+antes vinculado. Para verificar después sólo sirven los recortes con
+`wav_slice=true` y SHA coincidente. Ninguna de estas etiquetas autoriza acciones.
