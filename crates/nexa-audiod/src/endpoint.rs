@@ -19,6 +19,10 @@ const VAD_THRESHOLD: f32 = 0.5;
 const AGC_RELEASE_RATIO: f32 = 0.30;
 const AGC_RELEASE_CAP: f32 = NOISE_FLOOR_DEFAULT * NOISE_RATIO;
 const VAD_AGC_MIN_PEAK_RMS: f32 = 0.008;
+// The alternative end condition needs stronger VAD support than the
+// ordinary 0.5 frame test and the same minimum level as a primary lead.
+const SOFT_VOICE_VAD: f32 = 0.8;
+const SOFT_VOICE_LEVEL: f32 = 0.006;
 const VAD_DROP_RATIO: f32 = 0.45;
 const VAD_MIN_SPEECH_EVIDENCE: f32 = 0.20;
 const STRONG_LEVEL_MIN_VAD: f32 = 0.10;
@@ -149,7 +153,7 @@ impl PostWakeEndpoint {
         self.soft_primary = allowed
             && self.preroll_voiced
             && (VAD_AGC_MIN_PEAK_RMS..=1.0).contains(&rms)
-            && (0.8..=1.0).contains(&vad);
+            && (SOFT_VOICE_VAD..=1.0).contains(&vad);
         self
     }
 
@@ -409,7 +413,7 @@ impl PostWakeEndpoint {
         if !self.soft_primary
             || self.peak_voice_rms >= VAD_AGC_MIN_PEAK_RMS
             || self.vad_voice < STRONG_LEVEL_MIN_VOICE
-            || self.elapsed - self.last_vad_voice < PREROLL_ONLY_SETTLE
+            || self.elapsed - self.last_vad_voice < VAD_END_SILENCE * 2
         {
             return false;
         }
@@ -418,12 +422,21 @@ impl PostWakeEndpoint {
                 && f.vad_probability
                     .is_some_and(|p| (0.0..STRONG_LEVEL_MIN_VAD).contains(&p))
         };
-        let mut frames = self.frames.iter().skip_while(|f| quiet(f)).peekable();
+        let mut frames = self.frames.iter().peekable();
+        let mut gap = Duration::ZERO;
+        while let Some(f) = frames.next_if(|f| quiet(f)) {
+            gap += f.duration;
+            // Do not join an unrelated utterance to the wake syllable.
+            if gap > PREROLL_END_SILENCE {
+                return false;
+            }
+        }
         let mut voiced = Duration::ZERO;
         while let Some(f) = frames.next_if(|f| {
             f.rms.is_finite()
-                && f.rms >= self.level_threshold.max(0.006)
-                && f.vad_probability.is_some_and(|p| (0.8..=1.0).contains(&p))
+                && f.rms >= self.level_threshold.max(SOFT_VOICE_LEVEL)
+                && f.vad_probability
+                    .is_some_and(|p| (SOFT_VOICE_VAD..=1.0).contains(&p))
         }) {
             voiced += f.duration;
         }
@@ -483,6 +496,12 @@ mod tests {
             Complete
         );
         assert_eq!(ready.elapsed, HF30_STEP * 25);
+        // Eight frames fit the pre-roll silence budget. Nine do not.
+        for (n, expected) in [(8, Complete), (9, IncompleteAtMax)] {
+            let mut delayed = vec![quiet; 64];
+            delayed[n..n + 6].fill(speech);
+            assert_eq!(soft_clip(true, trigger, &delayed).decision, expected);
+        }
 
         // These clips all retain room tone above the initial energy floor.
         // None can use a later strong trigger to repair an earlier gap.
