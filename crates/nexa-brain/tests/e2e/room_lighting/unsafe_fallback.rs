@@ -4,6 +4,8 @@
 //! ON/OFF fallback here; F51 separately exercises an RGB-capable lamp.
 use super::*;
 
+#[path = "unsafe_fallback/ba30.rs"]
+mod ba30;
 #[path = "unsafe_fallback/withdrawn.rs"]
 mod withdrawn;
 
@@ -52,7 +54,11 @@ async fn script(ha: &MockServer, op: &str) {
         "action": {"entity_id":LIGHT,"operation":op,"params":{}},
         "confidence":1.0,"reply":claim
     });
-    let chunk = json!({"choices":[{"delta":{"content":proposal.to_string()}}]});
+    model_response(ha, proposal.to_string()).await;
+}
+
+async fn model_response(ha: &MockServer, content: String) {
+    let chunk = json!({"choices":[{"delta":{"content":content}}]});
     Mock::given(method("POST"))
         .and(path(MODEL))
         .and(wiremock::matchers::body_string_contains(LIGHT))
@@ -101,6 +107,14 @@ async fn command(
         }],
     )
     .await?;
+    evidence(h, events, id).await
+}
+
+async fn evidence(
+    h: &mut Harness,
+    events: &mut tonic::Streaming<v1::LiveRuntimeEvent>,
+    id: &str,
+) -> Result<Evidence> {
     let row = event(events, Event::Turn, id).await?;
     assert_eq!(row.room_id, DESK);
     let turn: Value = serde_json::from_str(&row.payload_json)?;
