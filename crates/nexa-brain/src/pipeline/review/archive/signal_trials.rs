@@ -25,6 +25,7 @@ const MAX_TEXT: usize = 512;
 const MAX_ATTEMPTS: u8 = 3;
 const MODEL: &str = "whisper-v3-turbo";
 const OTHER: usize = 1;
+const VARIANT_INTERVAL: u8 = 8;
 const RESPONSE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 // Text bytes, three AEAD tags and room for allocator bookkeeping.
 pub(super) const RESERVATION: usize = 3 * (MAX_TEXT + 16) + size_of::<Series>() + 128;
@@ -471,9 +472,21 @@ impl Archive {
                 } else {
                     prefer_original
                 };
+                // Keep the room class and neutral/variant rotations intact.
+                // One in eight foreground variant slots may advance a
+                // comparison where the two tempo passes disagreed with
+                // the ordinary detector. A preempted first try may compete
+                // at the next reserved slot, never a second retry.
+                let advance = self.order.variant_position == VARIANT_INTERVAL - 1
+                    && slot != 0
+                    && r.request()
+                    && view.attempts <= 1
+                    && views[0].as_ref().is_some_and(|v| v.check == Check::Done)
+                    && r.comparison.tempo_disagreement(r.duration_ms);
                 let key = (
                     ambient != prefer_ambient,
                     (slot == 0) != original,
+                    !advance,
                     r.idle_position(view.attempts),
                 );
                 Some((key, i, slot, r.request() && view.attempts == 1))
@@ -508,6 +521,9 @@ impl Archive {
             super::streak(self.order.foreground_signals, waiting_ambient && !ambient);
         if ambient {
             self.order.ambient_originals = super::streak(self.order.ambient_originals, slot == 0);
+        } else if slot != 0 {
+            // Charge failed opens and interruptions too. Unused turns expire.
+            self.order.variant_position = (self.order.variant_position + 1) % VARIANT_INTERVAL;
         }
         row.resume_after = 0;
         let series = row.signals.as_mut()?;

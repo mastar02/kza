@@ -250,6 +250,20 @@ pub(super) struct Comparison {
 }
 
 impl Comparison {
+    /// A diagnostic ordering hint only. The two extra clocks count their
+    /// own 80 ms frames. Peaks in appended silence do not qualify.
+    pub(super) fn tempo_disagreement(&self, duration_ms: u32) -> bool {
+        let (Some(primary), Some(rates)) = (&self.replay, &self.rate_replay) else {
+            return false;
+        };
+        self.check == Check::Done
+            && primary.primary_peak < 0.40
+            && rates.peak_11 >= 0.55
+            && rates.peak_12 >= 0.55
+            && rates.frame_11 <= duration_ms * 11 / 800
+            && rates.frame_12 <= duration_ms * 12 / 800
+    }
+
     pub(super) fn new() -> Self {
         Self {
             result: None,

@@ -210,7 +210,11 @@ async fn rw20_several_discrepancies_and_an_interrupted_peak() -> Result {
         let base = measure(K::FollowUp, Peaks::Neither, others, interrupt).await?;
         let trace = measure(K::FollowUp, Peaks::Both, others, interrupt).await?;
         impact(&base, &trace, others);
-        if !interrupt {
+        if interrupt {
+            assert!(trace[FOCUS - 1][2] < base[FOCUS - 1][2]);
+            assert!(trace[FOCUS - 1][2] <= 180);
+            check_schedule(&base, &trace, others, 6);
+        } else {
             for id in others.iter().copied().chain([FOCUS]) {
                 assert!(trace[id - 1][2] < base[id - 1][2]);
             }
@@ -230,4 +234,45 @@ fn check_schedule(base: &Trace, trace: &Trace, others: &[usize], bound: usize) {
             assert!(new[2] <= old[2] + bound, "id={id} {old:?} -> {new:?}");
         }
     }
+}
+
+// A large backfill may contain far more disagreements than a quiet
+// installation. Reconstruct exactly which overtakes were possible from
+// the dispatched rows, independently of the archive's counter.
+#[tokio::test(start_paused = true)]
+async fn rw20_reserved_slots_do_not_accumulate_or_displace_a_neutral() -> Result {
+    let dense: Vec<_> = (49..=ROWS).filter(|i| i % 4 != 0 && *i != FOCUS).collect();
+    let base = measure(K::Command, Peaks::Neither, &dense, false).await?;
+    let trace = measure(K::Command, Peaks::Both, &dense, false).await?;
+    let mut slots = [(0, 0); 3 * ROWS];
+    for (i, row) in trace.iter().enumerate() {
+        assert_eq!(base[i][0], row[0]);
+        if (i + 1) % 4 == 0 {
+            assert_eq!(base[i], *row);
+        }
+        for (view, dispatch) in row.iter().enumerate() {
+            slots[*dispatch - 1] = (i + 1, view);
+        }
+    }
+    let (mut count, mut bypassed) = (0, 0);
+    for (time, &(id, view)) in slots.iter().enumerate() {
+        assert!(id > 0);
+        if id % 4 == 0 || view == 0 {
+            continue;
+        }
+        count += 1;
+        let oldest = (1..=ROWS)
+            .filter(|n| n % 4 != 0)
+            .find(|n| trace[n - 1][0] <= time && trace[n - 1][2] > time)
+            .ok_or("eligible non-ambient variant")?;
+        if oldest != id {
+            assert!(oldest < id && id >= 49 && oldest < 49);
+            assert_eq!(count % 8, 0);
+            bypassed += 1;
+        }
+    }
+    assert_eq!(count, 144);
+    assert!(bypassed > 1 && bypassed <= count / 8);
+    eprintln!("RW20 eligible=36 overtakes={bypassed} charged={count}");
+    Ok(())
 }
