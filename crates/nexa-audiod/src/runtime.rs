@@ -2836,11 +2836,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         recording.ambiguous_source = source.ambiguous;
                         service.record_wake(&room.room_id, WakeEvent::Selected);
                         guard.record(now, CaptureOutcome::Accepted);
-                        // A tie can still carry an explicit destination.
-                        // It cannot open a room-local listening window.
-                        continuation =
-                            (!source.ambiguous).then_some((now + *follow_up_window, recording.id));
                         onset_debt::mark(&mut recording, cut);
+                        // Brain vetoes a cropped prefix even with two matching
+                        // transcripts. It cannot be a parent. Check the final
+                        // cut (including a lost onset or a disputed tail)
+                        // before arming a room-local listening window.
+                        continuation = (!source.ambiguous && !recording.clipped_prefix())
+                            .then_some((now + *follow_up_window, recording.id));
                         tokio::select! {
                             biased;
                             _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),

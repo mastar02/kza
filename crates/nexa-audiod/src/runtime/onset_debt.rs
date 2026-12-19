@@ -156,8 +156,8 @@ impl Tracker {
     }
 }
 
-/// This runs only inside the direct win branch, after the continuation
-/// decision. Never turn a secondary, disputed or recovered turn into a primary.
+/// Only a direct winner reaches this check. Mark the final prefix before
+/// deciding whether it can start a continuation. Never promote a fallback.
 pub(super) fn mark(recording: &mut Recording, cut: bool) {
     if cut
         && recording.kind == UtteranceKind::Command
