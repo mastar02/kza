@@ -192,6 +192,13 @@ async fn rw20_wait_for_active_variants_after_a_paired_cpu_pass() -> Result {
         ] {
             let trace = measure(kind, peaks, &[], false).await?;
             impact(&base, &trace, &[]);
+            if peaks == Peaks::Both {
+                assert!(trace[FOCUS - 1][2] <= 180);
+                assert!(trace[FOCUS - 1][2] < base[FOCUS - 1][2]);
+                check_schedule(&base, &trace, &[], 4);
+            } else {
+                assert_eq!(trace, base);
+            }
         }
     }
     Ok(())
@@ -203,6 +210,24 @@ async fn rw20_several_discrepancies_and_an_interrupted_peak() -> Result {
         let base = measure(K::FollowUp, Peaks::Neither, others, interrupt).await?;
         let trace = measure(K::FollowUp, Peaks::Both, others, interrupt).await?;
         impact(&base, &trace, others);
+        if !interrupt {
+            for id in others.iter().copied().chain([FOCUS]) {
+                assert!(trace[id - 1][2] < base[id - 1][2]);
+            }
+            check_schedule(&base, &trace, others, 18);
+        }
     }
     Ok(())
+}
+
+fn check_schedule(base: &Trace, trace: &Trace, others: &[usize], bound: usize) {
+    for (i, (old, new)) in base.iter().zip(trace).enumerate() {
+        let id = i + 1;
+        assert_eq!(old[0], new[0]);
+        if id % 4 == 0 {
+            assert_eq!(old, new);
+        } else if id != FOCUS && !others.contains(&id) {
+            assert!(new[2] <= old[2] + bound, "id={id} {old:?} -> {new:?}");
+        }
+    }
 }
