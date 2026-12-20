@@ -140,10 +140,16 @@ def _collect(watch, channel, allowed, now, wait, *, voice, accept):
     try:
         return _sample(watch, channel, allowed, now, wait, voice, accept)
     except ValueError:
-        pass
+        failure = ValueError("room_energy_invalid")
+    except OSError:
+        failure = OSError("room_energy_transport")
+    except Exception:
+        # An unexpected dependency or RPC failure must surface separately
+        # from a bad snapshot. Avoid reflecting its message or traceback.
+        failure = RuntimeError("room_energy_unavailable")
     finally:
         del accept
-    raise ValueError("room_energy_invalid")
+    raise failure
 
 
 def _sample(watch, channel, allowed, now, wait, voice, accept):
@@ -166,23 +172,25 @@ def _sample(watch, channel, allowed, now, wait, voice, accept):
         raw = levels = None
         try:
             raw = fetch(b"", timeout=0.35, wait_for_ready=False)
+            tick = now()
             _require(allowed() is True)
+            _require(
+                type(tick) is int
+                and before <= tick <= start + _BUDGET_NS
+                and tick - end <= _GAP_NS
+            )
             stamps, levels = _read(watch, raw, previous, voice=voice)
+            # One offset must fit every RPC bracket throughout the run.
+            # Allow 8 ms in total for truncation and slew, never per hop.
+            remote = stamps[meter.ROOMS[0]][3] * 1_000_000
+            lo, hi = before - remote, tick - remote
+            lower = lo if lower is None else max(lower, lo)
+            upper = hi if upper is None else min(upper, hi)
+            _require(lower <= upper + _SLEW_NS)
             accept(levels)
         finally:
             del raw, levels
-        tick = now()
-        _require(
-            type(tick) is int
-            and before <= tick <= start + _BUDGET_NS
-            and tick - end <= _GAP_NS
-        )
-        # One offset must fit every RPC bracket throughout the run.
-        # Allow 8 ms in total for truncation and slew, never per hop.
-        remote = stamps[meter.ROOMS[0]][3] * 1_000_000
-        lo, hi = before - remote, tick - remote
-        lower = lo if lower is None else max(lower, lo)
-        upper = hi if upper is None else min(upper, hi)
-        _require(lower <= upper + _SLEW_NS)
         previous, end = stamps, tick
     _require(allowed() is True)
+    finished = now()
+    _require(type(finished) is int and end <= finished <= start + _BUDGET_NS)

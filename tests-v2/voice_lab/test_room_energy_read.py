@@ -501,3 +501,62 @@ def test_dense_reader_releases_all_four_meters_even_on_error(monkeypatch, event)
         assert not obj._counts and not obj._states and not obj._runs
         with pytest.raises(ValueError, match="^alignment$"):
             obj.report()
+
+
+@pytest.mark.parametrize("dense", [False, True])
+@pytest.mark.parametrize("event", ["transport", "clock", "end", "api"])
+def test_failed_collection_does_not_retain_samples_or_charge_a_late_poll(
+    monkeypatch, dense, event
+):
+    from room_voice_level import Alignment
+
+    base = Dense if dense else Wire
+    wire = base()
+    called = 0
+    inject = 15
+    payload = wire.payload
+    cls = Alignment if dense else meter.Energy
+    add = cls.add
+
+    def record(obj, *args):
+        nonlocal called
+        called += 1
+        add(obj, *args)
+
+    def sample(i):
+        if i == inject:
+            if event == "transport":
+                raise OSError("synthetic-private")
+            if event == "api":
+                raise AttributeError("synthetic-private")
+            if event == "clock":
+                wire.time -= 1
+        return payload(i)
+
+    monkeypatch.setattr(cls, "add", record)
+    wire.payload = sample
+    if event == "end":
+        wire.before_stop = 4802 if dense else 1202
+    exc = {"transport": OSError, "api": RuntimeError}.get(event, ValueError)
+    with pytest.raises(exc) as failure:
+        wire.run()
+    n = (2400 if dense else 600) if event == "end" else inject - 1
+    assert called == n * (4 if dense else 1)
+    err = failure.value
+    assert err.__context__ is None and err.__cause__ is None
+    assert "synthetic-private" not in str(err)
+    tb = err.__traceback__
+    while tb:
+        frame = tb.tb_frame
+        if frame.f_globals is vars(lab):
+            assert frame.f_code.co_name in {"_collect", "measure", "measure_voice"}
+            assert {
+                "raw",
+                "levels",
+                "stamps",
+                "previous",
+                "accept",
+                "report",
+                "reports",
+            }.isdisjoint(frame.f_locals)
+        tb = tb.tb_next
