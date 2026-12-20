@@ -909,3 +909,51 @@ la grabación sería insuficiente para ese grupo.
 
 FT63 usó la revisión `fffc3133`. El SHA-256 del índice obtenido fue
 `e2cee8446b20b62356d5bff0095527e818396b90e94abb00990c273e063d792a`.
+
+### Qué cambió al mover el comienzo o filtrar la señal
+
+FT64 tomó las 312 primeras entregas sintéticas de BA1 y reconstruyó
+11 versiones de cada una en ambos órdenes, 6.864 lecturas. En el control
+nativo los textos se reprodujeron sin cambios. FT69 aisló la fase de
+la primera lectura. Se añadió silencio digital, nunca voz de una
+habitación vecina. Los porcentajes de error de palabras se calculan
+sobre las 715 palabras de los 132 pedidos entregados. No se suma una
+segunda vez la pasada inversa. En la columna de controles se cuenta
+una propuesta de dispositivo sin correspondencia, antes de los vetos.
+La prueba no indica que Brain la hubiera aceptado.
+
+| Lector y preparación | Transcripción exacta de 132 | WER | Apagado literal exacto de 4 | Propuestas en 180 controles |
+|---|---:|---:|---:|---:|
+| Turbo, original | 70 | 11,61 % | 0 | 7 |
+| Turbo, 5 ms antes | 76 | 10,49 % | 1 | 7 |
+| Turbo, 160 ms antes | 68 | 13,99 % | 1 | 7 |
+| Turbo, 165 ms antes | 77 | 11,19 % | 1 | 7 |
+| Parakeet | 57 | 13,99 % | 1 | 6 |
+
+El paso alto de 100 Hz llegó a 71 aciertos y 81 errores de palabra,
+frente a 83 errores de la referencia. Es una mejora de dos palabras
+en el conjunto observado. El resultado del apagado continuó en 0 de 4.
+FT64-C no encontró un ajuste con más de 52 respuestas completas de
+132 en el doble de la casa. En FT69, exigir acuerdo con Parakeet dejó
+seis propuestas en controles incluso en la preparación de 165 ms. No
+se promovió ni el filtro ni una regla de autorización por coincidencia.
+
+FT67 y FT73 volvieron a la primera pausa, incluidas las ondas sin entrega.
+Se emitieron dos recorridos sobre 4.459 recortes distintos. La prueba
+fonética usa un modelo de fonemas ya fijado y desplaza los márgenes antes y
+después de la actividad. Con seis cuadros de
+margen previo y cuatro de margen posterior, el filtro fonético dejó pasar
+55 de los 90 pedidos sin entrega y 147 de los 982 controles. Al exigir
+además una señal positiva con seis cuadros antes y dos después, pasaron
+los mismos 55 pedidos y 145 controles. Con los cuatro márgenes de FT73
+quedaron 55 y 143, respectivamente. Una mención también puede contener el
+nombre. No se permite que una
+isla de voz posterior corrija retrospectivamente el primer disparo.
+
+| Evidencia | SHA-256 |
+|---|---|
+| FT64, lecturas | `f6e8df8a2f9479226b7c6c74c1822f01b251ea2ac3f2eb10bc0ff1d2ad5f4134` |
+| FT64-C, efectos | `aa751265cb2b9e42e03b0a7405c1c35dd8ed34f2d86f09f79e5e48ceb1e42d77` |
+| FT67, márgenes fonéticos | `9c862b9fbf2a7419fcc59e497c2d328890c18b56f4435fdb4f682a14c0a70d17` |
+| FT69, contraste | `313353b91379f12c33a261f0d041f2e61910f284b93cb7fad7c43418228ee24c` |
+| FT73, alcance | `485932fd3f1b51e73d4cde0db28363d4187f22eb6c96c1229f52e958ef79c16f` |
