@@ -1,4 +1,4 @@
-"""VD60-U / VD61-U / LP134. Compare VD54-R .52 to a pinned synthetic target.
+"""VD60-U / VD61-U / LP134 / LP138. Compare VD54-R .52 to a pinned synthetic target.
 
 Supply twenty authenticated index digests in af, bf, br, ar order, with
 start, other, stop, control_a and control_b in each arm. The two acquisitions
@@ -25,14 +25,18 @@ TARGETS = {
         git="96b0f0c69990ec072072ddc8bed7b7758a06dc02",
         sha256="b3a81ae61537f0e5ba9a066c6505c0e88bf275177e554e86c6fe6a1a8c684aa7",
     ),
-    # LP134 uses the PJ87 scoring policy. Native builds are verified separately.
+    # LP134 and LP138 use PJ87. Native builds are verified separately.
     "134": dict(
         git="609683445f465518d669a9d0d10b3ac6b3207590",
         sha256="b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd",
     ),
+    "138": dict(
+        git="5a6aee49158b896b54dac5cdc4af841f3e0e1c26",
+        sha256="d44320dd0fb886aa513df37f720bb5f74e1502959d847bd8a4a5380810dc1687",
+    ),
 }
 # Adding a binary alone must not assign it a legacy scoring policy.
-_ORACLES = {"60": "FJ1", "61": "PJ87", "134": "PJ87"}
+_ORACLES = {"60": "FJ1", "61": "PJ87", "134": "PJ87", "138": "PJ87"}
 
 
 def _oracle61(case, initial):
