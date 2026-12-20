@@ -54,6 +54,8 @@ message TranscribeRequest {
   bool include_trial_voice = 9;
   // Private REVIEW only, after wake replay and both rates. Never live evidence.
   bool include_literal_probe = 10;
+  // Explicit opt-in for a private REVIEW with rates and the literal probe.
+  SpanishPairRecipe spanish_pair_recipe = 11;
 }
 
 message TranscribeResponse {
@@ -82,6 +84,60 @@ message WakeReplay {
   TrialVoice trial_voice = 7;
   // Optional, same private mono REVIEW clip. No text or series of logits.
   LiteralProbe literal_probe = 8;
+  // A complete diagnostic pair only. Absence is never a negative vote.
+  SpanishPair spanish_pair = 9;
+}
+
+// This pair never feeds live ASR, authorization, a home action, or the speaker.
+// The server can omit it on any ambiguity, unavailable asset or time limit.
+enum SpanishPairRecipe {
+  SPANISH_PAIR_RECIPE_OFF = 0;
+  SPANISH_PAIR_RECIPE_ES_RNNT_160_V1 = 1;
+}
+
+message SpanishPair {
+  SpanishPairRecipe recipe = 1;
+  optional uint32 samples = 2; // original mono 16 kHz, 5120..109440, no neighbouring PCM
+  SpanishMarks plain = 3;
+  SpanishMarks lead160 = 4; // exactly the original, prefixed by 2560 digital zeros
+}
+
+// All four fields must be present, including explicit zeroes. These are
+// surface forms. Even a complete match can come from a clipped quotation.
+message SpanishMarks {
+  optional SpanishAddress address = 1;
+  optional SpanishCaution caution = 2;
+  optional SpanishObject target = 3;
+  optional SpanishFormula action = 4;
+}
+
+enum SpanishAddress {
+  SPANISH_ADDRESS_EMPTY = 0;
+  SPANISH_ADDRESS_OTHER = 1;
+  SPANISH_ADDRESS_INITIAL_NAME = 2;
+}
+
+enum SpanishCaution {
+  SPANISH_CAUTION_NONE = 0;
+  SPANISH_CAUTION_NEGATION = 1;
+  SPANISH_CAUTION_WITHDRAWAL = 2;
+  SPANISH_CAUTION_BOTH = 3;
+  SPANISH_CAUTION_OTHER = 4;
+}
+
+enum SpanishObject {
+  SPANISH_OBJECT_UNCLEAR = 0;
+  SPANISH_OBJECT_LIGHT = 1;
+  SPANISH_OBJECT_DESK_LIGHT = 2;
+  SPANISH_OBJECT_DESK = 3;
+}
+
+enum SpanishFormula {
+  SPANISH_FORMULA_NONE = 0;
+  SPANISH_FORMULA_ON = 1;
+  SPANISH_FORMULA_OFF = 2;
+  SPANISH_FORMULA_INFINITIVE_ON = 3;
+  SPANISH_FORMULA_INFINITIVE_OFF = 4;
 }
 
 // A comparison only. Do not use it for intent, admission, destination or

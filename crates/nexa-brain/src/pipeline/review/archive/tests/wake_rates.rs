@@ -25,6 +25,7 @@ fn answer() -> TranscribeResponse {
             primary_frame: 1,
             probe_frame: 35,
             trial_voice: None,
+            spanish_pair: None,
             literal_probe: None,
             rates: Some(fixture()),
         }),
