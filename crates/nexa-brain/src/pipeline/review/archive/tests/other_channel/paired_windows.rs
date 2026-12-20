@@ -57,6 +57,7 @@ fn only_the_other_card_gets_one_whole_pair_even_when_its_text_is_empty() {
         }
         let mut after = CommandReviewStatus::default();
         a.summarize(&mut after);
+        rw25::expect_finished_trials(&mut before, !text.trim().is_empty());
         assert_eq!(after, before);
         let doc = page(&mut a);
         let trials = &doc["rows"][0]["signal_trials"];

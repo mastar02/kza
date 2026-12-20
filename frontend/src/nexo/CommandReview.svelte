@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
+  import { archiveWork } from '../lib/archiveWork'
   import { Mutation } from '../lib/mutation.svelte'
   import { channelTotals, comparisonTotals } from '../lib/privateReview'
   import { Resource } from '../lib/resource.svelte'
@@ -20,6 +21,7 @@
   const privateMode = $derived(info?.private_mode === true)
   const rehearsal = $derived(known && info?.voice_evaluation_only === true)
   const comparison = $derived(comparisonTotals(info))
+  const work = $derived(info?.archive_work_unavailable === true ? null : archiveWork(info))
   const incomplete = $derived([info?.archive_skipped, info?.archive_evicted, info?.archive_unreadable]
     .some(n => typeof n === 'number' && n > 0))
   const channels = $derived(channelTotals(info))
@@ -160,6 +162,28 @@
           De esos, {count(info?.archive_unverified)} por inicio sin verificar y {count(info?.archive_boundary)} por posible audio anterior al permiso.
           Errores al leer textos o etiquetas · {count(info?.archive_unreadable)}.
           Eliminados por espacio · {count(info?.archive_evicted)}. Las diferencias entre lecturas no indican por sí solas cuál fue correcta.</p>
+        {#if work}
+          <details>
+            <summary>Revisión antes del borrado</summary>
+            <p class="muted">Compará los tramos que siguen en memoria con los que se borraron
+              por falta de espacio o por vencimiento desde que se activó la revisión.</p>
+            <table aria-label="Cobertura de la revisión local">
+              <thead>
+                <tr><th scope="col">Estado</th><th scope="col">En memoria</th><th scope="col">Sin espacio</th><th scope="col">Vencidos</th></tr>
+              </thead>
+              <tbody>
+                {#each work as line}
+                  <tr><th scope="row">{line.title}</th>{#each line.counts as n}<td>{n}</td>{/each}</tr>
+                {/each}
+              </tbody>
+            </table>
+            <p class="muted">Un tramo puede tener un fallo y otra lectura pendiente.
+              La revisión completa incluye las dos relecturas y todos los ajustes asignados.
+              Para verificar si se entendió bien el pedido hace falta una referencia.</p>
+          </details>
+        {:else if info?.archive_work_unavailable === true || info?.archive_work !== undefined}
+          <p class="muted" role="status">No se pudo verificar cuántos tramos completaron la revisión antes del borrado.</p>
+        {/if}
         {#if channels}
           <details>
             <summary>Comparar canales de audio</summary>

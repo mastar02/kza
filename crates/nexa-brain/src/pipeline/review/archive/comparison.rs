@@ -458,8 +458,8 @@ impl Archive {
         row.resume_after = 0;
         row.comparison.check = Check::Failed(Failure::Storage);
         let mut pcm = self
-            .cipher
-            .open(row.index, row.room, Part::Audio, &row.audio)?;
+            .audio_format
+            .open(&self.cipher, row.index, row.room, &row.audio)?;
         row.comparison.check = Check::Running;
         row.comparison.literal = Literal::request(row, &pcm);
         let spanish = match row.comparison.literal {

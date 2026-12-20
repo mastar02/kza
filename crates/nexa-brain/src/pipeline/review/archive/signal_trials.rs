@@ -172,6 +172,12 @@ impl Ticket {
 }
 
 impl Series {
+    // Count the three assigned profiles and, only after attachment, the
+    // opposite channel. An offer alone does not create a review job.
+    pub(super) fn assigned_checks(&self) -> impl Iterator<Item = Check> {
+        self.views.iter().flatten().map(|v| v.check)
+    }
+
     // A missing view alone could still have an offer in flight. Reject
     // impossible origins even before an opposite-channel read completes.
     pub(super) fn live_only(&self) -> bool {
@@ -188,6 +194,38 @@ impl Series {
                 .iter()
                 .flatten()
                 .all(|v| matches!(v.check, Check::Done | Check::Failed(_)))
+    }
+
+    // RW29 may retain an unissued offer only once the row leaves the
+    // active archive forever. A response in flight is never eligible.
+    #[cfg(test)]
+    pub(super) fn rw29_complete(&self) -> Option<bool> {
+        let unissued = match self.other {
+            Attachment::Waiting { .. } | Attachment::Sealed { .. } => return None,
+            Attachment::Eligible { .. } if self.views[OTHER].is_none() => true,
+            Attachment::Disabled | Attachment::Measured(_) if self.views[OTHER].is_some() => false,
+            _ => return None,
+        };
+        self.views
+            .iter()
+            .enumerate()
+            .all(|(i, view)| match view {
+                None => i == OTHER,
+                Some(view) => view.check == Check::Done && view.text.is_some(),
+            })
+            .then_some(unissued)
+    }
+
+    #[cfg(test)]
+    pub(super) fn rw29_verified(&self, cipher: &Cipher, row: &Segment) -> bool {
+        self.views.iter().zip(PROFILES).all(|(view, (_, part, _))| {
+            view.as_ref().is_none_or(|view| {
+                view.text
+                    .as_ref()
+                    .and_then(|t| cipher.open(row.index, row.room, part, t))
+                    .is_some_and(|v| v.as_slice() == b"ensayo")
+            })
+        })
     }
 
     pub(super) fn for_request(
@@ -543,8 +581,8 @@ impl Archive {
             };
             pcm
         } else {
-            self.cipher
-                .open(row.index, row.room, Part::Audio, &row.audio)?
+            self.audio_format
+                .open(&self.cipher, row.index, row.room, &row.audio)?
         };
         view.attempts += 1;
         view.check = Check::Running;

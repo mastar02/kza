@@ -437,7 +437,7 @@ fn storage_limit_applies_before_transfer_including_text_and_cipher_tags() {
             original + super::super::signal_trials::other_reservation(other.len()) - short;
         let request = a.other_request(0, &u, NOW);
         assert_eq!(request.is_some(), short == 0);
-        assert_eq!((a.used, a.rows.len(), a.evicted), (original, 1, 0));
+        assert_eq!((a.used, a.rows.len(), a.evicted.rows), (original, 1, 0));
         assert_eq!(a.attach_other(0, a.rows[0].index, &other, NOW), short == 0);
         assert_eq!(a.used, if short == 0 { a.max_bytes } else { original });
     }
@@ -467,7 +467,7 @@ fn response_deadlines_erasure_and_capacity_preserve_the_original_limits() {
     let used = a.used;
     a.max_bytes = used + other.len();
     assert!(!a.attach_other(0, id, &other, NOW));
-    assert_eq!((a.used, a.rows.len(), a.evicted), (used, 2, 0));
+    assert_eq!((a.used, a.rows.len(), a.evicted.rows), (used, 2, 0));
     a.max_bytes += 4096;
     assert!(!a.attach_other(0, id, &other, NOW));
 }

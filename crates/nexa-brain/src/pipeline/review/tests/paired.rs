@@ -339,3 +339,34 @@ async fn monotonic_deadline_and_bad_tags_are_terminal_even_if_wall_time_is_froze
         assert!(!session.accept(good, &clear, 12_100));
     }
 }
+
+#[tokio::test]
+async fn rw25_only_the_current_private_archive_has_work_counts() {
+    let (_legacy_dir, legacy) = opened(false).await;
+    assert!(legacy.status(12_000).await.archive_work.is_none());
+    let (_dir, review) = opened(true).await;
+    let empty = review.status(12_000).await.archive_work.unwrap();
+    for rows in [empty.retained, empty.evicted, empty.expired] {
+        assert_eq!(rows.unwrap(), Default::default());
+    }
+    review.attempt(&turn(), 12_000);
+    let work = review.status(12_000).await.archive_work.unwrap();
+    assert_eq!(work.retained.unwrap().any_pending, 1);
+    let retired = review
+        .status(12_000 + 86_400_000)
+        .await
+        .archive_work
+        .unwrap();
+    assert_eq!(retired.expired, work.retained);
+    review.attempt(&turn(), 12_000);
+    let paused = review
+        .configure(request_state(false, ""), Arc::new(TestClock))
+        .await
+        .unwrap();
+    assert!(paused.archive_work.is_none());
+    let fresh = review
+        .configure(all_present(&paused.revision), Arc::new(TestClock))
+        .await
+        .unwrap();
+    assert_eq!(fresh.archive_work, Some(empty));
+}

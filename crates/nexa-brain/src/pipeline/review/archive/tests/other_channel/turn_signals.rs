@@ -91,6 +91,7 @@ async fn turn_signals_only_use_the_active_crop_and_preserve_origin_and_rejection
         assert_eq!(a.used, bytes);
         let mut after = CommandReviewStatus::default();
         a.summarize(&mut after);
+        rw25::expect_finished_trials(&mut before, false);
         assert_eq!(after, before);
         for detail in [
             Detail::Basic,
@@ -164,7 +165,7 @@ fn turn_signals_cost_only_the_space_left_after_ordinary_admission() {
             let prior = a.used;
             a.max_bytes = prior + base + spare;
             assert!(a.insert(0, 1_000, &u, NOW, None));
-            assert_eq!((a.rows.len(), a.evicted, a.skipped), (2, 0, 0));
+            assert_eq!((a.rows.len(), a.evicted.rows, a.skipped), (2, 0, 0));
             let enabled = spare == RESERVATION;
             assert_eq!(a.rows[1].signals.is_some(), enabled);
             let bytes = base + if enabled { RESERVATION } else { 0 };

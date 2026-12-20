@@ -231,6 +231,38 @@ message CommandReviewStatus {
   // Read-only process mode. Never toggled by consent, guest mode, or a timer.
   // Missing on older brains, which must not be taken as proof of isolation.
   optional bool voice_evaluation_only = 35;
+  // Present only with the private archive active. Older brains omit this.
+  ArchiveWork archive_work = 36;
+}
+
+// Aggregate rows in the current consent window, all rooms combined. All
+// three groups are present, including empty groups. Forgetting a row or
+// retiring unreadable data is neither eviction nor expiry. Reset on pause.
+message ArchiveWork {
+  ArchiveWorkRows retained = 1; // Snapshot, not cumulative.
+  ArchiveWorkRows evicted = 2;  // Capacity only. rows == archive_evicted.
+  ArchiveWorkRows expired = 3;  // Either retention clock, once per row.
+}
+
+// Saturating row counts. Pending includes queued and running work. Failures
+// and pending work can coexist in different checks on one row. Each trial
+// count refers to rows with an assigned series, never the number of variants.
+// A completed check describes the review job, not recognition accuracy,
+// optional measurements, consent to act or a successful command.
+message ArchiveWorkRows {
+  uint32 rows = 1;
+  uint32 recheck_pending = 2;
+  uint32 comparison_pending = 3;
+  uint32 trials_eligible = 4;
+  uint32 trials_pending = 5;
+  uint32 any_pending = 6;
+  uint32 recheck_failed = 7;
+  uint32 comparison_failed = 8;
+  uint32 trials_failed = 9;
+  uint32 any_failed = 10;
+  uint32 trials_completed = 11; // All assigned variants succeeded.
+  uint32 completed = 12; // Both reads and all assigned variants succeeded.
+  uint32 completed_with_trials = 13; // Completed with a trial series.
 }
 
 // All rooms combined. Each repeated field is a pair in channel order [0, 1].

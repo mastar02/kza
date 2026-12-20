@@ -1,13 +1,19 @@
 //! Voice review for an explicitly consenting household. All retained speech
 //! is sealed in a bounded volatile store. Never send a clip to an action API.
+mod audio;
 mod channels;
 mod comparison;
 mod incomplete;
+#[cfg(test)]
+mod passive;
+#[cfg(test)]
+mod pcm_storage;
 mod preview;
 mod seal;
 mod signal_dsp;
 mod signal_levels;
 mod signal_trials;
+mod work;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -15,8 +21,8 @@ use std::{
 };
 
 use nexa_proto::v1::{
-    AudioUtterance, CommandReviewStatus, SttMode, TranscribeRequest, TranscribeResponse,
-    UtteranceKind,
+    ArchiveWork, ArchiveWorkRows, AudioUtterance, CommandReviewStatus, SttMode, TranscribeRequest,
+    TranscribeResponse, UtteranceKind,
 };
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
@@ -35,10 +41,14 @@ const MAX_TEXT: usize = 4096;
 // Already charged to each row, separately from PCM and the three text
 // budgets. Include their four AEAD tags and separately authenticated
 // observations for WN10 (two bytes), HF25 (three) and RT55 (eight).
+// Reserve the RW26 inner trailer here so the original F32 body charge
+// remains unchanged even if a single sample prevents compaction.
+const PCM_TRAILER: usize = 5;
 const ROW_OVERHEAD: usize = 1024;
 const CAP_BYTES: usize = 3 + 16;
-const _: () =
-    assert!(size_of::<Segment>() + 4 * 16 + (2 + 16) + CAP_BYTES + (8 + 16) <= ROW_OVERHEAD);
+const _: () = assert!(
+    size_of::<Segment>() + 4 * 16 + (2 + 16) + CAP_BYTES + (8 + 16) + PCM_TRAILER <= ROW_OVERHEAD
+);
 const MINUTE: Duration = Duration::from_secs(60);
 const LIFETIME: Duration = Duration::from_secs(MAX_HOURS as u64 * 3600 - 60);
 const NEWEST_UNIX_MS: u64 = 45_000;
@@ -262,6 +272,9 @@ fn streak(count: u8, continued: bool) -> u8 {
 
 pub(super) struct Archive {
     cipher: Cipher,
+    audio_format: audio::Format,
+    #[cfg(test)]
+    passive: Option<passive::Store>,
     count: u64,
     max_bytes: usize,
     used: usize,
@@ -272,7 +285,8 @@ pub(super) struct Archive {
     unverified: u32,
     boundary: u32,
     unreadable: u32,
-    evicted: u32,
+    evicted: ArchiveWorkRows,
+    expired: ArchiveWorkRows,
     erased: VecDeque<(Instant, [u8; 32])>,
 }
 
@@ -291,6 +305,9 @@ impl Archive {
     pub(super) fn new() -> Option<Self> {
         Some(Self {
             cipher: Cipher::new()?,
+            audio_format: audio::Format::Raw,
+            #[cfg(test)]
+            passive: None,
             count: 0,
             max_bytes: LIMIT_MIB as usize * 1024 * 1024,
             used: 0,
@@ -301,9 +318,20 @@ impl Archive {
             unverified: 0,
             boundary: 0,
             unreadable: 0,
-            evicted: 0,
+            evicted: ArchiveWorkRows::default(),
+            expired: ArchiveWorkRows::default(),
             erased: VecDeque::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn enable_compact_audio(&mut self) {
+        assert!(
+            self.count == 0 && self.used == 0 && self.rows.is_empty(),
+            "choose the format before the first row"
+        );
+        assert!(matches!(self.audio_format, audio::Format::Raw));
+        self.audio_format = audio::Format::Compact;
     }
 
     pub(super) fn retained_rows(&self) -> usize {
@@ -351,6 +379,37 @@ impl Archive {
         self.max_bytes = self.used;
     }
 
+    #[cfg(test)]
+    pub(super) fn cap_synthetic_bytes(&mut self, bytes: usize) {
+        assert!(self.count == 0 && self.rows.is_empty() && self.used == 0);
+        assert!((1..=self.max_bytes).contains(&bytes));
+        self.max_bytes = bytes;
+    }
+
+    #[cfg(test)]
+    pub(super) fn synthetic_usage(&self) -> usize {
+        self.used
+    }
+
+    // RW27 observes only the existing serial worker. Never put this
+    // ordinal in an RPC, page, log or aggregate.
+    #[cfg(test)]
+    pub(super) fn running_synthetic_row(&self) -> usize {
+        let mut running = self.rows.iter().flat_map(|row| {
+            let trials = row.signals.iter().flat_map(|s| s.assigned_checks());
+            [row.check, row.comparison.check]
+                .into_iter()
+                .chain(trials)
+                .filter(|check| *check == Check::Running)
+                .map(|_| row.index)
+        });
+        let Some(index) = running.next() else {
+            panic!("no running archive job")
+        };
+        assert!(running.next().is_none());
+        index as usize - 1
+    }
+
     /// A caller outside the review worker must interrupt an in-flight
     /// read if a wall-clock jump removed audio during this operation.
     #[must_use = "interrupt a concurrent read if any audio expired"]
@@ -362,10 +421,18 @@ impl Archive {
         self.rows.retain(|row| {
             let keep = row.deadline > clock && row.until > now;
             if !keep {
+                work::record(&mut self.expired, row);
                 self.used = self.used.saturating_sub(row.bytes);
             }
             keep
         });
+        #[cfg(test)]
+        if let Some(store) = &mut self.passive {
+            store.expire(now);
+            if self.rows.len() != before {
+                self.rw29_reconcile();
+            }
+        }
         self.rows.len() != before
     }
 
@@ -385,6 +452,11 @@ impl Archive {
             }
             false
         });
+        #[cfg(test)]
+        if let Some(store) = &mut self.passive {
+            store.forget(key);
+            self.rw29_reconcile();
+        }
     }
 
     // This reservation is strictly for audio. Speaker centers have a
@@ -534,6 +606,10 @@ impl Archive {
         {
             return false;
         }
+        #[cfg(test)]
+        if self.passive.as_ref().is_some_and(|s| s.contains(key)) {
+            return false;
+        }
         if !self.verified(room, since, u, now) {
             return false;
         }
@@ -591,16 +667,19 @@ impl Archive {
         // An absent or invalid response must not evict another row.
         let channels = channels::Paired::validated(u);
         let signals = signal_trials::Series::for_request(u, channels.as_ref());
-        let bytes = u.pcm_f32le.len()
+        let input = self.audio_format.prepare(&u.pcm_f32le)?;
+        let bytes = input.charge()
             + 3 * MAX_TEXT
             + ROW_OVERHEAD
             + signals.as_ref().map_or(0, |_| signal_trials::RESERVATION);
+        #[cfg(test)]
+        let bytes = self.rw29_stage(u, input.charge(), bytes)?;
         if bytes > self.max_bytes {
             return None;
         }
         self.count = self.count.checked_add(1)?;
         let index = self.count;
-        let audio = self.cipher.seal(index, room, Part::Audio, &u.pcm_f32le)?;
+        let audio = input.seal(&mut self.cipher, index, room)?;
         let until = start.checked_add(LIFETIME.as_millis() as u64)?;
         let deadline =
             Instant::now().checked_add(Duration::from_millis(until.checked_sub(now)?))?;
@@ -664,7 +743,11 @@ impl Archive {
             let victim = self.rows.iter().position(Segment::incomplete).unwrap_or(0);
             let removed = self.rows.remove(victim)?;
             self.used = self.used.saturating_sub(removed.bytes);
-            self.evicted = self.evicted.saturating_add(1);
+            work::record(&mut self.evicted, &removed);
+            #[cfg(test)]
+            if let Some(store) = &mut self.passive {
+                store.retire(removed, now);
+            }
         }
         // Reserve optional turn trials only from the space left after
         // ordinary admission. Never evict another row to enable them.
@@ -682,6 +765,8 @@ impl Archive {
         self.used += row.bytes;
         self.match_attempts(&mut row);
         self.rows.push_back(row);
+        #[cfg(test)]
+        self.rw29_reconcile();
         Some(())
     }
 
@@ -728,7 +813,9 @@ impl Archive {
         }
         // Do not keep a second plaintext fingerprint of any clip. Bind the
         // exact F32LE bytes in this call to the authenticated original.
-        let original = self.cipher.open(row.index, room, Part::Audio, &row.audio)?;
+        let original = self
+            .audio_format
+            .open(&self.cipher, row.index, room, &row.audio)?;
         if *original != u.pcm_f32le {
             return None;
         }
@@ -787,6 +874,8 @@ impl Archive {
         signals.attach_other(audio, pcm_s16le.len());
         row.bytes += bytes;
         self.used += bytes;
+        #[cfg(test)]
+        self.rw29_reconcile();
         true
     }
 
@@ -954,8 +1043,8 @@ impl Archive {
         row.resume_after = 0;
         row.check = Check::Failed(Failure::Storage);
         let pcm = self
-            .cipher
-            .open(row.index, row.room, Part::Audio, &row.audio)?;
+            .audio_format
+            .open(&self.cipher, row.index, row.room, &row.audio)?;
         row.check = Check::Running;
         let mut audio = Vec::with_capacity(pcm.len() + 2 * 16_000);
         audio.resize(16_000, 0);
@@ -1033,7 +1122,9 @@ impl Archive {
         out.channel_totals = None;
         let mut sessions = HashSet::new();
         let mut duration = 0_u64;
+        let mut retained = ArchiveWorkRows::default();
         for row in &self.rows {
+            work::record(&mut retained, row);
             if let Some(pair) = &row.channels {
                 pair.add(out);
             }
@@ -1053,7 +1144,12 @@ impl Archive {
             out.comparison_changed += u32::from(row.comparison.changed);
             out.possible_wake_misses += u32::from(row.possible_miss());
         }
-        out.archive_evicted = self.evicted;
+        out.archive_evicted = self.evicted.rows;
+        out.archive_work = Some(ArchiveWork {
+            retained: Some(retained),
+            evicted: Some(self.evicted),
+            expired: Some(self.expired),
+        });
         out.archive_skipped = self.skipped;
         out.archive_unverified = self.unverified;
         out.archive_boundary = self.boundary;
@@ -1281,6 +1377,8 @@ impl Archive {
                 }
                 false
             });
+            #[cfg(test)]
+            self.rw29_reconcile();
         }
         Some(json!({"rows":rows}))
     }

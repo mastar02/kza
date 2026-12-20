@@ -1,5 +1,7 @@
 use super::*;
 
+mod archive_work;
+
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Zones,
@@ -316,6 +318,11 @@ fn review(v: CommandReviewStatus) -> Value {
         && let Some(totals) = v.channel_totals.as_ref().and_then(channel_totals)
     {
         result["channel_totals"] = totals;
+    }
+    if let Some(work) = archive_work::summary(&v) {
+        result["archive_work"] = work;
+    } else if v.enabled && !v.persistence_failed && v.archive_work.is_some() {
+        result["archive_work_unavailable"] = true.into();
     }
     result
 }

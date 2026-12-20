@@ -84,7 +84,9 @@ impl Archive {
         if *pcm_bytes != n as usize * 2 {
             return None;
         }
-        let live = self.cipher.open(id, row.room, Part::Audio, &row.audio)?;
+        let live = self
+            .audio_format
+            .open(&self.cipher, id, row.room, &row.audio)?;
         let other = self.cipher.open(id, row.room, Part::OtherAudio, audio)?;
         if live.len() != n as usize * 4 || other.len() != *pcm_bytes {
             return None;
