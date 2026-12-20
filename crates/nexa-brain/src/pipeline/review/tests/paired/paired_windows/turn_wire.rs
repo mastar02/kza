@@ -2,6 +2,7 @@
 mod acoustic_only;
 mod literal_probe;
 mod signal_bands;
+mod spanish_pair;
 use super::*;
 use nexa_proto::v1::TrialVoice;
 

@@ -1083,6 +1083,59 @@ impl Archive {
         now: u64,
         command_origin: bool,
     ) -> Option<Value> {
+        self.measurements(room, room_id, before, now, |row, kind, item| {
+            if row.signals.is_some() && !row.show_trials(kind, Detail::SignalBands) {
+                return None;
+            }
+            let (coverage, pair) = signal_trials::acoustic_coverage(row)?;
+            item["channel_contrast"] = json!(
+                row.channels
+                    .as_ref()
+                    .map_or("missing", channels::Paired::contrast)
+            );
+            item["rounding_contrast"] = json!(
+                row.channels
+                    .as_ref()
+                    .map_or("missing", channels::Paired::rounding_contrast)
+            );
+            item["trial_coverage"] = json!(coverage);
+            item["pair_available"] = json!(pair);
+            if command_origin {
+                item["command_origin"] = json!(row.command_origin(pair)?);
+            }
+            Some(())
+        })
+    }
+
+    /// No audio or transcript is opened, even when a measurement is absent.
+    /// The two readings are inseparable. An empty array means unavailable.
+    pub(super) fn spanish_page(
+        &self,
+        room: usize,
+        room_id: &str,
+        before: u64,
+        now: u64,
+    ) -> Option<Value> {
+        self.measurements(room, room_id, before, now, |row, kind, item| {
+            let pair = if row.request() && matches!(kind, "command" | "recovered" | "follow_up") {
+                row.comparison
+                    .spanish_pair(&self.cipher, row.index, row.room)
+            } else {
+                None
+            };
+            item["spanish_pair"] = pair.map_or_else(|| json!([]), |codes| json!(&*codes));
+            Some(())
+        })
+    }
+
+    fn measurements(
+        &self,
+        room: usize,
+        room_id: &str,
+        before: u64,
+        now: u64,
+        add: impl Fn(&Segment, &str, &mut Value) -> Option<()>,
+    ) -> Option<Value> {
         let mut rows = Vec::new();
         let mut candidates = self
             .rows
@@ -1092,21 +1145,12 @@ impl Archive {
             .peekable();
         while let Some(row) = candidates.next() {
             let kind = row.page_kind()?;
-            if row.signals.is_some() && !row.show_trials(kind, Detail::SignalBands) {
-                return None;
-            }
-            let (coverage, pair_available) = signal_trials::acoustic_coverage(row)?;
             let last = rows.len() + 1 == MAX_PAGE;
             let mut item = json!({
                 "room_id":room_id, "index":row.index, "kind":kind, "at_ms":row.at,
                 "expires_at":row.page_expiry(now), "older":last && candidates.peek().is_some(),
-                "channel_contrast":row.channels.as_ref().map_or("missing", channels::Paired::contrast),
-                "rounding_contrast":row.channels.as_ref().map_or("missing", channels::Paired::rounding_contrast),
-                "trial_coverage":coverage, "pair_available":pair_available,
             });
-            if command_origin {
-                item["command_origin"] = json!(row.command_origin(pair_available)?);
-            }
+            add(row, kind, &mut item)?;
             rows.push(item);
             if last {
                 break;

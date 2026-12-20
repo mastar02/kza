@@ -532,6 +532,8 @@ struct PageRequest {
     literal_probe: bool,
     #[serde(default, deserialize_with = "explicit_detail")]
     cap_levels: bool,
+    #[serde(default, deserialize_with = "explicit_detail")]
+    spanish_pair: bool,
 }
 
 fn explicit_detail<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -738,6 +740,7 @@ impl Review {
             || (q.command_origin && !q.acoustic_only)
             || (q.literal_probe && (!q.signal_bands || q.acoustic_only || q.command_origin))
             || (q.cap_levels && !q.literal_probe)
+            || (q.spanish_pair && (!q.signal_bands || q.acoustic_only || q.literal_probe))
         {
             return Err(invalid());
         }
@@ -777,14 +780,16 @@ impl Review {
         self.interrupt_expired(archive.purge(now));
         // Select the projection before opening any text. Never construct
         // a transcript page and strip fields afterwards.
-        let mut page = if q.acoustic_only {
+        let mut page = if q.spanish_pair {
+            archive.spanish_page(room, &q.room_id, q.before, now)
+        } else if q.acoustic_only {
             archive.acoustic_page(room, &q.room_id, q.before, now, q.command_origin)
         } else {
             archive.private_page(room, &q.room_id, q.before, now, detail)
         }
         .ok_or_else(|| Status::data_loss("private review unavailable"))?;
         drop(state);
-        if !q.acoustic_only {
+        if !q.acoustic_only && !q.spanish_pair {
             archive::Archive::preview(&mut page, &q.room_id)
                 .ok_or_else(|| Status::data_loss("private review unavailable"))?;
         }

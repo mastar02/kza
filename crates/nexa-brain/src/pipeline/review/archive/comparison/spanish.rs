@@ -24,16 +24,7 @@ pub(super) fn recipe(row: &Segment, samples: u32) -> SpanishPairRecipe {
     }
 }
 
-// Same closed marks as review_spanish.Pair.valid. An empty reading uses four explicit zeroes.
-// A literal action requires the initial name, no caution and a known object.
-pub(super) fn valid(codes: &[u8; 8]) -> bool {
-    codes.as_chunks::<4>().0.iter().all(|marks| {
-        matches!(
-            marks,
-            [0, 0, 0, 0] | [1..=2, 0..=4, 0..=3, 0] | [2, 0, 1..=3, 1..=4]
-        )
-    })
-}
+pub(super) use nexa_proto::valid_spanish_pair as valid;
 
 pub(super) fn checked(
     pending: Literal,

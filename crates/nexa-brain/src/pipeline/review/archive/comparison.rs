@@ -306,7 +306,6 @@ impl Comparison {
 
     // For a separately negotiated private projection. No transcript panel
     // or acoustic summary consumes this measurement.
-    #[cfg_attr(not(test), allow(dead_code, reason = "pending private projection"))]
     pub(super) fn spanish_pair(
         &self,
         cipher: &Cipher,
