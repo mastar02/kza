@@ -86,6 +86,15 @@ def _observe(slot, event, activity):
         detection.capture._clip_pcm(pcm, clip)
     # FT97 validates both identities, every VAD and every frame's S16 RMS.
     crossing, state, _, candidates = evidence._inspect(slot, event, activity)
+    primary = _signal(event["trace"], 0, THRESHOLD)
+    secondary = _signal(event["trace"], 1, BANK_MIN)
+    require(
+        (primary.first_end is not None) == (crossing in ("primary_only", "both"))
+        and (secondary.first_end is not None)
+        == (crossing in ("secondary_only", "both"))
+        and crossing in _CROSSINGS,
+        "wt129c_crossing",
+    )
     first = event["clips"][0]["kind"] if event["clips"] else None
     if first is not None:
         stage = "published"
@@ -103,8 +112,8 @@ def _observe(slot, event, activity):
     return _Row(
         stage,
         crossing,
-        _signal(event["trace"], 0, THRESHOLD),
-        _signal(event["trace"], 1, BANK_MIN),
+        primary,
+        secondary,
         marks["onset"],
         marks["active_onset"],
         marks["active_end"],
@@ -126,12 +135,18 @@ def _stats(values):
     )
 
 
+def _offset(end, onset):
+    # VD86-M binds both marks to 320-sample blocks and frame ends to 1280.
+    # Reject any fractional millisecond rather than rounding a negative offset.
+    ms, remainder = divmod((end - onset) * 1000, HZ)
+    require(remainder == 0, "wt129c_alignment")
+    return ms
+
+
 def _timing(points):
     return dict(
-        from_onset_ms=_stats((end - r.onset) * 1000 // HZ for r, end in points),
-        from_active_onset_ms=_stats(
-            (end - r.active_onset) * 1000 // HZ for r, end in points
-        ),
+        from_onset_ms=_stats(_offset(end, r.onset) for r, end in points),
+        from_active_onset_ms=_stats(_offset(end, r.active_onset) for r, end in points),
         before_active=sum(end <= r.active_onset for r, end in points),
         after_active=sum(end > r.active_end for r, end in points),
     )
@@ -156,6 +171,7 @@ def _signals(rows):
 def _sensitivity(rows, threshold):
     above = [r for r in rows if r.primary.peak >= threshold]
     extra = [r for r in above if r.primary.first_end is None]
+    require(threshold != THRESHOLD or not extra, "wt129c_reference")
     return dict(
         crossed=len(above),
         additional=len(extra),

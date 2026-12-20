@@ -307,3 +307,36 @@ def test_detection_without_score_crossing_keeps_observed_stage(panel):
     assert g["stages"]["crossing_no_detection"] == 1
     assert g["unpublished_flags"]["no_speech"] == 1
     assert g["stages"]["published"] == 1
+
+
+@pytest.mark.parametrize("delta", [-321, -320, -1, 0, 1, 320, 321])
+def test_offsets_preserve_sign_on_the_grid_and_reject_partial_ms(delta):
+    end = 30 * F
+    if delta % 16:
+        with pytest.raises(Invalid, match="^wt129c_alignment$"):
+            lab._offset(end, end - delta)
+    else:
+        assert lab._offset(end, end - delta) == delta / 16
+
+
+@pytest.mark.parametrize(
+    "slot,incorrect",
+    [(4, "primary_only"), (7, "both"), (640, "unknown"), (642, "secondary_only")],
+)
+def test_rejects_disagreement_with_ft97_even_when_one_axis_matches(
+    panel, monkeypatch, slot, incorrect
+):
+    sample = tuple(rows[slot] for rows in panel)
+    _, state, n, candidates = lab.evidence._inspect(*sample)
+    monkeypatch.setattr(
+        lab.evidence, "_inspect", lambda *_: (incorrect, state, n, candidates)
+    )
+    with pytest.raises(Invalid, match="^wt129c_crossing$"):
+        lab._observe(*sample)
+
+
+def test_no_additional_crossing_at_the_recorded_primary_threshold(panel):
+    row = lab._observe(*(rows[640] for rows in panel))
+    drift = row._replace(primary=row.primary._replace(peak=lab.THRESHOLD))
+    with pytest.raises(Invalid, match="^wt129c_reference$"):
+        lab._group([drift])
