@@ -572,3 +572,6 @@ mod setting_turns;
 
 #[path = "function_grid/doors.rs"]
 mod doors;
+
+#[path = "function_grid/prompt_handoff.rs"]
+mod prompt_handoff;
