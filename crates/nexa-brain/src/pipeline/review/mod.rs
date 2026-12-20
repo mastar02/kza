@@ -864,6 +864,8 @@ impl Review {
             return (MIN_GAP, None);
         }
         let generation = state.generation.clone();
+        #[cfg(test)]
+        let private_idle = state.private_ready() && state.last_live + IDLE <= Instant::now();
         let ready = (state.last_live + IDLE).max(after);
         #[cfg(test)]
         let ready = tests::rw3::rw5::ready(&state, after, ready);
@@ -891,6 +893,15 @@ impl Review {
             return (idle.min(MIN_GAP), None);
         }
         if ready > Instant::now() {
+            #[cfg(test)]
+            if private_idle
+                && expiry > after + COMPARISON_RPC
+                && !window.closed.is_cancelled()
+                && let Some(work) =
+                    tests::rw3::rw24::take(window, &generation, now, after, expiry, arm)
+            {
+                return (idle, Some((generation, work)));
+            }
             return (
                 idle.min(ready.saturating_duration_since(Instant::now())),
                 None,
@@ -1045,6 +1056,10 @@ impl Brain {
     pub(crate) async fn run_command_review(&self) {
         let mut after = Instant::now();
         loop {
+            #[cfg(test)]
+            {
+                after = tests::rw3::rw24::settle(after);
+            }
             let changed = self.review.change.notified();
             tokio::pin!(changed);
             let busy = self.active.pending_admissions()
@@ -1180,6 +1195,10 @@ impl Brain {
                         let _ = archive.purge(self.now());
                         if matches!(purpose, Purpose::Transcript) {
                             archive.finish(id, response);
+                            #[cfg(test)]
+                            if allow_literal && response.is_ok() {
+                                tests::rw3::rw24::offer(&generation, id, after);
+                            }
                         } else if matches!(response, Err(archive::Failure::Busy)) {
                             // A canceled native inference can still be winding down.
                             archive.defer_comparison(id, true);

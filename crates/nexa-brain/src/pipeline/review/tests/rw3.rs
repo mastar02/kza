@@ -8,6 +8,7 @@ mod rw17;
 mod rw19;
 mod rw21;
 mod rw22;
+pub(in crate::pipeline::review) use rw22::rw24;
 mod rw4;
 pub(in crate::pipeline::review) mod rw5;
 pub(in crate::pipeline::review) mod rw7;

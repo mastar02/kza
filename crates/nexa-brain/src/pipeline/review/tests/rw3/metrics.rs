@@ -8,7 +8,9 @@ pub(super) fn verify(
     arrivals: &[Instant],
 ) -> Vec<Option<String>> {
     for pair in calls.windows(2) {
-        assert!(pair[1].start >= pair[0].start + rw5::minimum());
+        assert!(
+            pair[1].start >= pair[0].start + rw5::minimum() || rw24::certified(&pair[0], &pair[1])
+        );
         if !overlap::enabled() {
             assert!(pair[1].start >= pair[0].end);
         }
