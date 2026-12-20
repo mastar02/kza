@@ -161,7 +161,13 @@ HF76_INVENTORY = "4b1e7719a6bb9c1060df0be28ebf9d542f8d683fae3786d7ea17eb83c05262
 # together. Do not admit partial builds of either historical change.
 HF81_RUNTIME = "994c665295fe3c69825a4237741ede872fc488651cfac12c610280f414bc3321"
 HF81_INVENTORY = "9caf9ca9ff4cb5b2dadd054e51eac6d634679f53b0d3897ec92017f71cdadcef"
-AFTER_HF65 = {HF76_RUNTIME: HF76_INVENTORY, HF81_RUNTIME: HF81_INVENTORY}
+# 55ce9ca6 keeps runtime.rs, but accounts for a retired peer's prefix.
+# Match entire inventories, never a cross product of individual files.
+HF84_INVENTORY = "4f71c0d8bcef4e5ada4556ed1cae9ccae6b42b740dea8b97a3b8a14a71fe14ad"
+AFTER_HF65 = {
+    HF76_RUNTIME: (HF76_INVENTORY,),
+    HF81_RUNTIME: (HF81_INVENTORY, HF84_INVENTORY),
+}
 TURN_INPUTS = (
     "echo.rs",
     "endpoint.rs",
@@ -234,16 +240,16 @@ def _bind_capped(base, baseline, after_cut, *, hf65):
         extra.update(ml)
         expected = (
             AFTER_HF65.get(
-                baseline["crates/nexa-audiod/src/runtime.rs"], HF65_INVENTORY
+                baseline["crates/nexa-audiod/src/runtime.rs"], (HF65_INVENTORY,)
             )
             if hf65
-            else RT55_INVENTORY
+            else (RT55_INVENTORY,)
         )
     else:
         require(not hf65 and wire == CAPPED_WIRE and ml == CAPPED_ML, "hf6_raw")
-        expected = AFTER_CUT_INVENTORY if after_cut else CAPPED_INVENTORY
+        expected = (AFTER_CUT_INVENTORY,) if after_cut else (CAPPED_INVENTORY,)
     baseline.update(wire)
-    require(sha(encode(baseline | extra)) == expected, "hf6_raw")
+    require(sha(encode(baseline | extra)) in expected, "hf6_raw")
     # Preserve the original HF25 report keys after checking its full tree.
     if after_cut:
         baseline.update(extra)
