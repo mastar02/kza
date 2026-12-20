@@ -356,6 +356,37 @@ impl Archive {
         self.max_bytes = self.used;
     }
 
+    #[cfg(test)]
+    pub(super) fn cap_synthetic_bytes(&mut self, bytes: usize) {
+        assert!(self.count == 0 && self.rows.is_empty() && self.used == 0);
+        assert!((1..=self.max_bytes).contains(&bytes));
+        self.max_bytes = bytes;
+    }
+
+    #[cfg(test)]
+    pub(super) fn synthetic_usage(&self) -> usize {
+        self.used
+    }
+
+    // RW27 observes only the existing serial worker. Never put this
+    // ordinal in an RPC, page, log or aggregate.
+    #[cfg(test)]
+    pub(super) fn running_synthetic_row(&self) -> usize {
+        let mut running = self.rows.iter().flat_map(|row| {
+            let trials = row.signals.iter().flat_map(|s| s.assigned_checks());
+            [row.check, row.comparison.check]
+                .into_iter()
+                .chain(trials)
+                .filter(|check| *check == Check::Running)
+                .map(|_| row.index)
+        });
+        let Some(index) = running.next() else {
+            panic!("no running archive job")
+        };
+        assert!(running.next().is_none());
+        index as usize - 1
+    }
+
     /// A caller outside the review worker must interrupt an in-flight
     /// read if a wall-clock jump removed audio during this operation.
     #[must_use = "interrupt a concurrent read if any audio expired"]

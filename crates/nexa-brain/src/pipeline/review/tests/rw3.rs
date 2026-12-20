@@ -8,6 +8,7 @@ mod rw17;
 mod rw19;
 mod rw21;
 mod rw22;
+mod rw27;
 mod rw4;
 pub(in crate::pipeline::review) mod rw5;
 pub(in crate::pipeline::review) mod rw7;
@@ -157,6 +158,7 @@ impl MlClient for Lane {
         assert!(matches.next().is_none());
         let start = Instant::now();
         let base = rw21::cost(self.cost[stage], stage, self.clips[row].kind);
+        let row = rw27::row(stage, row);
         let (busy, due, slot) = {
             let mut calls = self.calls.lock().unwrap();
             let busy = self.residual
@@ -281,6 +283,18 @@ fn utterance_id(i: usize) -> String {
 }
 
 fn admit(brain: &Brain, session: &mut Session, grant: &ReviewGrant, i: usize, clip: Clip) {
+    assert!(deliver(brain, session, grant, i, clip));
+}
+
+// RW27 can exhaust the budget for an optional opposite channel. All
+// earlier calendars still require the attachment on every direct command.
+fn deliver(
+    brain: &Brain,
+    session: &mut Session,
+    grant: &ReviewGrant,
+    i: usize,
+    clip: Clip,
+) -> bool {
     let review = &brain.review;
     let now = brain.now();
     let samples = clip.ms as usize * 16;
@@ -304,7 +318,7 @@ fn admit(brain: &Brain, session: &mut Session, grant: &ReviewGrant, i: usize, cl
         .unwrap();
         assert!(session.accept_incomplete(msg, &clear, || brain.now()));
         assert_eq!(review.lock().last_live, before);
-        return;
+        return true;
     }
 
     let energy = [2048u64, 1024].map(|s| s * s * samples as u64).to_vec();
@@ -345,11 +359,14 @@ fn admit(brain: &Brain, session: &mut Session, grant: &ReviewGrant, i: usize, cl
         review.activity();
         if clip.kind == FOLLOW {
             review.annotate(&u, "ensayo", false, now);
-            return;
+            return true;
         }
         review.retain(&u, "ensayo", now);
         review.annotate(&u, "ensayo", true, now);
-        let fetch = session.next().now_or_never().unwrap().unwrap();
+        let Some(delivery) = session.next().now_or_never() else {
+            return false;
+        };
+        let fetch = delivery.unwrap();
         assert_eq!(fetch.utterance_id, u.utterance_id);
         let other = Zeroizing::new((-1024i16).to_le_bytes().repeat(samples));
         assert!(session.accept(seal(&fetch, other).unwrap(), &clear, now));
@@ -370,6 +387,7 @@ fn admit(brain: &Brain, session: &mut Session, grant: &ReviewGrant, i: usize, cl
             None
         ));
     }
+    true
 }
 
 struct Run {
