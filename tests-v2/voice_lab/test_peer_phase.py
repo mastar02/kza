@@ -1,6 +1,7 @@
 """HF6-S synthetic test doubles. No model execution or external input."""
 
 from collections import Counter
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -320,9 +321,30 @@ PRE_CAP = {
 CAP_COVERAGE = "35caa7327afba234794c63a5e515212b62609602a176a0ce95d6930d4755c357"
 
 
+# 090db91b, 27786c1b and 84343251 have identical protocol sources. These
+# independent Git pins let the historical views run against the current tree.
+ML_INPUTS = ("crates/nexa-proto/proto/nexa/v1/ml.proto", "crates/nexa-proto/build.rs")
+LEGACY_PROTO = {
+    WIRE[2]: "966f9df1e29847a4fa057ea697e41ef870a628b6b79f2fa463b4cddcb09e827d",
+    "crates/nexa-proto/src/lib.rs": "6c3ebe0facdcf73b37c403e7dae9e8ff0f83ac5dbcbebb6dde239fa5eb1ef485",
+    ML_INPUTS[0]: "f2badb1eddc069ddbdf43b01fe43210072c851a411a4d67a593dbfcddef8ee24",
+    ML_INPUTS[1]: "68a9b41e9b9c53ec219ef21c9842a2a242b5207ac70727b8f4f4ac20e4522c0e",
+}
+
+# Intermediate Git revisions. e4448884 still had the draft recipe and
+# 1ca9b047 already redacted Debug but lacked the Spanish validator.
+DRAFT_RECIPE = {
+    ML_INPUTS[0]: "9f296ad88de9d87d17a5f73ea26819ce21386d19e56096ab014d08c871533a3b",
+}
+REDACTION_ONLY = {
+    WIRE[2]: "4cbf2a29efde7db74fc71457705e29e0a8c7259715acd24a83195bdaa7f78638",
+    "crates/nexa-proto/src/lib.rs": "56c3ddf673f87e55b0d5ed928fcc609dccb66fa433f40e7d1f28919c141d7c5d",
+}
+
 # Independently read from Git. Only these five existing audiod files differ
 # between 090db91b and 27786c1b. Six modules were introduced in between.
 HF25 = {
+    **LEGACY_PROTO,
     "runtime.rs": "08a68c9eaa54e52ce69911aa6272c831bea06d87f5d8e451fbfdd3a8a88c22b3",
     "echo.rs": "94c937dc040851f1968545150be70723500b701f52368a1d4a6895aabfa4a249",
     "endpoint.rs": "195bc95c5115c0d6a3e649c7e738eaac8c448852e555ca63555a5708ae56588b",
@@ -391,11 +413,17 @@ def _references():
         if ref == "a0f2d274":
             cap = (*extra, *CAP_ONLY)
             yield "090db91b", HF25, cap
-            yield "27786c1b", {}, (*cap, *TURN_CONTRACTS, *TURN_WIRE, *NEW_MODULES)
+            after_cut = (*cap, *TURN_CONTRACTS, *TURN_WIRE, *NEW_MODULES)
+            yield "27786c1b", LEGACY_PROTO, after_cut
+            yield "c58e75da", {}, (*after_cut, *ML_INPUTS)
 
 
 def _key(name):
-    return name if name in (*HF5_DOCUMENTS, *WIRE, *TURN_WIRE) else NATIVE + name
+    return (
+        name
+        if name in (*HF5_DOCUMENTS, *WIRE, *TURN_WIRE, *ML_INPUTS)
+        else NATIVE + name
+    )
 
 
 def _view(monkeypatch, overlay):
@@ -470,12 +498,13 @@ def test_new_floor_requires_all_the_paired_s16_sources(
     [
         pytest.param(overlay, name, id=f"{ref}-{name}")
         for ref, overlay, extra in _references()
-        if ref in ("090db91b", "27786c1b")
+        if ref in ("090db91b", "27786c1b", "c58e75da")
         for name in (
             *CORE,
             *HF5_DOCUMENTS,
             *extra,
             *((*TURN_CONTRACTS, *TURN_WIRE) if ref == "090db91b" else ()),
+            *(ML_INPUTS if ref != "c58e75da" else ()),
         )
     ],
 )
@@ -495,7 +524,9 @@ def test_cap_inventory_requires_regular_files(monkeypatch, overlay, name, file_c
         study._source()
 
 
-@pytest.mark.parametrize("name", (*TURN_CONTRACTS, *TURN_WIRE, *NEW_MODULES))
+@pytest.mark.parametrize(
+    "name", (*TURN_CONTRACTS, *TURN_WIRE, *NEW_MODULES, *ML_INPUTS)
+)
 def test_original_cap_cannot_take_just_one_new_dependency(monkeypatch, name):
     monkeypatch.setattr(hf, "_source", dict)
     pins, absent = _view(monkeypatch, HF25)
@@ -506,6 +537,45 @@ def test_original_cap_cannot_take_just_one_new_dependency(monkeypatch, name):
         del pins[target]  # Substitute the current Git blob.
     else:
         pins[target] = sha(b"unregistered")
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+
+
+@pytest.mark.parametrize("overlay", [HF25, LEGACY_PROTO], ids=["090db91b", "27786c1b"])
+@pytest.mark.parametrize(
+    "choices",
+    [
+        pytest.param(flags, id="".join("B" if b else "A" for b in flags))
+        for flags in product((False, True), repeat=len(LEGACY_PROTO))
+    ],
+)
+def test_only_matching_proto_trees_belong_to_each_runtime(
+    monkeypatch, overlay, choices
+):
+    monkeypatch.setattr(hf, "_source", dict)
+    root = study.exp.ROOT
+    pins, _ = _view(monkeypatch, overlay)
+    # The four changed files must move together, and only after HF31.
+    for name, current in zip(LEGACY_PROTO, choices, strict=True):
+        if current:
+            del pins[root / name]
+    if not any(choices) or (all(choices) and overlay == LEGACY_PROTO):
+        assert study._source()["hf6"]
+    else:
+        with pytest.raises(Invalid, match="hf6_raw"):
+            study._source()
+
+
+@pytest.mark.parametrize(
+    "overlay", [HF25, LEGACY_PROTO, {}], ids=["090db91b", "27786c1b", "c58e75da"]
+)
+@pytest.mark.parametrize(
+    "partial", [DRAFT_RECIPE, REDACTION_ONLY], ids=["e4448884", "1ca9b047"]
+)
+def test_partial_spanish_review_is_rejected(monkeypatch, overlay, partial):
+    monkeypatch.setattr(hf, "_source", dict)
+    pins, _ = _view(monkeypatch, overlay)
+    pins.update({study.exp.ROOT / key: value for key, value in partial.items()})
     with pytest.raises(Invalid, match="hf6_raw"):
         study._source()
 
@@ -524,6 +594,10 @@ def test_cap_and_margin_match_independent_git_inventories(monkeypatch):
         (
             "27786c1b",
             "fa162b3ed5d7f40e80449641cc183d286e5f2755c6911e4ed06ac8f6474537f0",
+        ),
+        (
+            "c58e75da",
+            "c3aaf42c8d3841ac36ee00632b66bf584a4d49a989a7ca0b105bbbb1f3cd93f4",
         ),
     ):
         overlay, extra = next(
@@ -583,11 +657,12 @@ def test_cli_with_doubles_reuse_and_verified_without_engine(
     monkeypatch.setattr(hf, "peaks", lambda *_: pytest.fail("unexpected inference"))
     assert study.main([*args, "--verify", seal]) == 0
     # Even identical inputs, peaks and Git labels cannot transfer a report
-    # between the two valid producer inventories.
-    with monkeypatch.context() as prior:
-        _view(prior, HF25)
-        with pytest.raises(Invalid, match="hf6_replay"):
-            study.run(root, out, seal)
+    # from the Spanish wire to either historical inventory.
+    for overlay in (HF25, LEGACY_PROTO):
+        with monkeypatch.context() as prior:
+            _view(prior, overlay)
+            with pytest.raises(Invalid, match="hf6_replay"):
+                study.run(root, out, seal)
     assert study.main(args) == 2
     assert study.main([*args, "--verify", "a" * 64]) == 2
     assert study.main([*args, "--verify", ""]) == 2

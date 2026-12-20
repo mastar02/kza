@@ -131,6 +131,18 @@ CAPPED_WIRE = {
 AFTER_CUT_RUNTIME = "0d483882dc8d60bf301e229420dac59169a52ae56bb8a29f94bff93c2879707e"
 CAPPED_INVENTORY = "562b1f6f25ec0cca00fd946844baa3d615da16dd5a6ecd2c99bc4e8a018b1dab"
 AFTER_CUT_INVENTORY = "fa162b3ed5d7f40e80449641cc183d286e5f2755c6911e4ed06ac8f6474537f0"
+# c58e75da adds an opt-in private diagnostic and redacted Debug impls.
+# Its HF31 producer and review ingress are unchanged. Bind ml.proto and
+# the generator on all three trees, even when absent from legacy reports.
+CAPPED_ML = {
+    "crates/nexa-proto/proto/nexa/v1/ml.proto": "f2badb1eddc069ddbdf43b01fe43210072c851a411a4d67a593dbfcddef8ee24",
+    "crates/nexa-proto/build.rs": "68a9b41e9b9c53ec219ef21c9842a2a242b5207ac70727b8f4f4ac20e4522c0e",
+}
+RT55_WIRE = {
+    **CAPPED_WIRE,
+    "crates/nexa-proto/src/review_wire.rs": "25b2dfe2bdaace319d54d3e3a184563d1135c2519afd3a93655b7cf7fc3c9007",
+}
+RT55_INVENTORY = "c3aaf42c8d3841ac36ee00632b66bf584a4d49a989a7ca0b105bbbb1f3cd93f4"
 TURN_INPUTS = (
     "echo.rs",
     "endpoint.rs",
@@ -197,7 +209,15 @@ def _bind_capped(base, baseline, after_cut):
     else:
         require(all(not p.exists() and not p.is_symlink() for p in added), "hf6_raw")
     extra = {p.relative_to(exp.ROOT).as_posix(): _raw_pin(p) for p in paths}
-    expected = AFTER_CUT_INVENTORY if after_cut else CAPPED_INVENTORY
+    wire = {k: _raw_pin(exp.ROOT / k) for k in CAPPED_WIRE}
+    ml = {k: _raw_pin(exp.ROOT / k) for k in CAPPED_ML}
+    if after_cut and wire == RT55_WIRE:
+        extra.update(ml)
+        expected = RT55_INVENTORY
+    else:
+        require(wire == CAPPED_WIRE and ml == CAPPED_ML, "hf6_raw")
+        expected = AFTER_CUT_INVENTORY if after_cut else CAPPED_INVENTORY
+    baseline.update(wire)
     require(sha(encode(baseline | extra)) == expected, "hf6_raw")
     # Preserve the original HF25 report keys after checking its full tree.
     if after_cut:
@@ -243,10 +263,8 @@ def _source():
         ):
             files = MARGIN_FILES
         expected = {base / name: pin for name, pin in files.items()}
-        if signature == CAPPED_BASE:
-            expected.update({exp.ROOT / name: pin for name, pin in CAPPED_WIRE.items()})
-            if _raw_pin(runtime) == AFTER_CUT_RUNTIME:
-                expected[runtime] = AFTER_CUT_RUNTIME
+        if signature == CAPPED_BASE and _raw_pin(runtime) == AFTER_CUT_RUNTIME:
+            expected[runtime] = AFTER_CUT_RUNTIME
         for path, pin in expected.items():
             require(_raw_pin(path) == pin, "hf6_raw")
             baseline[path.relative_to(exp.ROOT).as_posix()] = pin
