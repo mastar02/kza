@@ -512,19 +512,28 @@ def _key(name):
     )
 
 
+# Only exact historical pin sets may hide files from the current tree.
+# Explicit mutations stay visible, including empty or invalid pins.
+_LAYOUTS = {frozenset(pins.items()): files for _, pins, files in _references()}
+
+
 def _view(monkeypatch, overlay):
     root = study.exp.ROOT
     original = study.exp.digest
     pins = {root / _key(key): value for key, value in overlay.items()}
-    monkeypatch.setattr(study.exp, "digest", lambda p: pins.get(p) or original(p))
+    monkeypatch.setattr(
+        study.exp, "digest", lambda p: pins[p] if p in pins else original(p)
+    )
     absent = set()
-    if overlay == HF25:
-        absent.update(root / _key(name) for name in NEW_MODULES)
-    if overlay not in ({}, LEGACY_PROTO):
-        absent.update(root / _key(name) for name in (*QUIET_MODULES, *QUIET_DIRS))
-    if overlay not in ({}, LEGACY_PROTO, BEFORE_LP131, BEFORE_LP131 | LEGACY_PROTO):
-        pins[root / _key(HANDOFF)] = BEFORE_HF135[HANDOFF]
-        absent.update(root / _key(name) for name in (HANDOFF_DIR, HF128))
+    files = _LAYOUTS.get(frozenset(overlay.items()))
+    if files is not None:
+        if overlay == HF25:
+            absent.update(root / _key(name) for name in NEW_MODULES)
+        if QUIET_MODULES[0] not in files:
+            absent.update(root / _key(name) for name in (*QUIET_MODULES, *QUIET_DIRS))
+        if HF128 not in files:
+            pins.setdefault(root / _key(HANDOFF), BEFORE_HF135[HANDOFF])
+            absent.update(root / _key(name) for name in (HANDOFF_DIR, HF128))
     if absent:
         exists, regular, directory = Path.exists, Path.is_file, Path.is_dir
         monkeypatch.setattr(Path, "is_dir", lambda p: p not in absent and directory(p))
@@ -685,13 +694,13 @@ def test_original_cap_cannot_take_just_one_new_dependency(monkeypatch, name):
     [
         HF25,
         HF31,
-        HF65 | LEGACY_PROTO,
-        BEFORE_HF81 | LEGACY_PROTO,
-        BEFORE_HF84 | LEGACY_PROTO,
-        BEFORE_VF107 | LEGACY_PROTO,
-        BEFORE_HF135 | LEGACY_PROTO,
-        BEFORE_LP131 | LEGACY_PROTO,
-        LEGACY_PROTO,
+        BEFORE_HF76,
+        BEFORE_HF81,
+        BEFORE_HF84,
+        BEFORE_VF107,
+        BEFORE_HF135,
+        BEFORE_LP131,
+        {},
     ],
     ids=[
         "090db91b",
@@ -718,6 +727,10 @@ def test_only_matching_proto_trees_belong_to_each_runtime(
     monkeypatch.setattr(hf, "_source", dict)
     root = study.exp.ROOT
     pins, _ = _view(monkeypatch, overlay)
+    # Start with a known topology, then substitute protocol files explicitly.
+    if overlay == BEFORE_HF76:
+        pins.update({root / _key(name): digest for name, digest in HF65.items()})
+    pins.update({root / name: digest for name, digest in LEGACY_PROTO.items()})
     # The four protocol files must move together. HF25 predates RT55 and
     # HF65 requires all four changed files.
     for name, current in zip(LEGACY_PROTO, choices, strict=True):
@@ -877,6 +890,47 @@ def test_rejected_verifier_revisions_match_their_git_trees(
     info = study._source()["hf6"]
     assert _full_signature(info | {_key("runtime.rs"): runtime}) == signature
     pins[study.exp.ROOT / _key("runtime.rs")] = runtime
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+
+
+@pytest.mark.parametrize(
+    "overlay",
+    [
+        {HANDOFF: sha(b"edited")},
+        {HANDOFF: ""},
+        BEFORE_LP131 | {HANDOFF: sha(b"edited")},
+        BEFORE_LP131 | {HF128: sha(b"edited")},
+        {QUIET_MODULES[-1]: ""},
+    ],
+    ids=("parent", "empty", "edited-vf-parent", "edited-vf-child", "empty-ticket"),
+)
+def test_explicit_override_cannot_downgrade_or_restore_a_pin(monkeypatch, overlay):
+    monkeypatch.setattr(hf, "_source", dict)
+    root = study.exp.ROOT
+    pins, absent = _view(monkeypatch, overlay)
+    assert not absent
+    assert pins == {root / _key(name): value for name, value in overlay.items()}
+    assert all(study.exp.digest(path) == value for path, value in pins.items())
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+
+
+def test_repinning_the_current_handoff_keeps_the_live_tree(monkeypatch):
+    monkeypatch.setattr(hf, "_source", dict)
+    digest = study.exp.digest(study.exp.ROOT / _key(HANDOFF))
+    _view(monkeypatch, {HANDOFF: digest})
+    assert _full_signature(study._source()["hf6"]) == GIT_INVENTORIES[HF135_LP]
+
+
+@pytest.mark.parametrize("overlay", (BEFORE_VF107, BEFORE_HF135), ids=("hf84", "vf107"))
+def test_missing_handoff_tree_rejects_linked_runtime_parent(monkeypatch, overlay):
+    monkeypatch.setattr(hf, "_source", dict)
+    _view(monkeypatch, overlay)
+    folder = study.exp.ROOT / _key(HANDOFF_DIR)
+    assert not folder.exists()
+    original = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda p: p == folder.parent or original(p))
     with pytest.raises(Invalid, match="hf6_raw"):
         study._source()
 

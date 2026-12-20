@@ -240,14 +240,13 @@ def _raw_pin(path):
 
 def _bind_handoff(base, baseline):
     folder = base / "runtime/primary_handoff_tests"
-    require(not folder.is_symlink(), "hf6_raw")
+    require(not folder.parent.is_symlink() and not folder.is_symlink(), "hf6_raw")
     if not folder.exists():
         return
     module = folder / "hf128.rs"
     require(
         baseline.get("crates/nexa-audiod/src/runtime.rs")
         in (VF107_RUNTIME, LP131_RUNTIME)
-        and not folder.parent.is_symlink()
         and folder.is_dir()
         and set(folder.iterdir()) == {module},
         "hf6_raw",
