@@ -64,7 +64,8 @@ pub(super) fn pending_context(segment: &str) -> bool {
             .trim_end_matches(SENTENCE_END)
             .rsplit(SENTENCE_END)
             .next()
-            .is_some_and(operation_topic)
+            .and_then(report_topic)
+            .is_some()
 }
 
 /// Check both completed replies and individual segments before release.
@@ -168,12 +169,21 @@ fn clause(part: &str, span: usize) -> bool {
     let plain = words(part);
     let tokens: Vec<_> = plain.split_whitespace().collect();
     let separates = |w: &&str| matches!(*w, "pero" | "sino" | "aunque" | "y" | "e");
-    // Only these nouns need a second view with accents: "mandé" reports
-    // a past action, whereas "mande" can be a suggestion or instruction.
+    // Check complete reports with accents: "mandé" and "dejé" are
+    // past actions, whereas "mande" and "deje" can be instructions.
     if tokens.iter().any(|w| {
         matches!(
             *w,
-            "orden" | "comando" | "apagado" | "encendido" | "cambio" | "ajuste"
+            "orden"
+                | "comando"
+                | "apagado"
+                | "encendido"
+                | "cambio"
+                | "ajuste"
+                | "luz"
+                | "luces"
+                | "lampara"
+                | "lamparas"
         )
     }) {
         let exact = normalize_utterance(part);
@@ -199,26 +209,99 @@ fn exact_words(text: &str) -> Vec<&str> {
         .collect()
 }
 
-fn operation_topic(sentence: &str) -> bool {
-    operation_noun(&exact_words(&normalize_utterance(sentence)))
+enum Topic {
+    Operation,
+    Lighting(&'static str),
+}
+
+fn report_topic(sentence: &str) -> Option<Topic> {
+    let normalized = normalize_utterance(sentence);
+    let noun = exact_words(&normalized);
+    if operation_noun(&noun) {
+        Some(Topic::Operation)
+    } else {
+        lighting_noun(&noun).map(Topic::Lighting)
+    }
+}
+
+// The whole noun must denote a light. A room is syntactic context only,
+// never a device lookup. "La luz del sol" and "luz verde" are unrelated.
+fn lighting_noun(noun: &[&str]) -> Option<&'static str> {
+    let (clitic, place) = match noun {
+        ["la", "luz" | "lámpara", place @ ..] => ("la", place),
+        ["las", "luces" | "lámparas", place @ ..] => ("las", place),
+        _ => return None,
+    };
+    (place.is_empty() || (place.len() <= 3 && crate::Brain::names_light_location(&place.join(" "))))
+        .then_some(clitic)
+}
+
+// Both the transitive and the result construction require the entire
+// object here, or a matching antecedent in the immediately preceding
+// sentence. A free "la restablecí" could refer to a password.
+fn lighting_report(body: &[&str], antecedent: Option<&str>) -> bool {
+    let body = body.strip_prefix(&["ya"]).unwrap_or(body);
+    let target = |noun: &[&str]| match antecedent {
+        None => lighting_noun(noun).is_some(),
+        Some(_) => noun.is_empty(),
+    };
+    match body {
+        ["restablecida"] => return antecedent == Some("la"),
+        ["restablecidas"] => return antecedent == Some("las"),
+        [noun @ .., "quedó" | "quedaron", "sin", "corriente"]
+        | [
+            noun @ ..,
+            "ha" | "han",
+            "sido",
+            "restablecida" | "restablecidas",
+        ]
+        | [
+            noun @ ..,
+            "quedó" | "quedaron" | "fue" | "fueron",
+            "restablecida" | "restablecidas",
+        ] => {
+            return target(noun.strip_suffix(&["ya"]).unwrap_or(noun));
+        }
+        _ => (),
+    }
+    let predicate = match antecedent {
+        Some(clitic) => body.strip_prefix(&[clitic]).unwrap_or_default(),
+        None => body,
+    };
+    match predicate {
+        ["restablecí", noun @ ..]
+        | ["he", "restablecido", noun @ ..]
+        | ["dejé", noun @ .., "sin", "corriente"]
+        | ["he", "dejado", noun @ .., "sin", "corriente"] => target(noun),
+        _ => false,
+    }
 }
 
 // "¿La orden para apagar la luz? Ya ha sido ejecutada." Neither half
 // asserts a device change by itself. Require the exact same noun and
 // result as in a single clause. Never look past a denial or explanation.
 fn detached_report(text: &str) -> bool {
-    let mut topic = false;
+    let mut topic = None;
     for sentence in text.split_inclusive(SENTENCE_END) {
         if !sentence.chars().any(char::is_alphanumeric) {
             continue; // e.g. the remaining two periods of an ellipsis
         }
-        if topic && !sentence.contains(['¿', '?']) {
+        if let Some(subject) = topic.take()
+            && !sentence.contains(['¿', '?'])
+        {
             let normalized = normalize_utterance(sentence);
-            if completed(without_success_suffix(&exact_words(&normalized))) {
+            let tokens = exact_words(&normalized);
+            let body = without_success_suffix(&tokens);
+            if match subject {
+                Topic::Operation => completed(body),
+                Topic::Lighting(clitic) => lighting_report(body, Some(clitic)),
+            } {
                 return true;
             }
         }
-        topic = sentence.ends_with(SENTENCE_END) && operation_topic(sentence);
+        if sentence.ends_with(SENTENCE_END) {
+            topic = report_topic(sentence);
+        }
     }
     false
 }
@@ -238,6 +321,9 @@ fn reported_operation(tokens: &[&str]) -> bool {
         _ => tokens,
     };
     let body = without_success_suffix(body);
+    if lighting_report(body, None) {
+        return true;
+    }
     // At most two modifiers, two auxiliaries and a result, before or
     // after the noun. A reported send is itself a claim even if no
     // device outcome is promised.
@@ -478,6 +564,83 @@ mod tests {
     fn check(expected: bool, cases: &[&str]) {
         for (index, text) in cases.iter().enumerate() {
             assert_eq!(claims_home_change(text), expected, "case {index}");
+        }
+    }
+
+    #[test]
+    fn completed_supply_reports_require_the_whole_lighting_object() {
+        check(
+            true,
+            &[
+                "Ya restablecí la luz.",
+                "Te confirmo que he restablecido la lámpara de la cocina.",
+                "He dejado las luces del hall sin corriente.",
+                "Las lámparas del escritorio quedaron sin corriente.",
+                "La luz del living fue restablecida.",
+                "La luz del living ya ha sido restablecida.",
+                "No pude verificar el consumo, pero ya dejé la luz sin corriente.",
+                "Por ejemplo, «No hice cambios». Ya restablecí la luz del living.",
+            ],
+        );
+        check(
+            false,
+            &[
+                "Yo lo hice.",
+                "Ya la restablecí.",
+                "Restablecí la contraseña.",
+                "La conexión ya ha sido restablecida.",
+                "La luz del sol ha sido restablecida en la foto.",
+                "Deje la luz sin corriente.",
+                "¿Ya dejé la luz sin corriente?",
+                "No sé si restablecí la luz del hall.",
+                "La lámpara no quedó sin corriente.",
+                "Si la luz quedó sin corriente, el circuito está abierto.",
+                "Ojalá se haya restablecido la luz.",
+                "Se restableció la luz en todo el barrio.",
+                "Restablecí la luz del sol en la foto.",
+                "La luz del escritorio quedó sin corriente porque hubo un corte.",
+                "La frase «He dejado la luz sin corriente» está en pasado.",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_light_topic_retains_one_predicate_but_never_an_unrelated_result() {
+        let lead = "¿Las luces del escritorio?";
+        assert!(pending_context(lead));
+        assert!(!claims_home_change(lead));
+        for result in [
+            "Ya las he restablecido.",
+            "Restablecidas.",
+            "Quedaron sin corriente.",
+            "Ya las dejé sin corriente.",
+        ] {
+            assert!(!claims_home_change(result));
+            let report = format!("{lead} {result}");
+            assert!(claims_home_change(&report));
+            assert!(!pending_context(&report));
+            assert!(!claims_home_change(&format!("Por ejemplo, «{report}».")));
+        }
+        for tail in [
+            "No las restablecí.",
+            "¿Ya las restablecí?",
+            "Ya la restablecí.",
+            "Tal vez las restablecí.",
+            "Ya fue ejecutada.",
+            "Es una pregunta. Ya las restablecí.",
+            "¿Restablecidas?",
+            "La contraseña ha sido restablecida.",
+        ] {
+            assert!(!claims_home_change(&format!("{lead} {tail}")));
+        }
+        for other in [
+            "¿La contraseña del servidor?",
+            "¿La luz del sol?",
+            "¿Cómo funciona la luz del escritorio?",
+            "Te hablo de la luz del hall.",
+        ] {
+            assert!(!pending_context(other));
+            assert!(!claims_home_change(&format!("{other} Ya la restablecí.")));
         }
     }
 

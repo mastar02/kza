@@ -1,6 +1,11 @@
-//! The worker can only load the three signed-off BA1 synthetic banks.
+//! The ignored test selects either the three BA1 banks or VD54.
+//! The schedule cannot change the bank, prefix or receipt schema.
 //! Read the authenticated bytes once. Text and intent remain in the scorer.
-use super::{Result, array::Waves, sha};
+use super::{
+    Result,
+    array::{Prefix, Waves},
+    sha,
+};
 use nexa_audiod::dsp::FRAME_SAMPLES;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,6 +16,40 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+#[path = "input/design.rs"]
+mod design;
+
+#[derive(Clone, Copy)]
+pub(super) enum Trial {
+    Ba1(Prefix),
+    VoiceDesign,
+}
+
+impl Trial {
+    pub(super) fn prefix(self) -> Prefix {
+        match self {
+            Self::Ba1(prefix) => prefix,
+            Self::VoiceDesign => Prefix::Original,
+        }
+    }
+
+    pub(super) fn schema(self, rig: &'static str) -> &'static str {
+        match self {
+            Self::Ba1(_) => rig,
+            Self::VoiceDesign => "nexa-synthetic-journey-vd54-r1",
+        }
+    }
+
+    fn file(self, path: &Path, pin: &str) -> Result<Vec<u8>> {
+        match self {
+            Self::Ba1(_) => bytes(path, pin),
+            Self::VoiceDesign => design::bytes(path, pin),
+        }
+    }
+}
+
+type Bank = HashMap<String, (&'static str, Entry)>;
 
 const BANKS: [(&str, &str); 3] = [
     (
@@ -56,25 +95,33 @@ fn uid() -> u32 {
     rustix::process::getuid().as_raw()
 }
 
-fn private(path: &Path) -> Result {
+fn private(path: &Path, trial: Trial) -> Result {
     let mode = path.symlink_metadata()?;
     if !mode.is_dir()
         || path.canonicalize()? != path
         || mode.uid() != uid()
         || mode.mode() & 0o777 != 0o700
+        || (matches!(trial, Trial::VoiceDesign) && mode.mode() & 0o7000 != 0)
     {
         return Err("expected a private laboratory directory".into());
     }
     Ok(())
 }
 
-fn bytes(path: &Path, pin: &str) -> Result<Vec<u8>> {
+fn open_file(path: &Path) -> Result<File> {
     // Never wait for a FIFO or follow a link instead of reading a waveform.
     use rustix::fs::OFlags;
-    let fd = OpenOptions::new()
+    Ok(OpenOptions::new()
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(path)?;
+        .open(path)?)
+}
+
+fn bytes(path: &Path, pin: &str) -> Result<Vec<u8>> {
+    checked_bytes(open_file(path)?, pin)
+}
+
+fn checked_bytes(fd: File, pin: &str) -> Result<Vec<u8>> {
     let meta = fd.metadata()?;
     const MAX: u64 = 2_097_152;
     if !meta.is_file() || meta.uid() != uid() || meta.len() > MAX || meta.nlink() != 1 {
@@ -124,7 +171,8 @@ fn waves(bytes: &[u8], samples: usize, scene: Scene) -> Result<Waves> {
 pub(super) struct Source {
     root: PathBuf,
     runtime: PathBuf,
-    bank: HashMap<String, (&'static str, Entry)>,
+    bank: Bank,
+    pub(super) trial: Trial,
     pub(super) rows: Vec<Case>,
 }
 
@@ -147,12 +195,42 @@ fn schedule(raw: &[u8]) -> Result<Vec<Case>> {
     Ok(rows)
 }
 
+fn ba1(root: &Path) -> Result<Bank> {
+    let mut bank = HashMap::new();
+    for (split, pin) in BANKS {
+        let dir = root.join(split);
+        if dir.canonicalize()? != dir {
+            return Err("linked synthetic bank".into());
+        }
+        for line in std::str::from_utf8(&bytes(&dir.join("manifest.jsonl"), pin)?)?.lines() {
+            let v: Entry = serde_json::from_str(line)?;
+            if !v.id.starts_with(split)
+                || !v.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || bank.insert(v.id.clone(), (split, v)).is_some()
+            {
+                return Err("invalid BA1 bank identity".into());
+            }
+        }
+    }
+    if bank.len() != 1204 {
+        return Err("schedule outside BA1".into());
+    }
+    Ok(bank)
+}
+
+fn ensure_membership(rows: &[Case], bank: &Bank) -> Result {
+    if rows.iter().any(|case| !bank.contains_key(&case.id)) {
+        return Err("schedule outside synthetic bank".into());
+    }
+    Ok(())
+}
+
 impl Source {
-    pub(super) fn open() -> Result<Self> {
+    pub(super) fn open(trial: Trial) -> Result<Self> {
         let root = PathBuf::from(std::env::var("NEXA_FJ_ROOT")?);
         let runtime = PathBuf::from(std::env::var("NEXA_FJ_RUN")?);
-        private(&root)?;
-        private(&runtime)?;
+        private(&root, trial)?;
+        private(&runtime, trial)?;
         if runtime.parent() != Some(Path::new("/tmp"))
             || !runtime
                 .file_name()
@@ -173,33 +251,17 @@ impl Source {
         {
             return Err("missing private ASR fixture".into());
         }
-        let rows = schedule(&bytes(
-            &runtime.join("input.json"),
-            &std::env::var("NEXA_FJ_PIN")?,
-        )?)?;
-        let mut bank = HashMap::new();
-        for (split, pin) in BANKS {
-            let dir = root.join(split);
-            if dir.canonicalize()? != dir {
-                return Err("linked synthetic bank".into());
-            }
-            for line in std::str::from_utf8(&bytes(&dir.join("manifest.jsonl"), pin)?)?.lines() {
-                let v: Entry = serde_json::from_str(line)?;
-                if !v.id.starts_with(split)
-                    || !v.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    || bank.insert(v.id.clone(), (split, v)).is_some()
-                {
-                    return Err("invalid BA1 bank identity".into());
-                }
-            }
-        }
-        if bank.len() != 1204 || rows.iter().any(|c| !bank.contains_key(&c.id)) {
-            return Err("schedule outside BA1".into());
-        }
+        let raw = trial.file(&runtime.join("input.json"), &std::env::var("NEXA_FJ_PIN")?)?;
+        let (rows, bank) = match trial {
+            Trial::Ba1(_) => (schedule(&raw)?, ba1(&root)?),
+            Trial::VoiceDesign => (design::schedule(&raw)?, design::bank(&root)?),
+        };
+        ensure_membership(&rows, &bank)?;
         Ok(Self {
             root,
             runtime,
             bank,
+            trial,
             rows,
         })
     }
@@ -227,10 +289,13 @@ impl Source {
 
     pub(super) fn input(&self, case: &Case) -> Result<Waves> {
         let (split, v) = self.bank.get(&case.id).ok_or("unknown synthetic case")?;
-        let raw = bytes(
-            &self.root.join(split).join(format!("{}.wav", v.id)),
-            &v.sha256,
-        )?;
+        let dir = match self.trial {
+            Trial::Ba1(_) => self.root.join(split),
+            Trial::VoiceDesign => design::directory(&self.root)?,
+        };
+        let raw = self
+            .trial
+            .file(&dir.join(format!("{}.wav", v.id)), &v.sha256)?;
         waves(&raw, v.samples, case.scene)
     }
 }

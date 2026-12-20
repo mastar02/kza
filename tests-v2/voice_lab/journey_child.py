@@ -96,6 +96,23 @@ async def native(binary, runtime, env, count, *, test=src.TEST):
     """Run one caller-authenticated synthetic block; the caller bounds fan-out."""
     require(type(count) is int and 1 <= count <= 80, "fj_batch")
     src.wire_schema(test)
+    return await _spawn(binary, runtime, env, count, test)
+
+
+async def design(binary, runtime, env, count):
+    """Run only the blind VD54 test, without expanding the FJ1 contract."""
+    require(type(count) is int and 1 <= count <= 80, "fj_batch")
+    return await _spawn(
+        binary, runtime, env, count, "journey::live_synthetic_voice_design"
+    )
+
+
+async def _spawn(binary, runtime, env, count, test):
+    require(
+        type(test) is str
+        and test in (src.TEST, src.MARGIN_TEST, "journey::live_synthetic_voice_design"),
+        "fj_binary",
+    )
     start = time.perf_counter_ns()
     try:
         # Synchronous spawn makes ownership unambiguous before the first

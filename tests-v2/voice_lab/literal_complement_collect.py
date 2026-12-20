@@ -11,8 +11,9 @@ from hybrid_run import encode, sha
 import literal_complement_inputs as inputs
 import literal_complement_run as reader
 
-# Includes the tag for an accepted withdrawal and the full-range LP6 writer.
-INPUTS = "3b63f0058b5b5b05d124d9bb0543346ccf92444f05ec0932d9e87b971158141a"
+# Bind both FJ1 and its shared VD54 helpers, including the production-like
+# test binary pair. A new seal never changes the original measurements.
+INPUTS = "4c12e23e34d9df529500f5647890ede15c28d7eba60202154dad3b8262e0c5e0"
 READER = "16ea57a30a9771a8c2a83d1a0ca2c17c600e1d2f4a9fcb789849920b11a85d1e"
 
 
