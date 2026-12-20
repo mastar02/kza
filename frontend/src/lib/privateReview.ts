@@ -585,7 +585,7 @@ const lights = {
 
 // Surface vetoes only, after checking the literal initial name. Avoid
 // RegExp's retained input and never supply a verb or target from this text.
-const polite = new Set(['podes', 'puedes', 'podrias', 'podria', 'podre'])
+const polite = new Set(['podes', 'puedes', 'podrias'])
 const interrogatives = new Set(['que', 'quien', 'quienes', 'como', 'cuando', 'donde', 'adonde',
   'cual', 'cuales', 'cuanto', 'cuanta', 'cuantos', 'cuantas', 'si'])
 
@@ -614,6 +614,8 @@ function unsupportedEffectText(text: string) {
       if (question && !courtesy) return true
       if (courtesy) continue
     }
+    // An unmarked first-person question can survive ASR without punctuation.
+    if (['puedo', 'podre', 'podria'].includes(segment)) return true
     // A prohibition or an explicit request to pay cannot support a light effect.
     if (['nadie', 'nada', 'paga', 'pagad', 'pagar'].includes(segment)) return true
     if (!['por', 'favor', 'porfa'].includes(segment)) content = true

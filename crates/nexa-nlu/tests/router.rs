@@ -58,6 +58,67 @@ fn mixed_punctuation_preserves_questions_and_polite_requests() {
 }
 
 #[test]
+fn a_question_about_speakers_ability_does_not_delegate_the_action() {
+    use nexa_nlu::grammar::InferredActionLimit;
+    let router = RouterEngine::default();
+    for modal in ["podré", "podre", "podría", "podria", "puedo"] {
+        for action in [
+            "apagar la luz",
+            "prender el escritorio",
+            "encender el aire",
+            "poner la luz al 40 por ciento",
+        ] {
+            for text in [
+                format!("Nexa, ¿{modal} {action}?"),
+                format!("¿Nexa, {modal} {action}"),
+                format!("Nexa, buenos días, {modal} {action}."),
+                format!("Nexa, {modal} {action}"),
+                format!("Nexa… {modal} {action} ahora"),
+            ] {
+                let mut turn = router.route(&text, clear_wake());
+                assert!(
+                    matches!(
+                        turn.route,
+                        Route::SlowLlm | Route::Rejected | Route::HomeClarification(_)
+                    ),
+                    "{text}: {:?}",
+                    turn.route
+                );
+                assert!(!router.restrict_recovered_home(&mut turn), "{text}");
+                assert_eq!(
+                    router.inferred_action_limit(&text),
+                    InferredActionLimit::Block,
+                    "{text}"
+                );
+                assert!(
+                    router.inferred_home_command(&text, "escritorio").is_none(),
+                    "{text}"
+                );
+            }
+        }
+    }
+    for modal in ["podés", "puedes", "podrías", "podrias"] {
+        let text = format!("Nexa, ¿{modal} apagar la luz del living?");
+        let mut turn = router.route(&text, clear_wake());
+        assert!(
+            matches!(turn.route, Route::Domotics(ref command)
+            if command.operation == Operation::Off && command.room.as_deref() == Some("living")),
+            "{text}"
+        );
+        assert!(router.restrict_recovered_home(&mut turn), "{text}");
+        assert_eq!(
+            router.inferred_action_limit(&text),
+            InferredActionLimit::Standard,
+            "{text}"
+        );
+        assert!(
+            router.inferred_home_command(&text, "escritorio").is_some(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn an_optional_light_explanation_never_consumes_the_next_clause() {
     let router = RouterEngine::default();
     for verb in ["prendé", "apagá"] {
@@ -1664,7 +1725,7 @@ fn parses_room_as_light_shorthand_and_trailing_wake_word() {
             "escritorio",
         ),
         (
-            "Nexa, buenos días, podré prender la luz.",
+            "Nexa, buenos días, podrías prender la luz.",
             Operation::On,
             "escritorio",
         ),

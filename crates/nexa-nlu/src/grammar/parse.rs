@@ -31,9 +31,7 @@ pub(crate) fn parse_core(core: &str, source_room: Option<&str>) -> GrammarMatch 
             (!rest.is_empty() && tail.len() != rest.len()).then_some(rest)
         })
         .unwrap_or(folded.as_str());
-    let polite = ["podes ", "puedes ", "podrias ", "podria ", "podre "]
-        .iter()
-        .find_map(|lead| after_greeting.strip_prefix(lead));
+    let polite = super::guards::after_modal(after_greeting);
     // Test the full surface before discarding edge punctuation. A
     // trailing exclamation or period must not erase a question mark.
     let direct_question = core.contains(['¿', '?']);

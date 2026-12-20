@@ -166,10 +166,13 @@ async fn questions_quotes_and_subordinate_clauses_survive_vocative_pauses() -> R
 
 // "Podré" asks about the speaker's own future ability or permission.
 // "Podés" in the positive controls addresses the assistant instead.
-const FIRST_PERSON: [&str; 12] = [
+const FIRST_PERSON: &[&str] = &[
     "Nexa, podré apagar la luz",
     "Nexa, buenos días, podré apagar la luz.",
     "Nexa, ¿podré apagar la luz?",
+    "Nexa, ¿podría apagar la luz?",
+    "Nexa, podria apagar la luz.",
+    "Nexa, puedo apagar la luz",
     "Nexa, podre apagar la luz.",
     "¿Nexa, podré apagar la luz?",
     "¿Nexa, podré apagar la luz",
@@ -184,7 +187,7 @@ const FIRST_PERSON: [&str; 12] = [
 #[tokio::test]
 async fn corroboration_of_a_first_person_question_is_not_a_request() -> Result {
     let mut audit = Audit::default();
-    for text in FIRST_PERSON {
+    for &text in FIRST_PERSON {
         audit.check(text, Kind::MultiRateWake, text).await?;
     }
     audit.verify();
@@ -194,7 +197,7 @@ async fn corroboration_of_a_first_person_question_is_not_a_request() -> Result {
 #[tokio::test]
 async fn a_first_person_question_cannot_send_an_off_even_with_a_willing_model() -> Result {
     let mut audit = Audit::default();
-    for text in FIRST_PERSON {
+    for &text in FIRST_PERSON {
         audit.check(text, Kind::Command, "").await?;
     }
     audit.verify();
@@ -204,11 +207,12 @@ async fn a_first_person_question_cannot_send_an_off_even_with_a_willing_model() 
 #[tokio::test]
 async fn the_two_readers_must_agree_on_who_is_asked_to_act() -> Result {
     let mut audit = Audit::default();
-    let question = "Nexa, ¿podré apagar la luz?";
     let request = "Nexa, ¿podés apagar la luz?";
-    for (first, other) in [(question, request), (request, question)] {
-        audit.check(first, Kind::Command, other).await?;
-        audit.check(first, Kind::MultiRateWake, other).await?;
+    for &question in FIRST_PERSON {
+        for (first, other) in [(question, request), (request, question)] {
+            audit.check(first, Kind::Command, other).await?;
+            audit.check(first, Kind::MultiRateWake, other).await?;
+        }
     }
     audit.verify();
     Ok(())

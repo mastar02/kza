@@ -404,10 +404,10 @@ impl RouterEngine {
                 // "aprende" elisions, fragments or multiple spoken locations.
                 let plain = words(&core);
                 let mut tokens = plain.split_whitespace().peekable();
-                if matches!(
-                    tokens.peek(),
-                    Some(&("podes" | "puedes" | "podrias" | "podria" | "podre"))
-                ) {
+                if tokens
+                    .peek()
+                    .is_some_and(|word| grammar::addressed_modal(word))
+                {
                     tokens.next();
                 }
                 if tokens.next().and_then(grammar::action).is_none()

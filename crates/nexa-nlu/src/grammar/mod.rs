@@ -5,8 +5,8 @@ use crate::normalize::{strip_head, words};
 pub use explicit_settings::{direct_light_color, direct_light_setting};
 pub use guards::InferredActionLimit;
 pub(crate) use guards::{
-    has_deferral_time, inferred_action_limit, inferred_home_command, negative_light_switch,
-    non_immediate,
+    addressed_modal, has_deferral_time, inferred_action_limit, inferred_home_command,
+    negative_light_switch, non_immediate,
 };
 pub(crate) use lexicon::{action, entity_at};
 pub use light::{has_preposed_light_color, spoken_light_color};
