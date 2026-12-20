@@ -8,6 +8,8 @@ use tokio::sync::Notify;
 mod orders;
 #[path = "truth/topics.rs"]
 mod topics;
+#[path = "truth/voice_results.rs"]
+mod voice_results;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Route {
