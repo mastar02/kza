@@ -12,6 +12,7 @@ import logging
 import os
 from pathlib import Path
 import sys
+from types import MappingProxyType
 
 import delivery_echo_run as echo
 import delivery_signal_runs as runs
@@ -25,11 +26,13 @@ import separation_score as score
 import separation_words as words
 import voice_design_bank as bank
 
-TARGET = dict(
-    git="d32e6ea456f6402a0a3a295907f4c492d6e8b526",
-    binary="3292119c3b14014558b395c7af53079cf8e543f185ef17f805a20f7b6f9599dd",
-    path="target/release/build/nexa-brain/90a37590fc6ba927/out/voice_lab-90a37590fc6ba927",
-    test="echo63::synthetic_echo",
+TARGET = MappingProxyType(
+    dict(
+        git="d32e6ea456f6402a0a3a295907f4c492d6e8b526",
+        binary="3292119c3b14014558b395c7af53079cf8e543f185ef17f805a20f7b6f9599dd",
+        path="target/release/build/nexa-brain/90a37590fc6ba927/out/voice_lab-90a37590fc6ba927",
+        test="echo63::synthetic_echo",
+    )
 )
 OUT = "ss120-house"
 TABLE = "summary.json"
@@ -39,17 +42,28 @@ RECEIPTS = tuple(f"{order}-{arm}.jsonl" for order, arm in SLOTS)
 FILES = (*RECEIPTS, TABLE)
 
 
+def _directory(path):
+    try:
+        return (
+            isinstance(path, Path)
+            and path.is_absolute()
+            and path.is_dir()
+            and path == path.resolve(strict=True)
+        )
+    except (RuntimeError, OSError):
+        return False
+
+
 def _target(wt):
     require(
-        isinstance(wt, Path)
-        and wt.is_absolute()
-        and wt == wt.resolve(strict=True)
+        _directory(wt)
         and exp.ROOT != wt
         and echo.TEST == TARGET["test"]
         and echo._PATH.fullmatch(TARGET["path"]),
         "ss120u_target",
     )
     binary = wt / TARGET["path"]
+    require(binary.is_file(), "ss120u_build")
     stamp = echo.runner._stamp(binary)
     require(
         Path(echo.git(wt, "rev-parse", "--show-toplevel")) == wt
@@ -65,7 +79,7 @@ def _target(wt):
 def _source():
     require(
         simulate.ARMS == score.ARMS == words.ARMS == src.ARMS
-        and simulate.ORDERS == score.ORDERS == words.ORDERS
+        and simulate.ORDERS == score.ORDERS == words.ORDERS == ("forward", "reverse")
         and exp.digest(exp.LAB / "SEPARATION_REPLAY.md") == src.PLAN,
         "ss120u_protocol",
     )
@@ -100,15 +114,19 @@ def _stored(folder, pin):
 
 def _bindings(pin, grid, files, inputs):
     """Bind name, sequence, evidence and all clip metadata outside FT63."""
-    _, clips, passes = grid
+    cases, clips, passes = grid
     require(tuple(inputs) == tuple(files) == RECEIPTS, "ss120u_slots")
     result = {}
     for i, (name, (order, arm)) in enumerate(zip(RECEIPTS, SLOTS, strict=True)):
         keys = list(clips[arm])
+        require(
+            order in ("forward", "reverse") and keys == list(passes[order][arm]),
+            "ss120u_sequence",
+        )
         if order == "reverse":
             keys.reverse()
         positions = sha(
-            encode([(k, clips[arm][k], passes[order][arm][k]) for k in keys])
+            encode([(k, cases[k], clips[arm][k], passes[order][arm][k]) for k in keys])
         )
         result[name] = dict(
             count=len(keys),
@@ -136,9 +154,13 @@ def _materialize(root, pin, grid, source, target, cached):
     slots = _bindings(pin, grid, files, inputs)
     report = score.report(*grid, scores)
     require(
-        report["synthetic_only"] is report["diagnostic_only"] is True
+        type(report) is dict
+        and report.get("synthetic_only") is report.get("diagnostic_only") is True
+        and report.get("pilot", False)
+        is report.get("initial_trial_eligible", False)
+        is False
         and all(
-            report[k] is False
+            report.get(k) is False
             for k in (
                 "independent_validation",
                 "physical_actions_measured",
@@ -159,7 +181,7 @@ def _materialize(root, pin, grid, source, target, cached):
         initial_trial_eligible=False,
         physical_actions_measured=False,
         deadlines_observed=False,
-        target=TARGET,
+        target=dict(TARGET),
         source=source,
         plan=src.PLAN,
         inputs=words.GRID,
@@ -179,7 +201,7 @@ def _materialize(root, pin, grid, source, target, cached):
 
 def run(root, pin, *, wt=None, verify=None):
     require(
-        isinstance(root, Path) and root.is_absolute() and runs.provenance.digest(pin),
+        _directory(root) and runs.provenance.digest(pin),
         "ss120u_root",
     )
     require(

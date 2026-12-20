@@ -1,5 +1,6 @@
 """SS120-U. Fabricated BA1 labels and synthetic echo63 receipts only."""
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -24,7 +25,7 @@ def bundle(inputs, tmp_path, monkeypatch):
     f.parent.mkdir(parents=True)
     f.write_bytes(b"synthetic, never executed")
     f.chmod(0o700)
-    monkeypatch.setitem(lab.TARGET, "binary", sha(f.read_bytes()))
+    monkeypatch.setattr(lab, "TARGET", dict(lab.TARGET, binary=sha(f.read_bytes())))
 
     def git(cwd, *args):
         assert cwd == wt
@@ -152,6 +153,16 @@ def test_slot_binding_does_not_rely_on_wire_alone(bundle, change):
         assert replaced != files[name]
         (b.folder / name).write_bytes(replaced)
         idx["outputs"][name] = sha(replaced)
+        # Rebuild every dependent metric and checksum, keeping just the
+        # original per-slot binding. The wire accepts the new order.
+        files[name] = replaced
+        changed = lab._materialize(b.root, PIN, b.grid, idx["source"], None, files)
+        new = lab.runs._load_pass(changed[lab.INDEX])
+        assert new["slots"][name]["binding"] != idx["slots"][name]["binding"]
+        (b.folder / lab.TABLE).write_bytes(changed[lab.TABLE])
+        idx["outputs"][lab.TABLE] = sha(changed[lab.TABLE])
+        new["slots"][name]["binding"] = idx["slots"][name]["binding"]
+        assert encode(new) == encode(idx)
     elif change == "summary":
         raw = encode({"synthetic_only": False})
         (b.folder / lab.TABLE).write_bytes(raw)
@@ -164,7 +175,7 @@ def test_slot_binding_does_not_rely_on_wire_alone(bundle, change):
     assert len(b.calls) == 8
 
 
-def test_stale_after_sampling_and_interrupt_never_publish(bundle, monkeypatch, capsys):
+def test_stale_after_sampling_and_failure_never_publish(bundle, monkeypatch, capsys):
     b = bundle
     original = lab.echo.execute
 
@@ -183,3 +194,74 @@ def test_stale_after_sampling_and_interrupt_never_publish(bundle, monkeypatch, c
     with pytest.raises(Invalid, match="ss120u_change"):
         lab.run(b.root, PIN, wt=b.wt)
     assert len(b.calls) == 8 and not b.folder.exists()
+
+
+@pytest.mark.parametrize(
+    "change", ["symlink", "missing", "root", "binary", "dirty", "revision", "toplevel"]
+)
+def test_target_requires_canonical_checked_release(bundle, monkeypatch, change):
+    b = bundle
+    wt = b.wt
+    if change == "missing":
+        wt = b.root / "missing"
+    if change == "symlink":
+        wt = b.root / "link"
+        wt.symlink_to(b.wt)
+    if change == "root":
+        wt = lab.exp.ROOT
+    if change == "binary":
+        b.exe.unlink()
+    original = lab.echo.git
+
+    def git(cwd, *args):
+        if (change, args[-1]) in {
+            ("dirty", "--untracked-files=all"),
+            ("revision", "HEAD"),
+            ("toplevel", "--show-toplevel"),
+        }:
+            return "changed"
+        return original(cwd, *args)
+
+    monkeypatch.setattr(lab.echo, "git", git)
+    why = (
+        "ss120u_target" if change in ("symlink", "missing", "root") else "ss120u_build"
+    )
+    with pytest.raises(Invalid, match=why):
+        lab.run(b.root, PIN, wt=wt)
+    assert not b.calls and not b.folder.exists()
+
+
+@pytest.mark.parametrize("change", ["initial_trial_eligible", "pilot", "missing"])
+def test_report_flags_cannot_grant_authority(bundle, monkeypatch, change):
+    b = bundle
+    report = dict(
+        synthetic_only=True,
+        diagnostic_only=True,
+        independent_validation=False,
+        physical_actions_measured=False,
+        deadlines_observed=False,
+        production_authorized_by_report=False,
+    )
+    if change == "missing":
+        report.pop("production_authorized_by_report")
+    else:
+        report[change] = True
+    monkeypatch.setattr(lab.score, "report", lambda *a: report)
+    with pytest.raises(Invalid, match="ss120u_status"):
+        lab.run(b.root, PIN, wt=b.wt)
+    assert not b.folder.exists()
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, asyncio.CancelledError])
+def test_interrupt_and_cancel_do_not_disclose_arguments(
+    bundle, monkeypatch, error, capsys
+):
+    b = bundle
+
+    def cancel(*args):
+        raise error("synthetic context")
+
+    monkeypatch.setattr(lab.echo, "execute", cancel)
+    assert lab.main([str(b.root), PIN, "--wt", str(b.wt)]) == 130
+    assert capsys.readouterr() == ("", "")
+    assert not b.folder.exists()
