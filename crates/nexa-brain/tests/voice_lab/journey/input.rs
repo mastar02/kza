@@ -108,7 +108,7 @@ fn private(path: &Path, trial: Trial) -> Result {
     Ok(())
 }
 
-fn open_file(path: &Path) -> Result<File> {
+pub(super) fn open_file(path: &Path) -> Result<File> {
     // Never wait for a FIFO or follow a link instead of reading a waveform.
     use rustix::fs::OFlags;
     Ok(OpenOptions::new()
@@ -250,7 +250,7 @@ fn tails_conditions(rows: &[Case]) -> Result {
 }
 
 impl Source {
-    fn directories(trial: Trial) -> Result<(PathBuf, PathBuf)> {
+    pub(super) fn directories(trial: Trial) -> Result<(PathBuf, PathBuf)> {
         let root = PathBuf::from(std::env::var("NEXA_FJ_ROOT")?);
         let runtime = PathBuf::from(std::env::var("NEXA_FJ_RUN")?);
         private(&root, trial)?;
