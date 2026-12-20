@@ -82,13 +82,23 @@ fn finished_request<'a>(text: &'a str, place: &str) -> Option<&'a str> {
     .then_some(core)
 }
 
+fn names_location(phrase: &str, place: &str) -> bool {
+    phrase.strip_prefix("en ") == Some(place) || phrase == hints::of_room(place)
+}
+
 impl Brain {
     /// Require the full local name and article, never a room alias. The
     /// caller still passes the original destination to the device grammar.
     pub(crate) fn names_source_room(phrase: &str, room: &str) -> bool {
-        location(room).is_some_and(|place| {
-            phrase.strip_prefix("en ") == Some(place) || phrase == hints::of_room(place)
-        })
+        location(room).is_some_and(|place| names_location(phrase, place))
+    }
+
+    /// Syntax for a withdrawal only. Matching a known location neither
+    /// resolves a physical device nor grants access from the speaking room.
+    pub(crate) fn names_light_location(phrase: &str) -> bool {
+        hints::LOCATIONS
+            .iter()
+            .any(|&(_, place)| names_location(phrase, place))
     }
 
     /// Permit a single closing courtesy or immediate-time qualifier on a

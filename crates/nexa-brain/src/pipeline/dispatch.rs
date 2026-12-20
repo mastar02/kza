@@ -1415,7 +1415,7 @@ impl Brain {
         let withdrawn_switch = may_withdraw
             && matches!(routed.route, Route::SlowLlm)
             && name == Address::Nexa
-            && super::split_light::withdrawn_switch(&routed.decision.normalized_text, room);
+            && super::split_light::withdrawn_switch(&routed.decision.normalized_text);
         let withdrawn =
             withdrawn_switch || (may_withdraw && withdrawn_query(&routed.route, &primary, &shadow));
         let private_turn = private_turn || withdrawn;

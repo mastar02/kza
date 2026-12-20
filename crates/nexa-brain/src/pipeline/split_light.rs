@@ -366,6 +366,17 @@ fn local_verb(body: &str, unknown_room: bool) -> Option<(&str, Operation)> {
 /// capability question alone is not a request. Keep a named destination
 /// intact so the independent parse must also resolve the local room.
 fn local_question(text: &str, room: &str) -> Option<(String, Operation)> {
+    let (verb, suffix, op) =
+        beneficiary_question(text, |phrase| Brain::names_source_room(phrase, room))?;
+    Some((format!("{verb} la luz{suffix}"), op))
+}
+
+/// Validate the whole question, including the separator and full location
+/// when present. Only the source-room check can feed an actionable parse.
+fn beneficiary_question(
+    text: &str,
+    accepts_location: impl FnOnce(&str) -> bool,
+) -> Option<(&str, &str, Operation)> {
     let body = text
         .strip_prefix("nexa, ")
         .or_else(|| text.strip_prefix("nexa "))
@@ -386,7 +397,7 @@ fn local_question(text: &str, room: &str) -> Option<(String, Operation)> {
         return None;
     }
     let (lead, suffix) = request.split_once(" la luz")?;
-    if !suffix.is_empty() && !Brain::names_source_room(suffix.strip_prefix(' ')?, room) {
+    if !suffix.is_empty() && !accepts_location(suffix.strip_prefix(' ')?) {
         return None;
     }
     let (frame, word) = lead.rsplit_once(' ')?;
@@ -394,7 +405,7 @@ fn local_question(text: &str, room: &str) -> Option<(String, Operation)> {
         return None;
     }
     let (verb, op) = requested_switch(frame, word, true)?;
-    Some((format!("{verb} la luz{suffix}"), op))
+    Some((verb, suffix, op))
 }
 
 fn requested_switch<'a>(

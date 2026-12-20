@@ -1,12 +1,13 @@
-//! A veto on generative replies only. The prefix is never routed, resolved
-//! against a room or compared with an earlier switch that might be in flight.
+//! A veto on generative replies only. A spoken destination is checked for
+//! syntax, never resolved to a physical device. The prefix is never routed
+//! or compared with an earlier switch that might be in flight.
 
-use super::{direct_switch, fold, local_question, without_terminal_courtesy};
+use super::{Brain, beneficiary_question, direct_switch, fold, without_terminal_courtesy};
 
 /// Inspect the complete punctuation-preserving normalized primary. In
 /// particular a quoted request, "¿mejor no?" or a bare trailing "no"
 /// is not a withdrawal.
-pub(in crate::pipeline) fn withdrawn_switch(text: &str, room: &str) -> bool {
+pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
     let text = text.strip_prefix('¡').unwrap_or(text);
     let body = without_terminal_courtesy(text);
     let body = body.strip_suffix(['.', '!']).unwrap_or(body);
@@ -20,9 +21,9 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str, room: &str) -> bool {
     // Require a real boundary. Keep any punctuation inside the instruction.
     let trimmed = head.trim_end();
     if trimmed.ends_with('?') {
-        // Only an already recognized beneficiary request followed by an
-        // independent withdrawal. Never remove a '?' to infer an imperative.
-        return local_question(trimmed, room).is_some();
+        // An explicit withdrawal is final even from a different room.
+        // Only local_question can turn this frame into a local candidate.
+        return beneficiary_question(trimmed, Brain::names_light_location).is_some();
     }
     let named = match trimmed.strip_suffix([',', '.', '!', ';', '…']) {
         Some(request) => request.trim_end(),
@@ -73,11 +74,30 @@ mod tests {
             "Nexa. Por favor, prendeme la luz. Mejor no.",
             "Nexa, ¿me podés apagar la luz? Mejor no.",
             "Nexa, ¿me prendés la luz del escritorio? Cancelá.",
+            "Nexa, ¿me prendés la luz del living? Mejor no.",
         ] {
-            assert!(
-                withdrawn_switch(&normalize_utterance(text), "escritorio"),
-                "{text}"
-            );
+            assert!(withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_veto_accepts_a_spelled_out_destination_without_granting_a_cross_room_switch() {
+        for (room, place) in [
+            ("living", "del living"),
+            ("cocina", "en la cocina"),
+            ("escritorio", "en el escritorio"),
+            ("hall", "del hall"),
+            ("cuarto", "del cuarto"),
+            ("balcon", "en el balcón"),
+            ("bano", "del baño"),
+        ] {
+            let question = format!("nexa, ¿me prendés la luz {place}?");
+            let other = if room == "hall" { "living" } else { "hall" };
+            assert!(super::super::local_question(&question, room).is_some());
+            assert!(super::super::local_question(&question, other).is_none());
+            for withdrawal in ["mejor no.", "cancelá."] {
+                assert!(withdrawn_switch(&format!("{question} {withdrawal}")));
+            }
         }
     }
 
@@ -89,7 +109,16 @@ mod tests {
             "Nexa, ¿me podés apagar la luz? ¿Mejor no?",
             "Nexa, ¿me podés decir si está prendida la luz? Mejor no.",
             "Nexa, ¿podés apagar la luz? Mejor no.",
-            "Nexa, ¿me prendés la luz del living? Mejor no.",
+            "Nexa, ¿me prendés la luz del living o del hall? Mejor no.",
+            "Nexa, ¿me prendés la luz del living, no? Mejor no.",
+            "Nexa, ¿me prendés la luz del living? ¿Mejor no?",
+            "Nexa, ¿me prendés la luz de la oficina? Mejor no.",
+            "Nexa, ¿me prendés la luzdel living? Mejor no.",
+            "Nexa, ¿me prendés la luz de el living? Mejor no.",
+            "Nexa, ¿me prendés la luz del living? Mejor no, la otra.",
+            "Nexa, ¿me prendés la luz del living? Cancelá la alarma.",
+            "Nexa, ¿me prendés la luz de la cocina mañana? Mejor no.",
+            "Nexa, ¿me decís si está encendida la luz del living? Mejor no.",
             "Nexa, apagá la luz, no.",
             "Nexa, apagá la luz, mejor no la del hall.",
             "Nexa, apagá la luz, mejor no, prendela.",
@@ -105,10 +134,7 @@ mod tests {
             "Alexa, apagá la luz, mejor no.",
             "Apagá la luz, mejor no.",
         ] {
-            assert!(
-                !withdrawn_switch(&normalize_utterance(text), "escritorio"),
-                "{text}"
-            );
+            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
         }
     }
 }
