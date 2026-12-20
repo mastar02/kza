@@ -11,7 +11,7 @@ from hybrid_run import encode, sha
 import literal_complement_inputs as inputs
 import literal_complement_run as reader
 
-INPUTS = "a7b08a29129bebbb0ee694e7dcf056f6a3a3ed235283be235a031a16061d47b3"
+INPUTS = "1f534f9b8784a8f24d80695ec262afd48b6697f9892547993a912c53889b8fdf"
 READER = "16ea57a30a9771a8c2a83d1a0ca2c17c600e1d2f4a9fcb789849920b11a85d1e"
 
 

@@ -79,7 +79,8 @@ def inventory():
                 x, np.tile([0.05, -0.05], 8000), c["seed"], c["profile"], c["pause_ms"]
             )
             assert marks.items() <= c.items()
-            q = np.clip(np.floor(mix * 32768), -32768, 32767).astype("<i2")
+            wide = np.rint(mix.astype(np.float64) * (1 << 31))
+            q = np.clip(np.floor(wide / 65536), -32768, 32767).astype("<i2")
             if key == RAIL:
                 q[c["end"] + 1] = 32767
                 c["clipped"] = 1
