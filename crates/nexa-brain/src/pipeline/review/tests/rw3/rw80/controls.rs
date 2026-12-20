@@ -1,0 +1,320 @@
+//! The state counters never purge. Vary wall time independently of Tokio and
+//! inject a notice inside the returning RPC, after the outer biased poll.
+mod observer;
+use super::*;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+#[derive(Debug)]
+struct Offset {
+    clock: Arc<dyn BrainClock>,
+    shift: AtomicI64,
+}
+
+impl Clock for Offset {
+    fn now(&self) -> i64 {
+        self.clock.now() + self.shift.load(Ordering::Relaxed)
+    }
+    fn monotonic(&self) -> Duration {
+        self.clock.monotonic()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Event {
+    Civil,
+    Simultaneous,
+    Monotonic,
+    Timeout,
+    Pause,
+    Erase,
+    ExternalExpiry,
+    Voice,
+    OwnerExpiry,
+    RaceNotice,
+    RacePause,
+    RaceExpiry,
+    CompleteRequest,
+    PendingSignal,
+    Failed,
+    Padding,
+}
+
+const DAY: i64 = 86_400_000;
+
+tokio::task_local! {
+    static RETURN: (Event, Arc<Review>, Arc<Offset>);
+}
+
+pub(super) fn at_return() {
+    let _ = RETURN.try_with(|(event, review, offset)| match event {
+        // An unrelated erasure leaves the owner alive and the generation
+        // unchanged. Only the originally armed waiter sees this fence.
+        Event::RaceNotice => review.forget(&utterance_id(100)),
+        Event::RacePause => drop(review.register_change().unwrap()),
+        Event::Simultaneous => assert_eq!(
+            counters(review)
+                .archive_work
+                .unwrap()
+                .expired
+                .unwrap()
+                .completed_with_trials,
+            1
+        ),
+        Event::RaceExpiry => offset.shift.store(DAY, Ordering::Relaxed),
+        _ => {}
+    });
+}
+
+fn lane(cost: u64) -> Arc<Lane> {
+    Arc::new(Lane {
+        clips: vec![OLD, REQUEST],
+        cost: [215, 215, cost, rw19::SIGNAL_MS],
+        residual: false,
+        calls: Mutex::default(),
+    })
+}
+
+fn counters(review: &Review) -> CommandReviewStatus {
+    let mut status = CommandReviewStatus::default();
+    review
+        .lock()
+        .window
+        .as_ref()
+        .unwrap()
+        .summarize(&mut status);
+    status
+}
+
+async fn check(event: Event) -> Result<(), BrainError> {
+    use Event::*;
+    let dir = tempfile::tempdir()?;
+    let old = lane(if event == Failed {
+        20_000
+    } else {
+        rw19::CPU_MS
+    });
+    let mut brain = open(dir.path(), Arc::new(Measured(old))).await?;
+    let review = brain.review.clone();
+    let mut session = review
+        .pair_session(0, brain.now(), AmbientControlStatus::default())
+        .unwrap();
+    advance(Duration::from_secs(10)).await;
+    let start = Instant::now();
+    if event == CompleteRequest {
+        attempt(&brain, &mut session, 0);
+    } else {
+        admit(&brain, &mut session, &ReviewGrant::default(), 0, OLD);
+        if event == Timeout {
+            // Two distinct retirement wakes during one comparison.
+            advance(Duration::from_secs(8)).await;
+            admit(&brain, &mut session, &ReviewGrant::default(), 1, OLD);
+        }
+    }
+    let end = if event == PendingSignal { 11 } else { 65 };
+    tokio::select! {
+        _ = sleep_until(start + Duration::from_secs(end)) => (),
+        _ = brain.run_command_review() => panic!("early shutdown"),
+    }
+    let prior = counters(&review).archive_work.unwrap().retained.unwrap();
+    assert_eq!(prior.rows, 1 + u32::from(event == Timeout));
+    assert_eq!(prior.trials_pending, u32::from(event == PendingSignal));
+    assert_eq!(prior.comparison_failed, u32::from(event == Failed));
+    assert_eq!(
+        prior.completed_with_trials,
+        prior.rows - u32::from(matches!(event, Failed | PendingSignal))
+    );
+    if event == Padding {
+        // Even an already scored padding clip retains the full reservation.
+        let mut state = review.lock();
+        let window = state.window.as_mut().unwrap();
+        let bound = brain.now() - start.elapsed().as_millis() as u64 - OLD.ms;
+        window.save("control", &[0; 4], "ensayo", bound).unwrap();
+        for _ in 0..2 {
+            let t = window.next("es").unwrap();
+            window.score(t.id, t.profile, true);
+        }
+    }
+    let clip = if event == CompleteRequest {
+        REQUEST
+    } else {
+        OLD
+    };
+    let due = start + Duration::from_millis(vault::MAX_HOURS as u64 * 3_600_000 - 60_000 - clip.ms);
+    let arrival = due - Duration::from_secs(10);
+    advance(arrival - Instant::now()).await;
+    attempt(&brain, &mut session, HISTORY);
+
+    let newer = lane(match event {
+        Timeout => 20_000,
+        Simultaneous => 4000,
+        _ => rw19::CPU_MS,
+    });
+    let offset = Arc::new(Offset {
+        clock: brain.clock.clone(),
+        shift: AtomicI64::new(match event {
+            Civil => 1000,
+            Monotonic => -1000,
+            _ => 0,
+        }),
+    });
+    let fresh = Arc::get_mut(&mut brain).unwrap();
+    fresh.clock = offset.clone();
+    fresh.ml = Arc::new(Measured(newer.clone()));
+    let at = |ms| arrival + Duration::from_millis(ms);
+    let protected = matches!(event, CompleteRequest | PendingSignal | Failed | Padding);
+    let feed = async {
+        sleep_until(at(8100)).await;
+        let cpu = || {
+            let calls = newer.calls.lock().unwrap();
+            calls
+                .iter()
+                .find(|c| c.stage == CPU && c.row == 1)
+                .map(|c| (c.start, c.result, c.end))
+        };
+        if protected {
+            assert!(cpu().is_none(), "{event:?}");
+        } else {
+            let (start, result, _) = cpu().unwrap();
+            assert_eq!((start, result), (at(6000), "running"), "{event:?}");
+        }
+        // Hold a pending transition through the cutoff. Purging must not
+        // require its completion or an external status or page request.
+        let _pause = (event == Pause).then(|| review.register_change().unwrap());
+        match event {
+            Erase => review.forget(&utterance_id(HISTORY)),
+            Voice => review.activity(),
+            ExternalExpiry => {
+                review.snapshot(brain.now() + 2000);
+            }
+            OwnerExpiry => offset.shift.store(DAY, Ordering::Relaxed),
+            _ => {}
+        }
+        let boundary = if event == Civil { at(9000) } else { due };
+        sleep_until(boundary - Duration::from_millis(1)).await;
+        let before = counters(&review);
+        assert_eq!(
+            before.archive_work.unwrap().expired.unwrap().rows,
+            u32::from(event == ExternalExpiry)
+        );
+        assert_eq!(before.retained, u32::from(event == Padding));
+        sleep_until(boundary + Duration::from_millis(1)).await;
+        let after = counters(&review);
+        let expired = after.archive_work.unwrap().expired.unwrap();
+        assert_eq!(
+            expired.rows,
+            1 + u32::from(event == OwnerExpiry),
+            "{event:?}"
+        );
+        assert_eq!(
+            expired.completed_with_trials,
+            prior.completed_with_trials.min(1)
+        );
+        assert_eq!(after.retained, 0);
+        if event == Timeout {
+            sleep_until(at(18_001)).await;
+            assert_eq!(
+                counters(&review).archive_work.unwrap().expired.unwrap(),
+                prior
+            );
+            assert_eq!(cpu().unwrap().1, "running");
+            sleep_until(at(24_001)).await;
+        } else {
+            sleep_until(at(10_400)).await;
+        }
+        let (started, result, ended) = cpu().unwrap();
+        let work = counters(&review).archive_work.unwrap();
+        let rows = work.retained.unwrap();
+        let retired = work.expired.unwrap();
+        assert_eq!(work.evicted.unwrap().rows, 0);
+        assert_eq!(
+            rows.rows + retired.rows,
+            prior.rows + 1 - u32::from(event == Erase)
+        );
+        assert_eq!(rows.comparison_failed, u32::from(event == Timeout));
+        match event {
+            CompleteRequest | PendingSignal | Failed | Padding => {
+                assert!(started >= due);
+                assert_eq!(result, "running");
+            }
+            Civil | Monotonic | Simultaneous => {
+                let end = if event == Simultaneous {
+                    due
+                } else {
+                    at(10_360)
+                };
+                assert_eq!((result, ended), ("done", end));
+                assert_eq!(rows.comparison_pending, 0);
+            }
+            Pause | Erase | ExternalExpiry | Voice => {
+                assert_eq!((result, ended), ("dropped", at(8100)), "{event:?}");
+                assert_eq!(rows.comparison_pending, u32::from(event != Erase));
+            }
+            Timeout => assert_eq!((result, ended), ("dropped", started + COMPARISON_RPC)),
+            OwnerExpiry | RaceExpiry => {
+                assert_eq!(rows.rows, 0);
+                assert_eq!(retired.comparison_pending, 1);
+                let expected = if event == OwnerExpiry {
+                    ("dropped", due)
+                } else {
+                    ("done", at(10_360))
+                };
+                assert_eq!((result, ended), expected);
+            }
+            RaceNotice | RacePause => {
+                assert_eq!((result, ended), ("done", at(10_360)));
+                assert_eq!(rows.comparison_pending, 1);
+            }
+        }
+        brain.shutdown();
+    };
+    let worker = RETURN.scope(
+        (event, review.clone(), offset.clone()),
+        brain.run_command_review(),
+    );
+    tokio::join!(biased; feed, worker);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw80_either_clock_purges_during_cpu_without_resetting_its_timeout()
+-> Result<(), BrainError> {
+    for event in [
+        Event::Civil,
+        Event::Simultaneous,
+        Event::Monotonic,
+        Event::Timeout,
+        Event::OwnerExpiry,
+    ] {
+        check(event).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw80_revocation_and_removal_win_even_on_the_returning_poll() -> Result<(), BrainError> {
+    for event in [
+        Event::Pause,
+        Event::Erase,
+        Event::ExternalExpiry,
+        Event::Voice,
+        Event::RaceNotice,
+        Event::RacePause,
+        Event::RaceExpiry,
+    ] {
+        check(event).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw80_pending_failed_and_padding_keep_the_full_reservation() -> Result<(), BrainError> {
+    for event in [
+        Event::CompleteRequest,
+        Event::PendingSignal,
+        Event::Failed,
+        Event::Padding,
+    ] {
+        check(event).await?;
+    }
+    Ok(())
+}
