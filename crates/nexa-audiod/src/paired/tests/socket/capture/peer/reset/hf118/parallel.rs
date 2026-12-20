@@ -59,8 +59,11 @@ impl Reader<'_> {
     fn current(&self) -> bool {
         !self.abort.load(SeqCst)
             && self.request.send(self.index).is_ok()
-            && self.response.recv().unwrap_or(false)
-            && !self.abort.load(SeqCst)
+            && self.accepts(self.response.recv().unwrap_or(false))
+    }
+
+    fn accepts(&self, granted: bool) -> bool {
+        granted && !self.abort.load(SeqCst)
     }
 
     fn timed<T>(
@@ -86,12 +89,18 @@ impl Reader<'_> {
     }
 }
 
-struct AbortOnUnwind<'a>(&'a AtomicBool);
+// Drop runs before the owned endpoints are disconnected. In particular
+// neither endpoint may be moved into a shorter-lived loop iterator.
+struct Relay<'a> {
+    abort: &'a AtomicBool,
+    requests: Receiver<usize>,
+    replies: [SyncSender<bool>; 2],
+}
 
-impl Drop for AbortOnUnwind<'_> {
+impl Drop for Relay<'_> {
     fn drop(&mut self) {
         if thread::panicking() {
-            self.0.store(true, SeqCst);
+            self.abort.store(true, SeqCst);
         }
     }
 }
@@ -102,12 +111,14 @@ fn relay(
     requests: Receiver<usize>,
     replies: [SyncSender<bool>; 2],
 ) -> (bool, [usize; 2]) {
-    // On unwind, invalidate the other reader's last affirmative answer
-    // before the channels (function parameters) are disconnected.
-    let _cancel = AbortOnUnwind(abort);
+    let owner = Relay {
+        abort,
+        requests,
+        replies,
+    };
     let mut checks = [0; 2];
     let mut stopped = false;
-    for reader in &requests {
+    for reader in &owner.requests {
         checks[reader] += 1;
         stopped |= !valid();
         if stopped {
@@ -115,7 +126,7 @@ fn relay(
             // rendezvous. Withdraw that answer too before replying.
             abort.store(true, SeqCst);
         }
-        let _ = replies[reader].send(!stopped);
+        let _ = owner.replies[reader].send(!stopped);
     }
     (stopped, checks)
 }
@@ -295,17 +306,38 @@ fn hf123_wire_replies_deny_the_request_and_the_other_reader_even_after_a_fresh_y
 
 #[test]
 fn hf123_unwinding_owner_cancels_an_outstanding_reply() {
-    // A previous reply could still be in flight at the sibling's final
-    // abort check when the next request panics in the owner.
+    // Hold a real affirmative answer just before the receiving reader
+    // checks it. Force the other handoff to unwind in the meantime.
     let abort = AtomicBool::new(false);
-    let (send, requests) = sync_channel(1);
+    let (send, requests) = sync_channel(2);
     send.send(0).unwrap();
-    let (v, voice) = sync_channel(0);
+    send.send(1).unwrap();
+    let (v, voice) = sync_channel(1);
     let (w, wake) = sync_channel(0);
-    let result =
-        std::panic::catch_unwind(|| relay(&|| panic!("owner lost"), &abort, requests, [v, w]));
-    assert!(result.is_err());
+    let reader = Reader {
+        index: 0,
+        request: send,
+        response: voice,
+        abort: &abort,
+    };
+    let result = std::panic::catch_unwind(|| {
+        let first = std::cell::Cell::new(true);
+        relay(
+            &|| {
+                assert!(first.replace(false), "owner lost");
+                true
+            },
+            &abort,
+            requests,
+            [v, w],
+        )
+    });
+    let error = result.expect_err("second handoff must fail");
+    assert_eq!(error.downcast_ref::<&str>(), Some(&"owner lost"));
+    let granted = reader.response.recv().unwrap();
+    assert!(granted);
+    assert!(!reader.accepts(granted));
     assert!(abort.load(SeqCst));
-    assert!(send.send(1).is_err());
-    assert!(voice.recv().is_err() && wake.recv().is_err());
+    assert!(reader.request.send(1).is_err());
+    assert!(wake.recv().is_err());
 }

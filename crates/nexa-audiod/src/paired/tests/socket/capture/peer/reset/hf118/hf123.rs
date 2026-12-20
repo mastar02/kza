@@ -63,13 +63,17 @@ async fn same_four_room_coverage_and_inverted_levels_as_serial() {
         let timed = &report["with_wake"];
         assert_eq!(timed["vad_calls"], expected);
         assert_eq!(timed["wake_calls"], expected);
+        let late = timed["elapsed_ge_500ms"].as_u64().unwrap();
+        let peak = timed["peak_concurrency"].as_u64().unwrap();
+        let worker_ok = timed["worker_p99_le_250ms"].as_bool().unwrap();
+        let prep_ok = timed["prep_p99_le_1ms"].as_bool().unwrap();
         assert_eq!(
             timed["pass"],
             overlaps > 0
-                && timed["elapsed_ge_500ms"] == 0
-                && timed["peak_concurrency"] == report["rooms"]
-                && timed["worker_p99_le_250ms"].as_bool().unwrap()
-                && timed["prep_p99_le_1ms"].as_bool().unwrap()
+                && late == 0
+                && peak == report["rooms"].as_u64().unwrap()
+                && worker_ok
+                && prep_ok
         );
         assert_eq!(report["lost_peer"], 0);
         assert_eq!(report["lost_reset"], 0);
