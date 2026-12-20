@@ -2034,7 +2034,7 @@ impl Brain {
                 .update_turn(conversation, json!({"executed_status": "unresolved"}));
             if command.domain == nexa_nlu::grammar::Domain::Scene {
                 return (
-                    "No identifiqué la escena. Decime el nombre completo y la habitación.".into(),
+                    "No identifiqué la escena. Decí mi nombre y pedime activar la escena con el nombre completo y la habitación.".into(),
                     None,
                 );
             }
@@ -2045,14 +2045,19 @@ impl Brain {
         {
             self.events
                 .update_turn(conversation, json!({"executed_status":"mode_required"}));
-            let reply = if self
+            let reply = if !self
                 .config
                 .ha_controls
                 .allows(&action.entity_id, "set_hvac_mode")
             {
-                "¿En qué modo? Podés decir «prendé el aire en frío».".into()
-            } else {
                 "No tengo un aire configurado para esa habitación.".into()
+            } else if let Some(example) =
+                self.climate_mode_example(command, room, &action.entity_id)
+            {
+                format!("¿En qué modo? Decí mi nombre y después «{example}».")
+            } else {
+                "¿En qué modo? Decí mi nombre y repetí el pedido con la habitación y el modo."
+                    .into()
             };
             return (reply, None);
         }
