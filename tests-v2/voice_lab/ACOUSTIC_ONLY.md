@@ -102,3 +102,42 @@ puede emitir sumas por sala y tipo de captura en la ventana vigente.
 No emitir índices, horarios individuales ni consultas, no escribir
 archivos y no mezclar páginas si cambia la autorización o el inventario.
 Separar los fallos de medición de lo que ocurre en la ruta de voz.
+
+## Cobertura de las relecturas por canal y origen
+
+La vista opcional PX3 añade `command_origin: true` después de
+`acoustic_only`. Agrupa los pedidos por origen de captura
+(`direct`, `ambiguous`, `cut`, `secondary`). Las demás filas conservan
+su tipo y deben marcar `not_command`. RW160 permite añadir
+`read_coverage: true` sólo a esa secuencia completa. Cada fila lleva
+un objeto cerrado `read_coverage` con los campos `second` y `third`.
+Los únicos estados válidos son `pending`, `done` y `unavailable`.
+El segundo significa que se guardó un resultado. Abrirlo podría fallar
+y su contenido podría ser incorrecto. El tercero agrupa motivos distintos,
+incluidos la falta de voz y un fallo operativo. La proyección consulta
+los estados sin abrir las lecturas y mantiene todas las validaciones
+acústicas. Una incompatibilidad invalida la página.
+
+En el cliente local autorizado usar
+`collect(api, ws, command_origin=True, read_coverage=True)` de
+[`acoustic_counts.py`](../../deploy/nexa/acoustic_counts.py). Se exigen
+dos recorridos coincidentes de la misma revisión. Si falta una capacidad
+se descarta el resultado completo. No volver a consultar con menos campos.
+Conservar únicamente los totales. Un contador omitido en un grupo
+observado vale cero. Un grupo ausente carece de denominador.
+
+- Las nueve combinaciones `reads_<second>_<third>` se refieren a todas
+  las filas del grupo. `without_reads` requiere dos `unavailable`.
+- En esas filas se cuentan aparte los pares físicos y los cuatro ensayos
+  (canal propio, otro canal, pico y filtro de 100 Hz). Un ensayo guardado
+  en el otro canal puede carecer de par o de una medición de voz sostenida.
+- RW161 separa primero filas con algún ensayo pendiente y luego las que
+  tienen algún perfil ausente. Sólo las demás se reparten entre ningún
+  ensayo guardado, uno solo identificado por perfil y varios. Mezclar
+  perfiles ausentes con fallos atribuiría ventajas sin comparar canales.
+
+En cuatro pedidos simulados de RW159, dos filas tienen ambas relecturas
+indisponibles y dos tienen ensayo guardado en el otro canal. Con idénticos
+totales por columna, el cruce puede dar 2/2 o 0/2. Esto mide cobertura
+del diagnóstico. Nunca se usa para elegir una orden ni para conceder
+permiso de actuación.

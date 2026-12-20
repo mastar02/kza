@@ -1,4 +1,4 @@
-"""AC9 and optional PX3. Compare retained signal pairs via the authorized local panel.
+"""AC9 with optional PX3 and RW160. Count views via the authorized local panel.
 
 The caller provides a live authenticated /ws/voices connection and the
 loopback GET/POST adapter. No credentials, filenames, captures, or text
@@ -104,6 +104,43 @@ def _group(row):
     return "command_" + origin
 
 
+def _reads(raw, trials, paired, counts):
+    # The archive stores the status of each attempt before a client opens
+    # anything. Done is neither a successful decryption nor a correct word.
+    _need(type(raw) is dict and raw.keys() == {"second", "third"})
+    a, b = raw["second"], raw["third"]
+    _need(all(type(v) is str and v in STATES[1:] for v in (a, b)))
+    counts[f"reads_{a}_{b}"] += 1
+    if a != "unavailable" or b != "unavailable":
+        return
+    counts["without_reads"] += 1
+    if paired:
+        counts["without_reads_paired"] += 1
+    stored = []
+    pending = absent = False
+    for name, trial in zip(PROFILES, trials, strict=True):
+        state = trial["trial_state"]
+        counts[f"without_reads_{name}_{state}"] += 1
+        if state == "done":
+            stored.append(name)
+            if trial["trial_signal"] == "sustained":
+                counts[f"without_reads_{name}_sustained"] += 1
+        pending |= state == "pending"
+        absent |= state == "absent"
+    # Restrict only/none/multiple to four terminal observations. An absent
+    # channel never competed. Partition rows pending first, then absent.
+    if pending:
+        counts["without_reads_pending"] += 1
+    elif absent:
+        counts["without_reads_absent"] += 1
+    elif not stored:
+        counts["without_reads_none_done"] += 1
+    elif len(stored) == 1:
+        counts["without_reads_only_" + stored[0]] += 1
+    else:
+        counts["without_reads_multiple_done"] += 1
+
+
 def _measure(row, counts):
     contrast = row["channel_contrast"]
     kind = row["kind"]
@@ -131,6 +168,8 @@ def _measure(row, counts):
         _need(not live)
     measured = base in SIGNALS[2:] and peer in SIGNALS[2:]
     _need(not pair or measured)
+    if "read_coverage" in row:
+        _reads(row["read_coverage"], views, pair, counts)
     counts["clips"] += 1
     counts["contrast_" + contrast] += 1
     counts["rounding_" + bound] += 1
@@ -193,7 +232,7 @@ def _time(x):
 
 
 class _Scan:
-    def __init__(self, window, live, deliveries, command_origin):
+    def __init__(self, window, live, deliveries, command_origin, read_coverage):
         self.flags = FLAGS
         self.fields = {
             "index",
@@ -208,6 +247,9 @@ class _Scan:
         if command_origin:
             self.flags = (*FLAGS, "command_origin")
             self.fields.add("command_origin")
+        if read_coverage:
+            self.flags = (*self.flags, "read_coverage")
+            self.fields.add("read_coverage")
         self.window = window
         self.live = live
         self.deliveries = deliveries
@@ -313,22 +355,35 @@ class _Scan:
 
 
 def collect(
-    api, ws, *, command_origin=False, clock=time.time, monotonic=time.monotonic
+    api,
+    ws,
+    *,
+    command_origin=False,
+    read_coverage=False,
+    clock=time.time,
+    monotonic=time.monotonic,
 ):
     """Two matching inventory scans over the same permission and connection.
 
     With command_origin=True, require PX3 on every row and split only
     commands into the observed origin groups. Never retry a weaker projection.
+    Adding read_coverage=True requires PX3 and counts the intersection of
+    two unavailable rereads with stored trial states, even without pair data.
+    Only rows with four terminal trials contribute to exclusive outcomes.
+    Individual trial counts apply regardless of the other trials' states.
     """
     try:
-        _need(type(command_origin) is bool)
+        _need(type(command_origin) is type(read_coverage) is bool)
+        _need(not read_coverage or command_origin)
         begin, started = clock(), monotonic()
         window = _status(api())
         live = _open(ws)
         deliveries = set()
 
         def scan():
-            return _Scan(window, live, deliveries, command_origin).read(api, ws, clock)
+            return _Scan(window, live, deliveries, command_origin, read_coverage).read(
+                api, ws, clock
+            )
 
         first, end, _ = scan()
         second, deadline, counts = scan()
