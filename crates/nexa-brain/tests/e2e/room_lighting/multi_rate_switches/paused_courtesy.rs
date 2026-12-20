@@ -27,6 +27,10 @@ enum Boundary {
     Cut,
     Contested,
     Ambiguous,
+    Zero,
+    Negative,
+    NonFinite,
+    Infinite,
 }
 
 async fn at_boundary((primary, second): (&str, &str), boundary: Boundary) -> Result {
@@ -62,6 +66,10 @@ async fn at_boundary((primary, second): (&str, &str), boundary: Boundary) -> Res
         Cut => clip.leading_speech_cut = true,
         Contested => clip.uncontested_wake = false,
         Ambiguous => clip.ambiguous_source = true,
+        Zero => clip.rms = 0.0,
+        Negative => clip.rms = -0.1,
+        NonFinite => clip.rms = f32::NAN,
+        Infinite => clip.rms = f32::INFINITY,
     }
     h.capture_scripted_at(clip, 5_120 * 16, vec![read]).await?;
     let accepted = boundary == Inclusive;
@@ -106,7 +114,8 @@ async fn verifier_pause_keeps_the_terminal_courtesy_at_the_inclusive_limits() ->
 async fn a_pause_on_either_side_cannot_relax_any_boundary() -> Result {
     use Boundary::*;
     for boundary in [
-        Wake, Logprob, Silence, Late, Missing, Inverted, Cut, Contested, Ambiguous,
+        Wake, Logprob, Silence, Late, Missing, Inverted, Cut, Contested, Ambiguous, Zero, Negative,
+        NonFinite, Infinite,
     ] {
         at_boundary(CLITIC, boundary).await?;
         at_boundary(POLITE, boundary).await?;

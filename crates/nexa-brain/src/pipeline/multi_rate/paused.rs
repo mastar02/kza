@@ -174,15 +174,19 @@ impl Brain {
             return false;
         }
         let room = u.room_id.as_str();
-        // Use the same independent, permission-checked routes as after
-        // "Nexa,". A pause never converts a question into an imperative.
-        if !first.interrogative
-            && !second.interrogative
-            && let Some(switch) = super::local_switch::imperative(first.core, room)
-        {
-            return u.rms.is_finite()
-                && u.rms > 0.0
-                && self.paired_local_switch(u, turn, second.core, switch);
+        // Only imperative forms may take this path after a pause. Check
+        // the complete wording on each side before the two routed plans.
+        let parsed = |core| super::local_switch::imperative(core, room);
+        match (parsed(first.core), parsed(second.core)) {
+            (None, None) => {}
+            (Some(switch), Some(other)) => {
+                return !first.interrogative
+                    && !second.interrogative
+                    && u.rms.is_finite()
+                    && u.rms > 0.0
+                    && self.paired_local_switch(u, turn, Some(other), switch);
+            }
+            _ => return false,
         }
         if first.core.contains(',') || second.core.contains(',') {
             return false;

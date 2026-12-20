@@ -54,10 +54,49 @@ async fn a_marked_polite_pair_never_repairs_a_question_quote_retraction_or_targe
             "Nexa… apagá la luz por favor.",
             "Nexa… apagá la luz por favor. Mejor no.",
         ),
+        (
+            "Nexa… apagá la luz por favor.",
+            "Nexa… apagá la luz por favor?",
+        ),
+        (
+            "Nexa… apagá la luz por favor.",
+            "Nexa… apagá la luz por favor, mejor no.",
+        ),
+        (
+            "Nexa… por favor, apagá la luz.",
+            "Nexa… por favor, no, apagá la luz.",
+        ),
+        (
+            "Nexa… por favor, apagá la luz.",
+            "Nexa… por favor, apagá la luz, mejor no.",
+        ),
+        (
+            "Nexa… por favor, apagá la luz.",
+            "Nexa… por favor, apagá, la luz.",
+        ),
+        (
+            "Nexa… por favor, apagá la luz.",
+            "Nexa… ¿por favor, apagá la luz?",
+        ),
+        (
+            "Nexa… por favor, apagá la luz.",
+            "Nexa… por, favor, apagá la luz.",
+        ),
+        (
+            "Nexa… por favor, apagá la luz.",
+            "Nexa… por favor, apagá la luz, por favor.",
+        ),
+        ("Nexa, apagá la luz.", "Nexa… apagá, la luz."),
+        ("Nexa, apagá la luz.", "Nexa… no, apagá la luz."),
     ] {
         for (a, b) in [(veto, veto), (veto, request), (request, veto)] {
             assert!(!probe(a, Some(b), None).await?);
         }
+    }
+    let on = "Nexa… por favor, prendé la luz.";
+    let off = "Nexa… por favor, apagá la luz.";
+    for (a, b) in [(on, off), (off, on)] {
+        assert!(!probe(a, Some(b), None).await?);
     }
     Ok(())
 }
