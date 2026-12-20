@@ -1,0 +1,261 @@
+"""HF110. Finite diagnostic of one XVF3800 right output, only with an operator.
+
+No CLI and no ALSA handle. The caller must hold the on-host diagnostic lock,
+supply the reviewed room configuration and watch_audio module, monitor the
+permission to review, and verify the original settings again afterwards.
+"""
+
+from contextlib import contextmanager
+import math
+import time
+
+import xvf_monitor as monitor
+import xvf_status as status
+
+_ROOMS = frozenset(("escritorio", "living", "hall", "cocina"))
+_REF = (7, 3)
+_PROFILES = {"reference": _REF, "auto": (6, 3), "fast": (6, 2)}
+_RIGHT = "AUDIO_MGR_OP_R"
+_EXPECT = {
+    "VERSION": (2, 0, 6),
+    "USB_BIT_DEPTH": (16, 16),
+    "AUDIO_MGR_OP_PACKED": (0, 0),
+    "AUDIO_MGR_OP_UPSAMPLE": (0, 0),
+    "AUDIO_MGR_OP_L": (8, 0),
+    "SHF_BYPASS": 0,
+    "AEC_ASROUTONOFF": 1,
+    "AEC_ASROUTGAIN": 1.0,
+}
+_HEALTH = monitor.HEALTH + (
+    "capture_zero_runs",
+    "capture_dc_runs",
+    "capture_repeated_runs",
+    "capture_clipping_runs",
+)
+
+
+class UnverifiedRestore(Exception):
+    """A fresh inventory by the operator is mandatory before any further trial."""
+
+
+def _need(ok):
+    if not ok:
+        raise ValueError("hf110_invalid")
+
+
+def _bind(rooms, room, devices):
+    _need(
+        type(room) is str and room in _ROOMS and type(rooms) is list and len(rooms) == 4
+    )
+    ports = {}
+    for row in rooms:
+        name, port, ch = row["room_id"], row["mic_usb_port"], row["mic_channel"]
+        _need(
+            name in _ROOMS
+            and name not in ports
+            and type(ch) is int
+            and ch == 0
+            and type(port) is str
+        )
+        ports[name] = port
+    found = {}
+    for dev in devices:
+        _need(
+            (dev.idVendor, dev.idProduct) == (0x2886, 0x001A)
+            and dev.port_numbers
+            and all(
+                type(x) is int and 1 <= x <= 255
+                for x in (dev.bus, dev.address, *dev.port_numbers)
+            )
+        )
+        port = status.port_of(dev)
+        _need(port not in found)
+        found[port] = dev
+    _need(len(found) == 4 and set(ports.values()) == found.keys())
+    return found[ports[room]]
+
+
+@contextmanager
+def device(rooms, room):
+    from usb import core, util
+    from usb.backend import libusb1
+
+    backend = libusb1.get_backend()
+    _need(backend is not None)
+    unit = _bind(
+        rooms,
+        room,
+        core.find(idVendor=0x2886, idProduct=0x001A, find_all=True, backend=backend),
+    )
+    try:
+        yield unit
+    finally:
+        util.dispose_resources(unit)
+
+
+def _read(dev, key):
+    time.sleep(0.125)
+    return status.query(dev, key)
+
+
+def _confirm(dev, right):
+    for key, val in _EXPECT.items():
+        _need(_read(dev, key) == val)
+    _need(_read(dev, _RIGHT) == right)
+
+
+def _unmuted(dev):
+    _need(
+        _read(dev, "GPO_READ_VALUES")[1] == 0 and _read(dev, "GPI_READ_VALUES")[0] == 1
+    )
+
+
+def _write(dev, route):
+    # Seeed xvf_host.py, XVF 2.0.6. Only AUDIO_MGR_OP_R. No packed
+    # sources, raw mics, persistence, mute, LED, power or USB reset.
+    _need(
+        type(route) is tuple
+        and len(route) == 2
+        and all(type(n) is int for n in route)
+        and route in (_REF, (6, 2), (6, 3))
+        and status.REGISTERS[_RIGHT] == (35, 19, "2B")
+    )
+    time.sleep(0.125)
+    _need(dev.ctrl_transfer(0x40, 0, 19, 35, bytes(route), timeout=350) == 2)
+
+
+def _restore(dev, trial):
+    # A lost reply does not imply that the board didn't apply the change.
+    # Never undo a competing operator's route or reopen a removed device.
+    for _ in range(3):
+        try:
+            actual = _read(dev, _RIGHT)
+            if actual not in (_REF, trial):
+                break
+            if actual == trial:
+                _write(dev, _REF)
+            _confirm(dev, _REF)
+            _need(_read(dev, _RIGHT) == _REF)
+            return
+        except Exception:
+            continue
+    raise UnverifiedRestore() from None
+
+
+@contextmanager
+def _route(dev, profile, guard):
+    _need(type(profile) is str and profile in _PROFILES)
+    trial = _PROFILES[profile]
+    _need(guard() is True)
+    _confirm(dev, _REF)
+    _unmuted(dev)
+    _need(_read(dev, _RIGHT) == _REF)
+    _need(guard() is True)
+    changed = trial != _REF
+    try:
+        if changed:
+            _write(dev, trial)
+        _confirm(dev, trial)
+        _need(guard() is True)
+        yield trial
+        _confirm(dev, trial)
+        _need(guard() is True)
+    finally:
+        if changed:
+            _restore(dev, trial)
+
+
+def _probe(watch, audio, room):
+    health = audio.unary_unary("/nexa.v1.AudioService/GetHealth")
+    previous = None
+
+    def sample():
+        nonlocal previous
+        msg = health(b"", timeout=1, wait_for_ready=False)
+        uptime, state, counts, _ = watch.service_info(
+            watch.fields(msg), b"nexa-audiod", _HEALTH
+        )
+        _need(state == 1 and uptime > 0)
+        if previous is not None:
+            _need(uptime >= previous[0] and counts == previous[1])
+        previous = (uptime, counts)
+        rows = watch.coverage_snapshot(audio, raw_pairs=True)
+        _need(rows.keys() == _ROOMS and all(rows.values()))
+        data = rows[room]
+        monitor.check(watch, data, True)
+        return data
+
+    return sample
+
+
+def _observe(
+    dev, route, watch, fetch, guard, count, now=time.monotonic, wait=time.sleep
+):
+    # Discard the block containing the transition and one more for settling.
+    # Keep strictly complete HF12 windows. No transcript or audio requests.
+    def boundary(left, minimum):
+        start = now()
+        for i in range(66):
+            wait(1.0)
+            guard()
+            if i % 10 == 0:
+                _need(
+                    _read(dev, _RIGHT) == route
+                    and _read(dev, "AUDIO_MGR_OP_L") == (8, 0)
+                )
+                _unmuted(dev)
+            current = fetch()
+            elapsed = now() - start
+            _need(math.isfinite(elapsed) and 0 <= elapsed <= 65)
+            if current != left:
+                _need(elapsed >= minimum)
+                return current, monitor.delta(watch, left, current, True)
+        raise ValueError("hf110_timeout")
+
+    left, _ = boundary(fetch(), 0)
+    left, _ = boundary(left, 56)
+    totals = {}
+    for _ in range(count):
+        left, delta = boundary(left, 56)
+        for k in (
+            "measured_frames",
+            "paired_frames",
+            *("raw_" + x for x in watch._RAW_PAIRS),
+        ):
+            totals[k] = totals.get(k, 0) + delta[k]
+    _need(totals["measured_frames"] == totals["paired_frames"] == count * 750)
+    return totals
+
+
+def measure(watch, audio, rooms, room, profile, blocks, guard):
+    _need(type(blocks) is int and blocks in (2, 10, 20))
+    _need(
+        type(room) is str
+        and room in _ROOMS
+        and type(profile) is str
+        and profile in _PROFILES
+    )
+    fetch = _probe(watch, audio, room)
+
+    def check():
+        _need(guard() is True)
+        fetch()
+        return True
+
+    check()
+    with device(rooms, room) as dev:
+        with _route(dev, profile, check) as route:
+            counts = _observe(
+                dev, route, watch, fetch, lambda: _need(guard() is True), blocks
+            )
+        _confirm(dev, _REF)
+        check()
+    return dict(
+        schema="xvf-right-hf110-v1",
+        room=room,
+        profile=profile,
+        blocks=blocks,
+        counts=counts,
+        restored=True,
+        recognized_speech_measured=False,
+    )
