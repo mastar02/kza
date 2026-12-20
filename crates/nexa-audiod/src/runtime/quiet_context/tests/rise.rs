@@ -47,6 +47,71 @@ fn joined_rise_does_not_require_a_vad_crossing_at_minus_sixteen() {
 }
 
 #[test]
+fn a_missing_or_non_adjacent_observation_erases_the_entire_energy_history() {
+    for skip in [false, true] {
+        let mut scene = observed(rise());
+        assert!(scene.lead().is_some());
+        let next = scene.trigger;
+        let index = next.index + if skip { 2 } else { 1 };
+        assert!(
+            !scene
+                .history
+                .observe(index, skip.then_some(next.bound.at), 0.9, SPEECH)
+        );
+        assert!(scene.history.rms.iter().all(|&r| r == 0.0));
+        assert!(scene.history.levels.iter().all(|&l| l == Level::Unknown));
+        assert!(scene.history.last.is_none());
+        assert!(scene.lead().is_none());
+        assert!(
+            scene
+                .history
+                .observe(index + 1, Some(next.bound.at), 0.8, SPEECH)
+        );
+        assert!(!scene.history.joined_rise());
+    }
+}
+
+#[test]
+fn speech_before_the_rise_cannot_be_treated_as_a_weak_frame() {
+    let mut pulse = rise();
+    pulse[24 - 17] = (0.20, 0.005);
+    assert!(observed(pulse).lead().is_none());
+    let mut scene = observed(rise());
+    scene.frames[24 - 17].1 = true;
+    assert!(scene.history.joined_rise());
+    assert!(scene.lead().is_none());
+}
+
+#[test]
+fn a_long_rise_never_overrides_the_original_vetoes() {
+    let scene = observed(rise());
+    for fault in 0..9 {
+        let mut rec = scene.capture();
+        rec.samples.resize(51 * FRAME, SPEECH);
+        match fault {
+            0 => rec.follow_up_of = Some(uuid::Uuid::new_v4()),
+            1 => rec.leading_speech_cut = true,
+            2 => rec.disputed_tail_cut = true,
+            3 => rec.cut_owned_by = Some(3),
+            4 => rec.kind = UtteranceKind::RecoveredCommand,
+            5 => rec.uncontested_wake = false,
+            6 => rec.ambiguous_source = true,
+            7 => rec.onset_samples = FRAME,
+            _ => rec.kind = UtteranceKind::MultiRateWake,
+        }
+        let before = (
+            rec.id,
+            rec.samples.clone(),
+            rec.onset_samples,
+            rec.clipped_prefix(),
+        );
+        finish(&mut rec);
+        let cut = rec.clipped_prefix();
+        assert_eq!(before, (rec.id, rec.samples, rec.onset_samples, cut));
+    }
+}
+
+#[test]
 fn the_loudest_of_all_seven_quiet_frames_sets_the_inclusive_rise_floor() {
     let mut accepted = 0;
     for i in 0..7 {
