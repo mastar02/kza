@@ -956,7 +956,11 @@ impl Brain {
             && addressed
             && super::split_light::unscoped_color(utterance, &routed);
         let color = if direct_command && trusted && addressed {
-            super::split_light::direct_color(utterance, &routed)
+            super::split_light::direct_color(utterance, &routed).or_else(|| {
+                self.separated_light(utterance, &routed)
+                    .filter(|cmd| cmd.slots.rgb_color.is_some())
+                    .cloned()
+            })
         } else {
             None
         };
@@ -1034,6 +1038,9 @@ impl Brain {
                 independent && !setting_denied && self.medial_room_agrees(&routed, room)
             } else {
                 self.courteous_room_form(utterance, &routed)
+                    || self
+                        .separated_light(utterance, &routed)
+                        .is_some_and(|cmd| cmd.room_only)
             };
         let room_denied = room_lighting.is_some()
             && !((room_lighting == Some(true) || polite_room)

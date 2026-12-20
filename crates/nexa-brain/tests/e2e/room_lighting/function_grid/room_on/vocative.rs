@@ -12,6 +12,10 @@ enum Condition {
     Reference,
     Normal,
     Low,
+    MissingStart,
+    Inverted,
+    Earlier,
+    Silent,
     Cut,
     Segment,
     Overlap,
@@ -50,7 +54,7 @@ async fn capture(
         utterance_id: TRIAL.into(),
         room_id: room.into(),
         kind: Kind::Command.into(),
-        rms: 0.08,
+        rms: if condition == Silent { 0.0 } else { 0.08 },
         wake_score: if condition == Low { 0.59 } else { 0.80 },
         capture_epoch: 7,
         uncontested_wake: !matches!(condition, Contested | Tied),
@@ -97,18 +101,25 @@ async fn capture(
             },
         )
         .await;
-    h.capture_scripted(
-        clip,
-        32_000,
-        vec![v1::TranscribeResponse {
-            text: first.into(),
-            avg_logprob: -0.10,
-            no_speech_prob: 0.01,
-            compression_ratio: 1.1,
-            ..Default::default()
-        }],
-    )
-    .await?;
+    let reads = vec![v1::TranscribeResponse {
+        text: first.into(),
+        avg_logprob: -0.10,
+        no_speech_prob: 0.01,
+        compression_ratio: 1.1,
+        ..Default::default()
+    }];
+    if matches!(condition, MissingStart | Inverted | Earlier) {
+        let now = u64::try_from(nexa_household::Clock::now(h.clock.as_ref()))?;
+        clip.captured_at_unix_ms = now;
+        clip.audio_start_bound_unix_ms = match condition {
+            MissingStart => 0,
+            Inverted => now + 1,
+            _ => now - 4_001,
+        };
+        h.capture_scripted_at(clip, 32_000, reads).await?;
+    } else {
+        h.capture_scripted(clip, 32_000, reads).await?;
+    }
     if condition != Follow {
         event(&mut events, Event::Wake, TRIAL).await?;
     }
@@ -395,7 +406,18 @@ async fn a_paused_request_cannot_replace_evidence() -> Result {
         (RoomOn, "¡Nexa, encendé el escritorio!"),
     ] {
         guard("missing", goal, phrase, Some(""), Normal).await?;
-        for condition in [Low, Cut, Segment, Overlap, Contested, Tied] {
+        for condition in [
+            Low,
+            Cut,
+            Segment,
+            Overlap,
+            Contested,
+            Tied,
+            MissingStart,
+            Inverted,
+            Earlier,
+            Silent,
+        ] {
             for second in [None, Some(phrase)] {
                 guard("evidence", goal, phrase, second, condition).await?;
             }
@@ -415,7 +437,11 @@ async fn location_and_turn_origin() -> Result {
             guard("room", goal, phrase, second, Foreign).await?;
         }
     }
-    for (goal, phrase) in [(RoomOff, OFF), (Yellow, RGB)] {
+    for (goal, phrase) in [
+        (RoomOff, OFF),
+        (RoomOn, "Nexa... prendé el escritorio."),
+        (Yellow, RGB),
+    ] {
         guard("turn", goal, phrase, None, Follow).await?;
     }
     Ok(())

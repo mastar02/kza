@@ -13,6 +13,16 @@ mod direct_wish;
 mod local_switch;
 mod paused;
 
+// A new wake boundary must belong to one recorded turn. A zero
+// or inverted bound cannot establish that the name and action belong
+// together. Use the existing multi-rate bound on either path.
+fn bounded_onset(u: &AudioUtterance) -> bool {
+    u.audio_start_bound_unix_ms != 0
+        && u.captured_at_unix_ms
+            .checked_sub(u.audio_start_bound_unix_ms)
+            .is_some_and(|age| age <= 4_000)
+}
+
 fn body(text: &str) -> Option<&str> {
     ["nexa ", "nexa, ", "nexa! ", "¡nexa! ", "nexa. "]
         .into_iter()
@@ -97,11 +107,7 @@ impl Brain {
             || !(0.55..=1.0).contains(&u.wake_score)
             || !(0.0..=0.03).contains(&stt.no_speech_prob)
             || !(-0.50..=0.0).contains(&stt.avg_logprob)
-            || u.audio_start_bound_unix_ms == 0
-            || !u
-                .captured_at_unix_ms
-                .checked_sub(u.audio_start_bound_unix_ms)
-                .is_some_and(|age| age <= 4_000)
+            || !bounded_onset(u)
         {
             return false;
         }

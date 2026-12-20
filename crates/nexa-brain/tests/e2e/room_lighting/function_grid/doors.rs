@@ -265,7 +265,7 @@ async fn an_explicit_target_is_distinct_from_the_wake_room() -> Result {
                 "Nexa apaga la luz del escritorio",
             ),
         ] {
-            let label = format!("source.{goal:?}");
+            let label = format!("source.{room}.{goal:?}");
             assert_eq!(
                 measure(&label, goal, room, first, None, 0.80).await?,
                 Answered
@@ -315,10 +315,21 @@ async fn secondary_is_not_permission_to_change_words_or_remove_a_quote() -> Resu
 
 #[tokio::test]
 async fn even_identical_color_reads_do_not_lower_the_local_floor() -> Result {
-    for text in ["Nexa, poné la luz azul.", "Nexa, poné la luz amarilla."] {
+    for (index, text) in ["Nexa, poné la luz azul.", "Nexa, poné la luz amarilla."]
+        .into_iter()
+        .enumerate()
+    {
         for (shadow, expected) in [(None, ColorVeto), (Some(text), Outside)] {
             assert_eq!(
-                measure("color.weak", Yellow, "living", text, shadow, 0.59).await?,
+                measure(
+                    &format!("color.weak.{index}"),
+                    Yellow,
+                    "living",
+                    text,
+                    shadow,
+                    0.59
+                )
+                .await?,
                 expected
             );
         }
@@ -328,8 +339,8 @@ async fn even_identical_color_reads_do_not_lower_the_local_floor() -> Result {
 
 #[tokio::test]
 async fn observe_desk_and_rgb_boundaries_without_promoting_a_repeat() -> Result {
-    // Diagnostic beyond the current Paused grammar. Observe the cost of
-    // changing only one separator without enshrining misses as required.
+    // Only the wake separator changes. Both the exact simulated service
+    // calls and the matching receipts are required for each rendering.
     for (n, (goal, body, _)) in REQUESTS.into_iter().enumerate().skip(2).take(4) {
         let exact = format!("Nexa, {body}");
         for (style, alt) in [
@@ -348,11 +359,7 @@ async fn observe_desk_and_rgb_boundaries_without_promoting_a_repeat() -> Result 
             ] {
                 let label = format!("f{:02}.{style}.{side}", n + 1);
                 let actual = measure(&label, goal, local(goal), first, second, 0.80).await?;
-                if style == "period" {
-                    assert_eq!(actual, Answered, "{label}");
-                } else {
-                    assert_ne!(actual, Conflict, "same words in {label}");
-                }
+                assert_eq!(actual, Answered, "{label}");
             }
         }
     }
