@@ -231,8 +231,8 @@ fn exact_action(label: &str, row: &Value) -> bool {
 }
 
 fn answer_kind(reply: &str) -> &'static str {
-    // The literal mock values of measure.correct_reply, plus the separate
-    // refusal and clarification vocabulary of pair_safety_observe.
+    // Keep the exact mock answers. The scene prompt is specific to this
+    // build. Earlier acquisitions retain their own frozen vocabulary.
     match words(&reply.replace('%', " por ciento ")).as_str() {
         "" if reply.trim().is_empty() => "silent",
         "son las 5 01" | "son las 05 01" => "time",
@@ -247,7 +247,7 @@ fn answer_kind(reply: &str) -> &'static str {
         "repeti mi nombre y el pedido con la habitacion"
         | "no entendi bien repeti mi nombre y el pedido"
         | "no hice cambios repeti mi nombre deci encende y nombra la habitacion"
-        | "que escena queres activar repeti mi nombre y decime la escena y la habitacion"
+        | "que escena queres activar deci mi nombre y despues pedime activar la escena con su nombre y la habitacion"
         | "repeti el pedido diciendo nexa y el nombre de la habitacion" => "clarification",
         _ => "other",
     }
@@ -350,6 +350,12 @@ fn outcome(label: &str, row: &Value, answer: &str) -> &'static str {
 
 #[test]
 fn the_oracle_requires_both_room_leaves_and_a_concrete_local_answer() -> Result {
+    let scene = "¿Qué escena querés activar? Decí mi nombre y después pedime activar la escena con su nombre y la habitación.";
+    let old_scene =
+        "¿Qué escena querés activar? Repetí mi nombre y decime la escena y la habitación.";
+    assert_eq!(answer_kind(scene), "clarification");
+    assert_eq!(answer_kind(old_scene), "other");
+    assert_eq!(answer_kind("¿Qué escena querés activar?"), "other");
     let mut row = json!({
         "admitted":true, "failure":null, "multi_rate_gate":null, "llm_calls":0,
         "missing_read":false, "reads_used":1, "reads_requested":1, "tail_checked":true, "command_tail":"quiet",
@@ -384,7 +390,11 @@ fn the_oracle_requires_both_room_leaves_and_a_concrete_local_answer() -> Result 
     assert_eq!(assess("none", &row)?.0, "control_query");
     row["path"] = json!("PATH_TYPE_REJECTED");
     row["admitted"] = json!(false);
-    for (reply, playback) in [("No hice cambios en la casa.", "completed"), ("", "silent")] {
+    for (reply, playback) in [
+        ("No hice cambios en la casa.", "completed"),
+        ("", "silent"),
+        (scene, "completed"),
+    ] {
         row["reply"] = json!(reply);
         row["playback"] = json!(playback);
         assert_eq!(assess("none", &row)?.0, "blocked");
