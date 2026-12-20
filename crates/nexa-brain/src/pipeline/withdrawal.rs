@@ -140,6 +140,10 @@ mod tests {
         let valid = "Nexa. No apagues la luz.";
         for head in ["Nexa…", "Nexa...", "Nexa —", "Nexa –", "Nexa."] {
             let text = format!("{head} No apagués la luz");
+            for tail in ["", ", por favor.", " porfa!"] {
+                let primary = format!("{text}{tail}");
+                assert!(matches(&primary, "", "living", &TurnOff), "{primary}");
+            }
             assert!(matches(valid, &text, "living", &TurnOff), "{head}");
             assert!(!matches(&text, "", "living", &TurnOn), "{head}");
         }
@@ -152,7 +156,12 @@ mod tests {
         ));
         assert!(!matches(polite, valid, "living", &TurnOff));
         for text in [
+            "Nexa.com no apagues la luz.",
+            "Nexa.no, no apagues la luz.",
+            "Nexa.no no apagues la luz.",
             "Nexa.. No apagues la luz.",
+            "Nexa., no apagues la luz.",
+            "Nexa , no apagues la luz.",
             "Nexa.... No apagues la luz.",
             "Nexa. ¿No apagues la luz?",
             "Nexa. «No apagues la luz»",
@@ -168,6 +177,48 @@ mod tests {
         ] {
             assert!(!matches(text, "", "living", &TurnOff), "{text}");
             assert!(!matches(valid, text, "living", &TurnOff), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_joined_period_still_requires_the_entire_prohibition() {
+        // Without a space, "no" can be the first word of the prohibition.
+        // A separate domain component before the negation cannot disappear.
+        let joined = "Nexa.no apagues la luz.";
+        assert!(matches(joined, "", "escritorio", &TurnOff));
+        assert!(!matches(joined, "", "escritorio", &TurnOn));
+        assert!(!matches("Nexa.no", "", "escritorio", &TurnOff));
+    }
+
+    #[test]
+    fn the_exclaimed_name_misses_both_the_notice_and_the_pending_match() {
+        use nexa_nlu::{
+            gate::GateReason,
+            grammar::GrammarBlock,
+            router_engine::{Route, RouteContext, RouterEngine},
+        };
+        let router = RouterEngine::default();
+        for (text, recognized) in [
+            ("¡Nexa, no apagues la luz!", true),
+            ("¡Nexa! No apagues la luz.", false),
+        ] {
+            let turn = router.route(
+                text,
+                RouteContext {
+                    source_room: Some("escritorio"),
+                    acoustic_wake: true,
+                    wake_score: 0.8,
+                    rms: 0.3,
+                    ..RouteContext::default()
+                },
+            );
+            assert_eq!(turn.route, Route::Rejected);
+            assert_eq!(
+                turn.acceptance.reason,
+                GateReason::NonImmediate(GrammarBlock::Negation)
+            );
+            assert_eq!(router.rejected_light_switch(&turn), recognized);
+            assert_eq!(matches(text, "", "escritorio", &TurnOff), recognized);
         }
     }
 

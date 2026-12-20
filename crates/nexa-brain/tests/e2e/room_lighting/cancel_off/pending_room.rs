@@ -258,25 +258,58 @@ async fn a_prohibition_only_controls_the_original_room_and_epoch() -> Result {
 #[tokio::test]
 async fn no_withdrawal_on_an_incompatible_source_or_interpretation() -> Result {
     const PAUSE: &str = "Nexa. No apagues la luz.";
-    for (label, text, shadow) in [
-        ("shadow_quote", PAUSE, "Nexa. «No apagues la luz»."),
-        ("shadow_question", PAUSE, "Nexa. ¿No apagues la luz?"),
-        ("shadow_conflict", PAUSE, "Nexa. No prendas la luz."),
-        ("other_light", "Nexa… no apagues la luz del living.", ""),
+    const BUSY: &str = "busy_recovery";
+    const REJECTED: &str = "non_immediate:negation";
+    for (label, text, shadow, expected) in [
+        ("shadow_quote", PAUSE, "Nexa. «No apagues la luz».", BUSY),
+        ("shadow_question", PAUSE, "Nexa. ¿No apagues la luz?", BUSY),
+        (
+            "shadow_conflict",
+            PAUSE,
+            "Nexa. No prendas la luz.",
+            REJECTED,
+        ),
+        (
+            "other_light",
+            "Nexa… no apagues la luz del living.",
+            "",
+            BUSY,
+        ),
         (
             "other_device",
             "Nexa, por favor, no apagues el escritorio.",
             "",
+            BUSY,
         ),
-        ("opposite", "Nexa. No prendas la luz.", ""),
-        ("no_address", "No apagues la luz.", ""),
-        ("other_assistant", "Alexa. No apagues la luz.", ""),
+        ("opposite", "Nexa. No prendas la luz.", "", BUSY),
+        (
+            "no_address",
+            "No apagues la luz.",
+            "",
+            "unverified_light_followup",
+        ),
+        (
+            "other_assistant",
+            "Alexa. No apagues la luz.",
+            "",
+            "unverified_wake",
+        ),
         // A standalone exclamation after the name does not pass the
         // rejection gate for local notices. No extra recognition route.
-        ("name_exclamation", "¡Nexa! No apagues la luz.", ""),
+        (
+            "name_exclamation",
+            "¡Nexa! No apagues la luz.",
+            "",
+            REJECTED,
+        ),
+        ("domain", "Nexa.com no apagues la luz.", "", REJECTED),
+        ("domain_no", "Nexa.no, no apagues la luz.", "", REJECTED),
+        ("double_dot", "Nexa.. no apagues la luz.", "", BUSY),
+        ("dot_comma", "Nexa., no apagues la luz.", "", BUSY),
+        ("spaced_comma", "Nexa , no apagues la luz.", "", BUSY),
     ] {
         let reason = observe(label, Arrival::Desk, text, shadow).await?;
-        assert_ne!(reason, WITHDRAWN, "{label}");
+        assert_eq!(reason, expected, "{label}");
     }
     Ok(())
 }
@@ -289,6 +322,8 @@ async fn a_pause_after_the_name_or_an_opening_courtesy_preserves_the_prohibition
         ("ellipsis", "Nexa… no apagues la luz.", STOP),
         ("dots", "Nexa... no apagues la luz.", ""),
         ("dash", "Nexa — no apagues la luz.", ""),
+        ("short_dash", "Nexa – no apagues la luz, por favor.", ""),
+        ("joined_period", "Nexa.no apagues la luz.", ""),
         ("shadow_only", STOP, "Nexa. No apagues la luz."),
         (
             "courtesy",
