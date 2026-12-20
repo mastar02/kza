@@ -165,8 +165,27 @@ def verify(root, identity, samples, replica, pin):
     return value
 
 
-def run(root, paths, replica=None, pins=()):
-    store.private(root, folder=True)
+def run(root, paths, replica=None, pins=(), *, series=None):
+    """Select only the receipt directory. Always measure against the original root."""
+    folders = {root: store.private(root, folder=True)}
+    directory = root
+    if series is not None:
+        require(
+            type(series) is str and re.fullmatch("[a-z][a-z0-9]{0,23}", series),
+            "rt55u_series",
+        )
+        directory = root / f"rt55-uds-{series}"
+        folders[directory] = store.private(directory, folder=True)
+
+    def bound():
+        require(
+            all(
+                os.path.samestat(node, store.private(path, folder=True))
+                for path, node in folders.items()
+            ),
+            "rt55u_directory",
+        )
+
     require(
         len(paths) == 4
         and (
@@ -176,25 +195,34 @@ def run(root, paths, replica=None, pins=()):
         "rt55u_arguments",
     )
     if replica is not None:
-        out = _path(root, replica)
+        out = _path(directory, replica)
         require(pins or not os.path.lexists(out), "rt55u_occupied")
     samples, source = select(root, paths)
     code, stamps = context(root)
     identity = dict(**code, inputs=source)
+
+    def read(i, pin):
+        bound()
+        result = verify(directory, identity, samples, i, pin)
+        bound()
+        return result
+
     if replica is None:
-        a, b = (verify(root, identity, samples, i, p) for i, p in enumerate(pins, 1))
+        a, b = (read(i, p) for i, p in enumerate(pins, 1))
         return encode(score.contrast(a, b)).decode().strip()
     if pins:
-        verify(root, identity, samples, replica, pins[0])
+        read(replica, pins[0])
         return pins[0]
     import private_spanish_uds as uds
 
+    bound()
     rows = asyncio.run(uds.worker(root, samples, replica))
     raw = encode(_receipt(identity, samples, rows, replica))
     require(len(raw) <= store.LIMIT and context(root) == (code, stamps), "rt55u_drift")
+    bound()
     store.publish(out, raw)
     pin = sha(raw)
-    verify(root, identity, samples, replica, pin)
+    read(replica, pin)
     return pin
 
 
@@ -202,6 +230,11 @@ def main(argv=None):
     parser = exp.Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("root", type=Path)
     parser.add_argument("--paths", nargs=4, type=Path, required=True)
+    parser.add_argument(
+        "--series",
+        metavar="TOKEN",
+        help="Use an existing private root/rt55-uds-TOKEN directory ([a-z][a-z0-9]{0,23})",
+    )
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--replica", type=int, choices=(1, 2))
     group.add_argument("--compare", nargs=2)
@@ -222,7 +255,7 @@ def main(argv=None):
         offline.enforce_offline_env()
         offline.assert_offline_effective()
         pins = args.compare or (() if args.verify is None else (args.verify,))
-        print(run(args.root, args.paths, args.replica, pins))
+        print(run(args.root, args.paths, args.replica, pins, series=args.series))
     except Exception:
         print("rt55u_failed", file=sys.stderr)
         return 2
