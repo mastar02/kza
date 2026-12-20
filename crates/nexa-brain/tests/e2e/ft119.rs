@@ -1,18 +1,25 @@
 //! FT119-C. Stop the synthetic speaker with a full queue, then check the
 //! incoming switch on both sides of the two distinct cancellation deadlines.
 use super::*;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use nexa_brain::clients::{AudioClient, StreamOf, UdsAudio};
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use tokio::sync::{Mutex, oneshot};
+use tokio::{
+    sync::{Mutex, Notify, oneshot},
+    time::Instant,
+};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 
 type Rpc<T> = std::result::Result<T, Status>;
 const FRAMES: u32 = 24;
+// FT119 deliberately saturates the eight-slot request body in tts::play_speech.
+const QUEUED: usize = 8;
+const AUTH: &str = "Bearer ha-test-token";
+const SERVICE: &str = "/api/services/light/turn_off";
 const BEFORE: Duration = Duration::from_millis(349);
 const CROSS: Duration = Duration::from_millis(2);
 const ROOMS: [(&str, &str, &str); 2] = [
@@ -23,12 +30,35 @@ const ROOMS: [(&str, &str, &str); 2] = [
 #[derive(Debug)]
 struct First {
     close: bool,
-    ready: oneshot::Sender<v1::PlayAudioChunk>,
+    ready: oneshot::Sender<Rpc<(String, Instant)>>,
     receipt: oneshot::Receiver<()>,
+}
+
+#[derive(Debug, Default)]
+struct Progress {
+    snapshot: Notify,
+    attempts: AtomicUsize,
+    entered: OnceLock<Instant>,
+    waiting: Notify,
+    settled: Notify,
+    finished: OnceLock<Instant>,
+    after_stop: OnceLock<bool>,
+    dispatched: Notify,
+}
+
+// Dropped on either acknowledgement or expiry of the shared cancellation RPC.
+struct Waiting<'a>(&'a Progress);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.finished.get_or_init(Instant::now);
+        self.0.settled.notify_one();
+    }
 }
 
 #[derive(Debug)]
 struct Audio {
+    progress: Arc<Progress>,
     inner: UdsAudio,
     first: Mutex<Option<First>>,
     ack: Mutex<Option<oneshot::Receiver<()>>>,
@@ -48,13 +78,19 @@ impl AudioClient for Audio {
     }
 
     async fn cancel(&self, req: v1::CancelPlaybackRequest) -> Rpc<()> {
-        self.inner.cancel(req).await?;
+        if self.progress.attempts.fetch_add(1, Ordering::SeqCst) != 0 {
+            return Err(Status::internal("duplicate stop"));
+        }
+        self.progress.entered.get_or_init(Instant::now);
         let ack = self
             .ack
             .lock()
             .await
             .take()
             .ok_or_else(|| Status::internal("duplicate stop"))?;
+        self.inner.cancel(req).await?;
+        let _guard = Waiting(&self.progress);
+        self.progress.waiting.notify_one();
         ack.await.map_err(|_| Status::cancelled("test ended"))
     }
 
@@ -71,20 +107,61 @@ impl AudioClient for Audio {
             .await
             .ok_or_else(|| Status::internal("empty playback"))?;
         let playback_id = chunk.playback_id.clone();
+        let expected = |c: &v1::PlayAudioChunk| {
+            !c.is_final
+                && c.playback_id == playback_id
+                && c.barge_in_token == playback_id
+                && !playback_id.is_empty()
+                && c.zone_id == "zone_living"
+                && c.pcm_f32le == 0.25_f32.to_le_bytes()
+        };
+        let depth = chunks.as_ref().max_capacity();
         // A reserved permit can exhaust capacity with only seven frames queued.
-        while chunks.as_ref().len() < chunks.as_ref().max_capacity() {
+        while chunks.as_ref().len() < depth && !chunks.as_ref().is_closed() {
             tokio::task::yield_now().await;
         }
-        assert_eq!(chunks.as_ref().len(), 8);
-        // Either keep the producer blocked or close the request body before
-        // sending a receipt. Never forward the old stream to the second player.
-        let _held = (!gate.close).then_some(chunks);
+        if !expected(&chunk)
+            || depth != QUEUED
+            || chunks.as_ref().is_closed()
+            || chunks.as_ref().len() != depth
+        {
+            let error = Status::internal("expected eight queued chunks on an open stream");
+            let _ = gate.ready.send(Err(error.clone()));
+            return Err(error);
+        }
+        let held = if gate.close {
+            let mut body = chunks.into_inner();
+            body.close();
+            for _ in 0..depth {
+                assert!(body.try_recv().is_ok_and(|c| expected(&c)));
+            }
+            drop(body);
+            // Force this poll of play() to return Pending. In the biased select
+            // the producer or tx.closed() must then win. The next poll of play
+            // is inside the early-close timeout, before we release the driver.
+            let mut seen = false;
+            std::future::poll_fn(|_| {
+                if std::mem::replace(&mut seen, true) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            None
+        } else {
+            Some(chunks)
+        };
         gate.ready
-            .send(chunk)
+            .send(Ok((playback_id.clone(), Instant::now())))
             .map_err(|_| Status::cancelled("test ended"))?;
         gate.receipt
             .await
             .map_err(|_| Status::cancelled("test ended"))?;
+        if let Some(body) = held.as_ref() {
+            assert_eq!(body.as_ref().len(), depth);
+            assert!(!body.as_ref().is_closed());
+        }
         Ok(v1::PlayAudioReceipt {
             playback_id,
             interrupted_by_barge_in: true,
@@ -94,6 +171,7 @@ impl AudioClient for Audio {
 }
 
 struct House {
+    progress: Arc<Progress>,
     server: MockServer,
     lamps: Arc<[AtomicBool; 2]>,
 }
@@ -101,9 +179,12 @@ struct House {
 impl House {
     async fn start() -> Self {
         let server = MockServer::start().await;
+        let progress = Arc::new(Progress::default());
         let lamps = Arc::new([const { AtomicBool::new(true) }; 2]);
         let state = lamps.clone();
+        let snapshot = progress.clone();
         Mock::given(method("GET"))
+            .and(header("authorization", AUTH))
             .respond_with(move |r: &wiremock::Request| {
                 let rows: Vec<_> = ROOMS
                     .iter()
@@ -119,7 +200,10 @@ impl House {
                     .collect();
                 let response = ResponseTemplate::new(200);
                 match r.url.path() {
-                    "/api/states" => response.set_body_json(rows),
+                    "/api/states" => {
+                        snapshot.snapshot.notify_one();
+                        response.set_body_json(rows)
+                    }
                     p => rows
                         .into_iter()
                         .find(|row| p.strip_prefix("/api/states/") == row["entity_id"].as_str())
@@ -133,22 +217,31 @@ impl House {
             .await;
         for (i, (_, id, _)) in ROOMS.iter().enumerate() {
             let state = lamps.clone();
+            let witness = progress.clone();
             Mock::given(method("POST"))
-                .and(path("/api/services/light/turn_off"))
-                .and(header("authorization", "Bearer ha-test-token"))
+                .and(path(SERVICE))
+                .and(header("authorization", AUTH))
                 .and(body_json(json!({"entity_id":id})))
                 .respond_with(move |_: &wiremock::Request| {
+                    // Sample the stop at actual arrival, even if the negative
+                    // journal check raced with the asynchronous HA worker.
+                    let _ = witness.after_stop.set(witness.finished.get().is_some());
                     state[i].store(false, Ordering::SeqCst);
+                    witness.dispatched.notify_one();
                     ResponseTemplate::new(200).set_body_json(json!([]))
                 })
                 .mount(&server)
                 .await;
         }
-        Self { server, lamps }
+        Self {
+            progress,
+            server,
+            lamps,
+        }
     }
 
     async fn harness(&self, first: First, ack: oneshot::Receiver<()>) -> Result<Harness> {
-        let mut h = Harness::start_options(
+        Harness::start_options(
             |cfg| {
                 let url = self.server.uri();
                 cfg.core.home_assistant.url = url.clone();
@@ -173,19 +266,24 @@ impl House {
             FRAMES,
             |inner| {
                 Arc::new(Audio {
+                    progress: self.progress.clone(),
                     inner,
                     first: Mutex::new(Some(first)),
                     ack: Mutex::new(Some(ack)),
                 })
             },
         )
-        .await?;
-        private_review::private_mode(&mut h, true).await?;
+        .await
+    }
+
+    async fn prime(&self, h: &mut Harness) -> Result {
+        private_review::private_mode(h, true).await?;
         tokio::time::timeout(Duration::from_secs(5), async {
+            self.progress.snapshot.notified().await;
             while h
                 .client
                 .get_home_catalog(v1::GetHomeCatalogRequest {
-                    actor: Some(actor(Role::Home, &[P::HomeRead, P::HomeControl])),
+                    actor: Some(actor(Role::Home, &[P::HomeRead])),
                 })
                 .await?
                 .into_inner()
@@ -196,13 +294,7 @@ impl House {
             Ok::<_, Status>(())
         })
         .await??;
-        Ok(h)
-    }
-
-    async fn wait_for_dispatch(&self, target: usize) {
-        while self.lamps[target].load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
+        Ok(())
     }
 
     async fn check(&self, h: &mut Harness, target: Option<usize>) -> Result {
@@ -220,6 +312,34 @@ impl House {
             .received_requests()
             .await
             .ok_or("missing journal")?;
+        // HA authenticates WebSocket sessions after the upgrade. The fake
+        // declines this handshake. All REST requests require one bearer.
+        let mut snapshots = 0;
+        for req in &requests {
+            assert!(req.url.query().is_none());
+            let auth = req.headers.get_all("authorization");
+            let route = req.url.path();
+            let get = req.method.as_str() == "GET";
+            if get && route == "/api/websocket" {
+                assert!(req.headers.get("upgrade").is_some_and(|v| v == "websocket"));
+                assert!(auth.iter().next().is_none() && req.body.is_empty());
+                continue;
+            }
+            assert!(auth.iter().eq([AUTH]), "unexpected mock REST authorization");
+            if get {
+                assert!(req.body.is_empty());
+                if route == "/api/states" {
+                    snapshots += 1;
+                } else {
+                    assert!(target.is_some_and(|i| route == format!("/api/states/{}", ROOMS[i].1)));
+                }
+            } else {
+                assert!(req.method.as_str() == "POST" && route == SERVICE);
+                let body = serde_json::from_slice::<Value>(&req.body)?;
+                assert!(target.is_some_and(|i| body == json!({"entity_id":ROOMS[i].1})));
+            }
+        }
+        assert!(snapshots > 0);
         let posts: Vec<_> = requests
             .iter()
             .enumerate()
@@ -298,33 +418,72 @@ enum Order {
 async fn run(order: Order) -> Result {
     let house = House::start().await;
     let (ready, full) = oneshot::channel();
-    let (mut release, receipt) = oneshot::channel();
-    let (mut answer, ack) = oneshot::channel();
+    let (release, receipt) = oneshot::channel();
+    let (answer, ack) = oneshot::channel();
     let first = First {
-        close: order != Order::CommandFirst,
+        close: !matches!(order, Order::CommandFirst | Order::OtherRoom),
         ready,
         receipt,
     };
     let mut h = house.harness(first, ack).await?;
-    let mut old = events(&mut h).await?;
-    let mut new = events(&mut h).await?;
+    let driver = Driver {
+        full,
+        release,
+        answer,
+    };
+    let checked = std::panic::AssertUnwindSafe(exercise(order, &house, &mut h, driver))
+        .catch_unwind()
+        .await;
+    let stopped = h.stop().await;
+    match checked {
+        Ok(result) => result.and(stopped),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+struct Driver {
+    full: oneshot::Receiver<Rpc<(String, Instant)>>,
+    release: oneshot::Sender<()>,
+    answer: oneshot::Sender<()>,
+}
+
+struct Paused;
+impl Drop for Paused {
+    fn drop(&mut self) {
+        tokio::time::resume();
+    }
+}
+
+async fn exercise(order: Order, house: &House, h: &mut Harness, driver: Driver) -> Result {
+    let Driver {
+        full,
+        mut release,
+        mut answer,
+    } = driver;
+    house.prime(h).await?;
+    let mut old = events(h).await?;
+    let mut new = events(h).await?;
     let target = usize::from(order == Order::OtherRoom);
     let (room, _, name) = ROOMS[target];
     h.tail.answer("off", v1::CommandTailState::Quiet).await;
     tokio::time::pause();
+    let paused = Paused;
     let phase = std::cell::Cell::new("old capture");
-    let exercise = async {
+    let scenario = async {
         h.capture_clip("Nexa, ¿qué hora es?", command("old", "living"))
             .await?;
         phase.set("queue full");
-        let prior = full.await?;
-        assert!(!prior.is_final);
-        assert_eq!(prior.zone_id, "zone_living");
-        assert_eq!(prior.barge_in_token, prior.playback_id);
+        let (prior_id, ready_at) = full.await??;
         assert!(receive(&mut h.spoken).await?.starts_with("Son las"));
         phase.set("first playback");
+        let first = event(&mut old, Event::Turn, "old").await?;
+        assert_eq!(first.room_id, "living");
+        assert_eq!(
+            serde_json::from_str::<Value>(&first.payload_json)?["admitted"],
+            true
+        );
         status(&mut old, "old", "started").await?;
-        house.check(&mut h, None).await?;
+        house.check(h, None).await?;
 
         h.clock.advance(3);
         let command_first = matches!(order, Order::CommandFirst | Order::CommandInGrace);
@@ -332,6 +491,7 @@ async fn run(order: Order) -> Result {
             // PlayAudioStream's early-close timer is still live. In one
             // case the switch beats it, in the other the timer expires.
             tokio::time::advance(BEFORE).await;
+            assert_eq!(ready_at.elapsed(), BEFORE);
             assert!(!release.is_closed());
             assert!(h.cancelled.try_recv().is_err());
         }
@@ -345,6 +505,14 @@ async fn run(order: Order) -> Result {
             phase.set("old playback closed");
             release.closed().await;
             assert!(release.send(()).is_err());
+            assert_eq!(
+                ready_at.elapsed(),
+                match order {
+                    Order::MissingReceipt => BEFORE + CROSS,
+                    Order::CommandInGrace => BEFORE,
+                    _ => Duration::ZERO,
+                }
+            );
             if !command_first {
                 status(&mut old, "old", "unconfirmed").await?;
             }
@@ -354,9 +522,13 @@ async fn run(order: Order) -> Result {
         }
         phase.set("cancel requested");
         let stop = receive(&mut h.cancelled).await?;
-        assert_eq!(stop.barge_in_token, prior.playback_id);
-        assert_eq!(stop.zone_id, prior.zone_id);
-        let cancel_at = tokio::time::Instant::now();
+        assert_eq!(stop.barge_in_token, prior_id);
+        assert_eq!(stop.zone_id, "zone_living");
+        // The UDS mock publishes the request before its response reaches the
+        // caller. Wait for the latter before moving either Tokio deadline.
+        house.progress.waiting.notified().await;
+        let cancel_at = *house.progress.entered.get().ok_or("missing cancel start")?;
+        assert_eq!(cancel_at.elapsed(), Duration::ZERO);
         if order == Order::LateSwitch {
             tokio::time::advance(BEFORE).await;
         }
@@ -367,6 +539,9 @@ async fn run(order: Order) -> Result {
         phase.set("off event");
         let msg = event(&mut new, Event::Turn, "off").await?;
         let turn: Value = serde_json::from_str(&msg.payload_json)?;
+        if order == Order::LateSwitch {
+            assert_eq!(cancel_at.elapsed(), BEFORE);
+        }
         assert_eq!(msg.room_id, room);
         assert_eq!(turn["admitted"], true);
         assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS");
@@ -381,24 +556,28 @@ async fn run(order: Order) -> Result {
 
         if order == Order::OtherRoom {
             phase.set("other room dispatch");
-            house.wait_for_dispatch(target).await;
+            house.progress.dispatched.notified().await;
+            assert_eq!(house.progress.after_stop.get(), Some(&false));
         }
         if order != Order::LateSwitch {
             tokio::time::advance(BEFORE).await;
         }
         assert_eq!(cancel_at.elapsed(), BEFORE);
         assert!(!answer.is_closed());
+        assert!(house.progress.finished.get().is_none());
         if order != Order::OtherRoom {
             phase.set("awaiting shared stop");
-            house.check(&mut h, None).await?;
+            house.check(h, None).await?;
             assert!(h.spoken.try_recv().is_err() && h.played.try_recv().is_err());
         }
-        if matches!(
+        let expire = matches!(
             order,
             Order::CommandFirst | Order::LateSwitch | Order::MissingReceipt
-        ) {
-            // A late switch inherits the original cancellation deadline.
-            // A second 350 ms wait would never finish on this frozen clock.
+        );
+        if expire {
+            // Admit at 349 ms in LateSwitch and require the real POST to
+            // arrive by 351 ms. This brackets the shared deadline to allow
+            // timer tick rounding. A fresh 350 ms wait cannot finish here.
             phase.set("stop ACK expired");
             tokio::time::advance(CROSS).await;
             answer.closed().await;
@@ -406,35 +585,42 @@ async fn run(order: Order) -> Result {
         } else {
             answer.send(()).map_err(|_| "premature cancel timeout")?;
         }
+        house.progress.settled.notified().await;
         if command_first {
             status(&mut old, "old", "cancelled").await?;
-        }
-        if order == Order::MissingReceipt {
-            phase.set("old failure");
-            let failure = event(&mut old, Event::Turn, "old").await?;
-            let error: Value = serde_json::from_str(&failure.payload_json)?;
-            assert_eq!(error["status"], "failed");
-            assert_eq!(error["code"], "DeadlineExceeded");
         }
         // Observe the actual POST before resuming time for the independent
         // HA confirmation grace period. The other room already sent its POST.
         phase.set("switch dispatch");
-        house.wait_for_dispatch(target).await;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(prior.playback_id)
-    };
-    // Keep the current-thread reactor runnable while local sockets drain.
-    // Only explicit advances move Tokio deadlines. Wall time guards deadlock.
-    let watchdog = async {
-        let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
-            tokio::task::yield_now().await;
+        if order != Order::OtherRoom {
+            house.progress.dispatched.notified().await;
+            assert_eq!(house.progress.after_stop.get(), Some(&true));
         }
+        // The HTTP callback observes arrival only. No public test hook
+        // exposes the precise instant of the internal FIFO reservation.
+        assert!(!house.lamps[target].load(Ordering::SeqCst));
+        let end = house
+            .progress
+            .finished
+            .get()
+            .ok_or("missing cancel completion")?;
+        assert_eq!(*end, Instant::now());
+        assert_eq!(
+            cancel_at.elapsed(),
+            if expire { BEFORE + CROSS } else { BEFORE }
+        );
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(prior_id)
     };
+    // A pending blocking task inhibits automatic clock advances. Its real
+    // deadline remains independent of all frozen virtual timers.
+    let (guard, done) = std::sync::mpsc::channel::<()>();
+    let watchdog = tokio::task::spawn_blocking(move || done.recv_timeout(Duration::from_secs(5)));
     let result = tokio::select! {
-        result = exercise => result,
-        () = watchdog => Err(phase.get().into()),
+        result = scenario => result,
+        _ = watchdog => Err(phase.get().into()),
     };
-    tokio::time::resume();
+    drop(guard);
+    drop(paused);
     let prior_id = result?;
     status(&mut new, "off", "started").await?;
     status(&mut new, "off", "completed").await?;
@@ -448,18 +634,48 @@ async fn run(order: Order) -> Result {
     assert_ne!(frames[0].playback_id, prior_id);
     for (i, frame) in frames.iter().enumerate() {
         assert_eq!(frame.playback_id, frames[0].playback_id);
+        assert_eq!(frame.barge_in_token, frame.playback_id);
+        assert_eq!(frame.pcm_f32le.is_empty(), frame.is_final);
         assert_eq!(frame.zone_id, format!("zone_{room}"));
         assert_eq!(frame.is_final, i == FRAMES as usize);
     }
+    // The first stream has consumed its terminal TTS event. Drain through
+    // the new playback to catch a second old terminal or an unexpected error.
     let failures = usize::from(order == Order::MissingReceipt);
-
+    let mut seen = 0;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let msg = old.message().await?.ok_or("event stream ended")?;
+            if msg.conversation_id == "old" {
+                assert_ne!(msg.kind(), Event::Tts);
+                if msg.kind() == Event::Turn {
+                    let error: Value = serde_json::from_str(&msg.payload_json)?;
+                    assert_eq!(error["status"], "failed");
+                    assert_eq!(error["code"], "DeadlineExceeded");
+                    seen += 1;
+                }
+            } else if msg.conversation_id == "off"
+                && msg.kind() == Event::Tts
+                && serde_json::from_str::<Value>(&msg.payload_json)?["status"] == "completed"
+            {
+                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+            }
+        }
+    })
+    .await??;
+    assert_eq!(seen, failures);
     let health = h.client.get_health(v1::Empty {}).await?.into_inner();
-    assert!(health.detail.contains(&format!("voice_failed={failures};")));
-    house.check(&mut h, Some(target)).await?;
+    assert!(
+        health
+            .detail
+            .split("; ")
+            .any(|v| v == format!("voice_failed={failures}"))
+    );
+    assert_eq!(house.progress.attempts.load(Ordering::SeqCst), 1);
+    house.check(h, Some(target)).await?;
     assert!(h.cancelled.try_recv().is_err());
     assert!(h.spoken.try_recv().is_err() && h.played.try_recv().is_err());
-    drop((old, new));
-    h.stop().await
+    Ok(())
 }
 
 #[tokio::test]
