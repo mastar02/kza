@@ -375,6 +375,105 @@ def test_cli(bench, capsys):
     assert len(b.reads) == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutates", [False, True])
+async def test_reject_calls_arriving_while_the_endpoint_closes(
+    bench, monkeypatch, mutates
+):
+    b = bench
+    original = driver.command.serve
+
+    @asynccontextmanager
+    async def late(*args):
+        async with original(*args) as service:
+            snapshot = service.snapshot
+            yield (
+                service
+                if mutates
+                else SimpleNamespace(snapshot=lambda: deepcopy(snapshot()))
+            )
+            # Even a mutable double cannot retroactively change the frozen snapshot.
+            s = b.reads[0]
+            s.update(dict(rpc.server(rpc.call()), identity=s["identity"]))
+
+    monkeypatch.setattr(driver.command, "serve", late)
+    with pytest.raises(Invalid, match="wt136_late"):
+        await record(b)
+    assert not b.folder.exists()
+
+
+@pytest.mark.asyncio
+async def test_staging_replays_before_publishing(bench, monkeypatch):
+    b = bench
+    original = driver._freeze
+
+    def changed(*args):
+        v = original(*args)
+        if b.reads and any(p.name.startswith(".ac7-") for p in b.root.iterdir()):
+            raise Invalid("changed_on_disk")
+        return v
+
+    monkeypatch.setattr(driver, "_freeze", changed)
+    with pytest.raises(Invalid, match="changed_on_disk"):
+        await record(b)
+    assert not b.folder.exists()
+    assert not list(b.root.glob(".ac7-*"))
+
+
+@pytest.mark.parametrize("missing", ["native", "identity"])
+@pytest.mark.asyncio
+async def test_malformed_snapshots_always_fail_closed(bench, missing):
+    b = bench
+    seal, _ = await record(b)
+    path = b.folder / driver.INDEX
+    index = driver.storage.record(path.read_bytes(), "test")
+    if missing == "identity":
+        target = b.folder / driver.ASR
+        reads = driver.storage.record(target.read_bytes(), "test")
+        del reads[missing]
+        target.write_bytes(encode(reads))
+        index["files"][driver.ASR] = sha(target.read_bytes())
+    else:
+        del index[missing]
+    path.write_bytes(encode(index))
+    altered = sha(path.read_bytes())
+    assert altered != seal
+    with pytest.raises(Invalid):
+        driver.verified(b.root, b.folder, altered, *b.args)
+
+
+def test_main_term_uses_task_cancellation_and_unwinds_before_return(
+    bench, monkeypatch, capsys
+):
+    import signal
+    import asyncio
+
+    b = bench
+    initial = signal.getsignal(signal.SIGTERM)
+    events = []
+
+    async def interrupt(*args, **kwargs):
+        handler = signal.getsignal(signal.SIGTERM)
+        events.append("entered")
+        try:
+            if callable(handler) and handler is not initial:
+                handler(signal.SIGTERM, None)
+            await asyncio.sleep(0)
+            events.append("continued")
+        except asyncio.CancelledError:
+            events.append("cancel")
+            raise
+        finally:
+            events.append("drained")
+
+    monkeypatch.setattr(driver, "acquire", interrupt)
+    assert driver.main(b.cli + ["--acquire", "f" * 64]) == 1
+    assert not capsys.readouterr().out
+    assert events == ["entered", "cancel", "drained"]
+    assert signal.getsignal(signal.SIGTERM) is initial
+    assert not b.folder.exists()
+
+
 @pytest.mark.parametrize(
     "bad",
     [

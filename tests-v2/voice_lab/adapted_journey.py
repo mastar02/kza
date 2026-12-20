@@ -155,18 +155,22 @@ def verified(root, folder, pin, wt, binary, engine, arm, order, batch):
         _location(root, folder)
         require(origin.digest(pin), "wt136_pin")
         options = _options(engine, arm, order, batch)
-        before = run._stamp(root, folder)
-        body = storage.locked(folder / INDEX, pin)
-        cases, schedule, fixed, _ = _freeze(root, wt, binary, engine, options)
-        result = _decode(
-            fixed,
-            schedule,
-            body,
-            storage.locked(folder / RECEIPTS),
-            storage.locked(folder / ASR),
-        )
-        require(run._stamp(root, folder) == before, "wt136_changed")
-        return cases, *result
+        return _replay(root, folder, pin, wt, binary, engine, options)
+
+
+def _replay(root, folder, pin, wt, binary, engine, options):
+    before = run._stamp(root, folder)
+    body = storage.locked(folder / INDEX, pin)
+    cases, schedule, fixed, _ = _freeze(root, wt, binary, engine, options)
+    result = _decode(
+        fixed,
+        schedule,
+        body,
+        storage.locked(folder / RECEIPTS),
+        storage.locked(folder / ASR),
+    )
+    require(run._stamp(root, folder) == before, "wt136_changed")
+    return cases, *result
 
 
 async def _measure(root, binary, order, engine):
@@ -184,14 +188,16 @@ async def _measure(root, binary, order, engine):
                 while True:
                     calls = service.snapshot()
                     if not calls["inflight"] and not calls["counts"]["pending"]:
+                        drained = encode(calls)
                         break
                     await asyncio.sleep(0.05)
+        require(encode(service.snapshot()) == drained, "wt136_late")
         require(
             os.path.samestat(initial, storage.private(runtime, folder=True))
             and storage.locked(runtime / "input.json") == data,
             "wt136_runtime",
         )
-        return perf, storage.locked(runtime / RECEIPTS), encode(calls)
+        return perf, storage.locked(runtime / RECEIPTS), drained
 
 
 async def acquire(root, folder, wt, binary, engine, arm, order, batch, *, pin=None):
@@ -203,6 +209,8 @@ async def acquire(root, folder, wt, binary, engine, arm, order, batch, *, pin=No
         args = root, wt, binary, engine, options
         _, schedule, fixed, before = _freeze(*args)
         original = encode(fixed)
+        # A stop may have arrived during synchronous hashing.
+        await asyncio.sleep(0)
         if pin is None:
             return sha(original)
         require(origin.digest(pin) and sha(original) == pin, "wt136_plan")
@@ -216,9 +224,30 @@ async def acquire(root, folder, wt, binary, engine, arm, order, batch, *, pin=No
         )
         body = _index(fixed, perf, raw, reads)
         _decode(fixed, schedule, body, raw, reads)
-    storage.store_new(root, folder, {RECEIPTS: raw, ASR: reads, INDEX: body})
-    verified(root, folder, sha(body), wt, binary, engine, arm, order, batch)
+        # A corrupted readback must leave the public label available for a
+        # retry. The private staging directory is cleaned up by pending().
+        with storage.pending(root, folder) as staged:
+            for name, data in ((RECEIPTS, raw), (ASR, reads), (INDEX, body)):
+                storage.publish(staged / name, data)
+            _replay(root, staged, sha(body), wt, binary, engine, options)
+            await asyncio.sleep(0)
     return sha(body)
+
+
+async def _interruptible(*args, pin):
+    # Deliver termination at a suspension point, including while an executor
+    # owns the model. Give the endpoint and the slot a chance to drain.
+    task = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+
+    def interrupt(*_):
+        loop.call_soon_threadsafe(task.cancel)
+
+    previous = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        return await acquire(*args, pin=pin)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def main(argv=None):
@@ -256,7 +285,7 @@ def main(argv=None):
             verified(a.root, folder, pin, *args)
         else:
             [plan] = a.acquire or [None]
-            pin = asyncio.run(acquire(a.root, folder, *args, pin=plan))
+            pin = asyncio.run(_interruptible(a.root, folder, *args, pin=plan))
         print(pin)
     except (Exception, KeyboardInterrupt, asyncio.CancelledError):
         print("wt136_failure", file=sys.stderr)
@@ -268,5 +297,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    signal.signal(signal.SIGTERM, exp.terminate)
     sys.exit(main())
