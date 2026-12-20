@@ -1920,6 +1920,55 @@ fn status_questions_are_read_only_with_wakes_and_explicit_room_aliases() {
 }
 
 #[test]
+fn courtesy_inside_a_status_question_still_requires_one_known_target() {
+    use nexa_nlu::grammar::HomeStateQuery::*;
+    let router = RouterEngine::default();
+    for (question, expected) in [
+        (
+            "Nexa, ¿cómo está la luz del escritorio, por favor?",
+            Light("escritorio".into()),
+        ),
+        (
+            "Nexa, como esta la luz del escritorio porfa?",
+            Light("escritorio".into()),
+        ),
+        (
+            "Nexa, ¿cómo está el aire de la cocina, por favor?",
+            Climate("cocina".into()),
+        ),
+        ("Nexa, ¿cómo está la luz del patio, por favor?", Clarify),
+        (
+            "Nexa, ¿cómo está la luz de la cocina del living, por favor?",
+            Clarify,
+        ),
+        (
+            "Nexa, ¿cómo está la luz del escritorio por favor por favor?",
+            Clarify,
+        ),
+        (
+            "Nexa, ¿cómo está la luz del escritorio. Por favor?",
+            Clarify,
+        ),
+        (
+            "Nexa, ¿cómo está la luz del escritorio, por favor??",
+            Clarify,
+        ),
+        (
+            "Nexa, ¿cómo está la luz «del escritorio», por favor?",
+            Clarify,
+        ),
+    ] {
+        let turn = router.route(question, clear_wake());
+        assert!(!matches!(turn.route, Route::Domotics(_)), "{question}");
+        assert_eq!(
+            router.home_state_query(&turn, "living"),
+            Some(expected),
+            "{question}"
+        );
+    }
+}
+
+#[test]
 fn a_recovered_capture_requires_an_explicit_destination_and_never_guesses() {
     let router = RouterEngine::default();
     let context = RouteContext {

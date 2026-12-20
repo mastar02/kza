@@ -131,3 +131,38 @@ async fn an_accentless_verifier_can_correspond_to_the_same_second_person_modal()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn each_reader_can_supply_the_unmarked_request_at_the_same_floor() -> Result {
+    for (label, goal, a, b) in [
+        ("both_unmarked", LightOff, OFF_PLAIN, OFF_PLAIN),
+        ("reverse_modal", LightOff, OFF_PLAIN, OFF),
+        ("reverse_status", State, PLAIN, ASK),
+        ("both_marked", State, ASK, ASK),
+        (
+            "porfa",
+            State,
+            "Nexa, ¿cómo está la luz del escritorio, porfa?",
+            "Nexa como esta la luz del escritorio porfa",
+        ),
+        (
+            "enable",
+            LightOn,
+            "Nexa podrias prender la luz",
+            "Nexa, ¿podrías prender la luz?",
+        ),
+        (
+            "plural",
+            LightOn,
+            "Nexa podrias encender las luces",
+            "Nexa podrias encender las luces",
+        ),
+    ] {
+        assert_eq!(
+            measure(label, goal, DESK, a, Some(b), 0.60).await?,
+            Answered,
+            "{label}"
+        );
+    }
+    Ok(())
+}

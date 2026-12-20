@@ -274,8 +274,21 @@ impl RouterEngine {
             return None;
         }
         let core = strip_normalized_head(&turn.decision.normalized_text, &self.wakes);
+        // The shared normalizer deliberately preserves a final question mark.
+        // Only here, on the read-only path, accept one courtesy inside it.
+        let query = core
+            .strip_suffix('?')
+            .filter(|s| s.ends_with("por favor") || s.ends_with("porfa"))
+            .map(without_terminal_courtesy)
+            .filter(|s| {
+                s.strip_prefix('¿')
+                    .unwrap_or(s)
+                    .chars()
+                    .all(|c| c.is_alphabetic() || c == ' ')
+            })
+            .unwrap_or(&core);
         grammar::parse_state_query(
-            &core,
+            query,
             source_room,
             matches!(turn.route, Route::Weather(WeatherHorizon::Indoor)),
         )

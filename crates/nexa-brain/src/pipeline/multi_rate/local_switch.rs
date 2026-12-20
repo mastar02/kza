@@ -37,7 +37,8 @@ fn modal_request(input: &str) -> Option<Operation> {
         Some(question) => question.strip_suffix('?')?,
         None => input.strip_suffix(['.', '?']).unwrap_or(input),
     };
-    let ("podés" | "podes" | "puedes" | "podrías", request) = text.split_once(' ')? else {
+    let ("podés" | "podes" | "puedes" | "podrías" | "podrias", request) = text.split_once(' ')?
+    else {
         return None;
     };
     let (verb, "la luz" | "las luces") = request.split_once(' ')? else {

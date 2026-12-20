@@ -71,6 +71,18 @@ fn direct_time(input: &str) -> bool {
     ) || (request.is_some() && time == "la hora")
 }
 
+fn named_light_status(input: &str, room: &str) -> bool {
+    matches!(
+        input.strip_suffix(room),
+        Some(
+            "como esta la luz del "
+                | "como esta la luz de la "
+                | "como esta la luz en el "
+                | "como esta la luz en la "
+        )
+    )
+}
+
 fn direct_light_status(input: &str) -> bool {
     let status = ["decime ", "dime ", "me decis "]
         .into_iter()
@@ -120,7 +132,7 @@ impl Brain {
         if input != words(second) {
             return false;
         }
-        if let (Some(first), Some(_)) = (question(primary), question(second)) {
+        if let (Some(first), Some(verified)) = (question(primary), question(second)) {
             // Preserve the original thresholds for the two established forms.
             let unique = u.uncontested_wake && !u.ambiguous_source && u.wake_score >= 0.60;
             let core = words(first);
@@ -142,15 +154,10 @@ impl Brain {
             {
                 return true;
             }
-            let named = matches!(
-                input.strip_suffix(room),
-                Some(
-                    "como esta la luz del "
-                        | "como esta la luz de la "
-                        | "como esta la luz en el "
-                        | "como esta la luz en la "
-                )
-            );
+            // Keep the established form at its original floor. A courtesy
+            // after the room needs an uncontested source and two intact clauses.
+            let named = named_light_status(&input, room)
+                || (unique && named_light_status(&core, room) && words(verified) == core);
             if let Some(query @ HomeStateQuery::Light(target)) =
                 self.router.home_state_query(turn, room).as_ref()
                 && target == room

@@ -499,6 +499,61 @@ async fn pol2_both_surfaces_preserve_infinitive_number_and_direction() -> Result
 }
 
 #[tokio::test]
+async fn vf106_second_person_agreement_never_repairs_a_veto() -> Result {
+    let (mut h, ha, mut events) = lit_fixture().await?;
+    let plain = "Nexa podrias apagar la luz";
+    for (i, bad) in [
+        "Nexa, «podrias apagar la luz».",
+        "Nexa podrias. Apagar la luz.",
+        "Nexa podrias apagar, la luz",
+        "Nexa ¿podrias apagar la luz.",
+        "Nexa podrias apagar la luz??",
+        "Nexa, podrias apagar la luz, mejor no.",
+        "Nexa, podrias apagar la luz cuando te avise.",
+        "Nexa, podrias no apagar la luz.",
+        "Nexa no podrias apagar la luz",
+        "No, Nexa podrias apagar la luz",
+        "Nexa podrias apagar la luz del living",
+        "Nexa podrias apagar la luz y el aire",
+        "Nexa podrias apagarme la luz",
+        "Nexa podria apagar la luz",
+        "Nexa podre apagar la luz",
+        "Dijo Nexa podrias apagar la luz",
+        "Nexa Juan podrias apagar la luz",
+        "Alexa podrias apagar la luz",
+        "podrias apagar la luz",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (side, (a, b)) in [(plain, bad), (bad, plain), (bad, bad)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("vf106-{i}-{side}");
+            h.capture_clip(a, multi_rate_clip(&h, &id, b)).await?;
+            verify_turn(&mut events, &id, false).await?;
+        }
+    }
+    for i in 0..4 {
+        let id = format!("vf106-bounds-{i}");
+        let mut clip = multi_rate_clip(&h, &id, plain);
+        match i {
+            0 => clip.wake_score = 0.59,
+            1 => clip.uncontested_wake = false,
+            2 => clip.ambiguous_source = true,
+            _ => clip.leading_speech_cut = true,
+        }
+        h.capture_clip(plain, clip).await?;
+        verify_turn(&mut events, &id, false).await?;
+    }
+    verify_lamp(&mut h, true).await?;
+    assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
+    h.stop().await?;
+    verify_posts(&ha, &["turn_on"]).await
+}
+
+#[tokio::test]
 async fn pol2_neither_reader_can_erase_context_or_consent_for_the_other() -> Result {
     let (mut h, ha, mut events) = lit_fixture().await?;
     for (i, different) in [
