@@ -1,5 +1,7 @@
 use super::*;
 
+mod tickets;
+
 const FRAME: usize = FRAME_SAMPLES;
 const QUIET: f32 = 0.001;
 const SPEECH: f32 = 0.04;
