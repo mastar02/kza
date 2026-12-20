@@ -477,7 +477,7 @@ impl<S: ShadowStt + 'static> SharedShadow<S> {
                     .as_ref()
                     .is_none_or(|ticket| ticket.upgrade().is_some()))
             };
-            if !pending()? {
+            if !pending()? || (verify && gate.epoch() != Some(epoch)) {
                 return Ok(None);
             }
             #[cfg(test)]
@@ -501,7 +501,8 @@ impl<S: ShadowStt + 'static> SharedShadow<S> {
                 }
                 let reply = model.transcribe(&padded);
                 // The worker dates the receipt, independent of the next poll.
-                if !pending()? {
+                // A seal during inference invalidates even a timely result.
+                if !pending()? || gate.epoch() != Some(epoch) {
                     return Ok(None);
                 }
                 reply
