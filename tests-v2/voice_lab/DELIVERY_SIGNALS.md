@@ -99,3 +99,39 @@ inferencia. La verificación también exige la identidad de los modelos,
 archivos y dependencias originales. Sólo se imprime el sello en caso de
 éxito. Los archivos sintéticos de diagnóstico quedan en una raíz privada
 fuera del árbol. La verificación no envía audio ni mensajes al servicio.
+
+## Simulación de cada decisión
+
+El lector almacena únicamente transcripciones de las señales sintéticas
+del inventario. Antes de aceptar una comparación se exige volver a ver
+los 1.204 casos y 312 entregas con los mismos sellos. También se exige
+reproducir sin diferencias los recibos de la prueba FT63 en ambos órdenes
+con el modelo de conversación silencioso. El índice previo tiene huella
+`e2cee8446b20b62356d5bff0095527e818396b90e94abb00990c273e063d792a`.
+Una diferencia impide guardar el informe de efectos.
+
+Con la misma revisión y entorno del lector, usá
+`python -B -m delivery_signal_trials ROOT BINARY SHA256 READINGS`.
+BINARY es el ejecutable de prueba compilado como indica
+[FT63](DELIVERY_ECHO.md) y SHA256 su huella. READINGS es el sello de la
+lectura completa. Con `--verify SELLO` se recalculan los datos publicados
+sin arrancar el modelo de voz ni una segunda casa.
+
+Se ejecutan 24 lotes de 312 entradas cada uno. En cada dirección se vuelve
+a ensayar el original seguido de las once vistas. Se invierte el orden de
+casos al volver. El único cambio de entrada es la lectura del transcriptor,
+incluidos sus tres puntajes. Los ceros artificiales no dan más tiempo ni
+señal. Las edades, el estado del micrófono, el testigo independiente y la
+cola observada permanecen fijos. Se entrega sólo una lectura. Si se
+necesita otra, la ausencia queda marcada. El ensayo no calcula qué habría
+contestado un detector de continuación si se lo hubiera consultado.
+
+Los grupos conservan sus denominadores aun cuando no se haya publicado
+ninguna orden. El informe distingue el efecto respaldado por las
+confirmaciones del simulador, la respuesta reproducida y el éxito con
+cobertura completa. También señala actos con inicio perdido, resultados
+sin comprobante, cambios de destino, duplicados y exposición de controles
+a una respuesta o al modelo. Las comparaciones son emparejadas por caso.
+Una salida agregada no puede validar sola las señales y los recibos. El
+verificador vuelve a reconstruir esas entradas y verifica su orden y
+huellas antes de publicar los totales.
