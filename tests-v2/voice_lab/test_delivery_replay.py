@@ -12,6 +12,30 @@ import test_delivery_reads as source
 demo = source.demo
 
 
+def test_reader_source_accepts_only_the_exact_additions_to_the_fj2_registry(
+    monkeypatch,
+):
+    monkeypatch.setattr(r.offline.exp, "source", lambda: {"git": "1" * 40})
+    current = r.offline._source()
+    original = deepcopy(current)
+    restored = r._producer_source(current)
+    assert current == original
+    assert r._digest(restored) == r.SOURCE
+    assert restored == r._producer_source(restored)
+    assert restored["reader"]["git"] == r.PRODUCER
+    assert (
+        current["modules"]["journey_pair"]
+        == "404db45cddc900f6e5235c8e1147635e697a97a9bce8a59b156dbe2b08dbbce4"
+    )
+    assert restored["modules"]["journey_pair"] != current["modules"]["journey_pair"]
+    for inventory in (current, restored):
+        for module in ("journey_pair", "journey_signal", "unlisted"):
+            mutation = deepcopy(inventory)
+            mutation["modules"][module] = "0" * 64
+            with pytest.raises(Invalid, match="ft59i_source"):
+                r._producer_source(mutation)
+
+
 @pytest.fixture
 def archive(monkeypatch, demo):
     root, data = demo
