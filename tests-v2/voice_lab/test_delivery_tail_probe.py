@@ -65,8 +65,8 @@ def _record(panel, k, *, states=(1,)):
                 parent="",
                 shadow_sha256=sha(item["shadow"].encode()),
                 shadow_ms=50,
-                received_us=900_000 + j,
-                started_us=901_000 + j,
+                received_us=900_000 + 1_000 * j,
+                started_us=901_000 + 1_000 * j,
                 ended_us=1_010_000 - j,
                 state=state,
                 error=None if state is not None else 14,
@@ -317,6 +317,9 @@ def test_bad_composition_timeline_types_and_unbound_error_fail_closed(panel):
     k = _keys(panel)[0]
     for patch in (
         dict(id="bad"),
+        dict(id="x" * 36),
+        dict(parent="x" * 36),
+        dict(id=str(UUID(int=9, version=1))),
         dict(parent="bad"),
         dict(room="bad"),
         dict(rate=16000.0),
@@ -360,6 +363,9 @@ def test_bad_composition_timeline_types_and_unbound_error_fail_closed(panel):
         ("row", dict(commands=[], reason="extra")),
         ("case", dict(initial="bad")),
         ("audio", dict(eof_timeout=True)),
+        ("audio", dict(eof_timeout=0)),
+        ("audio", dict(eof_timeout=1, eof_wait_us=2_000_000)),
+        ("audio", dict(eof_wait_us=1_799_999)),
         ("audio", dict(shutdown_us=-1)),
         ("audio", dict(eof_wait_us=12)),
         ("audio", dict(subscribers_at_start=True)),
@@ -396,6 +402,11 @@ def test_pilot_rejects_schedule_drift_duplicate_and_unpublished_case(panel):
     verified = probe.verify(*panel, keys, rows)
     assert list(verified) == keys
     missing = next(k for k, item in panel[3].items() if item is None)
+    malformed = deepcopy(rows[0])
+    malformed["commands"][0]["id"] = "x" * 36
+    with pytest.raises(Invalid) as rejected:
+        probe.verify(*panel, keys[:1], [malformed])
+    assert "x" * 36 not in str(rejected.value)
     duplicate = deepcopy(rows[1])
     duplicate["commands"][0]["id"] = rows[0]["commands"][0]["id"]
     for order, batch in (
@@ -440,6 +451,10 @@ def test_projection_rejects_reordering_forged_labels_totals_and_comparability(pa
     for patch in (
         dict(position=True),
         dict(commands=2),
+        dict(ambient=False),
+        dict(followup=-1),
+        dict(authorized=True),
+        dict(delayed_poll=True),
         dict(rpc_continued=1),
         dict(estimate="quiet"),
         dict(reason="unknown_field"),
@@ -453,3 +468,124 @@ def test_projection_rejects_reordering_forged_labels_totals_and_comparability(pa
     ):
         with pytest.raises(Invalid):
             probe.report(panel[0], keys, results | {k: results[k] | patch})
+
+
+def test_poll_delay_diagnostic_allows_ties_and_inverted_completion(panel):
+    k = _keys(panel)[0]
+    row = _record(panel, k, states=(None, 1))
+    first, second = row["commands"]
+    assert (
+        first["started_us"]
+        == second["received_us"]
+        < second["ended_us"]
+        < first["ended_us"]
+    )
+    got = _one(panel, k, row)
+    assert got["first"] == "error" and got["first_error"] == 14
+    assert got["probe"] == "multiple" and got["rpc_quiet"] == 1
+    assert not got["eligible"] and not got["delayed_poll"]
+    # Individually well ordered and nondecreasing by receipt, but accepted
+    # the second packet before even polling the first lookup.
+    second["received_us"] -= 1
+    assert first["received_us"] < second["received_us"] < second["started_us"]
+    delayed = _one(panel, k, row)
+    assert delayed == got | {"delayed_poll": True}
+    assert (
+        probe.report(panel[0], [k], {k: delayed})["groups"]["all"]["delayed_poll"] == 1
+    )
+    # Three packets are ready on the same tick, as in the paused Rust test.
+    burst = _record(panel, k, states=(1, 2, None))
+    for j, p in enumerate(burst["commands"]):
+        p.update(
+            received_us=900_000, started_us=900_000, ended_us=900_000 if j else 990_000
+        )
+    got = _one(panel, k, burst)
+    assert got["first"] == "quiet" and got["probe"] == "multiple"
+    assert not got["eligible"] and not got["delayed_poll"]
+
+
+def test_parent_belongs_to_the_probe_kind_even_when_it_changed(panel):
+    for k in _keys(panel)[:2]:
+        source = _record(panel, k)
+        pub = source["commands"][0]
+        pub.update(kind=1, parent=str(UUID(int=10000, version=4)))
+        got = _one(panel, k, source)
+        assert got["parent_changed"] and got["kind_changed"] is (got["kind"] == 5)
+        probe._check(got, got["position"])
+        with pytest.raises(Invalid):
+            probe._check(
+                got | {"kind_changed": not got["kind_changed"]}, got["position"]
+            )
+
+
+def test_no_command_has_no_first_publication_drift_or_timestamp_evidence(panel):
+    k = _keys(panel)[0]
+    row = _one(panel, k, _record(panel, k, states=()))
+    for f in (*probe._CHANGED, "missing_capture", "missing_bound"):
+        with pytest.raises(Invalid):
+            probe._check(row | {f: True}, row["position"])
+    for other in (
+        dict(elapsed_us=0),
+        dict(reopened_mic=True),
+        dict(delayed_poll=True),
+        dict(first_error=1),
+        dict(started_us=0),
+    ):
+        with pytest.raises(Invalid):
+            probe._check(row | other, row["position"])
+
+
+@pytest.mark.parametrize(
+    "field,available,omitted",
+    (
+        ("reply", "unspecified", "not_requested unfinished error"),
+        ("label", "unknown", "expired not_required incomplete error missing"),
+        ("estimate", "unknown", ""),
+    ),
+)
+def test_exact_partition_with_unavailable_unresolved_and_disqualified_rows(
+    field, available, omitted
+):
+    states = (available, "quiet", "continued")
+    missing = omitted.split()
+    rows = [
+        {field: a, "probe": b, "eligible": True}
+        for a in (*states, *missing)
+        for b in ("unspecified", "quiet", "continued", "error")
+    ]
+    rows.extend(
+        {field: "quiet", "probe": p, "eligible": False}
+        for p in ("absent", "multiple", "quiet")
+    )
+    x = probe._contrast(rows, field)
+    assert x["ineligible"] == 3 and x["ineligible"] + x["eligible"] == len(rows)
+    assert x["reference_available_only"] == 3
+    assert x["probe_available_only"] == 3 * len(missing)
+    assert x["neither_available"] == len(missing)
+    assert x["eligible"] == sum(
+        x[f]
+        for f in (
+            "paired",
+            "reference_available_only",
+            "probe_available_only",
+            "neither_available",
+        )
+    )
+    assert x["reference_available"] == x["paired"] + x["reference_available_only"]
+    assert x["probe_available"] == x["paired"] + x["probe_available_only"]
+    assert (
+        x["paired"]
+        == 9
+        == sum(
+            x[f]
+            for f in (
+                "matched_determinate",
+                "opposite",
+                "probe_only",
+                "reference_only",
+                "both_unresolved",
+            )
+        )
+    )
+    assert x["both_determinate"] == 4 == x["matched_determinate"] + x["opposite"]
+    assert x["opposite"] == 2 == x["quiet_to_continued"] + x["continued_to_quiet"]

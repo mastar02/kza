@@ -13,6 +13,7 @@ of speech or grants permission. The new timeline has no Brain or ASR clock.
 """
 
 from collections import Counter
+from itertools import pairwise
 import struct
 from uuid import UUID
 
@@ -35,6 +36,9 @@ OBSERVATIONS = "f78b8a473fdf648c346dcacb6fb84de875a3c9f204416f95ee42f18c51287a85
 _STATES = history._STATES
 _DEFINITE = _STATES[1:]
 _TIMES = ("received_us", "started_us", "ended_us")
+# journey/array/feed.rs uses 80 ms frames and waits DRAIN after the first EOF.
+_DRAIN_US = 1_800_000
+_FRAME_US = 80_000
 _RPC = (*_STATES, "error")
 _CHANGED = tuple(
     f"{name}_changed"
@@ -50,7 +54,7 @@ _WARNINGS = (
     "historical_session_warning"
 ).split()
 _COUNTS = ("commands", "ambient", "followup", *("rpc_" + s for s in _RPC))
-_FLAGS = ("exact", "eligible", *_CHANGED, *_WARNINGS)
+_FLAGS = ("exact", "eligible", "delayed_poll", *_CHANGED, *_WARNINGS)
 
 
 def _positions(cases, keys):
@@ -95,7 +99,10 @@ def _bind(cases, ledger, baseline, items, observations):
 def _uuid(s):
     if type(s) is not str or len(s) != 36:
         return False
-    parsed = UUID(s)
+    try:
+        parsed = UUID(s)
+    except ValueError:
+        return False
     return str(parsed) == s and parsed.version == 4
 
 
@@ -172,8 +179,8 @@ def _capture(case, audio, elapsed, commands):
             )
         )
         and audio["eof_timeout"] is (audio["eof_wait_us"] >= 2_000_000)
-        and 1_800_000 <= audio["eof_wait_us"]
-        and audio["frames"] * 80_000 + audio["eof_wait_us"] + audio["shutdown_us"]
+        and _DRAIN_US <= audio["eof_wait_us"]
+        and audio["frames"] * _FRAME_US + audio["eof_wait_us"] + audio["shutdown_us"]
         <= elapsed,
         "ft68v_clock",
     )
@@ -243,6 +250,12 @@ def _row(c, entry, condition, item, o, record, seen):
     for p in commands:
         states.append(_command(c, p, previous, elapsed, seen))
         previous = p["received_us"]
+    # tail_probe.rs::collect polls pending lookups first. Report a start
+    # after the next receipt as scheduling drift. Ties and inverted finishes
+    # are valid and the packet order still determines the first publication.
+    delayed_poll = any(
+        old["started_us"] > new["received_us"] for old, new in pairwise(commands)
+    )
     flags = _capture(c, record["audio"], elapsed, commands)
     p = commands[0] if commands else None
     first = states[0] if states else "absent"
@@ -265,6 +278,7 @@ def _row(c, entry, condition, item, o, record, seen):
         commands=len(commands),
         ambient=record["ambient"],
         followup=record["followup"],
+        delayed_poll=delayed_poll,
         first=first,
         first_error=p["error"] if p else None,
         probe=first if len(commands) <= 1 else "multiple",
@@ -321,6 +335,9 @@ def _check(row, position):
         ),
     )
     n, first, error = row["commands"], row["first"], row["first_error"]
+    # Only kinds 1 and 5 are possible. A parent belongs to an observed
+    # primary, whereas kind describes the historical publication.
+    observed_primary = (row["kind"] == 1) != row["kind_changed"]
     require(
         _unsigned(row["position"])
         and row["position"] == position
@@ -331,6 +348,14 @@ def _check(row, position):
         )
         and all(_unsigned(row[k]) for k in ("elapsed_us", *_COUNTS))
         and n == sum(row["rpc_" + s] for s in _RPC)
+        and row["elapsed_us"] >= _DRAIN_US
+        and (not row["delayed_poll"] or n > 1)
+        and (not row["reopened_mic"] or row["incomplete_frames"])
+        and (
+            n > 0
+            or not any(row[f] for f in (*_CHANGED, "missing_capture", "missing_bound"))
+        )
+        and (not row["parent_changed"] or observed_primary)
         and (first in _RPC and row["rpc_" + first] > 0 if n else first == "absent")
         and (
             error is None if first != "error" else _unsigned(error) and 1 <= error <= 16
@@ -363,13 +388,20 @@ def _contrast(rows, field):
     # "unknown", but expired is not an observed state in that column.
     states = _STATES if field == "reply" else ("unknown", *_DEFINITE)
     pairs = Counter((r[field], r["probe"]) for r in rows if r["eligible"])
+    eligible = pairs.total()
+    reference = sum(n for (a, _), n in pairs.items() if a in states)
+    probe = sum(n for (_, b), n in pairs.items() if b in _STATES)
     paired = sum(pairs[a, b] for a in states for b in _STATES)
     same = sum(pairs[s, s] for s in _DEFINITE)
     opposite = pairs["quiet", "continued"] + pairs["continued", "quiet"]
     return dict(
-        eligible=pairs.total(),
-        reference_available=sum(n for (a, _), n in pairs.items() if a in states),
-        probe_available=sum(n for (_, b), n in pairs.items() if b in _STATES),
+        ineligible=len(rows) - eligible,
+        eligible=eligible,
+        reference_available=reference,
+        probe_available=probe,
+        reference_available_only=reference - paired,
+        probe_available_only=probe - paired,
+        neither_available=eligible - reference - probe + paired,
         paired=paired,
         both_determinate=same + opposite,
         matched_determinate=same,
@@ -414,13 +446,19 @@ def _cell(rows):
 def report(cases, keys, verified):
     """Overlapping groups of scheduled historical deliveries, one pass only.
 
+    Consume the direct result of verify. This projection checks consistency
+    only. Revalidate the original receipts to authenticate a stored report.
     rpc_* counts all calls. first_* durations are totals over first_timed.
+    delayed_poll counts waves with a start later than the next receipt.
     probe and first include raw diagnostics on drift. *_changed compares
     only the first publication to history. kind, leading_cut, ambiguous and
     solo describe the historical source, even on a missing probe. In vs_*,
-    paired requires two actual states on eligible publications. Its partition
-    is matched_determinate, opposite, probe_only, reference_only and
-    both_unresolved. Directions go from the historical column to the probe.
+    eligible partitions into paired, reference_available_only,
+    probe_available_only and neither_available. An unavailable witness
+    (e.g. expiry for label) differs from an unresolved state. paired
+    requires two actual states. It partitions into matched_determinate,
+    opposite, probe_only, reference_only and both_unresolved. Directions
+    go from the historical column to the probe.
     """
     with run._evidence():
         positions = _positions(cases, keys)
