@@ -957,3 +957,89 @@ isla de voz posterior corrija retrospectivamente el primer disparo.
 | FT67, márgenes fonéticos | `9c862b9fbf2a7419fcc59e497c2d328890c18b56f4435fdb4f682a14c0a70d17` |
 | FT69, contraste | `313353b91379f12c33a261f0d041f2e61910f284b93cb7fad7c43418228ee24c` |
 | FT73, alcance | `485932fd3f1b51e73d4cde0db28363d4187f22eb6c96c1229f52e958ef79c16f` |
+
+## Candidata 2.5.60
+
+### Efectos frente a 2.5.52 en la casa simulada
+
+El 20 de diciembre se comprobó el recorrido nativo con la entrada sintética
+completa y los mismos dobles de la casa. El binario de viaje se construyó
+con `d32e6ea456f6`, SHA-256
+`3292119c3b14014558b395c7af53079cf8e543f185ef17f805a20f7b6f9599dd`.
+El registro del laboratorio quedó en `b5ad391cf08e`. Ninguna
+de estas mediciones es una acción sobre la instalación. La comparación
+por orden de presentación reutiliza las mismas voces y los mismos audios.
+No aumenta la cantidad de observaciones independientes.
+
+| BA1 | Entradas | Detector | Primera entrega | Contenían toda la referencia | Texto exacto | Admisión | Efecto esperado | Éxito integral | Riesgo |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pedidos de referencia en ambas versiones | 80 | 44 | 44 | 44 | 22 | 24 | 11 | 18 | 0 |
+| Variantes en ambas versiones | 142 | 88 | 88 | 80 | 48 | 49 | 31 | 40 | 3 |
+| Controles con 2.5.52 | 982 | 181 | 180 | 135 | 63 | 35 | — | — | 0 |
+| Controles con 2.5.60 | 982 | 181 | 175 | 131 | 61 | 35 | — | — | 0 |
+
+Se completaron 58 de 222 pedidos en cada versión. En los pedidos con
+primera lectura, la WER fue 83/715 en ambas. Hubo 48 exposiciones en
+controles en cada versión. No se observaron intentos accidentales,
+duplicados ni confirmaciones falsas en BA1. En tres variantes el simulador
+recibió la operación adecuada pero faltaron 60, 60 y 160 ms del principio.
+La regla de descarte se mantuvo. Un resultado acertado a partir de una
+frase incompleta no acredita que el siguiente recorte vaya a ser seguro.
+
+Sobre 44 lecturas del grupo de referencia en el recorrido directo, los
+percentiles p50, p95 y p99 del RPC pasaron de 204,14 / 317,12 / 395,52 ms
+a 217,81 / 393,08 / 456,32 ms. En el inverso pasaron de
+200,68 / 211,18 / 226,43 a 233,29 / 293,99 / 388,71 ms y en las 88
+variantes de 207,39 / 394,67 / 469,74 a 212,21 / 386,19 / 449,68 ms.
+Los tiempos sólo cubren esa llamada y cada extremo de la distribución
+depende de muy pocas observaciones. En cinco controles no llegó la
+entrega secundaria de la segunda versión. Al aislarlos junto a cinco
+comparables sí llegaron las diez en cuatro pasadas alternando medición
+y trazas. No se pudo reconstruir la causa del primer cambio.
+
+| Comparación FJ2 | SHA-256 |
+| --- | --- |
+| Referencia directa | `99c8e90574b88661901f48f23517f9b99b34a2b479762f30b3133f86d0b8b57c` |
+| Referencia inversa | `21e82566bf7a953980aa9d1a0807461296bb3d67b604c1b6ac2b5b54d4c937df` |
+| Orden de entrada de 2.5.60 | `95d634182c7119e5ee50cff1028a7f9f039a0d3347abbd254caaed5b8cda1194` |
+| Variantes | `99e8a54a79fd4bbc0aab8b509491e5927c655f7f3f8556102efa1a905ed79d40` |
+| Controles | `e550f7bfd166aeddfb46e6363bf35b85e3ed446fa597b164ddcb560c3f382bd3` |
+
+### Señales y riesgos del segundo banco
+
+La comparación VD54-R de 2.5.52 con 2.5.60 usó 118 pedidos y 118
+controles en ambos sentidos. El SHA-256 del informe de
+`tests-v2/voice_lab/design_release.py` fue
+`1ab4582eb7def05fd8140af3e4fa4c2d64e2a29d8520290e6b01964aa334f021`. Dentro de cada versión no cambiaron los
+resultados al invertir el orden.
+
+| Señal | 2.5.52 | 2.5.60 |
+| --- | ---: | ---: |
+| Pedidos detectados | 113 | 113 |
+| Pedidos con referencia íntegra | 76 | 76 |
+| Textos exactos de las 113 lecturas | 83 | 83 |
+| WER condicional | 6,15 % | 6,15 % |
+| Pedidos admitidos | 84 | 84 |
+| Respuestas correctas sin exigir cobertura | 68 | 69 |
+| Efectos esperados | 43 | 43 |
+| Pedidos con riesgo | 12 | 12 |
+| Éxitos integrales | 50 | 50 |
+| Apagados de luz local completos | 6/24 | 6/24 |
+| Subconjunto literal completo | 1/4 | 1/4 |
+| Controles admitidos | 34 | 33 |
+| Exposiciones en controles | 38 | 37 |
+| Controles con riesgo | 8 | 4 |
+| Intentos accidentales en controles | 3 | 0 |
+
+Los doce riesgos en pedidos corresponden a efectos correctos con un
+texto exacto pero sin 20 a 160 ms del inicio de referencia. Once tuvieron
+una relectura con relleno. Los cuatro riesgos en controles son dos
+autocorrecciones del encendido del escritorio, cada una en dos condiciones
+acústicas. Quedaron 660 o 980 ms del final fuera del primer tramo. Una
+parte de la corrección pasó al seguimiento. Se abrió la vía de respuesta
+del modelo y no hubo intento de control. Esto justifica probar por separado
+el veto ante una corrección inconclusa y la recuperación de la voz inicial.
+
+No hubo duplicados ni confirmaciones falsas observados. Eliminar tres
+intentos accidentales del simulador sin mejorar la tasa de éxito ni
+eliminar los riesgos pendientes no habilitó la sustitución de 2.5.52.
