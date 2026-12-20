@@ -1,8 +1,15 @@
 """WT127. Replay native WT102 reads through the sealed, synthetic FT82 house.
 
-Load the WT102 lab first on PYTHONPATH. The harness and the FT82 test binary
-have independent source trees. No row can introduce a program path, a grant
-or an RPC. Verification reruns the double, with the same sealed inputs.
+Run from the WT127 checkout with CUDA_VISIBLE_DEVICES empty and both
+HF_HUB_OFFLINE=1 and TRANSFORMERS_OFFLINE=1. Start PYTHONPATH with
+WT102/workers/nexa-ml/src, WT102/tests-v2/voice_lab, WT127/tests-v2/voice_lab
+(in that order, absolute paths). Use a trusted interpreter and environment.
+The checks establish consistency of loaded modules, not import isolation.
+
+--preflight checks the local inventories, weights and historical FT82
+observations, then replays forward/native. It neither reads CT2 tapes nor
+publishes a report. Supply six pins for measurement or verification.
+Verification reruns the same double. No model inference or live service.
 """
 
 import logging
@@ -18,8 +25,10 @@ import delivery_echo_run as echo
 import delivery_tail_words as reference
 import experiment as exp
 from experiment import require
+import hybrid_run
 from hybrid_run import encode, sha
 import journey_identity as identity
+import journey_inputs
 from journey_inputs import git
 import onset_evidence as evidence
 import profile_stage as store
@@ -58,6 +67,7 @@ def _checkout(wt, expected=None):
 
 
 def _target(wt, binary):
+    head = _checkout(wt, PRODUCER)
     require(
         isinstance(binary, Path)
         and binary.is_absolute()
@@ -67,8 +77,8 @@ def _target(wt, binary):
         and reference.TARGET == BINARY,
         "wt127_binary",
     )
+    # _stamp also rejects symlinks in every component, including target/.
     stamp = echo.runner._stamp(binary)
-    head = _checkout(wt, PRODUCER)
     require(
         exp.digest(binary) == BINARY and echo.runner._stamp(binary) == stamp,
         "wt127_target",
@@ -79,12 +89,18 @@ def _target(wt, binary):
 def _source(root, wt, binary):
     here = Path(__file__).resolve(strict=True).parent
     runner = here.parents[1]
+    require(isinstance(root, Path) and isinstance(wt, Path), "wt127_context")
+    # private requires the canonical absolute path outside Git before
+    # using it in any worktree comparison.
+    state = store.private(root, folder=True)
     require(
         here == runner / "tests-v2/voice_lab"
         and len({runner, wt, exp.ROOT}) == 3
         and exp.LAB == exp.ROOT / "tests-v2/voice_lab"
         and not any(root.is_relative_to(p) for p in (runner, wt, exp.ROOT))
         and Path.cwd() == runner
+        and os.environ.get("PYTHONPATH", "").split(os.pathsep)[:3]
+        == [str(exp.ROOT / "workers/nexa-ml/src"), str(exp.LAB), str(here)]
         and os.environ.get("CUDA_VISIBLE_DEVICES") == ""
         and os.environ.get("HF_HUB_OFFLINE") == "1"
         and os.environ.get("TRANSFORMERS_OFFLINE") == "1",
@@ -96,34 +112,79 @@ def _source(root, wt, binary):
         Path(scoring.__file__),
         here / "CT2_DELIVERY.md",
     )
-    deps = (report, reader, echo, reference, exp, store, evidence, identity)
+    # WT127 adds the harness, join and scorer only. Keep their readers,
+    # validators, serialization and checkout helpers on the WT102 side.
+    deps = (
+        report,
+        reader,
+        echo,
+        reference,
+        exp,
+        store,
+        evidence,
+        identity,
+        hybrid_run,
+        journey_inputs,
+        binding.ct2_reads,
+        binding.effects,
+        binding.outcome,
+        reader.bank,
+        reader.catalog,
+        reader.export,
+        echo.runner,
+        echo.inputs,
+        echo.receipts,
+        reference.control,
+        reference.tails,
+        reference.adapters,
+        scoring.effects,
+        scoring.words,
+        scoring.measure,
+        scoring.fj,
+    )
     require(
-        all(p == p.resolve(strict=True) and p.parent == here for p in local)
+        tuple(p.name for p in local)
+        == (
+            "ct2_delivery_run.py",
+            "ct2_delivery_join.py",
+            "ct2_delivery_effects.py",
+            "CT2_DELIVERY.md",
+        )
+        and all(p == p.resolve(strict=True) and p.parent == here for p in local)
         and all(
             Path(m.__file__) == Path(m.__file__).resolve(strict=True)
-            and Path(m.__file__).parent == exp.LAB
+            and Path(m.__file__) == exp.LAB / f"{m.__name__}.py"
             for m in deps
         )
         and exp.digest(local[-1]) == PLAN
         and report.read is reader
+        and report.bank is reader.bank
+        and reader.reads is binding.ct2_reads
+        and report.observer is binding.outcome
+        and binding.effects is scoring.phase is reference.effects
+        and scoring.ft82 is reference
         and reference.echo is echo
+        and git is journey_inputs.git is echo.git
+        and encode is hybrid_run.encode
+        and sha is hybrid_run.sha
         and binding.ORDERS == scoring.ORDERS == ORDERS
         and VIEWS == scoring.VIEWS
         and VIEWS[:5] == NATIVE
         and reference.ARMS == reader.ARMS == NATIVE[2:]
         and reference.control.MODEL == "silent"
-        and reader.FLAGS
-        == dict(
-            synthetic_only=True,
-            independent_validation=False,
-            physical_actions_measured=False,
-            production_authorized_by_report=False,
-            eos_observed=False,
+        and encode(reader.FLAGS)
+        == encode(
+            dict(
+                synthetic_only=True,
+                independent_validation=False,
+                physical_actions_measured=False,
+                production_authorized_by_report=False,
+                eos_observed=False,
+            )
         ),
         "wt127_source",
     )
     target, stamp = _target(wt, binary)
-    state = store.private(root, folder=True)
     return (
         dict(
             checkout=_checkout(runner),
@@ -171,7 +232,8 @@ def _inventory(root):
     scope, columns, data = reader.inventory(root, SUITE, BASELINE, EXPORTED)
     metadata = scope[1]
     require(
-        columns["unique"] == 2720
+        type(columns["unique"]) is type(columns["slots"]) is int
+        and columns["unique"] == 2720
         and columns["slots"] == 1204
         and metadata["source"]["checkout"] == READER
         and metadata["suite"] == SUITE
@@ -286,7 +348,8 @@ def _exercise(root, wt, binary, pins):
 
 def _totals(table):
     require(
-        table["synthetic_only"] is True
+        table.get("schema") == "nexa-synthetic-wt127s-v1"
+        and table["synthetic_only"] is True
         and table["scripted"] is True
         and all(
             table[name] is False
@@ -302,20 +365,55 @@ def _totals(table):
         and tuple(table["text_only"]) == VIEWS[2:8],
         "wt127_scope",
     )
-    for name, n, m in (
-        ("all", 1204, 312),
-        ("request", 222, 132),
-        ("control", 982, 180),
-        ("off_literal", 6, 6),
-    ):
-        g = table["groups"][name]
+    expected = dict(
+        all=(1204, 312),
+        request=(222, 132),
+        reference=(80, 44),
+        variant=(142, 88),
+        control=(982, 180),
+        off_literal=(6, 6),
+    )
+    groups = table["groups"]
+    require(
+        all(type(table[k]) is int for k in ("waves", "delivered", "absent"))
+        and (table["waves"], table["delivered"], table["absent"]) == (1204, 312, 892)
+        and expected.keys() <= groups.keys()
+        and {
+            "holdout",
+            "holdout_request",
+            "holdout_control",
+            "holdout_action",
+            "holdout_f01",
+            "holdout_f02",
+            "request_partial",
+            "control_partial",
+            "partial",
+            "complete",
+            "action",
+            "query",
+            "clarification",
+        }
+        <= groups.keys(),
+        "wt127_counts",
+    )
+    for name, g in groups.items():
+        n, m = g["scheduled"], g["delivered"]
         require(
-            g["scheduled"] == n
-            and g["delivered"] == m
+            all(
+                type(g[k]) is int and g[k] >= 0
+                for k in ("scheduled", "delivered", "absent", "coverage", "partial")
+            )
+            and n <= 1204
+            and m <= 312
+            and (name not in expected or (n, m) == expected[name])
             and g["absent"] == n - m
             and g["coverage"] + g["partial"] == m
             and tuple(g["views"]) == VIEWS
-            and all(g["views"][v][o]["score"]["n"] == m for o in ORDERS for v in VIEWS),
+            and all(
+                type(count := view[o]["score"]["n"]) is int and count == m
+                for view in g["views"].values()
+                for o in (*ORDERS, "across_orders")
+            ),
             "wt127_counts",
         )
 
@@ -330,10 +428,10 @@ def run(root, wt, binary, tapes, *, preflight=False, verify=None):
         require(tuple(pins) == reader.SCHEDULE, "wt127_schedule")
     folder = root / FOLDER
     store.private(root, folder=True)
-    if verify is None:
-        require(not os.path.lexists(folder), "wt127_exists")
-    else:
+    if verify is not None:
         previous = evidence._sealed(folder, reader.bank._pin(verify))
+    elif not preflight:
+        require(not os.path.lexists(folder), "wt127_exists")
     raw = encode(_exercise(root, wt, binary, pins))
     require(0 < len(raw) < store.LIMIT, "wt127_size")
     seal = sha(raw)
@@ -364,8 +462,8 @@ def main(argv=None):
         mode.add_argument("--preflight", action="count", default=0)
         mode.add_argument("--verify", action="append")
         args = parser.parse_args(argv)
-        [args.verify] = args.verify or [None]
-        require(args.preflight in (0, 1), "wt127_mode")
+        require(args.preflight <= 1 and len(args.verify or []) <= 1, "wt127_mode")
+        args.verify = args.verify[0] if args.verify else None
         args.preflight = bool(args.preflight)
         print(run(**vars(args)))
         return 0

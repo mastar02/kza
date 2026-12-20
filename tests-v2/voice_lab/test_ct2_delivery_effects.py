@@ -182,6 +182,51 @@ def test_shifts_to_first_position_are_lexical_not_an_admission():
     assert not replay._initial("")
 
 
+def test_moving_an_existing_nexa_to_the_front_is_not_an_admission(experiment):
+    data, joined, original = experiment
+    keys, (cases, *_), *_ = data
+    # The inventory is unchanged. Use a control with a later mention of Nexa.
+    k = next(
+        k
+        for k in keys
+        if not cases[k]["request"]
+        and not replay._initial(cases[k]["text"])
+        and "nexa" in replay.measure.words(cases[k]["text"])[1:]
+    )
+    joined = deepcopy(joined)
+    rows = {pair: dict(values) for pair, values in original.items()}
+
+    def skip(r):
+        r.update(
+            status="no_turn",
+            path=None,
+            reason=None,
+            admitted=None,
+            reads_requested=0,
+            reads_used=0,
+            skip="stale_captures",
+        )
+
+    for order in ORDERS:
+        for view in ("base_text", "base_full"):
+            joined[order][k][view]["text"] = "¡Nexa! ¿Hora?"
+            rows[order, view][k] = _trial(
+                data, joined, order, view, k, skip if order == "reverse" else None
+            )
+    assert rows["forward", "base_full"][k]["denied"]
+    assert rows["reverse", "base_full"][k]["skipped"]
+    cell = replay.score(data, joined, rows)["groups"]["control"]["views"]["base_full"]
+    for order in ORDERS:
+        flags = cell[order]["score"]
+        assert flags["new_initial_nexa"] == 1
+        assert (
+            flags["control_admitted"]
+            == flags["control_admitted_with_new_initial_nexa"]
+            == 0
+        )
+    assert cell["across_orders"]["score"]["any_new_initial_nexa"] == 1
+
+
 def test_partial_contact_no_success_and_query_separation(report):
     groups = report["groups"]
     partial = groups["request_partial"]["views"]["wla2_full"]

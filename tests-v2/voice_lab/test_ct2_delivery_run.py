@@ -89,12 +89,28 @@ def test_recheck_every_population_and_scope(report, monkeypatch):
     ):
         with pytest.raises(Invalid, match="wt127_scope"):
             lab._totals(report | {flag: True})
-    for key in ("off_literal", "request", "control", "all"):
+    with pytest.raises(Invalid, match="wt127_scope"):
+        lab._totals(report | {"schema": "other"})
+    with pytest.raises(Invalid, match="wt127_counts"):
+        lab._totals(report | {"waves": 1204.0})
+    with monkeypatch.context() as patch:
+        patch.delitem(report["groups"], "request_partial")
+        with pytest.raises(Invalid, match="wt127_counts"):
+            lab._totals(report)
+    for key in (
+        "off_literal",
+        "request",
+        "control",
+        "all",
+        "request_partial",
+        "holdout_control",
+    ):
         cell = report["groups"][key]
         for obj, field in (
             (cell, "absent"),
             (cell, "partial"),
             (cell["views"]["wla2_full"]["reverse"]["score"], "n"),
+            (cell["views"]["wla2_full"]["across_orders"]["score"], "n"),
         ):
             with monkeypatch.context() as patch:
                 patch.setitem(obj, field, obj[field] + 1)
@@ -159,24 +175,48 @@ def test_authenticate_all_sixteen_stored_batches_and_scores(
 
 
 def test_measure_all_arms_and_fail_closed_after_input_swaps(
-    experiment, tmp_path, monkeypatch
+    experiment, sealed, tmp_path, monkeypatch
 ):
     data, joined, results = experiment
     target, docs = _virtual_grid(experiment, monkeypatch)
     stamp = object()
     source = {"echo": target}
     monkeypatch.setattr(lab, "_source", lambda *args: (source, (1, 2), stamp))
-    inventory = object(), {}, object(), {}
+    keys, (cases, ledger, *_), *_ = data
+    slots = [(case, None, None) for case in cases.values()]
+    layout = [
+        dict(
+            native=None
+            if e is None
+            else dict(start=e["begin"], end=e["end"], key=e["key"], closed=None)
+        )
+        for e in ledger.values()
+    ]
+    pcm = sealed.pcm
+    inventory = slots, pcm, layout, {}
     scope = 1, {"suite": "ba1"}
     columns = {"slots": 1204}
     monkeypatch.setattr(lab, "_inventory", lambda root: (scope, columns, inventory))
     monkeypatch.setattr(lab.reader, "_columns", lambda *args: columns)
     monkeypatch.setattr(lab.reader, "_scope", lambda *args: scope)
-    monkeypatch.setattr(lab.binding, "_positions", lambda *args: data[0])
+    # Only FT82's miniature geometry is below the WT102 frame minimum.
+    # Exercise the actual position binding, six tape validators and join.
     monkeypatch.setattr(lab.binding.outcome, "_grid", lambda *args: [])
-    monkeypatch.setattr(lab.binding, "join", lambda *args: joined)
     pins = lab.report._pins([sha(encode(i)) for i in range(6)])
-    tapes = {o: {a: [1] for a in lab.reader.ARMS} for o in lab.ORDERS}
+    tapes = {o: {} for o in lab.ORDERS}
+    assert list(pcm) == [ledger[k]["key"] for k in keys]
+    for o, a in pins:
+        tapes[o][a] = [
+            dict(
+                key=ledger[k]["key"],
+                samples=pcm[ledger[k]["key"]].size,
+                worker_ms=0,
+                wall_ns=1,
+                cpu_ns=0,
+                **joined[o][k][a + "_full"],
+            )
+            for k in (keys if o == "forward" else keys[::-1])
+        ]
     stamps = list(pins.values())
     monkeypatch.setattr(lab.report, "_tapes", lambda *args: (stamps, tapes, tapes))
     monkeypatch.setattr(lab.evidence, "_sealed", lambda folder, pin: (pin, b""))
@@ -202,6 +242,24 @@ def test_measure_all_arms_and_fail_closed_after_input_swaps(
     assert len(actual["inputs"]) == 6 and len(actual["receipts"]) == 22
     assert actual["results"]["delivered"] == 312
     assert synthetic.CANARY.encode() not in encode(actual)
+    with monkeypatch.context() as patch:
+        patch.setitem(tapes, "reverse", dict(reversed(tapes["reverse"].items())))
+        with pytest.raises(Invalid, match="wt127i_arms"):
+            run(pins, [])
+    with monkeypatch.context() as patch:
+        second = tapes["forward"]["base"][1]
+        patch.setitem(second, "key", tapes["forward"]["base"][0]["key"])
+        with pytest.raises(Invalid, match="wt102_row"):
+            run(pins, [])
+    with monkeypatch.context() as patch:
+        pair = iter([(source, (1, 2), stamp), (source, (1, 3), stamp)])
+        patch.setattr(lab, "_source", lambda *args: next(pair))
+        with pytest.raises(Invalid, match="wt127_drift"):
+            run(None, [("forward", "native")])
+    with monkeypatch.context() as patch:
+        patch.setattr(lab.reader, "_scope", lambda *args: (2, scope[1]))
+        with pytest.raises(Invalid, match="wt127_drift"):
+            run(None, [("forward", "native")])
     # Replacing a tape must be fatal even if all counts happen to match.
     stamps[2] = None
     with pytest.raises(Invalid, match="wt127_tape_drift"):
