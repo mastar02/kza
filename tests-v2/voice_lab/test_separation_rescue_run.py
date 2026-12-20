@@ -173,3 +173,20 @@ def test_no_leaks_on_transport_exception(monkeypatch, capsys):
     assert runner.main([str(Path.cwd()), "clean", "bad", "--verify", "bad", "bad"]) == 1
     assert logging.root.manager.disable == old
     assert capsys.readouterr() == ("", "ss132_failed\n")
+
+
+@pytest.mark.parametrize("which", ["checkout", "files"])
+def test_dependency_conflicts_fail_before_opening_double(session, which, monkeypatch):
+    h = session
+    original = runner.words.source
+
+    def changed(modules):
+        code = original(modules)
+        if runner.simulate in modules:
+            code[which] = {}
+        return code
+
+    monkeypatch.setattr(runner.words, "source", changed)
+    with pytest.raises(Invalid, match="ss132_dependencies"):
+        runner.house(*h.args, h.pin, wt=h.wt)
+    assert not h.calls

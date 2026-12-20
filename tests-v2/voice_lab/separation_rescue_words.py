@@ -20,7 +20,8 @@ PLAN = "be284b000b927a075763391a38a68e8e0570491e1022bed7b2be642e805e2ae0"
 BASE = "68d6b8a8a48585de048e2fe28f491358ec4cf994e8b95b9847aaa50bcb3aa253"
 ORDERS = ("forward", "reverse")
 ARMS = ("noisy", "clean", "enhance")
-WIDTH = 312  # per service, never above FT64-V's one-view limit
+MAX_CALLS = 312  # FT64-V's one-view limit
+WIDTH = MAX_CALLS  # per service, independent of the FT63 wire batch
 INDEX = runs.INDEX
 # Fixed upstream captures, published and checked before the ASR comparison.
 # SS132 has no empty/oversize reading or multi-batch FT63 receipts. A new
@@ -34,7 +35,12 @@ REFERENCES = {
 
 def source(modules):
     identity, files = runs._source()
-    files.update({name + ".py": pin for name, pin in measurement._sources().items()})
+
+    def include(name, pin):
+        require(files.setdefault(name, pin) == pin, "ss132_dependency_change")
+
+    for name, pin in measurement._sources().items():
+        include(name + ".py", pin)
     for name in (
         "sherpa_score",
         "fresh_mix",
@@ -48,8 +54,8 @@ def source(modules):
         "separation_rescue_words",
     ):
         path = exp.LAB / (name + ".py")
-        require(path.resolve(strict=True) == path and path.is_file(), "ss132_source")
-        files[path.name] = exp.digest(path)
+        require(path.is_file() and path.resolve(strict=True) == path, "ss132_source")
+        include(path.name, exp.digest(path))
     for module in modules:
         file = Path(module.__file__)
         require(
@@ -58,7 +64,7 @@ def source(modules):
             and file.parent == exp.LAB,
             "ss132_location",
         )
-        files[file.name] = exp.digest(file)
+        include(file.name, exp.digest(file))
     require(exp.digest(exp.LAB / "SEPARATION_RESCUE.md") == PLAN, "ss132_protocol")
     return dict(checkout=identity, files=files, plan=PLAN)
 
@@ -134,7 +140,13 @@ def header(arm, anchor, data, code, identity):
     cases, clips, jobs, inventory = data
     keys = list(clips)
     require(
-        (anchor, len(keys)) == REFERENCES[arm] and 0 < len(keys) <= 312,
+        type(arm) is str
+        and arm in ARMS
+        and runs.provenance.digest(anchor)
+        and (anchor, len(keys)) == REFERENCES[arm]
+        and 0 < len(keys) <= MAX_CALLS
+        and type(WIDTH) is int
+        and 0 < WIDTH <= MAX_CALLS,
         "ss132_population",
     )
     require(

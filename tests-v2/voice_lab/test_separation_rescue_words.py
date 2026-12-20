@@ -229,3 +229,23 @@ def test_acquisition_seals_direct_and_transitive_dependencies(fixture):
     for name, digest in source["files"].items():
         if name != "module.py":
             assert digest == words.exp.digest(words.exp.LAB / name)
+
+
+def test_conflicting_descriptions_of_the_same_module_rejected(fixture):
+    fixture.source[1]["separation_cross.py"] = sha(b"other")
+    with pytest.raises(Invalid, match="ss132_dependency_change"):
+        run(fixture)
+    assert fixture.loads == 0
+
+
+def test_header_rejects_malformed_branches_and_invalid_service_width(
+    fixture, monkeypatch
+):
+    for arm in (None, [], "unsupported"):
+        with pytest.raises(Invalid, match="ss132_population"):
+            words.header(arm, ANCHOR, fixture.samples, {}, {})
+    for n in (0, True, 313):
+        monkeypatch.setattr(words, "WIDTH", n)
+        with pytest.raises(Invalid, match="ss132_population"):
+            run(fixture)
+    assert not fixture.loads
