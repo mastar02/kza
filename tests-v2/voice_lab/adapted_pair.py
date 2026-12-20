@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import sys
 
+import adapted_journey as reader
 import experiment as exp
 from experiment import require
 from hybrid_run import encode, sha
@@ -46,12 +47,18 @@ def _paths(root, specs, engine, arm):
 def _snapshot(root, paths, wt, binary):
     source, oracle_sha, pj_sha = pj._source()
     identity.source(source)
-    me = Path(__file__)
+    me, driver = Path(__file__), Path(reader.__file__)
     require(
         me == me.resolve() == run.ROOT / "adapted_pair.py"
-        and pj._registry().get(LP134) == NATIVE,
+        and driver == driver.resolve() == run.ROOT / "adapted_journey.py"
+        and Path(reader.verified.__code__.co_filename) == driver
+        and pj._registry().get(LP134) == NATIVE
+        and (reader.REVISION, reader.BINARY, reader.PLAN, reader.ENGINES)
+        == (LP134, NATIVE, PLAN, ENGINES),
         "wt136_source",
     )
+    code = reader._code()
+    require(code.get(driver.name) == exp.digest(driver), "wt136_source")
     target = inputs.target(wt, binary, LP134, NATIVE)
     stamps = [run._stamp(root, path) for path, _ in paths]
     for path, pin in paths:
@@ -69,49 +76,33 @@ def _snapshot(root, paths, wt, binary):
             assets=inputs.ASSETS,
             plan=PLAN,
         ),
-        exp.stamps(dict(binary=binary, evaluator=me)),
+        sha(encode(code)),
+        exp.stamps(dict(binary=binary, evaluator=me, reader=driver)),
         stamps,
     )
 
 
 def _adapted(root, cases, paths, wt, binary, engine, options, source, target):
-    from adapted_journey import verified
-
     rows, items, records = [], [], []
     basis = None
     matrix = encode(list(cases.items()))
     for n, (folder, pin) in enumerate(paths):
-        inventory, batch, calls, index = verified(
+        inventory, batch, calls, index = reader.verified(
             root, folder, pin, wt, binary, engine, options["arm"], options["order"], n
         )
-        opts = dict(options, batch=n)
-        expected = inputs.schedule(cases, opts)
-        fixed = inputs.identity(source, target, opts, expected)
+        # verified already reconstructs the schedule, wire rows, complete
+        # index and RPC ledger. Bind this batch to the pair's own snapshot.
+        fixed = index["journey"]
         require(
             encode(list(inventory.items())) == matrix
-            and encode(index["journey"]) == encode(fixed)
-            and index["schema"] == "nexa-synthetic-wt136-acquisition-v1"
-            and index["plan"] == PLAN
-            and index["engine"] == engine
-            and encode(index["service"]) == encode(calls["identity"])
-            and index["files"]["asr.json"] == sha(encode(calls))
-            and type(index["code"]) is dict
-            and index["code"]
-            and all(identity.digest(v) for v in index["code"].values())
-            and identity.digest(index["preflight"])
+            and encode(fixed["source"]) == encode(source)
+            and encode(fixed["binary"]) == encode(target)
+            and encode(fixed["options"]) == encode(dict(options, batch=n))
+            and index["engine"] == index["service"]["arm"] == engine
+            and index["files"][reader.ASR] == sha(encode(calls))
             and sha(encode(index)) == pin,
             "wt136_acquisition",
         )
-        # The Rust JSONL has its own representation. Bind the parsed rows
-        # to the sealed file without assuming Python would serialize it identically.
-        stamp = index["files"]["receipts.jsonl"]
-        require(identity.digest(stamp), "wt136_acquisition")
-        native = storage.locked(folder / "receipts.jsonl", stamp)
-        require(
-            encode(inputs.rows(native, expected)) == encode(batch), "wt136_acquisition"
-        )
-        identity.native(index["native"], run.CLOCK)
-        run.check_calls(calls)
         origin = dict(
             driver=source["git"],
             driver_sha256=sha(encode(source)),
@@ -225,7 +216,7 @@ def build(
             "wt136_unique",
         )
         snapshot = _snapshot(root, paths, wt, binary)
-        source, target, header = snapshot[:3]
+        source, target, header, code_sha256 = snapshot[:4]
         cases = inputs.bank(root)
         matrix = encode(list(cases.items()))
         options = dict(inputs.DEFAULTS, arm=arm, order=order)
@@ -247,12 +238,18 @@ def build(
             source,
             target,
         )
-        if left != "original":
-            require(
-                a["code_sha256"] == b["code_sha256"]
-                and (left != right or a["service_sha256"] == b["service_sha256"]),
-                "wt136_engines",
-            )
+        require(
+            b["code_sha256"] == code_sha256
+            and (left == "original" or a["code_sha256"] == code_sha256),
+            "wt136_source",
+        )
+        require(
+            (a["engine"], b["engine"]) == (left, right)
+            and (a["service_sha256"] == pair.READS) == (left == "original")
+            and b["service_sha256"] != pair.READS
+            and (a["service_sha256"] == b["service_sha256"]) == (left == right),
+            "wt136_engines",
+        )
         delta = journey_delta.compare(cases, bits, other)
         decision, routes = pair._routes(
             cases, _match_key(a), _match_key(b), delta, first, second
@@ -312,7 +309,12 @@ def publish(root, label, *, verify=None, **kwargs):
 def main(argv=None):
     mask = os.umask(0o077)
     try:
-        p = exp.Parser(description=__doc__, allow_abbrev=False)
+        p = exp.Parser(
+            prog="adapted_pair",
+            usage="%(prog)s ROOT LABEL [options]",
+            description=__doc__,
+            allow_abbrev=False,
+        )
         p.add_argument("root", type=Path)
         p.add_argument("label")
         for name in ("wt", "binary"):
@@ -331,13 +333,20 @@ def main(argv=None):
                 choices=choices,
             )
         for name in ("before", "after"):
-            p.add_argument("--" + name, nargs="+", required=True, action="append")
+            p.add_argument(
+                "--" + name,
+                nargs="+",
+                metavar="LABEL=PIN",
+                required=True,
+                action="append",
+            )
         p.add_argument("--verify", action="append")
-        args = list(sys.argv[1:] if argv is None else argv)
-        # An unbounded final pin list would otherwise consume trailing ROOT LABEL.
-        if len(args) >= 2 and args[0].startswith("--") and Path(args[-2]).is_absolute():
-            args = args[-2:] + args[:-2]
-        opts = vars(p.parse_args(args))
+        try:
+            opts = vars(p.parse_args(argv))
+        except SystemExit as exc:
+            if exc.code == 0:
+                return 0
+            raise exp.Invalid("wt136_options") from None
         root, label = opts.pop("root"), opts.pop("label")
         require(all(v is None or len(v) == 1 for v in opts.values()), "wt136_options")
         print(

@@ -1,11 +1,12 @@
-"""WT136-P. Synthetic PJ87 receipts and a local double for the adapted reader."""
+"""WT136-P. Real WT136 replay and PJ87 scoring with synthetic assets."""
 
 import json
-import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+import adapted_journey as reader
 import adapted_pair as lab
 from experiment import Invalid
 from hybrid_run import encode, sha
@@ -34,22 +35,27 @@ def trial(series, monkeypatch, tmp_path):
 
     monkeypatch.setattr(lab.inputs, "target", check_target)
 
-    def verified(folder_root, folder, pin, tree, path, engine, arm, order, batch):
-        assert (folder_root, tree, path) == (root, wt, binary)
-        trace.append((engine, arm, order, batch))
-        data = lab.storage.locked(folder / "index.json", pin)
-        index = json.loads(data)
-        raw, reads = [
-            lab.storage.locked(folder / k, index["files"][k])
-            for k in lab.run.OUTPUTS[:2]
-        ]
-        rows = lab.inputs.rows(
-            raw, lab.inputs.schedule(cases, index["journey"]["options"])
+    def attest(folder_root, engine):
+        assert folder_root == root
+        service = dict(
+            model_id=reader.wire.MODEL,
+            device="cpu",
+            arm=engine,
+            export=reader.EXPORT,
+            weights={"model.bin": sha(encode(engine))},
         )
-        return cases, rows, json.loads(reads), index
+        return service, ()
 
-    reader = SimpleNamespace(verified=verified)
-    monkeypatch.setitem(sys.modules, "adapted_journey", reader)
+    monkeypatch.setattr(reader.command, "attest", attest)
+    monkeypatch.setattr(lab.inputs, "native_assets", lambda _: lab.inputs.ASSETS)
+    freeze = reader._freeze
+
+    def observed(folder_root, tree, path, engine, options):
+        assert (folder_root, tree, path) == (root, wt, binary)
+        trace.append((engine, options["arm"], options["order"], options["batch"]))
+        return freeze(folder_root, tree, path, engine, options)
+
+    monkeypatch.setattr(reader, "_freeze", observed)
     sequence = 0
 
     def batches(source):
@@ -71,25 +77,9 @@ def trial(series, monkeypatch, tmp_path):
         nonlocal sequence
         result = []
         for rows, calls, options, native in batches(source):
-            service = dict(
-                model_id=calls["identity"]["model_id"], device="cpu", engine=engine
-            )
-            calls["identity"] = service.copy()
-            index = dict(
-                schema="nexa-synthetic-wt136-acquisition-v1",
-                journey=lab.inputs.identity(
-                    lab.run.source(),
-                    target.copy(),
-                    options,
-                    lab.inputs.schedule(cases, options),
-                ),
-                engine=engine,
-                service=service,
-                code={"adapted_command.py": "1" * 64},
-                plan=lab.PLAN,
-                native=native,
-                preflight=sha(encode([engine, options])),
-            )
+            _, _, fixed, _ = freeze(root, wt, binary, engine, options)
+            calls["identity"] = fixed["service"].copy()
+            index = dict(fixed, native=native, preflight=sha(encode(fixed)))
             if mutate:
                 mutate(rows, calls, index)
             files = {
@@ -125,7 +115,6 @@ def trial(series, monkeypatch, tmp_path):
         specs=specs,
         acquire=acquire,
         options=options,
-        reader=reader,
         trace=trace,
         binary=binary,
     )
@@ -166,7 +155,7 @@ def test_cli_rebuild_independent_complete_series(
     if order != other:
         opts["after_order"] = other
     args = _cli(opts)
-    assert lab.main([*args, str(root), name]) == 0
+    assert lab.main([str(root), name, *args]) == 0
     pin, err = capsys.readouterr()
     assert not err and lab.identity.digest(pin.strip())
     output = root / ("wt136-score-" + name) / "comparison.json"
@@ -175,6 +164,11 @@ def test_cli_rebuild_independent_complete_series(
     assert raw == encode(report)
     assert report["schema"] == "nexa-synthetic-wt136-pair-v1"
     assert report["synthetic_only"] and not report["production_authorized_by_report"]
+    assert lab.reader is reader
+    assert report["after"]["code_sha256"] == sha(encode(reader._code()))
+    assert (
+        report["before"]["service_sha256"] == report["after"]["service_sha256"]
+    ) == (left == right)
     assert report["repetition"] is report["order_changed"] is (left == right)
     assert report["delta"]["n"] == report["routes"]["total"]["n"] == 80
     assert report["delta"]["changed"] == report["routes"]["changed"] == 0
@@ -347,7 +341,7 @@ def test_resealed_inputs_cannot_change_contract_or_meter(trial, issue):
         elif issue == "preflight":
             index["preflight"] = None
         elif issue == "service":
-            index["service"]["device"] = "other"
+            index["service"]["arm"] = "base"
         elif issue == "code":
             index["code"] = None
         elif issue == "native":
@@ -364,31 +358,44 @@ def test_resealed_inputs_cannot_change_contract_or_meter(trial, issue):
 
 @pytest.mark.parametrize("issue", ["matrix", "row", "calls", "meter", "late", "binary"])
 def test_changed_return_or_late_replacement_is_not_published(trial, issue, monkeypatch):
-    orig = trial.reader.verified
+    opts = trial.options(
+        left="wla1", before=trial.acquire("wla1"), after=trial.acquire()
+    )
+    first = lab._paths(trial.root, opts["before"], "wla1", "reference")[0][0]
+    freeze = reader._freeze
+    decode = reader._decode
 
-    def altered(*args):
-        inventory, rows, calls, index = orig(*args)
+    def altered_freeze(*args):
+        inventory, schedule, fixed, stamps = freeze(*args)
         if issue == "matrix":
             inventory = dict(reversed(inventory.items()))
         elif issue == "row":
+            path = first / reader.RECEIPTS
+            rows = [json.loads(line) for line in path.read_bytes().splitlines()]
             rows[0]["speech"] = ["substitution"]
-        elif issue == "calls":
+            path.write_bytes(b"".join(map(encode, rows)))
+        return inventory, schedule, fixed, stamps
+
+    def altered_decode(*args):
+        rows, calls, index = decode(*args)
+        if issue == "calls":
             calls["load_ns"] += 1
         elif issue == "meter":
             index["native"]["wall_ns"] += 1
-        else:
-            path = args[1] / "asr.json" if issue == "late" else trial.binary
+        elif issue in ("late", "binary"):
+            path = first / reader.ASR if issue == "late" else trial.binary
             replacement = path.with_suffix(".new")
             replacement.write_bytes(path.read_bytes())
             replacement.chmod(0o600)
             replacement.replace(path)
-        return inventory, rows, calls, index
+        return rows, calls, index
 
-    monkeypatch.setattr(trial.reader, "verified", altered)
-    opts = trial.options(
-        left="wla1", before=trial.acquire("wla1"), after=trial.acquire()
+    monkeypatch.setattr(reader, "_freeze", altered_freeze)
+    monkeypatch.setattr(reader, "_decode", altered_decode)
+    error = {"row": "origin", "late": "changed", "binary": "changed"}.get(
+        issue, "acquisition"
     )
-    with pytest.raises(Invalid, match="^wt136_(acquisition|changed)$"):
+    with pytest.raises(Invalid, match=f"^wt136_{error}$"):
         lab.publish(trial.root, "changed", **opts)
     assert not (trial.root / "wt136-score-changed").exists()
 
@@ -402,6 +409,10 @@ def test_cli_does_not_echo_or_accept_overrides(trial, capsys):
         ["--after", "secret"],
         ["--verify", "0" * 64, "--verify", "1" * 64],
         ["--unexpected"],
+        ["--secret=sensitive"],
+        ["--right", "sensitive"],
+        ["--order", "secret"],
+        ["--before", "secret", "--binary", "/sensitive"],
     ):
         assert lab.main([*args, *extra]) == 2
         out, err = capsys.readouterr()
@@ -440,7 +451,7 @@ def test_all_control_batches_count_one_new_exposure_in_last_slot(trial, monkeypa
 
 
 @pytest.mark.parametrize("issue", ["service", "code"])
-def test_repeat_requires_identical_service_and_driver(trial, issue):
+def test_real_verifier_rejects_resealed_service_or_driver(trial, issue):
     def change(rows, calls, index):
         if issue == "service":
             index["service"]["threads"] = calls["identity"]["threads"] = 9
@@ -453,7 +464,7 @@ def test_repeat_requires_identical_service_and_driver(trial, issue):
         after_order="reverse",
         after=trial.acquire("base", "lp134-reverse", change),
     )
-    with pytest.raises(Invalid, match="^wt136_engines$"):
+    with pytest.raises(Invalid, match="^wt136_origin$"):
         lab.build(trial.root, **opts)
 
 
@@ -469,3 +480,99 @@ def test_resealed_report_does_not_replace_measured_native_meter(trial):
     with pytest.raises(Invalid, match="^wt136_result$"):
         lab.publish(trial.root, name, verify=sha(modified), **opts)
     assert out.read_bytes() == modified
+
+
+def test_help_is_a_successful_read_only_command(capsys):
+    assert lab.main(["--help"]) == 0
+    out, err = capsys.readouterr()
+    assert not err and out.startswith("usage: adapted_pair ROOT LABEL")
+    assert "--before" in out and "--after" in out and "--wt" in out
+
+
+@pytest.mark.parametrize("left", ["original", "wla1"])
+def test_distinct_engines_must_not_reuse_service_identity(trial, monkeypatch, left):
+    # Corrupt only the projected identity after both valid series were scored.
+    genuine = lab._adapted
+    previous = lab.pair.READS
+
+    def conflate(*args):
+        nonlocal previous
+        meta, bits, readings = genuine(*args)
+        if meta["engine"] == "base":
+            meta["service_sha256"] = previous
+        else:
+            previous = meta["service_sha256"]
+        return meta, bits, readings
+
+    monkeypatch.setattr(lab, "_adapted", conflate)
+    before = trial.specs["lp134"] if left == "original" else trial.acquire(left)
+    with pytest.raises(Invalid, match="^wt136_engines$"):
+        lab.build(
+            trial.root, **trial.options(left=left, before=before, after=trial.acquire())
+        )
+
+
+@pytest.mark.parametrize("issue", ["path", "callable", "digest", "late"])
+def test_reader_identity_cannot_drift_during_replay(
+    trial, issue, monkeypatch, tmp_path
+):
+    opts = trial.options(after=trial.acquire())
+    original = reader._code
+    filename = Path(reader.__file__)
+
+    def wrong_digest():
+        return {**original(), filename.name: "f" * 64}
+
+    if issue == "path":
+        other = tmp_path / filename.name
+        other.write_bytes(filename.read_bytes())
+        monkeypatch.setattr(reader, "__file__", str(other))
+    elif issue == "callable":
+        monkeypatch.setattr(
+            reader, "verified", lambda *args: pytest.fail("foreign reader")
+        )
+    elif issue == "digest":
+        monkeypatch.setattr(reader, "_code", wrong_digest)
+    else:
+        # The scorer also calls delta.compare while scoring each arm.
+        # Wait until both arms have been authenticated and paired.
+        routes = lab.pair._routes
+
+        def replace(*args):
+            result = routes(*args)
+            monkeypatch.setattr(reader, "_code", wrong_digest)
+            return result
+
+        monkeypatch.setattr(lab.pair, "_routes", replace)
+
+    with pytest.raises(Invalid, match="^wt136_source$"):
+        lab.publish(trial.root, "drift", **opts)
+    assert bool(trial.trace) == (issue == "late")
+    assert not (trial.root / "wt136-score-drift").exists()
+
+
+@pytest.mark.parametrize("issue", ["repeat", "historical", "label"])
+def test_projected_label_and_repeat_require_the_actual_service(
+    trial, monkeypatch, issue
+):
+    genuine = lab._adapted
+
+    def drift(*args):
+        meta, bits, readings = genuine(*args)
+        if meta["options"]["order"] == "forward":
+            if issue == "repeat":
+                meta["service_sha256"] = sha(b"different service")
+            elif issue == "historical":
+                meta["service_sha256"] = lab.pair.READS
+            else:
+                meta["engine"] = "wla2"
+        return meta, bits, readings
+
+    monkeypatch.setattr(lab, "_adapted", drift)
+    opts = trial.options(left="base", before=trial.acquire())
+    if issue == "repeat":
+        opts.update(after=trial.acquire("base", "lp134-reverse"), after_order="reverse")
+    else:
+        opts.update(right="wla1", after=trial.acquire("wla1"))
+    with pytest.raises(Invalid, match="^wt136_engines$"):
+        lab.build(trial.root, **opts)
