@@ -2,6 +2,7 @@
 
 from collections import Counter
 import io
+import warnings
 import wave
 import weakref
 
@@ -296,4 +297,41 @@ def test_mutation_while_streaming_does_not_change_the_next_playback(change):
     else:
         rows[127][1].fill(0)
     with pytest.raises(Invalid):
+        next(outputs)
+
+
+@pytest.mark.parametrize("at", [0, 127], ids=["primary", "background"])
+@pytest.mark.parametrize("owned", [False, True], ids=["bytes", "writable"])
+@pytest.mark.parametrize("change", ["dtype", "shape", "strides", "silent_view"])
+def test_recheck_layout_before_mix_even_with_immutable_storage(at, owned, change):
+    # A zero stride can leave every value unchanged or turn activity into silence.
+    data = raw(0.25).copy()
+    if change == "silent_view":
+        data[0] = 0
+    signal = data if owned else np.frombuffer(data.tobytes(), "<f4")
+    outputs = lab.waves(bank({0: raw(0.1), 127: raw(-0.1), at: signal}))
+    next(outputs)
+    next(outputs)
+    # Deliberately change the original ndarray instead of building a new view.
+    with warnings.catch_warnings(action="ignore", category=DeprecationWarning):
+        if change == "dtype":
+            signal.dtype = np.int32
+        elif change == "shape":
+            signal.shape = (2, 1920)
+        else:
+            signal.strides = (0,)
+    with pytest.raises(Invalid, match="vd86w_changed"):
+        next(outputs)
+
+
+@pytest.mark.parametrize("at", [0, 127], ids=["primary", "background"])
+def test_read_only_view_still_detects_overwritten_native_bytes(at):
+    storage = bytearray(raw(0.25).tobytes())
+    signal = np.frombuffer(storage, "<f4")
+    signal.setflags(write=False)
+    outputs = lab.waves(bank({0: raw(0.1), 127: raw(-0.1), at: signal}))
+    next(outputs)
+    next(outputs)
+    storage[:] = bytes(len(storage))
+    with pytest.raises(Invalid, match="vd86w_changed"):
         next(outputs)
