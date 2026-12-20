@@ -158,3 +158,27 @@ async fn echo_is_not_a_pause_that_can_bridge_two_runs() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn wake_on_third_voice_keeps_the_same_masked_onset_as_wake_one_frame_later() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut pairs = Vec::new();
+        for context in [false, true] {
+            for gap in [1, 2] {
+                // Only the fake wake's score moves. Either way the speaker
+                // must stop on the fourth block, before NEXT reaches the mic.
+                let early = capture(Mode::Playback, context, gap, THIRD).await;
+                let later = capture(Mode::Playback, context, gap, NEXT).await;
+                assert_eq!(later, (0, false));
+                pairs.push((early, later));
+            }
+        }
+        let (early, later): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+        assert_eq!(
+            early, later,
+            "(missing 80 ms blocks, cut) for context off/on and pause in block 2/3"
+        );
+    })
+    .await
+    .unwrap();
+}
