@@ -365,3 +365,6 @@ async fn observe_desk_and_rgb_boundaries_without_promoting_a_repeat() -> Result 
     }
     Ok(())
 }
+
+#[path = "vf106.rs"]
+mod vf106;
