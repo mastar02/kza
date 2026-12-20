@@ -5,6 +5,7 @@ are held fixed in the three greedy text interventions. No alternate words are
 used to change a recorded wake, age, acoustic label, secondary read or grant.
 """
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from experiment import require
 from hybrid_run import encode, sha
 import journey_identity as identity
 import phase_effects as effects
+from phase_repeat_inputs import finite, unique
 import phase_trials as control
 import profile_stage as stage
 import whisper_guard_inputs as adapters
@@ -76,8 +78,32 @@ def _restore(root, panel, order, pin):
     )
     rebuilt = tails._measure(root, None, None, panel, keys, batches, raw)
     require(raw == {**rebuilt, INDEX: encode(idx)}, "ft82_restore")
-    rows = stage.record(rebuilt[tails.PROOFS], "ft82_results")
-    require([k for k, _ in rows] == keys, "ft82_keys")
+    return _probes(rebuilt[tails.PROOFS], keys, items)
+
+
+def _probes(raw, keys, items):
+    # FT68 deliberately commits the ordered pair list, not an object.
+    # Reject duplicate members, non-finite fields, order or byte drift.
+    try:
+        rows = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=unique,
+            parse_float=finite,
+            parse_constant=finite,
+        )
+    except (ValueError, RecursionError, exp.Invalid):
+        raise exp.Invalid("ft82_results") from None
+    require(
+        type(rows) is list
+        and len(rows) == len(keys) == len(set(keys))
+        and all(
+            type(x) is list and len(x) == 2 and type(x[0]) is str and type(x[1]) is dict
+            for x in rows
+        )
+        and [k for k, _ in rows] == keys
+        and encode(rows) == raw,
+        "ft82_keys",
+    )
     return {k: _one_probe(row, items[k]) for k, row in rows}
 
 

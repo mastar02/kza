@@ -247,3 +247,30 @@ def test_scoring_does_not_rescue_absent_or_hide_exposure(prepared):
             assert score["any_" + k] >= max(report[o]["score"][k] for o in lab.TAILS)
     assert b"wla1 forward" not in encode(result)
     assert b"wla2 reverse" not in encode(result)
+
+
+def test_load_proof_tape_as_ordered_pairs_not_an_index_object():
+    ids = ["first", "other"]
+    items = dict.fromkeys(ids, {"command_tail": "unknown"})
+    tape = [["first", _probe("quiet")], ["other", _probe("unspecified")]]
+    assert lab._probes(encode(tape), ids, items) == {
+        "first": "quiet",
+        "other": "unknown",
+    }
+    for raw in (
+        encode(dict(tape)),
+        encode(tape[::-1]),
+        encode(tape[:1]),
+        encode(tape[:1] * 2),
+        encode([{"first": 1}, tape[1]]),
+        encode([tape[0] + [0], tape[1]]),
+        encode([["first", True], tape[1]]),
+        b'[["first",{"a":1,"a":2}]]',
+        b'[["first",{"a":1e999}]]',
+        b'[],"extra":[]',
+        encode(tape) + b" ",
+        encode(tape).rstrip(),
+        b"\xff",
+    ):
+        with pytest.raises(Invalid):
+            lab._probes(raw, ids, items)
