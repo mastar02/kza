@@ -400,6 +400,58 @@ def test_changed_return_or_late_replacement_is_not_published(trial, issue, monke
     assert not (trial.root / "wt136-score-changed").exists()
 
 
+def test_noncanonical_native_receipts_are_compared_as_ordered_values(trial):
+    opts = trial.options(after=trial.acquire())
+    [(folder, pin)] = lab._paths(trial.root, opts["after"], "base", "reference")
+    path = folder / reader.INDEX
+    index = json.loads(lab.storage.locked(path, pin))
+    receipts = folder / reader.RECEIPTS
+    raw = lab.storage.locked(receipts, index["files"][reader.RECEIPTS])
+    # A valid alternate wire encoding, sealed with its own raw digest.
+    raw = b" " + raw
+    receipts.write_bytes(raw)
+    index["files"][reader.RECEIPTS] = sha(raw)
+    path.write_bytes(encode(index))
+    label = opts["after"][0].split("=")[0]
+    opts["after"] = [label + "=" + sha(encode(index))]
+    data = json.loads(lab.build(trial.root, **opts))
+    assert data["delta"]["n"] == 80 and data["delta"]["changed"] == 0
+    assert not data["discard"]
+
+
+@pytest.mark.parametrize("issue", ["cut", "omission", "order", "type", "absent"])
+def test_returned_batch_must_match_unchanged_sealed_receipts(trial, issue, monkeypatch):
+    opts = trial.options(after=trial.acquire())
+    [(folder, pin)] = lab._paths(trial.root, opts["after"], "base", "reference")
+    stamp = lab.run._stamp(trial.root, folder)
+    replay = reader._replay
+    seen = []
+
+    def altered(*args):
+        cases, rows, calls, index = replay(*args)
+        assert sha(encode(index)) == pin
+        seen.append(len(rows))
+        # Change only the mutable result after all reader checks passed.
+        if issue == "absent":
+            rows = None
+        elif issue == "omission":
+            rows.pop()
+        elif issue == "order":
+            rows[0], rows[1] = rows[1], rows[0]
+        else:
+            row = next(r for r in rows if r["house"]["posts"])
+            pub = next(e["body"] for e in row["events"] if e["event"] == "publication")
+            assert pub["leading_speech_cut"] is False
+            pub["leading_speech_cut"] = True if issue == "cut" else 0
+        return cases, rows, calls, index
+
+    monkeypatch.setattr(reader, "_replay", altered)
+    with pytest.raises(Invalid, match="^wt136_receipts$"):
+        lab.publish(trial.root, "returned", **opts)
+    assert seen == [80] and lab.run._stamp(trial.root, folder) == stamp
+    assert not (trial.root / "wt136-score-returned").exists()
+
+
 def test_cli_does_not_echo_or_accept_overrides(trial, capsys):
     args = [str(trial.root), "invalid", *_cli(trial.options(after=trial.acquire()))]
     for extra in (
