@@ -1093,14 +1093,30 @@ impl Harness {
         if !(1..=1_048_576).contains(&samples) {
             return Err("synthetic clip outside the brain PCM limit".into());
         }
+        clip.sample_rate = 16_000;
+        clip.pcm_f32le = vec![0; samples * 4];
+        self.capture_synthetic_wire(clip, reads).await
+    }
+
+    /// Script the recognition of one in-memory test capture. Keep the
+    /// published PCM and its independent evidence exactly as supplied.
+    pub async fn capture_synthetic_wire(
+        &self,
+        clip: AudioUtterance,
+        reads: Vec<TranscribeResponse>,
+    ) -> Result {
+        if clip.sample_rate != 16_000
+            || !(4..=4_194_304).contains(&clip.pcm_f32le.len())
+            || !clip.pcm_f32le.len().is_multiple_of(4)
+        {
+            return Err("invalid synthetic wire capture".into());
+        }
         let mut script = self.script.lock().await;
         if script.is_some() {
             return Err("synthetic lab requires a fresh harness per clip".into());
         }
         *script = Some(reads.into());
         drop(script);
-        clip.sample_rate = 16_000;
-        clip.pcm_f32le = vec![0; samples * 4];
         self.capture.send(Ok(clip)).await?;
         Ok(())
     }

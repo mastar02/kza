@@ -1,6 +1,8 @@
 //! Synthetic transcripts after capture. No microphone, wake detector or ASR accuracy is tested.
 #[path = "off_request/ambiguous_questions.rs"]
 mod ambiguous_questions;
+#[path = "off_request/competing_cut.rs"]
+mod competing_cut;
 #[path = "off_request/cut_independent.rs"]
 mod cut_independent;
 #[path = "off_request/fidelity.rs"]
