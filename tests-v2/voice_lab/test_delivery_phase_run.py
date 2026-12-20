@@ -1,5 +1,6 @@
 """FT69 protocol exercises from sealed fake S16 clips and deterministic workers."""
 
+import logging
 from pathlib import Path
 from types import SimpleNamespace as Obj
 
@@ -220,6 +221,43 @@ def test_preflight_both_readers_and_report(lab):
         len(h.calls) == 4
         and h.calls[0] == h.calls[1][::-1] == h.calls[2] == h.calls[3][::-1]
     )
+
+
+@pytest.mark.parametrize("previous", [logging.NOTSET, 17, logging.CRITICAL, 57])
+@pytest.mark.parametrize(
+    "error, code, stderr",
+    [
+        (None, 0, ""),
+        (Invalid("opaque"), 1, "ft69_invalid\n"),
+        (RuntimeError("opaque"), 1, "ft69_failed\n"),
+        (run.subprocess.TimeoutExpired("opaque", 5), 1, "ft69_timeout\n"),
+        (KeyboardInterrupt(), 130, ""),
+    ],
+)
+def test_main_restores_logging(
+    previous, error, code, stderr, monkeypatch, caplog, capsys
+):
+    seen = []
+    pin = "a" * 64
+
+    def invoke(*args, **kwargs):
+        seen.append(logging.root.manager.disable)
+        logging.getLogger(__name__).critical("opaque")
+        if error is not None:
+            raise error
+        return pin
+
+    monkeypatch.setattr(run, "run", invoke)
+    saved = logging.root.manager.disable
+    try:
+        logging.disable(previous)
+        assert run.main(["root", "binary", pin, "verifier"]) == code
+        assert seen == [max(previous, logging.CRITICAL)]
+        assert not caplog.records
+        assert capsys.readouterr() == (pin + "\n" if code == 0 else "", stderr)
+        assert logging.root.manager.disable == previous
+    finally:
+        logging.disable(saved)
 
 
 @pytest.mark.parametrize(

@@ -426,8 +426,9 @@ def main(argv=None):
     mode.add_argument("--preflight", action="store_true")
     mode.add_argument("--verify")
     args = parser.parse_args(argv)
-    logging.disable(logging.CRITICAL)
+    previous = logging.root.manager.disable
     try:
+        logging.disable(max(previous, logging.CRITICAL))
         join = None if not args.join else (Path(args.join[0]), *args.join[1:])
         print(
             run(
@@ -449,6 +450,8 @@ def main(argv=None):
         print("ft69_invalid", file=sys.stderr)
     except Exception:
         print("ft69_failed", file=sys.stderr)
+    finally:
+        logging.disable(previous)
     return 1
 
 
