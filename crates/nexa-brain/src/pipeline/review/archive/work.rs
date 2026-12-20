@@ -38,8 +38,9 @@ impl Segment {
         self.check == Check::Done && self.comparison.check == Check::Done && trials_done
     }
 
-    // Used only to schedule an unrelated comparison across this expiry.
-    // The normal timers purge the old row and record every failed check.
+    // An unrelated comparison may start before this expiry and survive the
+    // purge. Both clocks still retire the old row and record every failure.
+    // An early wall-clock expiry observed outside the worker still interrupts.
     pub(super) fn settled_conversation(&self) -> bool {
         self.session.is_some()
             && self.kind == super::Source::Published(super::UtteranceKind::Ambient)

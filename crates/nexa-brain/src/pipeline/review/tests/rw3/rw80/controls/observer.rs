@@ -186,6 +186,20 @@ async fn rw103_terminal_text_cannot_spend_another_rows_retries_or_hide_a_pause()
             race(Reader::Snapshot, true).await?
         );
     }
+    // Invalid replies and mismatched model IDs still reserve the entire
+    // interval, even if every visible row is already terminal.
+    for history in [History::MalformedThird, History::WrongModel] {
+        for reader in [Reader::None, Reader::Snapshot, Reader::Page] {
+            assert_eq!(
+                race_with(reader, false, history).await?,
+                Cpu {
+                    attempts: vec![(22_000, "done")],
+                    failed: 0
+                },
+                "{history:?} {reader:?}"
+            );
+        }
+    }
     Ok(())
 }
 
