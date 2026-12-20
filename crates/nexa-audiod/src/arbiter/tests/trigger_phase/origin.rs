@@ -70,12 +70,12 @@ async fn contrast(stimulus: Stimulus, expected: (usize, bool)) {
             },
         );
         let candidate = scene(wakes, stimulus);
-        for role in 0..2 {
+        for (role, &clause) in stimulus.clause.iter().enumerate() {
             assert!((14..38).contains(&candidate.first(role)));
             for i in 0..TOTAL {
                 assert_eq!(
                     baseline.frame(role, i) != candidate.frame(role, i),
-                    stimulus.clause[role] && (10..14).contains(&i),
+                    clause && (10..14).contains(&i),
                 );
             }
         }
