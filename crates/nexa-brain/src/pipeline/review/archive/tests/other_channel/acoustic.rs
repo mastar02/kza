@@ -1,5 +1,6 @@
 //! Synthetic AC9 projections. The only measurements come from the stored row.
 mod command_origin;
+mod rw159;
 
 use super::super::{incomplete as dropped, signal_trials::paired};
 use super::*;
