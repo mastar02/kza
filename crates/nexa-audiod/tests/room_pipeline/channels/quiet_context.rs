@@ -71,12 +71,12 @@ impl ShadowStt for Tap {
     }
 }
 
-fn check_totals(stats: ChannelComparison, active: usize, pairs: &[[i16; 2]]) {
+fn check_totals(stats: &ChannelComparison, active: usize, pairs: &[[i16; 2]], neutral: i16) {
     assert_eq!(stats.live_channel, Some(active as u32));
-    // 300 maps to VAD 0.20. It contributes to the total but is neither
-    // background (<0.20) nor speech (>=0.50). Marker 301 is background.
-    let voiced = |p: &&[i16; 2]| p[0] > 327;
-    let quiet = |p: &&[i16; 2]| p[0] <= 327 && p[0] != 300;
+    // The neutral marker maps to VAD 0.20. It contributes to the total
+    // but neither background (<0.20) nor speech (>=0.50).
+    let voiced = |p: &&[i16; 2]| p[0] > 327 && p[0] != neutral;
+    let quiet = |p: &&[i16; 2]| p[0] <= 327 && p[0] != neutral;
     let n = pairs.iter().filter(voiced).count();
     assert_eq!(stats.voice_frames as usize, n);
     assert_eq!(
@@ -102,6 +102,12 @@ fn check_totals(stats: ChannelComparison, active: usize, pairs: &[[i16; 2]]) {
 }
 
 async fn kept(active: usize, case: Case, first: usize, body: usize) -> usize {
+    let (prefix, cut) = outcome(active, case, first, body).await;
+    assert_eq!(cut, case == Case::PriorClause);
+    prefix
+}
+
+async fn outcome(active: usize, case: Case, first: usize, body: usize) -> (usize, bool) {
     let renew = matches!(case, Case::Renew | Case::RiseRenew);
     // Eight trailing frames close the level + VAD endpoint. Feed four more
     // to expose a shifted end. Every active frame has a distinct S16 level.
@@ -194,7 +200,6 @@ async fn kept(active: usize, case: Case, first: usize, body: usize) -> usize {
     assert_eq!((clip.capture_epoch, clip.sample_rate), (0, 16_000));
     assert_eq!(clip.wake_score, 0.9);
     assert!(clip.uncontested_wake && !clip.ambiguous_source && clip.follow_up_of.is_empty());
-    assert_eq!(clip.leading_speech_cut, case == Case::PriorClause);
     assert_eq!(clip.parakeet_shadow_text, "synthetic");
     assert_eq!(clip.audio_start_bound_unix_ms == 0, renew, "{case:?}");
     assert!(clip.audio_start_bound_unix_ms <= clip.captured_at_unix_ms);
@@ -230,9 +235,9 @@ async fn kept(active: usize, case: Case, first: usize, body: usize) -> usize {
     if renew {
         assert!(stats.is_none());
     } else {
-        check_totals(stats.unwrap(), active, &pairs[start..end]);
+        check_totals(&stats.unwrap(), active, &pairs[start..end], 300);
     }
-    W0 - start
+    (W0 - start, clip.leading_speech_cut)
 }
 
 #[tokio::test]

@@ -1,13 +1,13 @@
-//! LP146. Characterize a synthetic loss at the left edge of a primary.
+//! LP147. Keep the LP146 onset or flag a corroborated loss on both streams.
 //! A published command is not evidence of recognition, admission or action.
 use super::*;
 use nexa_proto::v1::{CommandTailState, WaitForCommandTailRequest};
 
 #[tokio::test]
-async fn one_voiced_frame_before_the_boundary_can_be_lost_without_a_cut() {
+async fn one_voiced_frame_before_the_boundary_is_recovered_or_marked() {
     tokio::time::timeout(Duration::from_secs(8), async {
         // The parent checks both streams, the shadow, exact samples through
-        // the quiet endpoint, paired totals, ordered nonzero clocks and no cut.
+        // the quiet endpoint, paired totals, ordered nonzero clocks and the same cut bit.
         // W-16 is now above the VAD threshold. The 180/32768 marker at W-17
         // in Isolated touches that voice here, unlike the detached control.
         for active in [0, 1] {
@@ -15,7 +15,15 @@ async fn one_voiced_frame_before_the_boundary_can_be_lost_without_a_cut() {
                 let mut lost_ms = Vec::new();
                 for frames in 47..=51 {
                     let body = frames - (15 + 1 + 8);
-                    let prefix = kept(active, case, BASE - 1, body).await;
+                    if case == Case::Quiet {
+                        // No opt-in. LP146's original primary still omits W-16.
+                        assert_eq!(
+                            outcome(active, Case::Original, BASE - 1, body).await,
+                            (15, false)
+                        );
+                    }
+                    let (prefix, cut) = outcome(active, case, BASE - 1, body).await;
+                    assert_eq!(cut, (48..=50).contains(&frames));
                     let samples = (frames + prefix - 15) * FRAME_SAMPLES;
                     assert_eq!(samples <= 64_000, frames <= 50);
                     assert_eq!(prefix, if (48..=50).contains(&frames) { 15 } else { 18 });
@@ -42,7 +50,13 @@ impl VadEngine for Notch {
     }
 }
 
-async fn trace(frames: usize, prior: usize, notch: bool) -> (Vec<u8>, ChannelComparison, bool) {
+async fn trace(
+    active: usize,
+    frames: usize,
+    prior: usize,
+    notch: bool,
+    enabled: bool,
+) -> (Vec<u8>, ChannelComparison, bool) {
     let end = BASE + frames;
     let pairs: Vec<[i16; 2]> = (0..end)
         .map(|i| {
@@ -60,21 +74,26 @@ async fn trace(frames: usize, prior: usize, notch: bool) -> (Vec<u8>, ChannelCom
     let (stop, shutdown) = watch::channel(false);
     let (tx, blocks) = mpsc::channel(1);
     let (tap, mut observed) = mpsc::unbounded_channel();
-    let worker = tokio::spawn(
-        RoomPipeline::new(
-            &room("escritorio"),
-            StereoSource { active: 0, blocks },
-            Notch(notch),
-            Detector,
-            0.4,
-        )
-        .with_quiet_context()
-        .run(
-            service.clone(),
-            Arc::new(SharedShadow::new(Tap(tap))),
-            shutdown,
-        ),
+    let pipe = RoomPipeline::new(
+        &RoomDefinition {
+            mic_channel: active as u8,
+            ..room("escritorio")
+        },
+        StereoSource { active, blocks },
+        Notch(notch),
+        Detector,
+        0.4,
     );
+    let pipe = if enabled {
+        pipe.with_quiet_context()
+    } else {
+        pipe
+    };
+    let worker = tokio::spawn(pipe.run(
+        service.clone(),
+        Arc::new(SharedShadow::new(Tap(tap))),
+        shutdown,
+    ));
     for &pair in &pairs {
         tx.send((pair, 1)).await.unwrap();
     }
@@ -113,37 +132,47 @@ async fn trace(frames: usize, prior: usize, notch: bool) -> (Vec<u8>, ChannelCom
             .copied()
             .eq(expected.flat_map(f32::to_le_bytes))
     );
-    for side in [0, 1] {
-        let energy: u64 = pairs[start..]
-            .iter()
-            .map(|p| i64::from(p[side]).pow(2) as u64)
-            .sum();
-        assert_eq!(stats.energy[side], energy * FRAME_SAMPLES as u64);
-    }
+    let neutral = if notch { (4096 + BASE) as i16 } else { 300 };
+    check_totals(&stats, active, &pairs[start..], neutral);
     (clip.pcm_f32le, stats, clip.leading_speech_cut)
 }
 
 #[tokio::test]
-async fn two_earlier_voiced_frames_can_leave_no_trace_after_a_one_frame_vad_dip() {
+async fn two_voiced_frames_survive_a_vad_dip_or_keep_the_original_clip_with_a_veto() {
     tokio::time::timeout(Duration::from_secs(8), async {
-        for frames in 47..=51 {
-            // With uninterrupted VAD, W-17 goes through the existing primary
-            // extension, independent of the optional three-frame budget.
-            let (full, _, cut) = trace(frames, 2, false).await;
-            assert!(!cut);
-            assert_eq!(full.len(), (frames + 6) * FRAME_SAMPLES * 4);
+        for active in [0, 1] {
+            for frames in 47..=51 {
+                // With uninterrupted VAD, W-17 goes through the existing primary
+                // extension, independent of the optional three-frame budget.
+                let (full, expected, cut) = trace(active, frames, 2, false, true).await;
+                let (old, original, marked) = trace(active, frames, 2, false, false).await;
+                assert!(!marked && old == full && original == expected);
+                assert!(!cut);
+                assert_eq!(full.len(), (frames + 6) * FRAME_SAMPLES * 4);
 
-            let (plain, totals, cut) = trace(frames, 0, true).await;
-            assert!(!cut);
-            assert_eq!(plain.len(), frames * FRAME_SAMPLES * 4);
-            let (lost, paired, cut) = trace(frames, 2, true).await;
-            assert!(!cut && lost == plain && paired == totals);
-            assert!(full.ends_with(&lost));
+                let (plain, totals, cut) = trace(active, frames, 0, true, true).await;
+                assert!(!cut);
+                assert_eq!(plain.len(), frames * FRAME_SAMPLES * 4);
+                let (lost, paired, cut) = trace(active, frames, 2, true, false).await;
+                assert!(!cut && lost == plain && paired == totals);
+                assert!(full.ends_with(&lost));
 
-            // A third omitted voiced frame does trip the existing veto,
-            // although the PCM and paired totals are still identical.
-            let (blocked, paired, cut) = trace(frames, 3, true).await;
-            assert!(cut && blocked == plain && paired == totals);
+                // Same inputs as the unmarked LP146 loss. The endpoint stays
+                // fixed, including all eight quiet frames in the decision.
+                let (actual, paired, cut) = trace(active, frames, 2, true, true).await;
+                if (48..=50).contains(&frames) {
+                    assert!(cut && actual == lost && paired == totals);
+                } else {
+                    assert!(!cut && actual.ends_with(&lost) && full.ends_with(&actual));
+                    assert_eq!(actual.len(), (frames + 3) * FRAME_SAMPLES * 4);
+                    assert_ne!(paired, totals);
+                }
+
+                // A third omitted voiced frame does trip the existing veto,
+                // although the PCM and paired totals are still identical.
+                let (blocked, paired, cut) = trace(active, frames, 3, true, true).await;
+                assert!(cut && blocked == plain && paired == totals);
+            }
         }
     })
     .await

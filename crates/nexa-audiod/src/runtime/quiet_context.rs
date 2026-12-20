@@ -82,11 +82,26 @@ impl History {
     // high-energy frames bridging the actual boundary. The last of these
     // and its successor must already have a strong voice score.
     fn joined_rise(&self) -> bool {
+        matches!(self.levels[START - 2], Level::Quiet | Level::Weak)
+            && self.sustained_rise(START - 1)
+    }
+
+    // The ordinary primary already covers a sustained voiced run through
+    // W−15. Bridge only a single VAD dip there, with strong voice on both
+    // sides and no break in the energy rise, including W−17 itself.
+    fn notched_rise(&self, frames: &VecDeque<PrerollFrame>) -> bool {
+        self.levels[START - 2..START] == [Level::Strong; 2]
+            && frames[START - 1].1
+            && self.levels[START] == Level::Rising
+            && !frames[START].1
+            && self.sustained_rise(START - 2)
+    }
+
+    fn sustained_rise(&self, from: usize) -> bool {
         let quiet = START - 2;
         let floor = self.rms[..quiet].iter().copied().fold(0.0_f32, f32::max);
         self.levels[..quiet].iter().all(|&v| v == Level::Quiet)
-            && matches!(self.levels[quiet], Level::Quiet | Level::Weak)
-            && self.rms[START - 1..=START + 1]
+            && self.rms[from..=START + 1]
                 .iter()
                 .all(|&level| level >= (3.0 * floor).max(0.006))
             && matches!(self.levels[START], Level::Rising | Level::Strong)
@@ -120,17 +135,24 @@ impl History {
             && self.levels[first..first + 3] == [Level::Strong; 3]
             && self.levels[..first - 1].iter().all(|&s| s == Level::Quiet)
             && matches!(self.levels[first - 1], Level::Quiet | Level::Weak);
-        let rise = (START - 1..=START + 1).contains(&first) && self.joined_rise();
-        if !ordinary && !rise {
+        let kind = if ((START - 1..=START + 1).contains(&first) && self.joined_rise())
+            || (first == START - 2 && self.notched_rise(frames))
+        {
+            LeadKind::Rise {
+                voiced: first < START,
+            }
+        } else if ordinary {
+            LeadKind::Ordinary
+        } else {
             return None;
-        }
+        };
         let mut lead = Box::new(Lead {
             pcm: Zeroizing::new(Vec::with_capacity(EXTRA * FRAME_SAMPLES)),
             first: frames[BEGIN].2.map(|f| f.bound),
             channels: Some(channel_comparison::Totals::default()),
             demand: clock.demand.clone(),
             paired,
-            rise,
+            kind,
         });
         for (samples, _, origin) in frames.range(BEGIN..START) {
             lead.account(*origin, samples.len());
@@ -140,13 +162,18 @@ impl History {
     }
 }
 
+enum LeadKind {
+    Ordinary,
+    Rise { voiced: bool },
+}
+
 pub(super) struct Lead {
     pcm: Zeroizing<Vec<f32>>,
     first: Option<AmbientStamp>,
     channels: Option<channel_comparison::Totals>,
     demand: watch::Receiver<AmbientDemand>,
     paired: bool,
-    rise: bool,
+    kind: LeadKind,
 }
 
 impl std::fmt::Debug for Lead {
@@ -181,7 +208,8 @@ impl Lead {
         // A longer command is already outside the optional Spanish pair.
         // Keep it within the overall limit for both streams. Never remove a
         // tail to make room for this prefix or change a review entitlement.
-        let limit = if self.rise && rec.samples.len() > MAX_SAMPLES {
+        let limit = if matches!(self.kind, LeadKind::Rise { .. }) && rec.samples.len() > MAX_SAMPLES
+        {
             REVIEW_LIMIT
         } else {
             MAX_SAMPLES
@@ -193,9 +221,16 @@ impl Lead {
             || rec.ambiguous_source
             || !rec.uncontested_wake
             || rec.onset_samples != 0
-            || rec.samples.len() > limit - EXTRA * FRAME_SAMPLES
             || !rec.samples.len().is_multiple_of(FRAME_SAMPLES)
         {
+            return;
+        }
+        if rec.samples.len() > limit - EXTRA * FRAME_SAMPLES {
+            // No partial prefix, no shorter tail. Only mark voice that was
+            // actually outside the crop on this otherwise eligible rise.
+            if matches!(self.kind, LeadKind::Rise { voiced: true }) {
+                rec.leading_speech_cut = true;
+            }
             return;
         }
         if !matches!(self.demand.has_changed(), Ok(false)) {
