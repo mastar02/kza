@@ -243,6 +243,41 @@ mod tests {
     }
 
     #[test]
+    fn vf159_a_veto_does_not_require_an_action_quality_separator() {
+        for text in [
+            "¡Nexa, bajame el brillo de la luz al 40%, cancelá.",
+            "¡Nexa! Poné la luz al 40%., Cancelá.",
+            "¡Nexa! Poné la luz al 40%.; Cancelá.",
+            "¡Nexa! Poné la luz al 40%.… Mejor no.",
+            "Nexa!Poné la luz al 40%... cancelá.",
+            "¡Nexa? Poné la luz al 40%, cancelá.",
+        ] {
+            let normalized = normalize_utterance(text);
+            assert!(withdrawn_switch(&normalized), "{text}");
+            assert!(super::super::paused_percentage(&normalized, "living").is_none());
+        }
+    }
+
+    #[test]
+    fn vf159_courtesy_preserves_the_boundary_of_a_withdrawn_level() {
+        for text in [
+            "¡Nexa! ¡Poné la luz al 40%, cancelá, por favor!",
+            "¡Nexa! Poné la luz al 40% por favor, cancelá.",
+            "¡Nexa! Poné la luz al 40%, por favor. Cancelá.",
+        ] {
+            assert!(withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+        for text in [
+            "¡Nexa! Poné la luz al 40%, por favor. ¿Mejor no?",
+            "¡Nexa! «Poné la luz al 40%, por favor». Cancelá.",
+            "¡Nexa! ¿Está la luz al 40% por favor? Cancelá.",
+            "¡Nexa! Poné la luz al 40% por favor y apagá el aire, cancelá.",
+        ] {
+            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+    }
+
+    #[test]
     fn veto_only_complete_settings_and_single_interleaved_courtesies() {
         for text in [
             "Nexa, me podés apagar la luz. Mejor no.",

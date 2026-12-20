@@ -329,21 +329,20 @@ mod tests {
                 panic!("ordinary percentage not recognized");
             };
             assert_eq!(expected.slots.brightness_pct, Some(value));
-            for body in [
-                literal,
-                format!("bajame el brillo de la luz al {raw}"),
-                format!("poneme al {raw} el brillo de la luz"),
+            for (body, direct_only) in [
+                (literal, false),
+                (format!("bajame el brillo de la luz al {raw}"), true),
+                (format!("poneme al {raw} el brillo de la luz"), true),
             ] {
+                assert_eq!(has_explicit_light_setting(&body), direct_only);
                 assert_eq!(
                     checked_light_percentage(&body, "living").as_ref(),
                     Some(&expected)
                 );
-                if has_explicit_light_setting(&body) {
-                    assert_eq!(
-                        direct(&format!("Nexa, {body}."), room).as_ref(),
-                        Some(&expected)
-                    );
-                }
+                assert_eq!(
+                    direct(&format!("Nexa, {body}."), room).as_ref(),
+                    direct_only.then_some(&expected)
+                );
             }
         }
     }

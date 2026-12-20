@@ -10,8 +10,8 @@ const REPLY: &str = "En el escritorio, la luz está al 40 por ciento.";
 #[derive(Clone, Copy)]
 enum Input<'a> {
     Primary,
-    AfterClock,
-    Recovered,
+    AfterClock { private: bool, strong: bool },
+    Recovered { uncontested: bool },
     Shadow(&'a str),
     Additional(&'a str),
     Tie,
@@ -40,6 +40,20 @@ enum Expect {
 use Expect::*;
 use Input::*;
 
+// This stream belongs to a ConversationsRead operator. Only admitted,
+// non-private turns carry a preview, even with review enabled.
+fn preview(turn: &Value, text: &str, label: &str) {
+    let normalized = nexa_nlu::normalize::normalize_utterance(text);
+    assert!(
+        turn.get("transcript").and_then(Value::as_str) == Some(text),
+        "{label}"
+    );
+    assert!(
+        turn.get("normalized").and_then(Value::as_str) == Some(normalized.as_str()),
+        "{label}"
+    );
+}
+
 async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> Result {
     let setup = |cfg: &mut nexa_config::LoadedBundle| {
         configure(cfg, Dim, matches!(input, Shadow(_) | MissingVerifier));
@@ -61,35 +75,46 @@ async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> R
             verifier_model: "stt/verifier".into(),
         });
     };
-    let (mut h, ha, state) =
-        house::setup_with_mode(Dim, setup, !matches!(input, AfterClock)).await?;
+    let private = !matches!(input, AfterClock { private: false, .. });
+    let (mut h, ha, state) = house::setup_with_mode(Dim, setup, private).await?;
     assert_eq!(
         h.config.ha_controls.allows(LIVING, "brightness"),
         !matches!(input, NoGrant)
     );
+    let full_reads = |log: &[wiremock::Request]| {
+        log.iter()
+            .filter(|r| r.method.as_str() == "GET" && r.url.path() == "/api/states")
+            .count()
+    };
+    let initial_reads = full_reads(&ha.received_requests().await.ok_or("missing traffic")?);
+    assert!(initial_reads > 0);
     let mut events = room_events(&mut h).await?;
     h.clock.advance(10);
     let mut clip = command(TEST, 0.80);
     match input {
         Primary | NoGrant | Shared | MissingVerifier | Hold(..) => (),
-        AfterClock => {
-            // A real general follow-up in legacy mode, with no acoustic wake.
+        AfterClock { strong, .. } => {
+            // A continuation is not a new wake even if it carries the
+            // same score and source flag as the admitted parent.
             const PRIME: &str = "vf159-clock";
-            h.capture_clip("Nexa, ¿qué hora es?", command(PRIME, 0.80))
-                .await?;
+            const CLOCK: &str = "Nexa, ¿qué hora es?";
+            h.capture_clip(CLOCK, command(PRIME, 0.80)).await?;
             let first = decision(&mut events, PRIME, Kind::Command).await?;
             assert_eq!(first["admitted"], true);
             assert_eq!(first["path"], Time.path());
+            preview(&first, CLOCK, PRIME);
             playback(&mut h, &mut events, PRIME, Time.reply()).await?;
             h.clock.advance(3);
             clip.kind = Kind::FollowUp.into();
-            clip.wake_score = 0.0;
-            clip.uncontested_wake = false;
+            if !strong {
+                clip.wake_score = 0.0;
+                clip.uncontested_wake = false;
+            }
             clip.follow_up_of = PRIME.into();
         }
-        Recovered => {
+        Recovered { uncontested } => {
             clip.kind = Kind::RecoveredCommand.into();
-            clip.uncontested_wake = false;
+            clip.uncontested_wake = uncontested;
         }
         Cut => clip.leading_speech_cut = true,
         Continued => clip.continues_segment = true,
@@ -110,13 +135,6 @@ async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> R
             clip.uncontested_wake = false;
         }
     }
-    let full_reads = |log: &[wiremock::Request]| {
-        log.iter()
-            .filter(|r| r.method.as_str() == "GET" && r.url.path() == "/api/states")
-            .count()
-    };
-    let initial_reads = full_reads(&ha.received_requests().await.ok_or("missing traffic")?);
-    assert!(initial_reads > 0);
     let start = Instant::now();
     let turn = if matches!(input, Hold(..) | Onset(_)) {
         timed(&mut h, &ha, &mut events, clip, text, input).await?
@@ -124,18 +142,8 @@ async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> R
         inject(&h, &mut events, clip, text).await?
     };
     let turn_us = start.elapsed().as_micros();
-    // The operator stream includes the ordinary preview only for admitted
-    // non-private turns. A missing field is distinct from a redacted one.
     if matches!(expected, Set) {
-        let normalized = nexa_nlu::normalize::normalize_utterance(text);
-        assert!(
-            turn.get("transcript").and_then(Value::as_str) == Some(text),
-            "{label}"
-        );
-        assert!(
-            turn.get("normalized").and_then(Value::as_str) == Some(normalized.as_str()),
-            "{label}"
-        );
+        preview(&turn, text, label);
     }
     if matches!(expected, Veto(_) | SecondaryVeto(_)) {
         assert_eq!(
@@ -210,7 +218,11 @@ async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> R
         ha,
         actions,
         tails,
-        if matches!(input, AfterClock) { 2 } else { 1 },
+        if matches!(input, AfterClock { .. }) {
+            2
+        } else {
+            1
+        },
     )
     .await?;
     eprintln!(
@@ -530,20 +542,33 @@ async fn vf159_a_general_followup_cannot_recover_a_paused_setting_as_chat() -> R
         ("preposed", "¿Nexa? Poneme al 40% el brillo de la luz."),
         ("lower", "Nexa… bajame el brillo de la luz al 40%."),
     ] {
-        check(tag, text, AfterClock, Veto("unverified_light_setting")).await?;
+        for private in [false, true] {
+            for strong in [false, true] {
+                check(
+                    &format!("{tag}.private={private}.strong={strong}"),
+                    text,
+                    AfterClock { private, strong },
+                    Veto("unverified_light_setting"),
+                )
+                .await?;
+            }
+        }
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn vf159_recovered_audio_keeps_its_own_gate() -> Result {
-    check(
-        "recovery",
-        "¡Nexa! Poné la luz al 40%.",
-        Recovered,
-        Veto("unverified_recovery"),
-    )
-    .await
+    for uncontested in [false, true] {
+        check(
+            "recovery",
+            "¡Nexa! Poné la luz al 40%.",
+            Recovered { uncontested },
+            Veto("unverified_recovery"),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -596,6 +621,43 @@ async fn vf159_three_digit_decimal_value_matches_the_ordinary_lamp() -> Result {
         "Nexa… bajame el brillo de la luz al 040 por ciento.",
         Primary,
         DirectOnly,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn vf159_a_clear_withdrawal_survives_an_imperfect_separator() -> Result {
+    for (tag, text) in [
+        (
+            "outer_open",
+            "¡Nexa, bajame el brillo de la luz al 40%, cancelá.",
+        ),
+        ("mixed", "¡Nexa! Poné la luz al 40%., Cancelá."),
+        ("mixed_ellipsis", "¡Nexa! Poné la luz al 40%.… Mejor no."),
+    ] {
+        check(tag, text, Primary, Withdrawn).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn vf159_courtesy_after_the_withdrawal_keeps_the_closing_sign() -> Result {
+    check(
+        "closing_sign",
+        "¡Nexa! ¡Poné la luz al 40%, cancelá, por favor!",
+        Primary,
+        Withdrawn,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn vf159_courtesy_before_the_withdrawal_never_turns_into_chat() -> Result {
+    check(
+        "courtesy",
+        "¡Nexa! Poné la luz al 40% por favor, cancelá.",
+        Primary,
+        Withdrawn,
     )
     .await
 }
