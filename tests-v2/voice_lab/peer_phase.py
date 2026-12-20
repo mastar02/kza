@@ -187,6 +187,10 @@ HF144_INVENTORY = "1c5a2578201a2b692cea21e60c6731f5c36eb81d35cb348b45255aaf25471
 # and rise tests. The cold phase study does not measure live arbitration.
 LP150_RUNTIME = "883e87b330fa7dcd5a1eec24ac63dc280b5128801ea5b486ea3c7995f39136bb"
 LP150_INVENTORY = "cf656b43cfb65f5b4782bae2e5de4e8b6f1b2d62e757b35f21466fbbdce2b4cd"
+# 28cc10e3. Bind the sealed interruption run to the LP150 companions.
+# HF6 does not run the playback or frozen-level room_pipeline fixtures.
+HF160_RUNTIME = "e4f3e5846c81e8d7aed38ef4be383ba1b23cc5994f1f0d9529f94b0b15fffc02"
+HF160_INVENTORY = "d774c48b29d1d520e3423e1defd51e3343ec075c453c52e632359532804d93ad"
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
     HF81_RUNTIME: (HF81_INVENTORY, HF84_INVENTORY),
@@ -194,6 +198,7 @@ AFTER_HF65 = {
     LP131_RUNTIME: (HF135_LP_INVENTORY, LP138_INVENTORY),
     HF144_RUNTIME: (HF144_INVENTORY,),
     LP150_RUNTIME: (LP150_INVENTORY,),
+    HF160_RUNTIME: (HF160_INVENTORY,),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -260,7 +265,7 @@ def _bind_handoff(base, baseline):
     module = folder / "hf128.rs"
     require(
         baseline.get("crates/nexa-audiod/src/runtime.rs")
-        in (VF107_RUNTIME, LP131_RUNTIME, HF144_RUNTIME, LP150_RUNTIME)
+        in (VF107_RUNTIME, LP131_RUNTIME, HF144_RUNTIME, LP150_RUNTIME, HF160_RUNTIME)
         and folder.is_dir()
         and set(folder.iterdir()) == {module},
         "hf6_raw",
@@ -275,6 +280,7 @@ def _bind_quiet(base, baseline):
         LP131_RUNTIME,
         HF144_RUNTIME,
         LP150_RUNTIME,
+        HF160_RUNTIME,
     ):
         require(
             all(not p.exists() and not p.is_symlink() for p in (module, folder)),
