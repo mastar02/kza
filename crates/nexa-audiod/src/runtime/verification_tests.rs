@@ -18,6 +18,7 @@ const ROOM: &str = "simulated";
 const MARKER: &str = "sensitive synthetic payload";
 type Service = AudioService<Ma1260, Simulation>;
 
+mod dispatch_pressure;
 mod drop_counts;
 #[cfg(feature = "voice-lab")]
 mod prefix_faults;
