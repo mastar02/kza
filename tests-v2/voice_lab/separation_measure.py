@@ -32,6 +32,8 @@ def _sources():
             "boundary_audit",
             "fresh_measure",
             "fresh_detection",
+            "voice_design_bank",
+            "voice_design_adapter",
             "voice_design_capture",
             "voice_design_intervals",
             "signal_views",
@@ -51,6 +53,7 @@ def _plan(suite, streams):
     # VD86 already binds both originals from this exact build through FT97.
     # BA1's reference used FT85 with its experimental flag off. Demand a
     # clean replay with the VD86 executable before making that comparison.
+    require(type(suite) is str and suite in ("ba1", "vd86"), "ss98_suite")
     names = list(adapter.ORDERS)
     if suite == "ba1":
         names.extend(prefix.SPLITS)
@@ -88,9 +91,27 @@ def _stream(folder, name, pin):
     return raw
 
 
-def _control(root, suite, slots, baseline, pins):
+def _control(root, suite, slots, baseline, pins, anchor):
     if suite == "vd86":
-        return
+        # adapter.verified has already rebuilt these two streams. Bind the
+        # original IDs and both digests explicitly to the sealed VD86 result.
+        _, seal, _ = adapter._proof(root, suite, anchor)
+        _, _, raw, _ = onset._input(root, suite, seal)
+        obj = store.record(raw, "ss98_original")
+        result = obj["result"]
+        expected = cross._keys(baseline)
+        require(
+            obj["executable_declared_by_launcher"]
+            == dict(revision=native.REVISION, sha256=native.BINARY)
+            and result["repeats_match"] is True
+            and all(
+                result["captures"][order][k] == v
+                for order in adapter.ORDERS
+                for k, v in expected.items()
+            ),
+            "ss98_not_native",
+        )
+        return "vd86_verified_both_orders"
     events = []
     for split in prefix.SPLITS:
         group = {c["id"]: c for c, _, _ in slots if c["split"] == split}
@@ -102,6 +123,7 @@ def _control(root, suite, slots, baseline, pins):
         and cross._keys(events) == cross._keys(baseline),
         "ss98_not_native",
     )
+    return "ft85_verified_against_vd86_build"
 
 
 def _identity(original, candidate):
@@ -109,6 +131,7 @@ def _identity(original, candidate):
     # same non-clock fields on every frame, even if nothing was delivered.
     old, new = [], []
     for a, b in zip(original, candidate, strict=True):
+        require((a is None) == (b is None), "ss98_alignment")
         if a is not None and a["sha256"] == b["sha256"]:
             old.append(a)
             new.append(dict(b, id=a["id"]))
@@ -130,7 +153,7 @@ def verified(root: Path, suite, arm, baseline, filtered, streams, verify=None):
         slots, events, views, index = adapter.verified(
             root, suite, arm, baseline, filtered
         )
-        _control(root, suite, slots, events, pins)
+        control = _control(root, suite, slots, events, pins, baseline)
         rows, report = cross.validated(
             suite,
             slots,
@@ -144,6 +167,7 @@ def verified(root: Path, suite, arm, baseline, filtered, streams, verify=None):
             production_authorized_by_report=False,
             independent_validation=False,
             input_plan=adapter.PLAN,
+            suite=suite,
             arm=arm,
             inputs=dict(baseline=baseline, filtered=filtered, streams=pins),
             source=before[-1],
@@ -152,7 +176,7 @@ def verified(root: Path, suite, arm, baseline, filtered, streams, verify=None):
             ),
             decisions=index["counts"],
             identical_wave_positions=_identity(events, rows),
-            identical_original_replay=True,
+            native_control=control,
             result=report,
         )
         require(
@@ -205,7 +229,9 @@ def main(argv=None):
             )
         )
         return 0
-    except (Exception, KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt:
+        return 130
+    except Exception:
         print("ss98_measure_failure", file=sys.stderr)
         return 1
     finally:

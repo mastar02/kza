@@ -39,6 +39,21 @@ def _setup(root, monkeypatch, suite, slots, events, views, candidate):
 
     monkeypatch.setattr(lab.adapter, "verified", checked)
     monkeypatch.setattr(lab.adapter, "_stamps", lambda *args: 1)
+    if suite == "vd86":
+        baseline = lab.cross._keys(events)
+        record = encode(
+            dict(
+                executable_declared_by_launcher=dict(
+                    revision=lab.native.REVISION, sha256=lab.native.BINARY
+                ),
+                result=dict(
+                    repeats_match=True,
+                    captures=dict(forward=baseline, reverse=baseline),
+                ),
+            )
+        )
+        monkeypatch.setattr(lab.adapter, "_proof", lambda *args: (None, A, []))
+        monkeypatch.setattr(lab.onset, "_input", lambda *args: (None, None, record, []))
     return _capture(
         root / (folder.name + "-capture"),
         lab.adapter.ORDERS,
@@ -70,7 +85,7 @@ def test_both_orders_on_identity_bind_all_1536_and_no_transcription(study, capsy
     assert (
         data["result"]["repeats_match"] and not data["result"]["asr_content_measured"]
     )
-    assert data["identical_original_replay"]
+    assert data["native_control"] == "vd86_verified_both_orders"
     assert lab.main(argv + ["--verify", sha(raw)]) == 0
     assert capsys.readouterr() == (sha(raw) + "\n", "")
     for extra in ([], ["--verify", sha(raw), "--verify", sha(raw)], ["--verify", C]):
@@ -162,6 +177,29 @@ def test_unfiltered_wave_must_always_have_same_trace(vd86):
         lab._identity(original, rows)
 
 
+@pytest.mark.parametrize("issue", ["build", "one_order", "non_repeat"])
+def test_identity_requires_the_sealed_native_both_ways(study, monkeypatch, issue):
+    obj = json.loads(lab.onset._input(None, None, None)[2])
+    if issue == "build":
+        obj["executable_declared_by_launcher"]["sha256"] = C
+    elif issue == "one_order":
+        obj["result"]["captures"]["reverse"]["asr_input_sha256"] = C
+    else:
+        obj["result"]["repeats_match"] = False
+    monkeypatch.setattr(
+        lab.onset, "_input", lambda *args: (None, None, encode(obj), [])
+    )
+    with pytest.raises(Invalid):
+        lab.evaluate(*study)
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_hole_is_not_an_unpublished_input(first):
+    row = dict(sha256=A)
+    with pytest.raises(Invalid, match="ss98_alignment"):
+        lab._identity([None if first else row], [row if first else None])
+
+
 def test_control_requires_all_three_fresh_splits(tmp_path, monkeypatch, ba1):
     root = tmp_path.resolve()
     slots, events, views, _, matrix = ba1
@@ -186,6 +224,7 @@ def test_control_requires_all_three_fresh_splits(tmp_path, monkeypatch, ba1):
     with pytest.raises(Invalid):
         lab.evaluate(*args, pins[:2])
     data = lab.verified(*args, pins)[-1]
+    assert data["native_control"] == "ft85_verified_against_vd86_build"
     assert data["identical_wave_positions"] == 1204
     assert data["result"]["readable"] == 1204
     events[2] = fixture.idle(slots[2][0])
