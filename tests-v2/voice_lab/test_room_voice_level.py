@@ -214,31 +214,86 @@ class AlignmentTests(unittest.TestCase):
             (out["aligned"], out["voice_ge36"], out["level_ge72"]), (1, 1, 0)
         )
 
-    def test_early_A_and_terminal_B_look_clean_until_a_successor_is_required(self):
-        w = Wire(lag=0)
-        a = w.frame(328, 0.1, "strict", True)
-        w.frame(0, 0.9)
-        w.flush()  # Drop at B, so the one new observation belongs to B
-        b = w.poll()
-        out = _finish([a, b])
-        self.assertEqual((out["observations"], out["voice_observations"]), (1, 1))
-        self.assertEqual(
-            (out["aligned"], out["voice_ge328"], out["unconfirmed"]), (0, 0, 1)
-        )
-        meter = lab.Alignment()
-        meter.add(*a)
-        meter.add(*b)
-        with self.assertRaisesRegex(ValueError, "^alignment$"):
-            meter.add(*w.frame())  # another owner would be required
+    def test_first_poll_offset_can_hide_an_early_block(self):
+        for lag in (0, 7):
+            with self.subTest(lag=lag):
+                w = Wire(lag)
+                a = w.frame(328, 0.1, "strict", True)
+                w.frame(0, 0.9, "strict")
+                w.flush()  # Drop at B, so the new observation belongs to B.
+                b = w.poll()
+                out = _finish([a, b])
+                self.assertEqual(
+                    (out["observations"], out["voice_observations"]), (1, 1)
+                )
+                self.assertEqual((out["aligned"], out["voice_ge328"]), (0, 0))
+                # Only a pre-existing deficit allows another explanation
+                # with A pending and the block belonging to an older frame.
+                self.assertEqual(out["unconfirmed"], int(lag > 0))
+                if lag == 0:
+                    with self.assertRaisesRegex(ValueError, "^alignment$"):
+                        _finish([a, b, w.frame()])
+                else:
+                    other = Wire(lag - 1)
+                    other.frame(0, 0.1, "strict", True)
+                    self.assertEqual(other.frame(328, 0.9, "strict"), a)
+                    self.assertEqual(other.frame(0, 0.1, "strict"), b)
+                    out = _finish([a, b, other.frame()])
+                    self.assertEqual((out["aligned"], out["voice_ge328"]), (1, 1))
+
+    def test_observed_early_block_then_drop_is_never_provisional(self):
+        for lag in (0, 7):
+            with self.subTest(lag=lag):
+                w = Wire(lag)
+                polls = [w.frame(328, 0.1, "strict")]
+                w.flush(blocked=True)
+                polls.append(w.poll())  # The duplicate identifies A's block.
+                w.frame(0, 0.9)
+                w.flush()
+                polls.append(w.poll())
+                out = _finish(polls)
+                self.assertEqual((out["observations"], out["blocked"]), (2, 1))
+                self.assertEqual(
+                    (out["voice_observations"], out["blocked_voice"]), (1, 0)
+                )
+                self.assertEqual((out["aligned"], out["unconfirmed"]), (0, 0))
+                with self.assertRaisesRegex(ValueError, "^alignment$"):
+                    _finish(polls + [w.frame()])
 
     def test_terminal_flush_on_duplicate_cannot_confirm_a_pair_or_restart(self):
         w = Wire()
         polls = [w.frame(), w.frame()]
+        self.assertEqual(_finish(polls)["unconfirmed"], 1)
         w.flush()
         polls.append(w.poll())
         out = _finish(polls)
         self.assertEqual((out["observations"], out["duplicate_flushes"]), (2, 1))
-        self.assertEqual((out["aligned"], out["unconfirmed"]), (0, 1))
+        self.assertEqual((out["aligned"], out["unconfirmed"]), (0, 0))
+        with self.assertRaisesRegex(ValueError, "^alignment$"):
+            _finish(polls + [w.frame()])
+
+    def test_early_block_on_duplicate_still_allows_a_successor(self):
+        w = Wire()
+        polls = [w.frame(), w.frame(0, 0.1, "strict")]
+        w.flush(blocked=True)
+        polls.append(w.poll())
+        self.assertEqual(_finish(polls)["unconfirmed"], 1)
+        out = _finish(polls + [w.frame(0)])
+        self.assertEqual(
+            (out["aligned"], out["voice_ge328"], out["unconfirmed"]), (1, 1, 0)
+        )
+
+    def test_advance_and_drop_together_still_confirm_the_preceding_pair(self):
+        w = Wire()
+        polls = [w.frame(), w.frame(0, 0.1)]
+        w.frame(0, 0.1)
+        w.flush()
+        polls.append(w.poll())
+        out = _finish(polls)
+        self.assertEqual((out["observations"], out["voice_observations"]), (3, 1))
+        self.assertEqual(
+            (out["aligned"], out["voice_ge328"], out["unconfirmed"]), (1, 1, 0)
+        )
         with self.assertRaisesRegex(ValueError, "^alignment$"):
             _finish(polls + [w.frame()])
 
@@ -274,6 +329,60 @@ class AlignmentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "^alignment$"):
             meter.add(*w.frame())
         self.assertEqual(meter.report(), result)
+
+    def test_negative_wire_zero_rejected_even_without_a_preceding_level(self):
+        negative_zero = struct.unpack("<f", struct.pack("<I", 1 << 31))[0]
+        w = Wire()
+        meter = lab.Alignment()
+        a, b, c = w.frame(0), w.frame(0), w.frame(0)
+        for poll in (a, a, b):
+            with self.assertRaisesRegex(ValueError, "^alignment$"):
+                meter.add(poll[0], negative_zero, poll[2])
+            meter.add(*poll)
+        for _ in range(POLLS - 3):
+            meter.add(*c)
+        self.assertEqual(meter.report(), _finish([a, a, b, c]))
+
+    def test_final_provisional_pair_survives_in_counts_only(self):
+        w = Wire()
+        meter = lab.Alignment()
+        for _ in range(POLLS):
+            meter.add(*w.frame())
+        self.assertIsNone(meter._last)
+        self.assertIsNone(meter._pending)
+        self.assertFalse(meter._states)
+        self.assertFalse(meter._runs)
+        out = meter.report()
+        self.assertEqual((out["aligned"], out["unconfirmed"]), (POLLS - 2, 1))
+
+    def test_abort_releases_incomplete_or_complete_series_and_is_final(self):
+        for n in (0, 4, POLLS):
+            with self.subTest(n=n):
+                meter = lab.Alignment()
+                w = Wire()
+                try:
+                    for _ in range(n):
+                        meter.add(*w.frame())
+                    if n == POLLS:
+                        saved = meter.report()
+                    elif n:
+                        self.assertIsNotNone(meter._pending)
+                        with self.assertRaisesRegex(ValueError, "^alignment$"):
+                            meter.add(*w.frame(-1))
+                finally:
+                    meter.abort()
+                meter.abort()
+                self.assertIsNone(meter._last)
+                self.assertIsNone(meter._pending)
+                self.assertFalse(meter._states)
+                self.assertFalse(meter._runs)
+                self.assertFalse(meter._counts)
+                with self.assertRaisesRegex(ValueError, "^alignment$"):
+                    meter.add(*w.frame())
+                with self.assertRaisesRegex(ValueError, "^alignment$"):
+                    meter.report()
+                if n == POLLS:
+                    self.assertEqual(saved["aligned"], POLLS - 2)
 
     def test_bad_snapshots_are_rejected_without_charging_a_poll(self):
         class Guard(dict):

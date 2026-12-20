@@ -59,7 +59,9 @@ def _poll(frames, rms, guard):
     _require(type(frames) is int and 0 < frames < _MAX)
     _require(type(rms) is float and math.isfinite(rms) and 0 <= rms <= 1)
     wire = _F32.pack(rms)
-    _require(_F32.unpack(wire)[0] == rms)
+    # frame_rms takes the square root of a sum of squares. Even silence
+    # produces positive zero, which compares equal to the invalid -0.0.
+    _require(_F32.unpack(wire)[0] == rms and math.copysign(1.0, rms) > 0)
     _require(
         type(guard) is dict
         and len(guard) == len(GUARD)
@@ -110,6 +112,8 @@ class Alignment:
     span_frames and guard totals are deltas from the first poll. Duplicates
     include same-frame flushes. gap_frames sums whole advances larger than
     one. Only confirmed pairs contribute to levels and sliding windows.
+    unconfirmed counts a final provisional pair only if another frame
+    from the same owner could still have confirmed it.
     """
 
     __slots__ = ("_last", "_states", "_pending", "_runs", "_counts")
@@ -137,7 +141,7 @@ class Alignment:
 
     def add(self, frames: int, rms: float, guard: dict[str, int]) -> None:
         counts = self._counts
-        _require(counts["polls"] < POLLS)
+        _require("polls" in counts and counts["polls"] < POLLS)
         new = _poll(frames, rms, guard)
         old = self._last
         if old is None:
@@ -181,15 +185,27 @@ class Alignment:
                     if step > 1:
                         counts["gaps"] += 1
                         counts["gap_frames"] += step
+            # A forced Drop rules out any successor to the current frame.
+            # An advance to that frame can still confirm the preceding pair.
+            if self._states == {"closed"}:
+                self._pending = None
         counts["polls"] += 1
         if counts["polls"] == POLLS:
             counts["unconfirmed"] = int(self._pending is not None)
-            self._last = self._pending = None
-            self._states.clear()
-            self._runs.clear()
+            self._release()
         else:
             self._last = new
 
+    def _release(self) -> None:
+        self._last = self._pending = None
+        self._states.clear()
+        self._runs.clear()
+
+    def abort(self) -> None:
+        """Discard the series permanently. Safe in finally after copying a report."""
+        self._release()
+        self._counts.clear()
+
     def report(self) -> dict[str, int]:
-        _require(self._counts["polls"] == POLLS)
+        _require(self._counts.get("polls") == POLLS)
         return self._counts.copy()
