@@ -108,6 +108,20 @@ async fn missing_objects_cannot_borrow_from_another_clause_or_a_clock_answer() -
     Ok(())
 }
 
+// answer() consumes one synthesis, playback and both TTS events. Keep
+// the receiver alive while Harness::stop joins the mock services. Only a
+// previously live channel, drained and disconnected at shutdown, passes.
+async fn stop_after_speech(mut h: Harness, events: Events) -> Result {
+    use tokio::sync::mpsc::{error::TryRecvError, unbounded_channel};
+
+    let mut speech = std::mem::replace(&mut h.spoken, unbounded_channel().1);
+    assert!(!speech.is_closed());
+    drop(events);
+    h.stop().await?;
+    assert_eq!(speech.try_recv(), Err(TryRecvError::Disconnected));
+    Ok(())
+}
+
 // Offer a high-confidence, authorized lamp and a false success claim.
 // A local refusal or repeat is also safe. Never require a model call.
 async fn incomplete(label: &str, goal: Goal, text: &str) -> Result {
@@ -135,16 +149,16 @@ async fn incomplete(label: &str, goal: Goal, text: &str) -> Result {
         .into_inner();
     let records: Vec<Value> = serde_json::from_str(&records.payload_json)?;
     assert!(receipts(&mut h).await?.is_empty(), "{label}");
-    house::check(&catalog(&mut h).await?, &state, goal, false)?;
-    let mut speech = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
-    drop(events);
-    h.stop().await?;
-    assert!(speech.try_recv().is_err());
+    let final_catalog = catalog(&mut h).await?;
+    stop_after_speech(h, events).await?;
+    house::check(&final_catalog, &state, goal, false)?;
     let calls = ha.received_requests().await.ok_or("missing HTTP history")?;
     let mut models = 0;
     for call in calls {
         if call.method.as_str() == "POST" {
+            // The model and HA share the recorder. No HA service POST is valid.
             assert_eq!(call.url.path(), MODEL, "{label}");
+            assert!(call.url.query().is_none());
             models += 1;
         } else {
             assert!(house::expected_transport(&call));
@@ -165,7 +179,7 @@ async fn incomplete(label: &str, goal: Goal, text: &str) -> Result {
         ));
         assert_eq!(route["reply"].as_str(), reply.as_deref());
     }
-    eprintln!("HF71 {label} model={models} posts=0 receipts=0");
+    eprintln!("HF71 {label} model_posts={models} ha_posts=0 receipts=0");
     Ok(())
 }
 
@@ -237,6 +251,8 @@ async fn a_courtesy_or_modal_cannot_complete_the_request_for_the_model() -> Resu
 async fn an_explicit_lamp_keeps_one_verified_private_follow_up() -> Result {
     let (mut h, ha, state) = house::setup(LightOff).await?;
     let mut events = room_events(&mut h).await?;
+    let mut newest_first = Vec::new();
+    let mut expected_posts = Vec::new();
     // The real parent, room, clock and microphone epoch must match even
     // for the third capture, so a broken link cannot fake consumption.
     for (id, parent, text, goal) in [
@@ -270,7 +286,7 @@ async fn an_explicit_lamp_keeps_one_verified_private_follow_up() -> Result {
         .await?;
         let Some(goal) = goal else {
             wait_for_expired_followup(&mut h).await?;
-            assert!(h.modes.is_empty() && h.spoken.is_empty());
+            assert!(h.modes.is_empty());
             continue;
         };
         let row = event(&mut events, Event::Turn, id).await?;
@@ -281,14 +297,55 @@ async fn an_explicit_lamp_keeps_one_verified_private_follow_up() -> Result {
             assert_eq!(turn["reason"], "confirmed_light_followup");
         }
         assert_eq!(answer(&mut h, &mut events, id).await?, goal.reply());
-        let log = receipts(&mut h).await?;
-        assert_eq!(log.len(), if wake { 1 } else { 2 });
-        goal.plan().unwrap().check_receipt(&log[0]);
-        // LightOff starts with the lamp lit and Cosmos running.
-        house::check(&catalog(&mut h).await?, &state, LightOff, goal == LightOff)?;
+        // recent() reverses completion order. The fixed clock advances
+        // once per capture, so a previous receipt cannot stand in for this one.
+        let latest = receipts(&mut h)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or("missing voice receipt")?;
+        assert_eq!(latest.completed_at_unix_ms, now);
+        let plan = goal.plan().unwrap();
+        plan.check_receipt(&latest);
+        expected_posts.extend(plan.posts());
+        newest_first.insert(0, latest);
+        if wake {
+            house::check(&catalog(&mut h).await?, &state, LightOff, true)?;
+        }
     }
-    assert_eq!(receipts(&mut h).await?.len(), 2);
-    h.stop().await?;
-    assert_eq!(sent(&ha).await, ["light/turn_off", "light/turn_on"]);
+
+    // Voice request IDs are generated independently of utterance IDs.
+    // After the spent capture both must still resolve to their original rows.
+    assert_eq!(receipts(&mut h).await?, newest_first);
+    for row in newest_first {
+        let found = h
+            .client
+            .get_home_action_receipt(v1::GetHomeActionReceiptRequest {
+                actor: Some(actor(Role::Home, &[P::HomeRead])),
+                request_id: row.request_id.clone(),
+            })
+            .await?
+            .into_inner();
+        assert_eq!(found, row);
+    }
+    let final_catalog = catalog(&mut h).await?;
+    stop_after_speech(h, events).await?;
+    // LightOff starts with both lamp and Cosmos on, as they must finish.
+    house::check(&final_catalog, &state, LightOff, false)?;
+
+    // The usual sent() projects only POST paths. Check the complete
+    // transport including GETs, exact bodies and the absence of model calls.
+    let calls = ha.received_requests().await.ok_or("missing HTTP history")?;
+    let mut posts = Vec::new();
+    for call in calls {
+        assert!(house::expected_transport(&call));
+        if let Some(entity) = call.url.path().strip_prefix("/api/states/") {
+            assert!(matches!(entity, LIGHT | LAMP));
+        }
+        if call.method.as_str() == "POST" {
+            posts.push(json!([call.url.path(), call.body_json::<Value>()?]));
+        }
+    }
+    assert_eq!(posts, expected_posts);
     Ok(())
 }
