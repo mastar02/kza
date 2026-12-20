@@ -8,6 +8,8 @@ mod house;
 mod input;
 #[path = "journey/links.rs"]
 mod links;
+#[path = "journey/tail_probe.rs"]
+mod tail_probe;
 
 use super::{Event, Harness, Result, configure, operator, prepare, v1};
 use array::Rig;
@@ -295,6 +297,26 @@ async fn live_synthetic_margin() -> Result {
 #[ignore = "VD54-J, sealed synthetic design adapter and temporary ASR only"]
 async fn live_synthetic_voice_design() -> Result {
     acquire(Trial::VoiceDesign).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "FT68: sealed BA1 audio and local CPU models only, no Brain or ASR socket"]
+async fn live_synthetic_tails() -> Result {
+    let source = Source::open_tails()?;
+    let models = source.models()?;
+    nexa_audiod::hw::onnx::init_cpu()?;
+    let rig = Rig::open(&models, array::Prefix::Original)?;
+    let mut out = source.output()?;
+    for (i, case) in source.rows.iter().enumerate() {
+        let wave = source.input(case)?;
+        let row = timeout(Duration::from_secs(55), tail_probe::run(&rig, case, wave)).await??;
+        serde_json::to_writer(&mut out, &row)?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        println!("FJ1 complete {}", i + 1);
+    }
+    out.sync_all()?;
+    Ok(())
 }
 
 async fn acquire(trial: Trial) -> Result {
