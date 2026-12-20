@@ -15,6 +15,7 @@ from types import MappingProxyType
 
 import delivery_tail_drops as drops
 import delivery_tail_run as ft
+import delivery_tail_selection as selection
 import experiment as exp
 from experiment import require
 from hybrid_run import encode, sha
@@ -33,7 +34,7 @@ PAIRS = (
     ("guard-0-014-0", "guard-1-014-0"),
 )
 # Paired control comparison, not the new result. Same rules on both sides.
-SELECTION = "e550f7bfd166aeddfb46e6363bf35b85e3ed446fa597b164ddcb560c3f382bd3"
+SELECTION = selection.SELECTION
 TARGETS = MappingProxyType(
     {
         "original": (
@@ -118,6 +119,7 @@ def _source():
             ft.observations,
             ft.echo,
             drops,
+            selection,
             sys.modules[__name__],
         )
     ]
@@ -129,6 +131,13 @@ def _source():
 
 def _plan(panel, root):
     batches = _schedule(panel)
+    require(
+        selection.recover(
+            root, panel[0], ft._select(panel, "forward"), TARGETS["original"]
+        )
+        == PAIRS,
+        "ft122_pairs",
+    )
     plan = dict(
         schema="ft122-ordered-abba-v1",
         pilot=False,
@@ -232,14 +241,19 @@ def _verify_block(panel, arm, order, body, raw):
 
 
 def _summary(by_tag):
-    def cell(tag, keys):
+    require(
+        {"incomplete_frames", "publication_mismatch"} <= set(ft.scoring._WARNINGS),
+        "ft122_warnings",
+    )
+
+    def cell(tag, arm, keys):
         rows = [by_tag[tag][k] for k in keys]
         counts = Counter()
         for r in rows:
             for name, m in r["rooms"].items():
                 for e in m["drops"] or ():
                     counts[(name, e["stage"], e["cause"])] += 1
-        traced = tag in ("bf", "br")
+        traced = arm == "trace"
         return dict(
             n=len(rows),
             no_receipt=sum(not r["commands"] for r in rows),
@@ -254,7 +268,7 @@ def _summary(by_tag):
         )
 
     return {
-        kind: {tag: cell(tag, keys) for tag, _, _ in RUNS}
+        kind: {tag: cell(tag, arm, keys) for tag, arm, _ in RUNS}
         for kind, keys in zip(
             ("lost", "retained"), zip(*PAIRS, strict=True), strict=True
         )

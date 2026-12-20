@@ -42,6 +42,7 @@ def test_schedule_permutation_and_restricted_population(monkeypatch):
 
 @pytest.fixture
 def harness(tmp_path, monkeypatch):
+    monkeypatch.setattr(replay.selection, "recover", lambda *_: replay.PAIRS)
     h = Obj(root=tmp_path.resolve(), targets={}, calls=[], fault=None, serial=0)
     h.root.chmod(0o700)
     keys = [k for pair in replay.PAIRS for k in pair]
