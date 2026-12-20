@@ -9,11 +9,13 @@ right_only counts new risks. Each model and direction has a separate denominator
 Groups overlap. different_wire counts byte differences, different compares
 verified FT63-J counters, and different_bits compares the FT63-M projection.
 An exact mock plan can be idempotent. Only success also requires coverage,
-a usable first reading, a complete response and no veto or observed risk.
+a usable first reading, a complete response and no leading cut or FT63-M risk.
 
-The external index seals attest the declared producers. Verification never
-opens either binary. It reconstructs the historical inputs, each output row
-and each table. It cannot establish live capture, playback or physical effects.
+The supplied hashes bind the index bytes and the producer identities declared
+there. This offline check assumes a trusted Python environment and imports.
+File hashes check on-disk consistency. The comparison rebuilds inputs and scores
+from the saved receipts without opening either binary. It cannot establish
+which code ran, live capture, playback or physical effects.
 """
 
 import os
@@ -28,6 +30,7 @@ from experiment import require
 from hybrid_run import encode, sha
 from journey_identity import digest, revision
 import profile_stage as stage
+from voice_design_bank import _snapshot
 
 # Published FT63 anchor used by delivery_signal_trials, without its model imports.
 FT63 = "e2cee8446b20b62356d5bff0095527e818396b90e94abb00990c273e063d792a"
@@ -81,9 +84,12 @@ def _rebuild(files, seal, expected, data, schedule):
     # Only the published FT63 index supplies its own source identity.
     if expected is None:
         require(seal == FT63 and digest(seal), "ft109c_anchor")
-        identity = idx["source"]
+        identity = idx.get("source") if type(idx) is dict else None
         require(
-            revision(identity["git"]) and digest(identity["binary"]), "ft109c_anchor"
+            type(identity) is dict
+            and revision(identity.get("git"))
+            and digest(identity.get("binary")),
+            "ft109c_anchor",
         )
         expected = dict(git=identity["git"], binary=identity["binary"], test=echo.TEST)
     require(repeat._manifest(files, expected) == seal, "ft109c_index")
@@ -214,15 +220,11 @@ def _report(data, panels, source):
 
 
 def _summary(out, pin):
-    stamp = stage.private(out, folder=True)
-    require({p.name for p in out.iterdir()} == {SUMMARY}, "ft109c_files")
+    stamp = _snapshot(out)
+    require(stamp[1].keys() == {SUMMARY}, "ft109c_files")
     raw = stage.locked(out / SUMMARY, pin)
-    require(
-        os.path.samestat(stamp, stage.private(out, folder=True))
-        and {p.name for p in out.iterdir()} == {SUMMARY},
-        "ft109c_output",
-    )
-    return raw
+    require(_snapshot(out) == stamp, "ft109c_output")
+    return raw, stamp
 
 
 def _arm(values):
@@ -246,6 +248,7 @@ def run(root, ft63, left, right, verify=None):
         require(
             left[0] != right[0] and len({ft63, left[2], right[2]}) == 3, "ft109c_repeat"
         )
+        source = _source()
         stamp = stage.private(root, folder=True)
         out = root / f"ft109-score-{left[0]}-{right[0]}"
         if verify is None:
@@ -264,7 +267,6 @@ def run(root, ft63, left, right, verify=None):
             for name in ("", *before[side])
         }
         snapshots = exp.stamps(bound)
-        source = _source()
         data = echo._load(root)
         schedule = _schedule(data)
         panels = {
@@ -273,22 +275,25 @@ def run(root, ft63, left, right, verify=None):
         }
         raw = encode(_report(data, panels, source))
         require(len(raw) < stage.LIMIT, "ft109c_size")
+        # _load recomputes all four FT63 digests on each read, including
+        # the ordered deliveries and the original, unpublished positions.
         after = echo._load(root)
+        for s, path in paths.items():
+            echo._saved(path, False, bindings[s][0], before[s])
+        require(exp.stamps(bound) == snapshots, "ft109c_changed")
+        seal = sha(raw)
+        if verify is not None:
+            require(verify == seal and stored[0] == raw, "ft109c_recheck")
+            require(_summary(out, seal) == stored, "ft109c_output")
         require(
             echo.selected(after[0], after[3], False) == schedule[1]
             and source == _source()
             and os.path.samestat(stamp, stage.private(root, folder=True)),
             "ft109c_drift",
         )
-        for s, path in paths.items():
-            echo._saved(path, False, bindings[s][0], before[s])
-        require(exp.stamps(bound) == snapshots, "ft109c_changed")
-        seal = sha(raw)
         if verify is None:
             stage.store_new(root, out, {SUMMARY: raw})
-        else:
-            require(verify == seal and stored == raw, "ft109c_recheck")
-        require(_summary(out, seal) == raw, "ft109c_output")
+            require(_summary(out, seal)[0] == raw, "ft109c_output")
         return seal
 
 

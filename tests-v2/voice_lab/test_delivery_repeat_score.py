@@ -184,6 +184,10 @@ def test_cli_rebuilds_all_schedules_and_contrasts_individuals(root, bundle, caps
             assert cells["by_kind"]["absent"]["delivered"] == 0
             if model != "turn_on":
                 assert all_rows["different_wire"] == all_rows["different_bits"] == 0
+                assert all(
+                    counts["left_only"] == counts["right_only"] == 0
+                    for counts in all_rows["bits"].values()
+                )
     changed = models["turn_on"]
     rows = changed["forward"]["request"]
     success = rows["bits"]["success"]
@@ -195,6 +199,9 @@ def test_cli_rebuilds_all_schedules_and_contrasts_individuals(root, bundle, caps
     assert controls["different_wire"] == 2
     assert controls["different"] == controls["different_bits"] == 1
     assert controls["bits"]["exposure"]["right_only"] == 1
+    assert (
+        controls["bits"]["success"]["left"] == controls["bits"]["success"]["right"] == 0
+    )
     assert controls["fields"]["llm_calls"] == dict(left=0, right=3, changed=1)
     rev = changed["reverse"]["all"]
     assert (
@@ -280,6 +287,7 @@ def test_resealed_envelope_with_wrong_binding(bundle, field, expected):
         ("replace", "ft63_row"),
         ("reverse", "ft63_row"),
         ("short", "ft63_count"),
+        ("missing_lf", "ft63_frame"),
         ("duplicate", "ft63_row"),
         ("unknown", "fj1_fields"),
         ("pin", "ft63_row"),
@@ -295,6 +303,8 @@ def test_resealed_rows_cannot_inject_or_hide_a_change(bundle, mutation, expected
         lines = [files["turn_off-forward.jsonl"]]
     elif mutation == "reverse":
         lines.reverse()
+    elif mutation == "missing_lf":
+        lines[-1] = lines[-1].removesuffix(b"\n")
     elif mutation == "short":
         lines.pop()
     elif mutation == "duplicate":
@@ -385,3 +395,136 @@ def test_archives_rechecked_before_publication(
     with pytest.raises(Invalid, match=reason):
         lab.run(root, lab.FT63, bundle.left, bundle.right)
     assert calls == 2 and len(list(root.iterdir())) == 3
+
+
+@pytest.mark.parametrize("source", [None, [], {}, {"git": LEFT}, {"binary": "e" * 64}])
+def test_anchor_identity_is_checked_even_with_own_matching_pin(
+    bundle, monkeypatch, source
+):
+    files = bundle.anchor.copy()
+    index = lab.stage.record(files[echo.INDEX], "fixture")
+    files[echo.INDEX] = encode(dict(index, source=source))
+    monkeypatch.setattr(lab, "FT63", sha(files[echo.INDEX]))
+    with pytest.raises(Invalid, match="ft109c_anchor"):
+        lab._rebuild(files, lab.FT63, None, bundle.data, bundle.schedule)
+
+
+def test_source_checks_surround_all_saved_archive_reads(root, bundle, monkeypatch):
+    source, saved = lab._source, echo._saved
+    seen = []
+
+    def reader(*args):
+        seen.append("read")
+        return saved(*args)
+
+    def changed():
+        seen.append("source")
+        info = source()
+        return dict(info, reader="0" * 64) if "read" in seen else info
+
+    monkeypatch.setattr(lab, "_source", changed)
+    monkeypatch.setattr(echo, "_saved", reader)
+    with pytest.raises(Invalid, match="ft109c_drift"):
+        lab.run(root, lab.FT63, bundle.left, bundle.right)
+    assert seen == ["source", *(["read"] * 6), "source"]
+    assert len(list(root.iterdir())) == 3
+
+
+def test_second_load_rechecks_content_even_when_all_ids_match(
+    root, bundle, monkeypatch
+):
+    # Exercise both real _load calls, including their ordered FT63 inventory hash.
+    data = bundle.data
+    changed = dict(data[3])
+    key = next(k for k, item in changed.items() if item)
+    changed[key] = dict(
+        changed[key], score=0.5 if changed[key]["score"] != 0.5 else 0.75
+    )
+    assert list(changed) == list(data[3])
+    assert echo.selected(data[0], changed, False) == bundle.schedule[1]
+    reads = iter([data, (*data[:3], changed)])
+    monkeypatch.setattr(echo.inputs, "load", lambda _: next(reads))
+    with pytest.raises(Invalid, match="ft63_inventory"):
+        lab.run(root, lab.FT63, bundle.left, bundle.right)
+    assert next(reads, None) is None and len(list(root.iterdir())) == 3
+
+
+def test_verify_only_accepts_one_private_summary(root, bundle):
+    out = root / f"ft109-score-{LEFT}-{RIGHT}"
+    path = out / lab.SUMMARY
+    body = b"{}\n"
+    args = (root, lab.FT63, bundle.left, bundle.right, sha(body))
+    with pytest.raises(Invalid, match="ac7_private"):
+        lab.run(*args)
+    assert not out.exists()
+    out.mkdir(mode=0o700)
+    with pytest.raises(Invalid, match="ft109c_files"):
+        lab.run(*args)
+    assert not path.exists()
+    path.write_bytes(body)
+    path.chmod(0o644)
+    with pytest.raises(Invalid, match="ac7_private"):
+        lab.run(*args)
+    path.chmod(0o600)
+    extra = out / "extra"
+    extra.touch(mode=0o600)
+    with pytest.raises(Invalid, match="ft109c_files"):
+        lab.run(*args)
+    extra.unlink()
+    alias = root / "alias"
+    alias.hardlink_to(path)
+    with pytest.raises(Invalid, match="ac7_private"):
+        lab.run(*args)
+    path.unlink()
+    path.symlink_to(alias)
+    with pytest.raises(Invalid, match="ac7_outside"):
+        lab.run(*args)
+    assert path.is_symlink() and alias.read_bytes() == body
+
+
+@pytest.mark.parametrize(
+    "same_bytes,reason", [(False, "ac7_seal"), (True, "ft109c_output")]
+)
+def test_verify_checks_between_reads(root, bundle, monkeypatch, same_bytes, reason):
+    args = (root, lab.FT63, bundle.left, bundle.right)
+    seal = lab.run(*args)
+    out = root / f"ft109-score-{LEFT}-{RIGHT}"
+    path = out / lab.SUMMARY
+    old = path.read_bytes()
+    replacement = old if same_bytes else b"{}\n"
+    read = lab._summary
+    calls = 0
+
+    def drift(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            tmp = root / "replacement"
+            tmp.write_bytes(replacement)
+            tmp.chmod(0o600)
+            tmp.replace(path)
+        return read(*args)
+
+    monkeypatch.setattr(lab, "_summary", drift)
+    with pytest.raises(Invalid, match=reason):
+        lab.run(*args, verify=seal)
+    assert calls == 2 and path.read_bytes() == replacement
+
+
+@pytest.mark.parametrize(
+    "error,status,message",
+    [
+        (Invalid(inputs.PRIVATE), 1, ""),
+        (KeyboardInterrupt(inputs.PRIVATE), 130, ""),
+        (RuntimeError(inputs.PRIVATE), 2, "ft109c_error\n"),
+    ],
+)
+def test_cli_never_echoes_nested_error(
+    root, bundle, monkeypatch, capsys, error, status, message
+):
+    def fail(**kwargs):
+        raise error
+
+    monkeypatch.setattr(lab, "run", fail)
+    assert lab.main(_cli(root, bundle)) == status
+    assert capsys.readouterr() == ("", message)
