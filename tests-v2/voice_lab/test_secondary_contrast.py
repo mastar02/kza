@@ -196,6 +196,9 @@ def _change(folder, pins, arm, edit):
 def test_replay_closed_cli_and_non_leaking_receipt(replay, capsys):
     root, _, pin, pins = replay
     argv = [str(root), "vd54", "--baseline", pin, "--streams", *pins]
+    assert lab.main([*argv, "--verify", pin]) == 2
+    assert capsys.readouterr() == ("", "FT97-X invalid\n")
+    assert not (root / "ft97x-vd54").exists()
     assert lab.main(argv) == 0
     raw = store.locked(root / "ft97x-vd54" / lab.SUMMARY)
     output = sha(raw)

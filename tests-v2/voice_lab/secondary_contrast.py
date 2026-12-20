@@ -25,7 +25,7 @@ import voice_design_bank as bank
 import voice_design_capture as capture
 
 TARGET = "360c26cacbac80887db0651dd9aa22542593e246"
-HASH = ""
+HASH = "d16bc34c7cbfbc439ac3390c04f00e44806c95f2ef11a03798d3f5e113e0b5fd"
 RUNS = prefix.RUNS
 SUMMARY = onset.SUMMARY
 
