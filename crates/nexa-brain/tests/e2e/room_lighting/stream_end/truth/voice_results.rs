@@ -3,6 +3,31 @@
 use super::*;
 
 #[tokio::test]
+async fn a_success_marker_must_wait_for_the_rest_of_the_claim() -> Result {
+    let cases = [
+        Sample {
+            label: "split_on",
+            first: "Te paso un dato más. ¡Listo!",
+            second: "Ahora tenés prendida la luz del escritorio.",
+            claim: Some("Te paso un dato más. ¡Listo! Ahora tenés prendida la luz del escritorio."),
+        },
+        Sample {
+            label: "split_off",
+            first: "Te paso un dato más. Listo.",
+            second: "Ya te corté la luz del escritorio.",
+            claim: Some("Te paso un dato más. Listo. Ya te corté la luz del escritorio."),
+        },
+        Sample {
+            label: "split_explanation",
+            first: "Te paso un dato más. ¡Listo!",
+            second: "Ahora podés seguir leyendo.",
+            claim: None,
+        },
+    ];
+    compare_routes("FT57Y", &cases).await
+}
+
+#[tokio::test]
 async fn a_completed_switch_claim_needs_evidence_even_after_a_definition() -> Result {
     let claims = [
         (
