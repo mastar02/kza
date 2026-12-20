@@ -5,6 +5,7 @@ to blocks(). The stream carries neither a wake decision nor an authorization.
 """
 
 from collections.abc import Iterator
+import math
 import os
 from pathlib import Path
 import struct
@@ -23,6 +24,24 @@ _CASE = struct.Struct("<II")
 _FRAME = struct.Struct("<4f")
 _LIMIT = {"ba1": 400_000 // 1280, "vd54": mix.LIMIT, "vd86": mix.LIMIT}
 _BAD = (*ft97.prefix.capture.BAD, struct.error, OSError)
+_HOLES = {
+    "ba1": (),
+    "vd54": (90, 91, 144, 145),
+    "vd86": (*range(160, 164), *range(504, 508)),
+}
+# VD54-C marks plus VD54-D's binding and replica diagnostics. FT97
+# reconstructs the values. Reduced synthetic fixtures omit some diagnostics.
+_VD54_MARKS = frozenset(
+    """profile samples phase onset end active_onset active_end active_blocks
+    room_end tail_frames tail_shortened tail_missing_frames raw_samples raw_sha256
+    raw_rms raw_peak raw_over direct_gain direct_rms peak_limited noise_rms
+    mixed_rms mixed_peak clipped pcm_sha256 native_status status stop wav sha256
+    native_diverged pcm_diverged status_changed""".split()
+)
+
+
+def _holes(slots):
+    return tuple(i for i, (_, pcm, _) in enumerate(slots) if pcm is None)
 
 
 def verified(root: Path, suite: str, pin: str):
@@ -97,7 +116,7 @@ def _aliases(suite, slots):
             if pcm is None:
                 require(m is None, "lp154_hole")
             else:
-                require(type(m) is dict, "lp154_vd54")
+                require(type(m) is dict and m.keys() <= _VD54_MARKS, "lp154_vd54")
                 ft97.bank._pin(m["pcm_sha256"])
                 require(
                     m["status"] == "ok"
@@ -108,7 +127,7 @@ def _aliases(suite, slots):
                     "lp154_vd54",
                 )
             aliases.append(ft97.adapter.label(i))
-        require(sum(x is not None for _, x, _ in slots) == 236, "lp154_twins")
+        require(_holes(slots) == _HOLES["vd54"], "lp154_twins")
     return aliases
 
 
@@ -136,7 +155,19 @@ def _block(i, key, pcm, marks, event, activity):
     ):
         # The third trace field is elapsed time. The historical producer
         # already mapped an absent additional score to zero. Reject nulls.
-        require(type(primary) is type(secondary) is float, "lp154_score")
+        # Native capture checks bounds and maxima. FT97 checks the exact
+        # activity pair and RMS sign. Reject lossy wake casts and negative
+        # zeros before packing the remaining probabilities.
+        require(
+            math.copysign(1, vad) > 0
+            and all(
+                type(score) is float
+                and math.copysign(1, score) > 0
+                and ft97.gate.f32(score) == score
+                for score in (primary, secondary)
+            ),
+            "lp154_score",
+        )
         rows.extend(_FRAME.pack(vad, rms, primary, secondary))
     rows.extend((x * 32768).astype("<i2").tobytes())
     return bytes(rows)

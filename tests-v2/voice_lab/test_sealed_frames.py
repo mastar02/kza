@@ -510,3 +510,17 @@ def test_publication_preserves_full_wave_but_omits_text_and_time(inputs):
     clip["rms"] = 0.1
     with pytest.raises(Invalid):
         lab.blocks("ba1", *inputs)
+
+
+def test_vd54_real_mark_fields_include_the_replica_diagnostics():
+    case = lab.voice_design_matrix.cases()[0]
+    raw = np.full(lab.mix.NATIVE_FRAME, 0.03125, "<f4")
+    record = dict(status="ok", stop=[1], samples=raw.size, sha256=sha(raw))
+    marks, wav = ft97.bank._wave(case, raw, record, "forward", "near")
+    assert marks["status"] == "ok"
+    assert sha(wav) == marks["sha256"]
+    assert sha(wav[44:]) == marks["pcm_sha256"]
+    assert sha(raw) == marks["raw_sha256"]
+    rows = [dict(id=case["id"], marks=marks.copy()) for _ in range(480)]
+    ft97.bank._compare(rows)
+    assert rows[0]["marks"].keys() == lab._VD54_MARKS
