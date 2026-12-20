@@ -10,37 +10,71 @@ const B_TRIGGER: u64 = 20;
 const B_END: u64 = 33;
 
 fn run(a_end: u64, through: u64, b_first: bool, b_epoch: u64, earlier: f32) -> SourceEvidence {
+    election(
+        a_end,
+        through,
+        b_epoch,
+        earlier,
+        None,
+        if b_first { &[1, 0] } else { &[0, 1] },
+    )
+}
+
+fn election(
+    a_end: u64,
+    through: u64,
+    b_epoch: u64,
+    b_level: f32,
+    c_level: Option<f32>,
+    closing: &[usize],
+) -> SourceEvidence {
     let start = Instant::now();
     let at = |n| start + Duration::from_millis(80 * n);
     let mut frames = Vec::new();
+    let triggers = [0, B_TRIGGER, B_TRIGGER + 2];
+    let ends = [a_end, B_END, B_END + 2];
+    let last = ends[closing.len() - 1];
     for n in 0..=a_end {
-        // Drain up to 17 buffered frames (24 fit) at 1 ms per frame.
+        // Drain up to 20 buffered frames (24 fit) at 1 ms per frame.
         // For A first, resume at B's trigger instead of B's completion.
         let mut decided = at(n);
         if n > through {
-            let fence = if b_first { B_END } else { B_TRIGGER };
+            let fence = if closing[0] == 0 { B_TRIGGER } else { last };
             decided = decided.max(at(fence) + Duration::from_millis(n - through));
         }
         frames.push((decided, 0, n));
     }
-    for n in B_TRIGGER..=B_END {
-        frames.push((at(n), 1, n));
+    for room in 1..closing.len() {
+        for n in triggers[room]..=ends[room] {
+            // Hold only the final frame of B to make C yield first.
+            let decided = if closing[0] == 2 && room == 1 && n == B_END {
+                at(last) + Duration::from_micros(500)
+            } else {
+                at(n)
+            };
+            frames.push((decided, room, n));
+        }
     }
     frames.sort_unstable();
     let arb = WakeArbiter::default();
-    let mut active = [None, None];
+    let mut active = [None, None, None];
     let mut order = Vec::new();
     let mut winner = None;
     for (decided, room, n) in frames {
-        let time = FrameTime::new(decided, at(n)).in_epoch([7, b_epoch][room]);
-        let trigger = [0, B_TRIGGER][room];
-        let end = [a_end, B_END][room];
-        let voice = [0.04, 0.02][room];
+        let time = FrameTime::new(decided, at(n)).in_epoch([7, b_epoch, 7][room]);
+        let trigger = triggers[room];
+        let end = ends[room];
+        let voice = [0.04, 0.02, 0.02][room];
         if n == trigger {
             let (begin, open, prior) = if room == 0 {
                 (time, [0.; 2], 0.)
             } else {
-                (time.with_preroll(Some((at(17), at(19)))), [8.; 2], earlier)
+                let level = if room == 1 { b_level } else { c_level.unwrap() };
+                (
+                    time.with_preroll(Some((at(n - 3), at(n - 1)))),
+                    [8.; 2],
+                    level,
+                )
             };
             let claim = arb.begin_with_floor(
                 ROOMS[room],
@@ -53,7 +87,7 @@ fn run(a_end: u64, through: u64, b_first: bool, b_epoch: u64, earlier: f32) -> S
                 },
                 1.,
             );
-            let endpoint = PostWakeEndpoint::with_preroll_speech(0.01 / 1.8, room == 1);
+            let endpoint = PostWakeEndpoint::with_preroll_speech(0.01 / 1.8, room != 0);
             // Runtime ranks W0 but the endpoint starts with the next frame.
             claim.observe_frame_at(voice, 0.95, endpoint.level_threshold(), Some(time));
             active[room] = Some((claim, endpoint));
@@ -89,7 +123,7 @@ fn run(a_end: u64, through: u64, b_first: bool, b_epoch: u64, earlier: f32) -> S
             );
         }
     }
-    assert_eq!(order, if b_first { [1, 0] } else { [0, 1] });
+    assert_eq!(order, closing);
     winner.unwrap()
 }
 
@@ -119,4 +153,23 @@ fn a_single_common_stamp_at_the_final_boundary_is_still_an_overlap() {
     let active = run(17, 16, false, 7, 8.);
     assert!(active.ambiguous);
     assert_eq!(run(17, 16, true, 7, 8.), active);
+}
+
+#[test]
+fn two_yields_keep_each_level_with_its_own_first_contact() {
+    // B has marks 17..=19, C 19..=21. The winner cannot use the
+    // earlier date from B and the higher amplitude from C together.
+    let mut false_clear = 0;
+    let mut false_veto = 0;
+    for order in [[1, 2, 0], [2, 1, 0]] {
+        for (b, c) in [(2., 8.), (8., 2.), (8., 8.), (2., 2.)] {
+            for end in [16, 17, 18, 19, B_END + 2] {
+                let expected = (end >= 17 && b == 8.) || (end >= 19 && c == 8.);
+                let source = election(end, 15, 7, b, Some(c), &order);
+                false_clear += u32::from(expected && !source.ambiguous);
+                false_veto += u32::from(!expected && source.ambiguous);
+            }
+        }
+    }
+    assert_eq!((false_clear, false_veto), (0, 0));
 }
