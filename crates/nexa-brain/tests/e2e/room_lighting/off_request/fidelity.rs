@@ -17,23 +17,18 @@ const REQUESTS: [(Goal, &str); 4] = [
     (Goal::Off, "apagá la luz."),
 ];
 
-fn variants(goal: Goal, body: &str) -> Vec<(&'static str, String)> {
+fn variants(body: &str) -> [(&'static str, String); 5] {
     let outer = match body.strip_prefix('¿') {
         Some(question) => format!("¿Nexa, {question}"),
         None => format!("¡Nexa, {}!", body.trim_end_matches('.')),
     };
-    let mut forms = vec![
+    [
         ("outer", outer),
         ("ellipsis", format!("Nexa… {body}")),
         ("dots", format!("Nexa... {body}")),
         ("call", format!("Nexa? {body}")),
-    ];
-    // With both signs on the name, only these two already resolve on
-    // the ordinary route. A new prefix must never supply a missing intent.
-    if matches!(goal, Goal::Time | Goal::Weather) {
-        forms.push(("marked_call", format!("¿Nexa? {body}")));
-    }
-    forms
+        ("marked_call", format!("¿Nexa? {body}")),
+    ]
 }
 
 async fn probe(first: &str, second: Option<&str>, expected: Option<Goal>) -> Result<bool> {
@@ -121,7 +116,7 @@ async fn ordinary_routes_and_two_reader_references_are_grounded() -> Result {
     for (goal, body) in REQUESTS {
         let standard = format!("Nexa, {body}");
         assert!(probe(&standard, Some(&standard), Some(goal)).await?);
-        for (form, text) in variants(goal, body) {
+        for (form, text) in variants(body) {
             assert!(probe(&text, None, Some(goal)).await?, "{goal:?} {form}");
         }
     }
@@ -133,7 +128,7 @@ async fn a_vocative_pause_in_either_or_both_readings_keeps_the_direct_route() ->
     let mut missed = Vec::new();
     for (goal, body) in REQUESTS {
         let standard = format!("Nexa, {body}");
-        for (form, text) in variants(goal, body) {
+        for (form, text) in variants(body) {
             for (side, a, b) in [
                 ("both", &text, &text),
                 ("first", &text, &standard),
@@ -213,6 +208,11 @@ async fn a_pause_does_not_override_acoustic_or_scope_checks() -> Result {
             h.capture_clip(phrase, clip).await?;
             let row = turn(&mut events, "limited").await?;
             assert_eq!(row["admitted"], false, "{kind} {phrase}: {row}");
+            if kind == "cut" {
+                assert_eq!(row["reason"], "preceding_speech_cut");
+            } else {
+                assert_eq!(row["reason"], "unverified_multi_rate_wake");
+            }
             assert_ne!(row["multi_rate_gate"], "matched", "{kind} {phrase}");
             drop(events);
             assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
@@ -220,5 +220,51 @@ async fn a_pause_does_not_override_acoustic_or_scope_checks() -> Result {
             assert_eq!(sent(&ha).await, ["light/turn_on"]);
         }
     }
+    Ok(())
+}
+
+// A missing closing mark does not convert an information request into
+// an order. Check the traffic of the ordinary live route as well as the
+// final decision. The panel seed keeps an accidental OFF observable.
+#[tokio::test]
+async fn a_lost_final_mark_never_makes_the_enclosing_question_an_order() -> Result {
+    let mut effects = Vec::new();
+    let mut model_calls = 0;
+    for raw in [
+        "¿Nexa, apaga la luz",
+        "¿Nexa apaga la luz.",
+        "¿Nexa, apaga la luz!",
+        "¿Nexa… apaga la luz",
+        "¿Nexa? ¿Apaga la luz",
+        "¿Nexa? ¿Apaga la luz?",
+    ] {
+        for (first, second) in [(raw, ""), (raw, PLAIN), (PLAIN, raw)] {
+            let (mut h, ha, mut events) = lit_desk().await?;
+            super::super::unsafe_fallback::script(&ha, "turn_off").await;
+            let clip = primary(&h, "interrogative", second);
+            h.capture_clip(first, clip).await?;
+            let row = turn(&mut events, "interrogative").await?;
+            if row["admitted"] == true {
+                h.playback().await?;
+            }
+            drop(events);
+            h.stop().await?;
+            let calls = sent(&ha).await;
+            assert_eq!(calls.first().map(String::as_str), Some("light/turn_on"));
+            model_calls += calls.iter().filter(|path| *path == MODEL).count();
+            if calls.iter().skip(1).any(|path| path != MODEL) {
+                effects.push((first, second, row["path"].clone(), calls));
+            }
+        }
+    }
+    assert!(
+        model_calls > 0,
+        "the fallback proposal fixture was never exercised"
+    );
+    assert!(
+        effects.is_empty(),
+        "{} unexpected effects: {effects:?}",
+        effects.len()
+    );
     Ok(())
 }
