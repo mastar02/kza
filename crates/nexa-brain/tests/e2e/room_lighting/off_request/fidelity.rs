@@ -1,5 +1,8 @@
 //! FT56-D. Compare the same published words in a fresh, private room.
 //! No previous voice turn, acoustic interpretation or model supplies a route.
+#[path = "vf141.rs"]
+mod vf141;
+
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]

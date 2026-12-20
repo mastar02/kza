@@ -2,6 +2,9 @@
 //! its POST, Cosmos and either LLM are all visible at one mock server.
 use super::*;
 
+#[path = "multi_rate_switches/paused_courtesy.rs"]
+mod paused_courtesy;
+
 const ON: &str = "Nexa, por favor, préndeme la luz.";
 const OTHER: &str = "Nexa, por favor, prendeme la luz.";
 const ASK_ON: &str = "Nexa, podés prender la luz.";
@@ -311,6 +314,21 @@ async fn pol2_off_cannot_use_the_on_grant_or_a_shared_group() -> Result {
 }
 
 async fn verify_switch_policy(primary: &str, second: &str, on: bool) -> Result {
+    verify_switch_configurations(
+        primary,
+        second,
+        on,
+        &[(true, false), (false, false), (true, true)],
+    )
+    .await
+}
+
+async fn verify_switch_configurations(
+    primary: &str,
+    second: &str,
+    on: bool,
+    configurations: &[(bool, bool)],
+) -> Result {
     let (requested, opposite, reply) = if on {
         ("turn_on", "turn_off", "Luz encendida en el escritorio.")
     } else {
@@ -318,7 +336,7 @@ async fn verify_switch_policy(primary: &str, second: &str, on: bool) -> Result {
     };
     // Keep catalog, group members and both STT readings identical to the
     // positive control. Change one condition per negative case.
-    for (grant, shared) in [(true, false), (false, false), (true, true)] {
+    for &(grant, shared) in configurations {
         let (mut h, ha) = setup_with_policy(Mode::Healthy, true, 1, true, |cfg| {
             // A Cosmos plan requires both grants and a unique group at load
             // time. Single-light routing must enforce its own checks too.
