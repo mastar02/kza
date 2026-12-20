@@ -30,6 +30,46 @@ def _digest(data):
     return sha(encode(data))
 
 
+def _bounded(n, *values):
+    return all(type(v) is int and 0 <= v <= n for v in values)
+
+
+def _counts(w, r, n):
+    x, y = w["all"], r["all"]
+    present = w["present"]
+    delivered = w["delivered"]["n"]
+    require(
+        _bounded(
+            n,
+            x["n"],
+            y["n"],
+            present,
+            delivered,
+            r["full"]["n"],
+            r["partial"]["n"],
+            x["failed"],
+            x["unpublished"],
+            x["truncated"],
+            x["empty"],
+            y["failed"],
+            y["unpublished"],
+            y["truncated"],
+            y["empty"],
+            y["missing"],
+            y["read"],
+        )
+        and x["n"] == y["n"] == n
+        and y["failed"] == x["failed"]
+        and y["unpublished"] == x["unpublished"]
+        and y["missing"] == x["failed"] + x["unpublished"] == n - present
+        and x["truncated"] == y["truncated"] == present - delivered
+        and delivered == y["read"] + y["empty"]
+        and x["empty"] == y["empty"]
+        and present == r["full"]["n"] + r["partial"]["n"],
+        "vn99_count",
+    )
+
+
 def _validate(words_table, routes, metrics):
     for k in (
         "slots",
@@ -48,16 +88,41 @@ def _validate(words_table, routes, metrics):
         )
     sizes = words_table["cohorts"]
     require(
-        words_table["slots"] == 1536
+        _bounded(1536, words_table["slots"], words_table["failed"], *sizes.values())
+        and words_table["slots"] == 1536
+        and len(sizes) == 63  # overlapping groups, not a partition
         and sizes["request"] == sizes["control"] == 768
-        and words_table["signals"] == metrics["signals"]
+        and _bounded(enc.MAX_INPUTS, words_table["signals"], metrics["signals"])
+        and 0 < words_table["signals"] == metrics["signals"]
+        and type(metrics["rows"]) is int
         and metrics["rows"] == 6 * metrics["signals"],
         "vn99_volumes",
     )
+    require(
+        all(
+            table["between_orders"].keys() == set(decoder.ARMS)
+            for table in (words_table, routes, metrics)
+        ),
+        "vn99_views",
+    )
+    for table in (words_table, routes):
+        for order in decoder.ORDERS:
+            views = table[order]["by_view"]
+            require(
+                views.keys() == set(intervals.VIEWS)
+                and all(arms.keys() == set(decoder.ARMS) for arms in views.values()),
+                "vn99_views",
+            )
     for arm in decoder.ARMS:
         drift = words_table["between_orders"][arm]
         require(
-            all(
+            _bounded(
+                metrics["signals"],
+                *drift.values(),
+                *(metrics["between_orders"][arm][k] for k in ("text", "ended")),
+            )
+            and drift["signals"] == metrics["signals"]
+            and all(
                 drift[k] == metrics["between_orders"][arm][k] for k in ("text", "ended")
             ),
             "vn99_drift",
@@ -68,19 +133,7 @@ def _validate(words_table, routes, metrics):
                 right = routes[order]["by_view"][view][arm]
                 require(left.keys() == right.keys() == sizes.keys(), "vn99_cohorts")
                 for group, n in sizes.items():
-                    w, r = left[group], right[group]
-                    x, y = w["all"], r["all"]
-                    require(
-                        x["n"] == y["n"] == n
-                        and y["missing"]
-                        == x["failed"] + x["unpublished"]
-                        == n - w["present"]
-                        and x["truncated"] == y["truncated"]
-                        and w["delivered"]["n"] == y["read"] + y["empty"]
-                        and x["empty"] == y["empty"]
-                        and w["present"] == r["full"]["n"] + r["partial"]["n"],
-                        "vn99_count",
-                    )
+                    _counts(left[group], right[group], n)
 
 
 def _materials(root, binary, baseline, encoder, ledger):
@@ -99,10 +152,16 @@ def _materials(root, binary, baseline, encoder, ledger):
         keys == enc._catalog(pcm, layout, overlap)
         and _digest(keys) == evidence["order"]
         and _digest(layout) == evidence["layout"]
-        and _digest(overlap) == evidence["overlap"],
+        and _digest(overlap) == evidence["overlap"]
+        and len(keys) == evidence["metrics"]["signals"],
         "vn99_binding",
     )
     del pcm
+    require(
+        sample.binding == intervals._binding(sample)
+        and sample.anchor == intervals._anchor(root, baseline),
+        "vn99_changed",
+    )
     before = _digest((keys, passes, layout, overlap))
     responses = router.inspect(root, binary, BINARY, keys, passes)
     digest = _digest(responses)

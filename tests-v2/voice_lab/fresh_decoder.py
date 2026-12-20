@@ -177,15 +177,16 @@ def main(argv=None):
     parser.add_argument("root", type=Path)
     parser.add_argument("baseline")
     parser.add_argument("encoder")
-    parser.add_argument("--verify")
+    parser.add_argument("--verify", action="append")
     args = parser.parse_args(argv)
     try:
+        [check] = args.verify or [None]
         with (
             open(os.devnull, "w") as sink,
             redirect_stdout(sink),
             redirect_stderr(sink),
         ):
-            pin = _flight(args.root, args.baseline, args.encoder, args.verify)[0]
+            pin = _flight(args.root, args.baseline, args.encoder, check)[0]
         print(pin)
         return 0
     except (Exception, KeyboardInterrupt):
