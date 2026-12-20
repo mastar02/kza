@@ -1100,6 +1100,9 @@ impl Brain {
 }
 
 #[cfg(test)]
+mod interrupted_review;
+
+#[cfg(test)]
 mod secondary_lab;
 
 #[cfg(test)]
