@@ -91,7 +91,7 @@ async fn turn_signals_only_use_the_active_crop_and_preserve_origin_and_rejection
         assert_eq!(a.used, bytes);
         let mut after = CommandReviewStatus::default();
         a.summarize(&mut after);
-        rw23::expect_finished_trials(&mut before, false);
+        rw25::expect_finished_trials(&mut before, false);
         assert_eq!(after, before);
         for detail in [
             Detail::Basic,

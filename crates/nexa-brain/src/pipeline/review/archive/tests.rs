@@ -6,7 +6,7 @@ mod other_channel;
 mod rw10;
 mod rw12;
 mod rw20;
-mod rw23;
+mod rw25;
 mod rw9;
 mod signal_trials;
 mod wake_rates;

@@ -341,7 +341,7 @@ async fn monotonic_deadline_and_bad_tags_are_terminal_even_if_wall_time_is_froze
 }
 
 #[tokio::test]
-async fn rw23_only_the_current_private_archive_has_work_counts() {
+async fn rw25_only_the_current_private_archive_has_work_counts() {
     let (_legacy_dir, legacy) = opened(false).await;
     assert!(legacy.status(12_000).await.archive_work.is_none());
     let (_dir, review) = opened(true).await;

@@ -208,7 +208,7 @@ fn only_the_active_crop_reaches_the_trials_and_the_results_stay_private() {
         let mut after = CommandReviewStatus::default();
         a.summarize(&mut after);
         if profile == signal_dsp::Profile::Hp100 {
-            rw23::expect_finished_trials(&mut before, true);
+            rw25::expect_finished_trials(&mut before, true);
         }
         assert_eq!(after, before);
         assert_eq!(a.used, bytes);

@@ -1,4 +1,4 @@
-//! RW23. Aggregate diagnostics from the current private review window only.
+//! RW25. Aggregate diagnostics from the current private review window only.
 //! Ignore a missing or inconsistent extension without blocking a pause.
 
 use super::{ArchiveWorkRows, CommandReviewStatus, Value, json};

@@ -1,4 +1,4 @@
-//! RW24. Synthetic study of an inner record for one authenticated audio part.
+//! RW26. Synthetic study of an inner record for one authenticated audio part.
 //! The two slices belong in the same seal. Existing unframed audio must never
 //! be identified by sniffing the first bytes of a sample.
 
@@ -338,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "RW24 synthetic CPU timings, run alone in release mode"]
+    #[ignore = "RW26 synthetic CPU timings, run alone in release mode"]
     fn synthetic_cost() {
         // Each timing includes destruction of temporary buffers. Only the
         // combined write includes staging a contiguous copy in the test adapter.
@@ -386,7 +386,7 @@ mod tests {
                     into_pcm(clear).unwrap()
                 }),
             });
-            eprintln!("RW24={result}");
+            eprintln!("RW26={result}");
         }
     }
 }
