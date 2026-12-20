@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -35,12 +36,33 @@ def bank():
     return [sample(i, 64000 if i == 23 else 5120) for i in range(24)]
 
 
-def test_real_review_uds_both_orders_cold_and_drained(monkeypatch, tmp_path):
+@pytest.mark.parametrize("tight", [False, True])
+def test_real_review_uds_both_orders_cold_and_drained(monkeypatch, tmp_path, tight):
     prior = uds.prior
     for name in prior.offline.OFFLINE_ENV:
         monkeypatch.setenv(name, "1")
-    events = []
-    sockets = []
+    events, runs, sockets = [], [], []
+    samples = bank()
+    orders = ["AB", "BA"] * 12
+    # Advance only the review replay clock. Keep real UDS and observation
+    # timings. With 875 ms left the cold reader has to wait for the next
+    # request. Exactly 1 s permits setup. A warm pair fits in 875 ms.
+    if tight:
+        replay_clock = SimpleNamespace(now=0.0)
+        monkeypatch.setattr(
+            prior.review, "time", SimpleNamespace(monotonic=lambda: replay_clock.now)
+        )
+        ages = iter(
+            1.0 if i == 1 else 1.125
+            for _replica in (1, 2)
+            for i, order in enumerate(orders)
+            for _arm in order
+        )
+
+    def record(stage, pcm=None):
+        key = None if pcm is None else sha(pcm)
+        events.append((threading.get_ident(), stage, key))
+
     original = sr.server.start_server
     models = tmp_path / "assets" / "models"
 
@@ -50,25 +72,43 @@ def test_real_review_uds_both_orders_cold_and_drained(monkeypatch, tmp_path):
 
     def loader(folder, *, offline):
         assert folder == str(models) and offline
-        model = SimpleNamespace(unload_model=lambda: events.append("unload"))
-        return lambda: SimpleNamespace(model=model)
+
+        def load():
+            record("load")
+            return SimpleNamespace(
+                model=SimpleNamespace(unload_model=lambda: record("unload"))
+            )
+
+        return load
 
     def decode(model, audio, opts, model_id):
-        events.append("whisper")
+        record("whisper", audio)
         return sr.whisper_slot.Transcription(
             TEXT, 1.0, -0.1, 0.2, len(events), model_id
         )
 
     def literal(probe, *, stop):
-        events.append(probe._root)
+        record(probe._root)
         probe._session = object()
         return True
 
+    def wake(probe, pcm, rate=10, *, stop):
+        record(rate, pcm)
+        if rate == 10:
+            if tight:
+                replay_clock.now += next(ages)
+            return sr.wake_replay.Peaks(0.2, 0.0, 1, 1)
+        return 0.0, rate
+
+    def wn9(probe, pcm, *, stop):
+        record("wn9", pcm)
+        return prior.review.LiteralReading(len(pcm), 0, 0)
+
     def reader(path, stop):
-        events.append(path)
+        record(path)
 
         def read(pcm, lead, stop):
-            events.append((round(pcm[-1] * 32768), lead))
+            record(("rnnt", lead), pcm)
             return ""
 
         return SimpleNamespace(decode=read)
@@ -77,57 +117,56 @@ def test_real_review_uds_both_orders_cold_and_drained(monkeypatch, tmp_path):
     monkeypatch.setattr(prior.review, "review_loader", loader)
     monkeypatch.setattr(prior.review, "transcribe_blocking", decode)
     monkeypatch.setattr(prior.ReviewLiteralProbe, "prepare", literal)
-    monkeypatch.setattr(
-        prior.ReviewLiteralProbe,
-        "evaluate",
-        lambda self, pcm, *, stop: prior.review.LiteralReading(len(pcm), 0, 0),
-    )
-    monkeypatch.setattr(
-        sr.wake_replay.WakeReplay,
-        "evaluate",
-        lambda self, pcm, *, stop: sr.wake_replay.Peaks(0.2, 0.0, 1, 1),
-    )
-    monkeypatch.setattr(
-        sr.wake_replay.WakeReplay,
-        "evaluate_rate",
-        lambda self, pcm, rate, *, stop: (0.0, rate),
-    )
+    monkeypatch.setattr(prior.ReviewLiteralProbe, "evaluate", wn9)
+    monkeypatch.setattr(sr.wake_replay.WakeReplay, "evaluate", wake)
+    monkeypatch.setattr(sr.wake_replay.WakeReplay, "evaluate_rate", wake)
     monkeypatch.setattr(spanish, "_open", reader)
     log = sr.server.logger
     before = log.level, log.propagate, list(log.handlers)
-    samples = bank()
 
     async def run():
-        return [await uds.worker(tmp_path, samples, replica) for replica in (1, 2)]
+        results = []
+        for replica in (1, 2):
+            events.clear()
+            results.append(await uds.worker(tmp_path, samples, replica))
+            runs.append(events.copy())
+        return results
 
     forward, reverse = asyncio.run(run())
     assert before == (log.level, log.propagate, log.handlers)
     assert len(sockets) == 2 and all(not path.parent.exists() for path in sockets)
-    assert events[:3] == [
-        models.parent / "char",
-        "whisper",
-        models.parent / "asr37" / "rnnte",
-    ]
-    assert events.count("unload") == 2 and events.count("whisper") == 96
-    assert [e for e in events if isinstance(e, tuple)] == [
-        (index, lead)
-        for index in (*range(1, 25), *range(24, 0, -1))
-        for lead in (0, 2560)
-    ]
-    assert [r["slot"] for r in forward] == [s.slot for s in samples]
-    assert [r["slot"] for r in reverse] == [s.slot for s in reversed(samples)]
-    for rows in (forward, reverse):
-        assert [r["order"] for r in rows] == ["AB", "BA"] * 12
-        assert TEXT.encode() not in encode(rows) and samples[
-            0
-        ].key.encode() not in encode(rows)
+    first = int(tight)
+    for rows, calls, ordered in zip(
+        (forward, reverse), runs, (samples, samples[::-1]), strict=True
+    ):
+        threads = {tid for tid, _, _ in calls}
+        assert len(threads) == 1 and threading.get_ident() not in threads
+        expected = [("load", None), (models.parent / "char", None)]
+        for i, (item, order) in enumerate(zip(ordered, orders, strict=True)):
+            for arm in order:
+                expected.extend(
+                    (step, item.key) for step in ("whisper", 10, 11, 12, "wn9")
+                )
+                if arm == "B" and i >= first:
+                    if i == first:
+                        expected.append((models.parent / "asr37" / "rnnte", None))
+                    expected.extend((("rnnt", lead), item.key) for lead in (0, 2560))
+        expected.append(("unload", None))
+        assert [(step, key) for _, step, key in calls] == expected
+        assert [r["slot"] for r in rows] == [s.slot for s in ordered]
+        assert [r["order"] for r in rows] == orders
+        raw = encode(rows)
+        assert TEXT.encode() not in raw and all(
+            s.key.encode() not in raw for s in samples
+        )
         for i, row in enumerate(rows):
             assert set(row) == {"slot", "order", "A", "B", "equal"}
             assert row["equal"] is True
             a, b = row["A"], row["B"]
             assert a["prepare"] is a["native"] is a["pair"] is None
-            assert b["pair"] == [0] * 8
-            assert (b["prepare"] is not None) == (i == 0)
+            assert b["pair"] == ([0] * 8 if i >= first else None)
+            assert (b["prepare"] is not None) == (i == first)
+            assert (b["native"] is not None) == (i >= first)
             for call in (a, b):
                 assert set(call) == set(
                     "status ns base rates literal pair invalid prepare native replay_ms".split()
@@ -135,16 +174,21 @@ def test_real_review_uds_both_orders_cold_and_drained(monkeypatch, tmp_path):
                 assert call["status"] == "ok" and call["ns"] > 0
                 assert call["base"] and call["rates"] and call["literal"]
                 assert not call["invalid"] and call["replay_ms"] >= 0
-            for field in ("prepare", "native") if not i else ("native",):
+                if tight:
+                    assert call["replay_ms"] == (1000 if i == 1 else 1125)
+            previous_end = 0
+            for field in ("prepare", "native"):
+                if b[field] is None:
+                    continue
                 clock = b[field]
                 assert set(clock) == set(
                     "offset_ns ns warm loaded returned late".split()
                 )
                 assert clock["warm"] == (field == "native")
                 assert clock["loaded"] and clock["returned"] and not clock["late"]
-                assert (
-                    0 < clock["offset_ns"] < clock["offset_ns"] + clock["ns"] <= b["ns"]
-                )
+                assert previous_end <= clock["offset_ns"]
+                previous_end = clock["offset_ns"] + clock["ns"]
+                assert 0 < clock["offset_ns"] < previous_end <= b["ns"]
 
 
 def reply(pair=True):
