@@ -181,6 +181,30 @@ def test_two_agreeing_reports_still_need_decoder_parity(tables, monkeypatch, fla
     words, routes, _ = tables
     for panel in (words, routes):
         monkeypatch.setitem(panel["between_orders"]["wla2"], flag, 1)
+        monkeypatch.setitem(panel["between_orders"]["wla2"], "changed", 1)
+    with pytest.raises(Invalid, match="^vn99_drift$"):
+        lab._validate(*tables)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_drift_zero_is_not_a_flag(tables, monkeypatch, side):
+    monkeypatch.setitem(tables[side]["between_orders"]["wla2"], "ended", False)
+    with pytest.raises(Invalid, match="^vn99_scope$"):
+        lab._validate(*tables)
+
+
+def test_unknown_group_replacing_an_existing_one(tables, monkeypatch):
+    for table in tables[:2]:
+        groups = table["cohorts"]
+        monkeypatch.setitem(groups, "new", groups["reference"])
+        monkeypatch.delitem(groups, "reference")
+    with pytest.raises(Invalid, match="^vn99_volumes$"):
+        lab._validate(*tables)
+
+
+@pytest.mark.parametrize("value", [True, 0.0, -1, 4280])
+def test_token_drift_is_a_count(tables, monkeypatch, value):
+    monkeypatch.setitem(tables[2]["between_orders"]["base"], "tokens", value)
     with pytest.raises(Invalid, match="^vn99_drift$"):
         lab._validate(*tables)
 
@@ -227,7 +251,9 @@ def test_counts_for_one_late_cell(tables, monkeypatch, field):
             adjust(row, "n")
     elif field == "both_missing":
         # Missing agrees between reports but no longer equals n - present.
+        assert x["failed"] == y["failed"] > 0
         adjust(x, "failed", -1)
+        adjust(y, "failed", -1)
         adjust(y, "missing", -1)
     elif field == "same_delivered":
         # Preserve read + empty. Only the per-report empty counts diverge.
@@ -254,6 +280,7 @@ def test_counts_for_one_late_cell(tables, monkeypatch, field):
         ("encoder", "ledger"),
         ("metrics", "ledger"),
         ("catalog", "binding"),
+        ("float_signals", "binding"),
         ("order", "binding"),
         ("layout", "binding"),
         ("overlap", "binding"),
@@ -264,6 +291,8 @@ def test_parent_claims_checked_after_resealing(scoring, monkeypatch, field, code
     if field == "catalog":
         catalog = lab.enc._catalog
         monkeypatch.setattr(lab.enc, "_catalog", lambda *a: catalog(*a)[::-1])
+    elif field == "float_signals":
+        evidence["metrics"]["signals"] = float(evidence["metrics"]["signals"])
     elif field == "metrics":
         evidence["metrics"]["ledger"] = A
     elif field == "source":

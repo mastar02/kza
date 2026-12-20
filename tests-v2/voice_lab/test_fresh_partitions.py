@@ -46,7 +46,8 @@ def test_nonnegative_and_exhaustive_partition(fault):
     ],
 )
 def test_closed_dimensions_before_rollup(fault):
-    sizes = {str(i): 0 for i in range(61)}
+    sizes = dict.fromkeys(lab.words._groups((), (), (), set(), set()), 0)
+    assert len(sizes) == 63
     sizes.update(request=768, control=768)
     readings = {a: dict(signals=1, text=0, ended=0) for a in lab.decoder.ARMS}
     data = dict(
@@ -79,7 +80,7 @@ def test_closed_dimensions_before_rollup(fault):
         if fault == "signals":
             data["signals"] = metrics["signals"] = metrics["rows"] = 0
         if fault == "false_count":
-            sizes["0"] = False
+            sizes["off_literal"] = False
         if fault == "out_of_range":
             data["signals"] = metrics["signals"] = lab.enc.MAX_INPUTS + 1
             metrics["rows"] = data["signals"] * 6

@@ -90,7 +90,8 @@ def _validate(words_table, routes, metrics):
     require(
         _bounded(1536, words_table["slots"], words_table["failed"], *sizes.values())
         and words_table["slots"] == 1536
-        and len(sizes) == 63  # overlapping groups, not a partition
+        # The keys of the overlapping groups depend only on the VD86 design.
+        and sizes.keys() == words._groups((), (), (), set(), set()).keys()
         and sizes["request"] == sizes["control"] == 768
         and _bounded(enc.MAX_INPUTS, words_table["signals"], metrics["signals"])
         and 0 < words_table["signals"] == metrics["signals"]
@@ -115,16 +116,17 @@ def _validate(words_table, routes, metrics):
             )
     for arm in decoder.ARMS:
         drift = words_table["between_orders"][arm]
+        native = metrics["between_orders"][arm]
         require(
-            _bounded(
-                metrics["signals"],
-                *drift.values(),
-                *(metrics["between_orders"][arm][k] for k in ("text", "ended")),
-            )
+            drift.keys() == {"signals", "changed", "text", "normalized", "ended"}
+            and native.keys() == {"tokens", "text", "ended"}
+            and _bounded(metrics["signals"], *drift.values(), *native.values())
             and drift["signals"] == metrics["signals"]
-            and all(
-                drift[k] == metrics["between_orders"][arm][k] for k in ("text", "ended")
-            ),
+            and drift["normalized"] <= drift["text"]
+            and max(drift["text"], drift["ended"])
+            <= drift["changed"]
+            <= drift["text"] + drift["ended"]
+            and all(drift[k] == native[k] for k in ("text", "ended")),
             "vn99_drift",
         )
         for order in decoder.ORDERS:
@@ -153,6 +155,7 @@ def _materials(root, binary, baseline, encoder, ledger):
         and _digest(keys) == evidence["order"]
         and _digest(layout) == evidence["layout"]
         and _digest(overlap) == evidence["overlap"]
+        and type(evidence["metrics"]["signals"]) is int
         and len(keys) == evidence["metrics"]["signals"],
         "vn99_binding",
     )
