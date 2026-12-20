@@ -41,7 +41,8 @@ impl Reports {
         self.0.load(Ordering::Relaxed)
     }
 
-    fn listen(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+    #[must_use = "keep the listener alive throughout the episode"]
+    fn listen(&self) -> impl Sized + use<> {
         // With a sole dispatch, tracing-core 0.1.36 can cache "never" for
         // the DEBUG gate when an unobserved thread reaches it first. Keep
         // an OFF dispatch registered alongside ours so interest is computed
@@ -52,6 +53,7 @@ impl Reports {
         );
         let guard =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()));
+        // Opaque to callers. Drop the thread guard before deregistering OFF.
         (guard, off)
     }
 }
@@ -87,18 +89,58 @@ fn feed(watch: &mut SignalWatchdog, input: &[Block], count: usize) {
 
 #[test]
 fn another_thread_reaches_the_debug_gate_first() {
-    // Running this test alone with --exact guarantees a fresh callsite.
-    // Join before the observed episode so its result cannot depend on timing.
+    // Even in the full suite, start with a new callsite cache for each order.
+    // A successful --exact that matched zero tests must not count as a pass.
+    const CHILD: &str = "NEXA_TEST_REPETITION_ORDER";
+    const ORDERS: [&str; 2] = ["listener-first", "worker-first"];
+    let Some(order) = std::env::var_os(CHILD) else {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let case = format!("{module}::another_thread_reaches_the_debug_gate_first");
+        for order in ORDERS {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .env(CHILD, order)
+                .args(["--exact", &case, "--nocapture"])
+                .output()
+                .unwrap();
+            let done = format!("{CHILD}={order}");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .any(|line| line == done),
+                "{order}: {output:?}"
+            );
+        }
+        return;
+    };
+    let order = order.to_str().unwrap();
+    assert!(ORDERS.contains(&order));
     let input = microphone(2);
     let reports = Reports::default();
-    let _listener = reports.listen();
     let episode = || feed(&mut SignalWatchdog::default(), &input, 2 + RUN_FRAMES);
-    std::thread::scope(|scope| {
-        scope.spawn(episode);
-    });
-    assert_eq!(reports.sum(), 0);
+    let unobserved = || {
+        std::thread::scope(|scope| {
+            scope.spawn(episode);
+        })
+    };
+    if order == "worker-first" {
+        unobserved();
+    }
+    {
+        let _listener = reports.listen();
+        if order == "listener-first" {
+            unobserved();
+        }
+        assert_eq!(reports.sum(), 0);
+        episode();
+        assert_eq!(reports.sum(), 2);
+        unobserved();
+        assert_eq!(reports.sum(), 2);
+    }
     episode();
     assert_eq!(reports.sum(), 2);
+    println!("\n{CHILD}={order}");
 }
 
 #[test]
