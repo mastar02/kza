@@ -27,6 +27,9 @@ mod ambient_floor;
 mod channels;
 #[path = "room_pipeline/discontinuity.rs"]
 mod discontinuity;
+#[cfg(feature = "voice-lab")]
+#[path = "room_pipeline/frozen_levels.rs"]
+mod frozen_levels;
 #[path = "room_pipeline/guard_observation.rs"]
 mod guard_observation;
 #[cfg(feature = "voice-lab")]
