@@ -24,7 +24,7 @@ fn power(on: bool) -> &'static str {
 }
 
 impl House {
-    pub(super) fn initial(goal: Goal, target: usize) -> Self {
+    pub(super) fn initial(goal: Goal, target: usize, initial: Initial) -> Self {
         let mut house = Self {
             lamps: [Lamp {
                 on: !matches!(goal, On | RoomOn | State),
@@ -33,6 +33,11 @@ impl House {
             }; 4],
             cosmos: !matches!(goal, On | RoomOn),
         };
+        if initial != Initial::Standard {
+            assert!(target == DESK && matches!(goal, RoomOn | RoomOff));
+            house.lamps[DESK].on = initial == Initial::LampOnly;
+            house.cosmos = initial == Initial::CosmosOnly;
+        }
         if goal == State {
             // Only this room can truthfully answer "on at 40 percent".
             house.lamps[target].on = true;

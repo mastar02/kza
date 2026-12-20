@@ -1,10 +1,11 @@
-//! HF91-S. One scripted primary and a fresh four-group house per test.
+//! HF91-S/R. One scripted primary and a fresh four-group house per test.
 //! Run `cargo test --locked --offline -p nexa-brain --test e2e room_lighting::four_groups::`.
 //! Each row checks the decision, spoken answer and zone, exact service arguments,
-//! ordered leaf observations, receipt, device state and catalog. The four local
-//! queries and three non-orders must cause no writes. Repeat the remote OFF on
-//! the same wire. Wake, recognition, hardware and multi-member faults are outside
-//! this grid.
+//! ordered leaf observations, receipt, device state and catalog. The five
+//! queries and three non-orders must cause no writes. Repeat the original remote
+//! OFF on the same wire. In a mixed room the full plan confirms both targets
+//! even though one already matches. Wake, recognition, hardware and multi-member
+//! faults are outside this grid.
 #[path = "four_groups/house.rs"]
 mod house;
 
@@ -49,6 +50,13 @@ const ROOMS: [Room; 4] = [
         leaf: "light.fixture_living",
     },
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Initial {
+    Standard,
+    LampOnly,
+    CosmosOnly,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Goal {
@@ -103,7 +111,13 @@ fn check_actions(
     // Both model URLs use the same loopback server. No other POST is allowed.
     assert!(calls.iter().all(|r| r.url.query().is_none()
         && match r.method.as_str() {
-            "POST" => true,
+            "POST" => matches!(
+                r.url.path(),
+                "/api/services/light/turn_on"
+                    | "/api/services/light/turn_off"
+                    | "/api/services/switch/turn_on"
+                    | "/api/services/switch/turn_off"
+            ),
             "GET" =>
                 matches!(
                     r.url.path(),
@@ -118,6 +132,17 @@ fn check_actions(
         .collect();
     let Some((root, op, leaves)) = goal.plan(target) else {
         assert!(receipts.is_empty() && posts.is_empty());
+        if goal == State {
+            // home_state_reply can use the fresh bulk snapshot. Do not invent
+            // a point read. Any such GET must address the queried group.
+            assert!(calls.iter().any(|r| r.url.path() == "/api/states"));
+            for id in calls
+                .iter()
+                .filter_map(|r| r.url.path().strip_prefix("/api/states/"))
+            {
+                assert_eq!(id, target.group);
+            }
+        }
         return Ok(());
     };
     assert_eq!(receipts.len(), 1);
@@ -187,10 +212,10 @@ async fn replay(h: &mut Harness, clip: v1::AudioUtterance) -> Result {
     Ok(())
 }
 
-async fn check(source: usize, dest: usize, goal: Goal, text: &str) -> Result {
+async fn check(source: usize, dest: usize, goal: Goal, text: &str, initial: Initial) -> Result {
     let room = &ROOMS[source];
     let target = &ROOMS[dest];
-    let before = house::House::initial(goal, dest);
+    let before = house::House::initial(goal, dest, initial);
     let (mut h, ha, state) = house::open(before).await?;
     let mut events = room_events(&mut h).await?;
     h.clock.advance(10);
@@ -210,7 +235,8 @@ async fn check(source: usize, dest: usize, goal: Goal, text: &str) -> Result {
         audio_start_bound_unix_ms: now - 2_000,
         ..Default::default()
     };
-    let repeat = (goal == RoomOff).then(|| clip.clone());
+    let replay_off = goal == RoomOff && initial == Initial::Standard;
+    let repeat = replay_off.then(|| clip.clone());
     h.capture_synthetic_wire(
         clip,
         vec![v1::TranscribeResponse {
@@ -226,11 +252,14 @@ async fn check(source: usize, dest: usize, goal: Goal, text: &str) -> Result {
     assert_eq!(ev.room_id, room.key);
     let turn: Value = serde_json::from_str(&ev.payload_json)?;
     let admitted = turn["admitted"].as_bool().ok_or("missing admission")?;
+    // Payment admits only a clarification. It must ask for a repeat,
+    // with no service call, receipt or change to the lit lamps.
     assert_eq!(admitted, !matches!(goal, Quote | Negation));
     if admitted {
         assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS");
     }
     match goal {
+        State => assert_eq!(turn["reason"], "local_home_state_query"),
         Payment => assert_eq!(turn["reason"], "weak_named_fragment"),
         Quote => assert_eq!(turn["reason"], "unverified_wake"),
         Negation => assert_eq!(turn["reason"], "non_immediate:negation"),
@@ -273,10 +302,8 @@ async fn check(source: usize, dest: usize, goal: Goal, text: &str) -> Result {
     let mut queries = std::mem::replace(&mut h.queries, tokio::sync::mpsc::unbounded_channel().1);
     drop(events);
     h.stop().await?;
-    let reads = std::iter::from_fn(|| modes.try_recv().ok())
-        .filter(|m| *m == SttMode::Command)
-        .count();
-    assert_eq!(reads, 1);
+    let reads: Vec<_> = std::iter::from_fn(|| modes.try_recv().ok()).collect();
+    assert_eq!(reads, [SttMode::Command]);
     assert!(played.try_recv().is_err() && spoken.try_recv().is_err());
     assert!(queries.try_recv().is_err());
     let tails = std::mem::take(&mut *tails.lock().await);
@@ -294,27 +321,40 @@ async fn check(source: usize, dest: usize, goal: Goal, text: &str) -> Result {
     let expected = before.expected(goal, dest);
     assert_eq!(*state.lock().map_err(|_| "poisoned house")?, expected);
     expected.check(&snapshot)?;
-    eprintln!(
-        "HF91 {}",
-        json!({
-            "source": room.key, "destination": goal.plan(target).is_some().then_some(target.key),
-            "case": format!("{goal:?}"), "admitted":admitted,
-            "path":turn["path"], "reason":turn["reason"],
-            "reads":reads,"tails":tails.len(),"duplicate":goal == RoomOff,
-            "posts":calls.iter().filter(|r|r.method.as_str()=="POST").count(),
-            "receipts":receipts.len(),
-            "effects":receipts.iter().flat_map(|r|r.effects.iter().map(|e|
-                if e.entity_id==EFFECT {"cosmos"} else {"member"})).collect::<Vec<_>>(),
-        })
-    );
+    let mut summary = json!({
+        "source": room.key, "destination": goal.plan(target).is_some().then_some(target.key),
+        "case": format!("{goal:?}"), "admitted":admitted,
+        "path":turn["path"], "reason":turn["reason"],
+        "reads":reads.len(),"tails":tails.len(),"duplicate":replay_off,
+        "posts":calls.iter().filter(|r|r.method.as_str()=="POST").count(),
+        "receipts":receipts.len(),
+        "effects":receipts.iter().flat_map(|r|r.effects.iter().map(|e|
+            if e.entity_id==EFFECT {"cosmos"} else {"member"})).collect::<Vec<_>>(),
+    });
+    if initial != Initial::Standard {
+        summary["initial"] = json!(format!("{initial:?}"));
+    }
+    if goal == State && source != dest {
+        summary["queried_group"] = json!(target.key);
+        summary["point_gets"] = json!(
+            calls
+                .iter()
+                .filter(|r| r.url.path().strip_prefix("/api/states/") == Some(target.group))
+                .count()
+        );
+    }
+    eprintln!("HF91 {summary}");
     Ok(())
 }
 
 macro_rules! row {
     ($id:ident, $source:expr, $dest:expr, $goal:ident, $text:literal) => {
+        row!($id, $source, $dest, $goal, $text, Standard);
+    };
+    ($id:ident, $source:expr, $dest:expr, $goal:ident, $text:literal, $initial:ident) => {
         #[tokio::test]
         async fn $id() -> Result {
-            check($source, $dest, $goal, $text).await
+            check($source, $dest, $goal, $text, Initial::$initial).await
         }
     };
 }
@@ -373,3 +413,43 @@ row!(
 row!(payment, DESK, DESK, Payment, "Nexa, pagá la luz.");
 row!(quote, DESK, DESK, Quote, "Nexa, «apagá la luz».");
 row!(negation, DESK, DESK, Negation, "Nexa, no apagues la luz.");
+
+row!(
+    remote_light_state,
+    KITCHEN,
+    DESK,
+    State,
+    "Nexa, ¿cómo está la luz del escritorio?"
+);
+row!(
+    remote_room_on_from_lamp_only,
+    KITCHEN,
+    DESK,
+    RoomOn,
+    "Nexa, prendé el escritorio.",
+    LampOnly
+);
+row!(
+    remote_room_on_from_cosmos_only,
+    KITCHEN,
+    DESK,
+    RoomOn,
+    "Nexa, prendé el escritorio.",
+    CosmosOnly
+);
+row!(
+    remote_room_off_from_lamp_only,
+    KITCHEN,
+    DESK,
+    RoomOff,
+    "Nexa, apagá el escritorio.",
+    LampOnly
+);
+row!(
+    remote_room_off_from_cosmos_only,
+    KITCHEN,
+    DESK,
+    RoomOff,
+    "Nexa, apagá el escritorio.",
+    CosmosOnly
+);
