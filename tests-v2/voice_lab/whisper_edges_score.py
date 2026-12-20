@@ -103,6 +103,8 @@ def _tables(lexical, projections, metrics):
 
 
 def _materials(root, binary, encoder, ledger):
+    evaluator = Path(__file__).resolve(strict=True)
+    code = exp.digest(evaluator)
     # The input ledger must exist. Never fall back to generating new readings.
     seal, keys, passes, evidence = read._flight(root, encoder, ledger)
     require(
@@ -112,9 +114,11 @@ def _materials(root, binary, encoder, ledger):
         "wla6_result",
     )
     pcm, layout, overlap = enc.inputs.load(root)
+    # The decoder authenticates the digest, not the potentially large
+    # overlap map. Recompute it from the original canonical encoding.
     require(
         keys == enc._catalog(pcm, layout, overlap)
-        and encode(overlap) == encode(evidence["overlap"]),
+        and _digest(overlap) == evidence["overlap"] == enc.OVERLAP,
         "wla6_rebind",
     )
     del pcm
@@ -133,7 +137,8 @@ def _materials(root, binary, encoder, ledger):
         and groups == words.cohorts(cases, layout, overlap)
         and _digest(outcomes) == digest
         and _digest(evidence) == ledger
-        and evidence["source"] == enc._source(),
+        and evidence["source"] == enc._source()
+        and exp.digest(evaluator) == code,
         "wla6_projection_drift",
     )
     payloads = {"words.json": encode(lexical), "routes.json": encode(projected)}
@@ -146,6 +151,8 @@ def _materials(root, binary, encoder, ledger):
         repeats_are_independent=False,
         plan=enc.PLAN,
         source=evidence["source"],
+        evaluator=code,
+        overlap=enc.OVERLAP,
         encoder=encoder,
         reads=ledger,
         binary=BINARY,
