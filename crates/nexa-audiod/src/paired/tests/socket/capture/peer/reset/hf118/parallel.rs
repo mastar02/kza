@@ -107,7 +107,7 @@ fn relay(
     let _cancel = AbortOnUnwind(abort);
     let mut checks = [0; 2];
     let mut stopped = false;
-    for reader in requests {
+    for reader in &requests {
         checks[reader] += 1;
         stopped |= !valid();
         if stopped {
@@ -294,17 +294,18 @@ fn hf123_wire_replies_deny_the_request_and_the_other_reader_even_after_a_fresh_y
 }
 
 #[test]
-fn hf123_unwinding_owner_revokes_the_sibling_before_disconnect() {
+fn hf123_unwinding_owner_cancels_an_outstanding_reply() {
     // A previous reply could still be in flight at the sibling's final
     // abort check when the next request panics in the owner.
     let abort = AtomicBool::new(false);
     let (send, requests) = sync_channel(1);
     send.send(0).unwrap();
-    drop(send);
-    let (v, _voice) = sync_channel(0);
-    let (w, _wake) = sync_channel(0);
+    let (v, voice) = sync_channel(0);
+    let (w, wake) = sync_channel(0);
     let result =
         std::panic::catch_unwind(|| relay(&|| panic!("owner lost"), &abort, requests, [v, w]));
     assert!(result.is_err());
     assert!(abort.load(SeqCst));
+    assert!(send.send(1).is_err());
+    assert!(voice.recv().is_err() && wake.recv().is_err());
 }

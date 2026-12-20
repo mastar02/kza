@@ -58,9 +58,19 @@ async fn same_four_room_coverage_and_inverted_levels_as_serial() {
         assert_eq!(scope["wake_checks"], expected * 53);
         assert_eq!(report["with_wake"]["mismatches"], 0);
         assert_eq!(report["with_wake"]["complete"], expected / 2);
-        if scope["overlapping"] == 0 {
-            assert_eq!(report["with_wake"]["pass"], false);
-        }
+        let overlaps = scope["overlapping"].as_u64().unwrap();
+        assert!(overlaps <= expected);
+        let timed = &report["with_wake"];
+        assert_eq!(timed["vad_calls"], expected);
+        assert_eq!(timed["wake_calls"], expected);
+        assert_eq!(
+            timed["pass"],
+            overlaps > 0
+                && timed["elapsed_ge_500ms"] == 0
+                && timed["peak_concurrency"] == report["rooms"]
+                && timed["worker_p99_le_250ms"].as_bool().unwrap()
+                && timed["prep_p99_le_1ms"].as_bool().unwrap()
+        );
         assert_eq!(report["lost_peer"], 0);
         assert_eq!(report["lost_reset"], 0);
         assert_eq!(report["gained_reset"], 0);
@@ -413,6 +423,7 @@ fn poisoned_wake_engine_cannot_be_confused_with_a_busy_detector() {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             parallel::measure(study.raw(0), &|| true, study.vad.as_ref(), &wake)
         }));
-        assert!(result.is_err());
+        let payload = result.err().expect("poison must fail on the wake reader");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"HF123 wake failed"));
     });
 }
