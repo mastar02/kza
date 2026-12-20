@@ -63,3 +63,26 @@ original, frente a la pareja WLA1 y Nano y a WLA1 solo.
   a inventarios sintéticos sellados. No incorpora muestras domésticas.
   No ajustar umbrales, adaptar modelos ni conceder nuevos derechos a
   partir del resultado. El informe sólo conserva agregados y huellas.
+
+## Repetición sin inferencia de audio
+
+Desde el árbol de la corrida con los inventarios locales completos y
+el binario de pruebas de `transfer_router` compilado como desarrollador,
+en el entorno local de WLA6 y sin red para los modelos, usar una ruta
+absoluta privada fuera del repositorio. Conservar las matrices de WLA6
+hasta completar la verificación. La comparación verifica las dos pasadas
+de cada lector y vuelve a interpretar sólo las primeras ventanas. No se
+anota ninguna frase en los nuevos archivos.
+
+```sh
+export PYTHONPATH="$PWD/tests-v2/voice_lab:$PWD/workers/nexa-ml/src:$PYTHONPATH"
+pin=$(python -BsP -m whisper_guard_run "$LAB" "$BIN" "$SHA256")
+python -BsP -m whisper_guard_run "$LAB" "$BIN" "$SHA256" --verify "$pin"
+```
+
+`wla7-guard1` debe estar ausente la primera vez. Cada ejecución verifica
+las entradas antes y después de las proyecciones. La segunda exige el
+mismo índice y el mismo informe en bytes. Los pares de cifras son
+ganancias y pérdidas por posición, en ese orden. Las propuestas brutas
+de WLA1 incluyen lecturas sin interpretación específica. Se mantienen
+separadas de las interpretaciones que llegan a votar.
