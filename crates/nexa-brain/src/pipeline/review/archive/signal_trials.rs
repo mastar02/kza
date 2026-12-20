@@ -172,6 +172,12 @@ impl Ticket {
 }
 
 impl Series {
+    // Count the three assigned profiles and, only after attachment, the
+    // opposite channel. An offer alone does not create a review job.
+    pub(super) fn assigned_checks(&self) -> impl Iterator<Item = Check> {
+        self.views.iter().flatten().map(|v| v.check)
+    }
+
     // A missing view alone could still have an offer in flight. Reject
     // impossible origins even before an opposite-channel read completes.
     pub(super) fn live_only(&self) -> bool {
