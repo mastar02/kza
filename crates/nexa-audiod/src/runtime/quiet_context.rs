@@ -1,4 +1,4 @@
-//! LP131, opt-in. A delayed wake score can leave the initial consonant
+//! LP131 and LP138, opt-in. A delayed wake score can leave the initial consonant
 //! outside the canonical 1.2 s. Hold three extra frames provisionally.
 //! Changes to a review subscription can only invalidate private metadata.
 //! They cannot supply physical samples or change the mono crop.
@@ -15,6 +15,7 @@ const START: usize = WAKE_LOOKBACK_FRAMES - WAKE_PREROLL_FRAMES;
 const BEGIN: usize = WAKE_LOOKBACK_FRAMES - WIDE;
 // SpanishPairRecipe v1. Never turn a readable command into an oversized one.
 const MAX_SAMPLES: usize = 4 * SAMPLE_RATE as usize;
+const REVIEW_LIMIT: usize = 7 * SAMPLE_RATE as usize;
 const _: () = {
     assert!(WIDE == 18 && BEGIN == 6);
     assert!(FRAME_SAMPLES == 1280 && MAX_SAMPLES == 64_000);
@@ -26,6 +27,7 @@ enum Level {
     Unknown,
     Quiet,
     Weak,
+    Rising,
     Strong,
     Other,
 }
@@ -34,6 +36,7 @@ enum Level {
 pub(super) struct History {
     // Before the primary claim this includes W0. Retain no PCM here.
     levels: [Level; WAKE_LOOKBACK_FRAMES + 1],
+    rms: [f32; WAKE_LOOKBACK_FRAMES + 1],
     last: Option<(u64, Instant)>,
 }
 
@@ -53,9 +56,12 @@ impl History {
                     .is_none_or(|(i, before)| i.checked_add(1) == Some(index) && *t >= before)
         }) else {
             self.levels.fill(Level::Unknown);
+            self.rms.fill(0.0);
             return false;
         };
         self.last = Some((index, at));
+        self.rms.rotate_left(1);
+        self.rms[WAKE_LOOKBACK_FRAMES] = rms;
         self.levels.rotate_left(1);
         self.levels[WAKE_LOOKBACK_FRAMES] = if speech < 0.20 && rms > 0.0 && rms <= 0.004 {
             Level::Quiet
@@ -63,10 +69,28 @@ impl History {
             Level::Weak
         } else if speech >= 0.50 && rms >= 0.006 {
             Level::Strong
+        } else if speech >= 0.20 && rms >= 0.006 {
+            Level::Rising
         } else {
             Level::Other
         };
         true
+    }
+
+    // W−16 can carry the start of a word before VAD responds. Require a
+    // quiet lead through W−18, at most one weak frame, then three adjacent
+    // high-energy frames bridging the actual boundary. The last of these
+    // and its successor must already have a strong voice score.
+    fn joined_rise(&self) -> bool {
+        let quiet = START - 2;
+        let floor = self.rms[..quiet].iter().copied().fold(0.0_f32, f32::max);
+        self.levels[..quiet].iter().all(|&v| v == Level::Quiet)
+            && matches!(self.levels[quiet], Level::Quiet | Level::Weak)
+            && self.rms[START - 1..=START + 1]
+                .iter()
+                .all(|&level| level >= (3.0 * floor).max(0.006))
+            && matches!(self.levels[START], Level::Rising | Level::Strong)
+            && self.levels[START + 1..START + 3] == [Level::Strong; 2]
     }
 
     pub(super) fn prepare(
@@ -92,11 +116,12 @@ impl History {
         // Require the original quiet-lead geometry. A weak frame may
         // touch the run. Even a single detached weak sound disqualifies it.
         let first = frames.iter().position(|(_, v, _)| *v)?;
-        if !(START..START + 4).contains(&first)
-            || self.levels[first..first + 3] != [Level::Strong; 3]
-            || !self.levels[..first - 1].iter().all(|&s| s == Level::Quiet)
-            || !matches!(self.levels[first - 1], Level::Quiet | Level::Weak)
-        {
+        let ordinary = (START..START + 4).contains(&first)
+            && self.levels[first..first + 3] == [Level::Strong; 3]
+            && self.levels[..first - 1].iter().all(|&s| s == Level::Quiet)
+            && matches!(self.levels[first - 1], Level::Quiet | Level::Weak);
+        let rise = (START - 1..=START + 1).contains(&first) && self.joined_rise();
+        if !ordinary && !rise {
             return None;
         }
         let mut lead = Box::new(Lead {
@@ -105,6 +130,7 @@ impl History {
             channels: Some(channel_comparison::Totals::default()),
             demand: clock.demand.clone(),
             paired,
+            rise,
         });
         for (samples, _, origin) in frames.range(BEGIN..START) {
             lead.account(*origin, samples.len());
@@ -120,6 +146,7 @@ pub(super) struct Lead {
     channels: Option<channel_comparison::Totals>,
     demand: watch::Receiver<AmbientDemand>,
     paired: bool,
+    rise: bool,
 }
 
 impl std::fmt::Debug for Lead {
@@ -151,6 +178,14 @@ impl Lead {
     }
 
     pub(super) fn commit(mut self, rec: &mut Recording) {
+        // A longer command is already outside the optional Spanish pair.
+        // Keep it within the overall limit for both streams. Never remove a
+        // tail to make room for this prefix or change a review entitlement.
+        let limit = if self.rise && rec.samples.len() > MAX_SAMPLES {
+            REVIEW_LIMIT
+        } else {
+            MAX_SAMPLES
+        };
         if rec.kind != UtteranceKind::Command
             || rec.follow_up_of.is_some()
             || rec.clipped_prefix()
@@ -158,7 +193,7 @@ impl Lead {
             || rec.ambiguous_source
             || !rec.uncontested_wake
             || rec.onset_samples != 0
-            || rec.samples.len() > MAX_SAMPLES - EXTRA * FRAME_SAMPLES
+            || rec.samples.len() > limit - EXTRA * FRAME_SAMPLES
             || !rec.samples.len().is_multiple_of(FRAME_SAMPLES)
         {
             return;
