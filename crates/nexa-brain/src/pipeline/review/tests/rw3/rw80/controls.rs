@@ -76,7 +76,7 @@ fn lane(cost: u64) -> Arc<Lane> {
     })
 }
 
-fn counters(review: &Review) -> CommandReviewStatus {
+pub(super) fn counters(review: &Review) -> CommandReviewStatus {
     let mut status = CommandReviewStatus::default();
     review
         .lock()
@@ -150,6 +150,16 @@ async fn check_at(event: Event, due_ms: u64) -> Result<(), BrainError> {
     let arrival = due - Duration::from_millis(due_ms);
     advance(arrival - Instant::now()).await;
     attempt(&brain, &mut session, HISTORY);
+    if event == Padding {
+        let status = counters(&review);
+        assert_eq!((status.retained, status.compared, status.errors), (1, 1, 0));
+        let state = review.lock();
+        let window = state.window.as_ref().unwrap();
+        assert_eq!(
+            window.expiry_for(brain.now(), Instant::now(), true),
+            Some(due)
+        );
+    }
 
     let newer = lane(match event {
         Timeout => 20_000,
@@ -197,7 +207,38 @@ async fn check_at(event: Event, due_ms: u64) -> Result<(), BrainError> {
                 assert!(!status.enabled && status.private_mode && closed.is_cancelled());
                 assert!(review.lock().window.is_none());
                 assert_eq!(cpu(), Some((at(6000), "dropped", at(interrupt_ms))));
+                let clear = AmbientControlStatus::default();
+                assert!(session.renew(&clear, brain.now()).is_none());
+                // Let both the old expiry and nominal CPU completion pass
+                // without a status reader, shutdown or fresh admission.
+                sleep_until(due.max(at(10_360)) + MIN_GAP).await;
+                assert!(review.lock().window.is_none());
                 assert_eq!(newer.calls.lock().unwrap().len(), 2);
+                let paused = review.snapshot(brain.now());
+                assert!(!paused.enabled && paused.private_mode);
+                assert!(paused.archive_work.is_none());
+                assert_eq!(paused.retained, 0);
+                let resumed = review
+                    .configure(all_present(&paused.revision), brain.clock.clone())
+                    .await
+                    .unwrap();
+                assert!(resumed.enabled && resumed.private_mode);
+                assert_ne!(resumed.revision, paused.revision);
+                assert!(session.renew(&clear, brain.now()).is_none());
+                assert_eq!(resumed.archive_work.unwrap().retained.unwrap().rows, 0);
+                let mut fresh = review.pair_session(0, brain.now(), clear).unwrap();
+                sleep_until(Instant::now() + IDLE + MIN_GAP).await;
+                assert_eq!(newer.calls.lock().unwrap().len(), 2);
+                // Positive control for the same worker and a fresh grant.
+                let arrival = Instant::now();
+                attempt(&brain, &mut fresh, HISTORY + 1);
+                sleep_until(arrival + Duration::from_secs(16)).await;
+                let rows = counters(&review).archive_work.unwrap().retained.unwrap();
+                assert_eq!((rows.rows, rows.completed_with_trials), (1, 1));
+                let calls = newer.calls.lock().unwrap();
+                assert_eq!(calls.len(), 2 + 6);
+                assert_eq!(calls[2].start, arrival + IDLE);
+                assert!(calls[2..].iter().all(|c| c.result == "done"));
                 brain.shutdown();
                 return;
             }
@@ -292,6 +333,21 @@ async fn check_at(event: Event, due_ms: u64) -> Result<(), BrainError> {
             RaceNotice | RacePause => {
                 assert_eq!((result, ended), ("done", at(10_360)));
                 assert_eq!(rows.comparison_pending, 1);
+            }
+        }
+        if event == Incoming {
+            // The second request preempts the first but does not revoke it.
+            // Both retain a peer view and must finish after renewed quiet.
+            sleep_until(at(30_000)).await;
+            let done = counters(&review).archive_work.unwrap().retained.unwrap();
+            assert_eq!((done.rows, done.completed_with_trials), (2, 2));
+            let calls = newer.calls.lock().unwrap();
+            let resumed = &calls[2..];
+            assert_eq!(resumed.len(), 11);
+            assert_eq!(resumed[0].start, at(interrupt_ms) + IDLE);
+            assert!(resumed.iter().all(|c| c.result == "done"));
+            for (stage, n) in [(1, 1), (CPU, 2), (SIGNAL, 8)] {
+                assert_eq!(resumed.iter().filter(|c| c.stage == stage).count(), n);
             }
         }
         brain.shutdown();
