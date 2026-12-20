@@ -129,7 +129,6 @@ async fn ordinary_routes_and_two_reader_references_are_grounded() -> Result {
 }
 
 #[tokio::test]
-#[ignore = "FT56-D acceptance target for narrowly scoped two-reader punctuation"]
 async fn a_vocative_pause_in_either_or_both_readings_keeps_the_direct_route() -> Result {
     let mut missed = Vec::new();
     for (goal, body) in REQUESTS {
@@ -192,6 +191,34 @@ async fn punctuation_cannot_erase_a_question_quote_or_conflict_in_either_reading
         "¡Nexa, apagá la luz",
     ] {
         assert!(!probe(veto, Some(veto), None).await?, "{veto}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pause_does_not_override_acoustic_or_scope_checks() -> Result {
+    for phrase in ["Nexa… apagá la luz.", "¿Nexa, qué hora es?"] {
+        for kind in ["contested", "uncertain", "low", "cut", "old"] {
+            let (mut h, ha, mut events) = lit_desk().await?;
+            let mut clip = multi_rate_clip(&h, "limited", phrase);
+            clip.rms = 0.08;
+            match kind {
+                "contested" => clip.uncontested_wake = false,
+                "uncertain" => clip.ambiguous_source = true,
+                "low" => clip.wake_score = 0.59,
+                "cut" => clip.leading_speech_cut = true,
+                "old" => clip.audio_start_bound_unix_ms -= 2_500,
+                _ => unreachable!(),
+            }
+            h.capture_clip(phrase, clip).await?;
+            let row = turn(&mut events, "limited").await?;
+            assert_eq!(row["admitted"], false, "{kind} {phrase}: {row}");
+            assert_ne!(row["multi_rate_gate"], "matched", "{kind} {phrase}");
+            drop(events);
+            assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
+            h.stop().await?;
+            assert_eq!(sent(&ha).await, ["light/turn_on"]);
+        }
     }
     Ok(())
 }

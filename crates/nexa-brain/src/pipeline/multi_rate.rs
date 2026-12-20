@@ -11,6 +11,7 @@ use nexa_proto::v1::{AudioUtterance, PathType, TranscribeResponse};
 
 mod direct_wish;
 mod local_switch;
+mod paused;
 
 fn body(text: &str) -> Option<&str> {
     ["nexa ", "nexa, ", "nexa! ", "¡nexa! ", "nexa. "]
@@ -107,7 +108,7 @@ impl Brain {
         let shadow = normalize_utterance(&u.parakeet_shadow_text);
         let (Some(primary), Some(second)) = (body(&turn.decision.normalized_text), body(&shadow))
         else {
-            return false;
+            return self.paired_pause(u, turn, &shadow);
         };
         let input = words(primary);
         if input != words(second) {
