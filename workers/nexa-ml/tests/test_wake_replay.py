@@ -383,14 +383,22 @@ def test_interrupted_retry_stays_cold_and_does_not_consume_a_failure(ort, replay
     replay_clock.ns += 60_000_000_000
     # A request already cancelled at admission cannot claim the retry.
     assert replay.evaluate(signal, stop=lambda: True) is None and len(attempts) == 1
+
     # Cancel another request in the middle of rebuilding all four sessions.
-    assert replay.evaluate(signal, stop=lambda: len(attempts) == 1 + opened) is None
+    def cancel_slow_load():
+        if len(attempts) != 1 + opened:
+            return False
+        replay_clock.ns += 61_000_000_000
+        return True
+
+    assert replay.evaluate(signal, stop=cancel_slow_load) is None
     partial = list(ort.files)[:1] + list(ort.files)[:opened]
     assert attempts == partial and not replay.warm
     assert replay.evaluate(signal) is None and attempts == partial
     replay_clock.ns += 60_000_000_000
     assert wr.valid_base(replay.evaluate(signal), signal.size)
     assert replay.warm and attempts == partial + list(ort.files)
+    assert replay._retry_at_ns is None
 
 
 def test_interrupted_setup_can_retry_without_keeping_pcm_or_features(ort):
@@ -453,6 +461,7 @@ async def live(harness):
 async def test_retry_only_on_private_review_never_on_trial_or_live(
     harness, ort, replay_clock, monkeypatch, caplog
 ):
+    caplog.set_level("DEBUG", logger="nexa_ml.server")
     review = harness.runtime.review
     attempts = fail_sessions(ort, monkeypatch, 1)
     for _ in range(2):

@@ -373,9 +373,14 @@ class WakeReplay:
                     now = monotonic_ns()
                     if now < self._retry_at_ns:
                         return None
-                    # A cancelled retry must neither poison the lane nor spin.
-                    self._retry_at_ns = now + _SESSION_RETRY_NS
-                self._models = _Models.open(self._root, stop)
+                try:
+                    self._models = _Models.open(self._root, stop)
+                except _Stopped:
+                    if self._retry_at_ns is not None:
+                        # Count the whole wait from cancellation, even on a slow load.
+                        self._retry_at_ns = monotonic_ns() + _SESSION_RETRY_NS
+                    raise
+                self._retry_at_ns = None
             return self._models.evaluate(pcm, stop)
         except _SessionFailure:
             if self._retry_at_ns is None:
