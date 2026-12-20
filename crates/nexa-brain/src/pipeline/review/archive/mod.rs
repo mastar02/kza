@@ -439,7 +439,7 @@ impl Archive {
             } else {
                 removed = true;
                 interrupt |= (matches!(scope, Purge::Observer) && row.deadline > clock)
-                    || !row.completed_conversation();
+                    || !row.settled_conversation();
                 work::record(&mut self.expired, row);
                 self.used = self.used.saturating_sub(row.bytes);
             }
@@ -497,7 +497,7 @@ impl Archive {
     ) -> Option<Instant> {
         self.rows
             .iter()
-            .filter(|r| !comparison || !r.completed_conversation())
+            .filter(|r| !comparison || !r.settled_conversation())
             .map(|r| {
                 let left = Duration::from_millis(r.until.saturating_sub(now));
                 r.deadline.min(clock + left.min(LIFETIME))

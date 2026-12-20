@@ -19,9 +19,13 @@ struct Cpu {
 }
 
 async fn race(reader: Reader, padding: bool) -> Result<Cpu, BrainError> {
+    race_with(reader, padding, History::Clean).await
+}
+
+async fn race_with(reader: Reader, padding: bool, history: History) -> Result<Cpu, BrainError> {
     let lane = lane(rw19::CPU_MS);
     let dir = tempfile::tempdir()?;
-    let brain = open(dir.path(), Arc::new(Measured(lane.clone(), History::Clean))).await?;
+    let brain = open(dir.path(), Arc::new(Measured(lane.clone(), history))).await?;
     let review = &brain.review;
     let mut session = review
         .pair_session(0, brain.now(), AmbientControlStatus::default())
@@ -62,7 +66,8 @@ async fn race(reader: Reader, padding: bool) -> Result<Cpu, BrainError> {
         let old = counters(review);
         assert_eq!(old.compared, if padding { 4 } else { 0 });
         let prior = old.archive_work.unwrap().retained.unwrap();
-        assert_eq!((prior.rows, prior.completed_with_trials), (4, 4));
+        assert_eq!(prior.rows, 4);
+        history.check(&prior, 4, 0);
         let bytes = || {
             review
                 .lock()
@@ -103,10 +108,8 @@ async fn race(reader: Reader, padding: bool) -> Result<Cpu, BrainError> {
             }
             if reader != Reader::None {
                 let expired = counters(review).archive_work.unwrap().expired.unwrap();
-                assert_eq!(
-                    (expired.rows, expired.completed_with_trials),
-                    (i + 1, i + 1)
-                );
+                assert_eq!(expired.rows, i + 1);
+                history.check(&expired, i + 1, 0);
                 assert_eq!(used - bytes(), old_bytes / 4);
             }
         }
@@ -160,6 +163,29 @@ async fn rw80_readers_at_four_exact_boundaries_cannot_spend_comparison_retries()
     assert_eq!(control.attempts[0].1, "done");
     assert_eq!(snapshot, control);
     assert_eq!(page, control);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw103_terminal_text_cannot_spend_another_rows_retries_or_hide_a_pause()
+-> Result<(), BrainError> {
+    for history in [History::EmptySecond, History::NoSpeechThird] {
+        for reader in [
+            Reader::None,
+            Reader::Snapshot,
+            Reader::Page,
+            Reader::PauseThenSnapshot,
+            Reader::PageThenErase,
+        ] {
+            let clean = race(reader, false).await?;
+            let observed = race_with(reader, false, history).await?;
+            assert_eq!(observed, clean, "{history:?} {reader:?}");
+        }
+        assert_eq!(
+            race_with(Reader::Snapshot, true, history).await?,
+            race(Reader::Snapshot, true).await?
+        );
+    }
     Ok(())
 }
 
