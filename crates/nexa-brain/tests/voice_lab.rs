@@ -16,6 +16,8 @@
 mod courtesy;
 #[path = "voice_lab/ea3_exact.rs"]
 mod ea3_exact;
+#[path = "voice_lab/echo63.rs"]
+mod echo63;
 #[cfg(all(target_os = "linux", feature = "journey-lab"))]
 #[path = "voice_lab/journey.rs"]
 mod journey;
