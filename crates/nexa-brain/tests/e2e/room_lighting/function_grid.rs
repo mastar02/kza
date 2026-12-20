@@ -569,3 +569,6 @@ async fn check(label: &str, goal: Goal, text: &str) -> Result {
 
 #[path = "function_grid/setting_turns.rs"]
 mod setting_turns;
+
+#[path = "function_grid/doors.rs"]
+mod doors;
