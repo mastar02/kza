@@ -60,7 +60,7 @@ def _reference(root, patch):
     return baseline, streams, special
 
 
-def _inputs(root, patch, *, attempt=1, fault=None):
+def _inputs(root, patch, *, attempt=1, fault=None, control_only=False):
     root.chmod(0o700)
     baseline, streams, signals = _reference(root, patch)
     folder = root / ("ft104d-ba1" if attempt == 1 else f"ft104d-ba1-{attempt}")
@@ -78,7 +78,7 @@ def _inputs(root, patch, *, attempt=1, fault=None):
                 i = offset + ordinal - 1
                 causes = [TIMEOUT] if i in (1202, 1203) else []
                 if arm.startswith("b"):
-                    if i in (2, 628):
+                    if i == 628 or (i == 2 and not control_only):
                         clip = publish(e, 5, first=9, last=47, tick=30)
                         samples = signals[i][9 * F : 47 * F]
                         clip["rms"] = float(
@@ -86,7 +86,7 @@ def _inputs(root, patch, *, attempt=1, fault=None):
                                 np.sqrt(np.square(samples, dtype=np.float64).mean())
                             )
                         )
-                        clip["leading_speech_cut"] = i == 628
+                        clip["leading_speech_cut"] = i == 628 and not control_only
                         clip["shadow_ms"] += int(arm == "br")
                     if i == 1202:
                         causes = [EMPTY]
@@ -137,18 +137,31 @@ def test_cli_rebuilds_both_anchors_and_never_touches_the_rejected_run(
     snapshot, raw = lab.onset._sealed(folder, pin)
     doc = json.loads(raw)
     assert pin == sha(encode(doc))
+    assert doc["schema"] == "nexa-synthetic-ft117d-v1"
     assert doc["suite"] == "ba1" and doc["slots"] == 1204
+    assert type(doc["attempt"]) is int and doc["attempt"] == 1
+    assert doc["executable_declared_by_launcher"] == {
+        "revision": "5d02694518f06da09455b50eb796b12c8aa9294d",
+        "sha256": "1f818ad3bc371b1d0cb0d02b48e7c3112c159ea64cb5728cfc2a30b37b78cc4c",
+    }
+    assert doc["ignored_for_content"] == [
+        "max_wake_ms",
+        "trace[*][2]",
+        "clips[*].shadow_ms",
+    ]
     assert doc["baseline"] == baseline and doc["anchor"] == anchor
     assert doc["streams"] == dict(zip(lab.audit.NAMES, pins, strict=True))
     assert doc["source"]["drop_vad"] == lab.exp.digest(lab.exp.LAB / "drop_vad.py")
-    assert doc["diagnostic_only"] and not doc["functional_success_measured"]
-    assert (
-        not doc["historical_causes_attributed"] and not doc["native_receipts_available"]
-    )
-    assert (
-        not doc["production_authorized_by_report"]
-        and not doc["physical_actions_measured"]
-    )
+    assert doc["synthetic_only"] is doc["diagnostic_only"] is True
+    for flag in (
+        "independent_validation",
+        "production_authorized_by_report",
+        "physical_actions_measured",
+        "functional_success_measured",
+        "historical_causes_attributed",
+        "native_receipts_available",
+    ):
+        assert doc[flag] is False
     assert all(
         x not in raw
         for x in (str(root).encode(), b"synthetic-sentinel", b"tune-0", b"Nexa")
@@ -274,3 +287,156 @@ def test_exact_anchor_and_stable_sources_precede_publication(
 def test_attempt_must_name_a_single_existing_acquisition(attempt):
     with pytest.raises(Invalid, match="^ft104_attempt$"):
         lab.run(None, sha(b"b"), attempt, sha(b"a"), [sha(b"s")] * 24)
+
+
+def test_verify_requires_original_file_and_reconstructed_bytes(
+    tmp_path, monkeypatch, capsys
+):
+    root = tmp_path.resolve()
+    baseline, attempt, anchor, pins = _inputs(
+        root, monkeypatch, attempt=4, control_only=True
+    )
+    pin = lab.run(root, baseline, attempt, anchor, pins)
+    out = root / "ft117-ba1-4"
+    file = out / "summary.json"
+    _, raw = lab.onset._sealed(out, pin)
+    doc = json.loads(raw)
+    # Even a full, quiet, uncut control can count in FT97-X's 'recovered'.
+    # Here neither of the two requests has a secondary publication.
+    assert doc["attempt"] == 4
+    groups = doc["result"]["groups"]
+    assert groups["all"]["changes"]["recovered"] == 1
+    assert groups["control"]["b"]["first_complete_quiet_uncut"] == 1
+    assert groups["request"]["changes"]["unrecovered"] == 2
+    assert doc["control_exposures_at_opportunity"] == 1
+    assert doc["request_first_secondary_at_opportunity"] == 0
+    assert doc["functional_success_measured"] is False
+    assert doc["production_authorized_by_report"] is False
+
+    # Observe the exact guard without replacing any validation or file reads.
+    run = lab.run
+    errors = []
+
+    def checked(*args, **kwargs):
+        try:
+            return run(*args, **kwargs)
+        except Invalid as error:
+            errors.append(str(error))
+            raise
+
+    monkeypatch.setattr(lab, "run", checked)
+
+    def rejected(seal, reason):
+        errors.clear()
+        assert (
+            lab.main([str(root), baseline, "4", anchor, *pins, "--verify", seal]) == 2
+        )
+        assert capsys.readouterr() == ("", "ft117_invalid\n")
+        assert errors == [reason]
+
+    parked = root / "parked"
+    out.rename(parked)
+    rejected(pin, "ac7_private")
+    assert not out.exists()
+    parked.rename(out)
+
+    saved = root / "saved"
+    file.rename(saved)
+    rejected(pin, "ft97_files")
+    assert not file.exists()
+
+    # False == 0 in Python. Even a reseal with this one change is invalid.
+    forged = encode(dict(doc, production_authorized_by_report=0))
+    assert json.loads(forged) == doc and sha(forged) != pin
+    forged_pin = _write(out, file.name, forged)
+    rejected(pin, "ac7_seal")
+    rejected(forged_pin, "ft117_verify")
+    assert file.read_bytes() == forged
+
+    # Swapping the labels preserves the recovered total while falsely
+    # crediting a request. Derive the distinction from the sealed captures.
+    relabeled = encode(
+        dict(
+            doc,
+            request_first_secondary_at_opportunity=1,
+            control_exposures_at_opportunity=0,
+        )
+    )
+    file.write_bytes(relabeled)
+    rejected(sha(relabeled), "ft117_verify")
+    assert file.read_bytes() == relabeled
+    saved.replace(file)
+
+    # Change inode after the verifier bound the output, with identical bytes.
+    prior = file.stat()
+    compare = lab._compare
+
+    def swap(*args):
+        report = compare(*args)
+        _write(root, "replacement", raw)
+        (root / "replacement").replace(file)
+        return report
+
+    monkeypatch.setattr(lab, "_compare", swap)
+    rejected(pin, "ft117_verify")
+    assert file.stat().st_ino != prior.st_ino and file.read_bytes() == raw
+
+
+@pytest.mark.parametrize("duplicate", ["--verify", "--verify="])
+def test_duplicate_verify_never_reaches_reader(duplicate, monkeypatch, capsys):
+    def forbidden(*args, **kwargs):
+        pytest.fail("ambiguous verification pins reached run")
+
+    monkeypatch.setattr(lab, "run", forbidden)
+    pins = [sha(encode(i)) for i in range(24)]
+    args = [
+        "synthetic-sentinel",
+        sha(b"reference"),
+        "1",
+        sha(b"anchor"),
+        *pins,
+        "--verify",
+        sha(b"first"),
+    ]
+    other = sha(b"second")
+    args.extend([duplicate + other] if duplicate.endswith("=") else [duplicate, other])
+    assert lab.main(args) == 2
+    assert capsys.readouterr() == ("", "ft117_invalid\n")
+
+
+@pytest.mark.parametrize(
+    "bad", [{}, [], {"seal": None}, {"seal": "synthetic-sentinel"}]
+)
+def test_bad_reference_cannot_escape_the_cli_or_select_an_input(
+    tmp_path, monkeypatch, capsys, bad
+):
+    # _snapshot extracts the FT97 seal before its full validation. Bind real
+    # files, and observe that the CLI reaches this reference but no stream.
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    streams, witness, ref = (root / n for n in ("ft104d-ba1", "ft104x-ba1", "ft97-ba1"))
+    for folder in streams, witness, ref:
+        folder.mkdir(mode=0o700)
+    drop = lab.audit.drop
+    _write(streams, "build", f"{drop.TARGET} {drop.BINARY}\n".encode())
+    pins = [_write(streams, name, b"synthetic-sentinel\n") for name in lab.audit.NAMES]
+    anchor = _write(witness, "summary.json", encode({}))
+    baseline = _write(ref, "summary.json", encode(bad))
+    record = lab.store.record
+    observed = []
+
+    def decode(raw, reason):
+        if reason == "ft117_reference":
+            observed.append(sha(raw))
+        return record(raw, reason)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid seal reached input selection")
+
+    monkeypatch.setattr(lab.store, "record", decode)
+    monkeypatch.setattr(lab.onset, "_input", forbidden)
+    monkeypatch.setattr(lab.audit, "run", forbidden)
+    assert lab.main([str(root), baseline, "1", anchor, *pins]) == 2
+    assert capsys.readouterr() == ("", "ft117_invalid\n")
+    assert observed == [baseline]
+    assert not (root / "ft117-ba1-1").exists()
