@@ -143,6 +143,14 @@ def test_consumes_only_real_frames_after_the_native_close():
     assert estimate(26, high=(29, 30)) == ("quiet", 24, "quiet")
 
 
+def test_probes_cannot_use_a_shorter_or_longer_vad_series():
+    wave = np.frombuffer(bytes(4 * 29 * F), dtype="<f4")
+    entry = dict(begin=F, end=5 * F, key=sha(wave[F : 5 * F]))
+    for count in (4, 28, 30):
+        with pytest.raises(Invalid, match="^ft58v_pcm$"):
+            t._estimate(wave, frames(count, ()), entry)
+
+
 @pytest.fixture
 def sample(bank, sealed):
     (cases, ledger, baseline, items), scores, _, _ = bank

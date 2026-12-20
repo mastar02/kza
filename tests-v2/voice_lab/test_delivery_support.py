@@ -343,3 +343,28 @@ def test_pair_gain_requires_the_recipe_or_a_real_peak_cap():
     with pytest.raises(Invalid):
         d._pair(track(550), track(550), "far")
     assert d._pair(track(26870), track(26870), "far")
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        ([], []),
+        ([0, 0], [0, 0]),
+        ([0, 1], [0, 1]),
+        ([220], [64, 0]),
+        ([220, 0], [0, 64]),
+    ],
+)
+def test_gain_pair_needs_aligned_support_above_both_error_bounds(a, b):
+    def track(data):
+        x = np.array(data, dtype=float)
+        return d._Track(x, np.zeros_like(x), x, 2, 0)
+
+    with pytest.raises(Invalid, match="^ft66h_pair_support$"):
+        d._pair(track(a), track(b), "far")
+
+
+def test_fractional_tail_window_retains_only_the_first_full_block():
+    signal = np.r_[np.zeros(320), np.full(223, 12000.0)]
+    assert d._activity(signal, 0, None, False)["active48"] == 0
+    assert d._activity(signal, 0, None, True)["active48"] == 1

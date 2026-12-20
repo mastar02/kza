@@ -123,6 +123,12 @@ def _pair(near, other, profile):
     x, y = near.direct, other.direct
     if x is None or y is None:
         return False
+    require(
+        x.ndim == y.ndim == 1
+        and x.size == y.size > 0
+        and np.any((np.abs(x) > near.error) & (np.abs(y) > other.error)),
+        "ft66h_pair_support",
+    )
     error = near.error + other.error
     mask = x != 0
     amp = np.abs(x[mask])
