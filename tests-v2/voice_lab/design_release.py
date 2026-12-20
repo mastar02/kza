@@ -25,12 +25,14 @@ TARGETS = {
         git="96b0f0c69990ec072072ddc8bed7b7758a06dc02",
         sha256="b3a81ae61537f0e5ba9a066c6505c0e88bf275177e554e86c6fe6a1a8c684aa7",
     ),
-    # LP134 is an experimental journey binary with the .61 replies.
+    # LP134 uses the PJ87 scoring policy. Native builds are verified separately.
     "134": dict(
         git="609683445f465518d669a9d0d10b3ac6b3207590",
         sha256="b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd",
     ),
 }
+# Adding a binary alone must not assign it a legacy scoring policy.
+_ORACLES = {"60": "FJ1", "61": "PJ87", "134": "PJ87"}
 
 
 def _oracle61(case, initial):
@@ -63,7 +65,9 @@ def _analyze61(root, cases, rows, asr):
 
 def run(root: Path, version: str, pins: list[str], verify: str | None = None) -> str:
     require(type(version) is str and version in TARGETS, "vd_release_version")
-    updated = version in ("61", "134")
+    oracle = _ORACLES.get(version)
+    require(oracle in ("FJ1", "PJ87"), "vd_release_version")
+    updated = oracle == "PJ87"
     # The VD54 driver manifest covers voice_design_*.py. Bind these extra
     # analysis dependencies explicitly, without changing the original producer.
     modules = [Path(__file__), Path(outcomes.fj.__file__)]
@@ -84,7 +88,7 @@ def run(root: Path, version: str, pins: list[str], verify: str | None = None) ->
             historical=True,
             concurrent_abba=False,
             versions=dict(a="52", b=version),
-            oracles=dict(a="FJ1", b="PJ87" if updated else "FJ1"),
+            oracles=dict(a="FJ1", b=oracle),
             analyzer={p.name: exp.digest(p) for p in modules},
         ),
         analyze_b=_analyze61 if updated else None,
@@ -95,7 +99,7 @@ def main(argv=None):
     parser = exp.Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("root", type=Path)
     parser.add_argument(
-        "--version", required=True, action="append", choices=tuple(TARGETS)
+        "--version", required=True, action="append", choices=tuple(_ORACLES)
     )
     parser.add_argument("--pins", required=True, action="append", nargs=20)
     parser.add_argument("--verify", action="append")

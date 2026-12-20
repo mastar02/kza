@@ -6,6 +6,7 @@ import json
 import numpy as np
 import pytest
 
+import design_release as design
 from experiment import Invalid
 from fresh_bank import to_wave
 import function_journey as fj
@@ -25,8 +26,18 @@ QUIET_GIT = "609683445f465518d669a9d0d10b3ac6b3207590"
 QUIET_PIN = "b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd"
 
 
-def test_only_the_exact_native_pair_can_select_the_new_guides():
-    assert p._registry() == {NEW_GIT: NEW_PIN, QUIET_GIT: QUIET_PIN}
+def test_journey_and_design_select_the_same_pinned_reply_policies():
+    # Cross-check the two independent readers. The artifacts themselves
+    # are verified on the native host, never by a simulated receipt.
+    assert design.TARGETS["60"] == dict(git=OLD, sha256=p.pair.NATIVES[OLD])
+    assert design._ORACLES == {"60": "FJ1", "61": "PJ87", "134": "PJ87"}
+    assert design.TARGETS["61"] == dict(git=NEW_GIT, sha256=NEW_PIN)
+    assert design.TARGETS["134"] == dict(git=QUIET_GIT, sha256=QUIET_PIN)
+    assert p._registry() == {
+        target["git"]: target["sha256"]
+        for version, target in design.TARGETS.items()
+        if design._ORACLES[version] == "PJ87"
+    }
     assert not p._registry().keys() & p.pair.NATIVES.keys()
 
 
@@ -78,14 +89,16 @@ def test_control_with_guidance_keeps_exposure_through_route_classification(
     assert not any(result["bits"][k] for k in ("reply", "success", "effect"))
 
 
-def _acquire(root, cases, signals, name, git, guides, order):
+def _acquire(
+    root, cases, signals, name, git, guides, order, *, arm="reference", batch=0
+):
     target = dict(
         git=git,
         sha256=(p.pair.NATIVES | p._registry())[git],
         test=p.inputs.TEST,
         path="target/release/deps/voice_lab-" + "0" * 16,
     )
-    opts = dict(p.inputs.DEFAULTS, order=order)
+    opts = dict(p.inputs.DEFAULTS, order=order, arm=arm, batch=batch)
     schedule = p.inputs.schedule(cases, opts)
     rows, calls = [], []
     for case in schedule:
@@ -150,7 +163,7 @@ def series(tmp_path_factory):
     rows = [r for split in fj.SPLITS for r in _manifest(split)]
     signals = {}
     for c in rows:
-        if fj._annotation(c)["cohort"] != "reference":
+        if fj._annotation(c)["cohort"] not in ("reference", "variant"):
             continue
         ramp = np.arange(c["samples"], dtype="<i2") + np.int16(c["seed"] % 32768)
         signals[c["id"]] = ramp.astype("<f4") / 32768
@@ -159,7 +172,7 @@ def series(tmp_path_factory):
         folder = root / c["split"]
         folder.mkdir(mode=0o700, exist_ok=True)
         (folder / (c["id"] + ".wav")).write_bytes(raw)
-    assert len(signals) == 80
+    assert len(signals) == 80 + 142
     cases, info = fj._matrix(rows)
     reader = registry()["identity"]
     with pytest.MonkeyPatch.context() as patch:
@@ -179,9 +192,31 @@ def series(tmp_path_factory):
                 ("lp134", QUIET_GIT, NEW, "forward"),
                 ("lp134-reverse", QUIET_GIT, NEW, "reverse"),
                 ("stale", NEW_GIT, fj._REPLIES, "forward"),
+                ("lp134-stale", QUIET_GIT, fj._REPLIES, "forward"),
                 ("future", OLD, NEW, "forward"),
             )
         }
+        for name, git, order in (
+            ("variant61", NEW_GIT, "forward"),
+            ("variant134", QUIET_GIT, "forward"),
+            ("variant134-reverse", QUIET_GIT, "reverse"),
+        ):
+            specs[name] = []
+            for i in range(2):
+                specs[name].extend(
+                    _acquire(
+                        root,
+                        cases,
+                        signals,
+                        f"{name}-{i}",
+                        git,
+                        NEW,
+                        order,
+                        arm="variant",
+                        batch=i,
+                    )
+                )
+        del signals
         yield root, cases, specs
 
 
@@ -192,6 +227,7 @@ def series(tmp_path_factory):
         ("candidate", "reverse"),
         ("old", "lp134"),
         ("candidate", "lp134"),
+        ("lp134", "candidate"),
         ("lp134", "lp134-reverse"),
     ],
 )
@@ -219,11 +255,15 @@ def test_cli_replay_full_arms_and_provenance(series, a, b, capsys):
     assert result["asr_sha256"] == p.pair.READS
     repeat = b in ("reverse", "lp134-reverse")
     assert result["repetition"] is result["order_changed"] is repeat
-    if b.startswith("lp134"):
-        assert (result["after"]["binary"], result["after"]["sha256"]) == (
-            QUIET_GIT,
-            QUIET_PIN,
+    for side, name in (("before", a), ("after", b)):
+        git, digest = (
+            (OLD, p.pair.NATIVES[OLD])
+            if name == "old"
+            else (QUIET_GIT, QUIET_PIN)
+            if name.startswith("lp134")
+            else (NEW_GIT, NEW_PIN)
         )
+        assert (result[side]["binary"], result[side]["sha256"]) == (git, digest)
     assert result["synthetic_only"] and not result["production_authorized_by_report"]
     assert result["delta"]["n"] == 80
     assert result["delta"]["changed"] == result["routes"]["changed"] == 0
@@ -242,16 +282,20 @@ def test_cli_replay_full_arms_and_provenance(series, a, b, capsys):
     assert result["after"]["incomplete_light_correction"] == dict(
         turns=0, positions=[], digest=sha(encode([]))
     )
-    assert all(encode(text).strip() not in raw for text in NEW.values())
+    # Look inside the serialized values too, including text with a prefix.
+    visible = json.dumps(result, ensure_ascii=False)
+    texts = {c["text"] for c in cases.values() if c["cohort"] == "reference"}
+    texts.update(NEW.values())
+    texts.update(fj._REPLIES.values())
+    assert all(text not in visible for text in texts)
     with pytest.raises(Invalid):
         p.publish(root, label, specs[a], specs[b])
     assert path.read_bytes() == raw
-    if a == "old":
-        edited = encode(dict(result, prompt_reference_sha256="0" * 64))
-        path.write_bytes(edited)
-        with pytest.raises(Invalid, match="pj_result"):
-            p.publish(root, label, specs[a], specs[b], verify=sha(edited))
-        assert path.read_bytes() == edited
+    edited = encode(dict(result, prompt_reference_sha256="0" * 64))
+    path.write_bytes(edited)
+    with pytest.raises(Invalid, match="pj_result"):
+        p.publish(root, label, specs[a], specs[b], verify=sha(edited))
+    assert path.read_bytes() == edited
 
 
 def _loaded(series, side="candidate"):
@@ -264,6 +308,7 @@ def _loaded(series, side="candidate"):
     ("left", "right", "stale"),
     [
         ("old", "stale", "after"),
+        ("candidate", "lp134-stale", "after"),
         ("future", "candidate", "before"),
     ],
 )
@@ -279,6 +324,30 @@ def test_crossed_guide_is_neither_credit_nor_an_observed_clarification(
         assert result["delta"]["bits"][bit][direction] == 16
     if stale == "after":
         assert result["discard"] and "lost_success" in result["blockers"]
+
+
+def test_variant_batches_must_share_build_order_and_calendar(series):
+    root, cases, specs = series
+    forward = [k for k, c in cases.items() if c["cohort"] == "variant"]
+    # Each complete pair passes full reconstruction, including both schedules.
+    for name in ("variant61", "variant134", "variant134-reverse"):
+        paths = p._inputs(root, specs[name])
+        meta, _, readings = p._candidate(root, cases, paths)
+        assert [len(p.run.verified(root, *path, cases)[1]) for path in paths] == [
+            80,
+            62,
+        ]
+        assert list(readings) == (
+            forward[::-1] if name.endswith("-reverse") else forward
+        )
+        assert meta["binary"] == (NEW_GIT if name == "variant61" else QUIET_GIT)
+
+    first, second = specs["variant134"]
+    before, after = specs["variant61"]
+    _, reverse = specs["variant134-reverse"]
+    for mixed in ([before, second], [first, after], [first, reverse], [second, first]):
+        with pytest.raises(Invalid, match="^pj_batches$"):
+            p._candidate(root, cases, p._inputs(root, mixed))
 
 
 def test_lp134_cannot_mix_revision_and_binary_with_prior_builds(series):
@@ -414,6 +483,10 @@ def test_reject_duplicate_series_cross_order_and_extra_cli_switches(series, caps
     root, _, specs = series
     for a, b, code in (
         ("old", "old", "pj_unique"),
+        ("lp134", "lp134", "pj_unique"),
+        ("lp134", "old", "pj_origin"),
+        ("old", "lp134-reverse", "fj_pair_confound"),
+        ("lp134", "reverse", "fj_pair_confound"),
         ("old", "reverse", "fj_pair_confound"),
         ("candidate", "lp134-reverse", "fj_pair_confound"),
         ("candidate", "old", "pj_origin"),

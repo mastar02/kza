@@ -1,6 +1,7 @@
 """VD60-U / VD61-U / LP134. Numeric signals and the VD54-R receipt doubles only."""
 
 from copy import deepcopy
+import json
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -108,13 +109,16 @@ def test_cli_versions_and_only_authenticated_b_observes_new_vocabulary(
 
 
 def test_lp134_is_the_exact_synthetic_build():
+    assert lab.TARGETS.keys() == lab._ORACLES.keys() == {"60", "61", "134"}
     assert lab.TARGETS["134"] == dict(
         git="609683445f465518d669a9d0d10b3ac6b3207590",
         sha256="b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd",
     )
 
 
-@pytest.mark.parametrize(("version", "other"), [("61", "60"), ("134", "61")])
+@pytest.mark.parametrize(
+    ("version", "other"), [("61", "60"), ("134", "61"), ("61", "134"), ("134", "60")]
+)
 @pytest.mark.parametrize(
     "bad", ["git", "sha256", "both", "left", "reverse", "block", "asr", "producer"]
 )
@@ -161,15 +165,29 @@ def test_lp134_series_cannot_be_relabelled_as_61(campaign):
     root, old = campaign
     pins = _split(root, old, "134")
     for i in range(5, 15):
-        _folder(root, i, "134").rename(_folder(root, i, "61"))
+        renamed = _folder(root, i, "134").rename(_folder(root, i, "61"))
+        _, _, index = complete.runner.verified(root, renamed, pins[i])
+        assert lab.TARGETS["134"].items() <= index["binary"].items()
     with pytest.raises(Invalid, match="^vd54u_identity$"):
         lab.run(root, "61", pins)
     assert not _output(root, "61").exists()
 
 
+def test_unassigned_target_has_no_default_reply_policy(monkeypatch, tmp_path):
+    # The binary registry alone must never silently select FJ1.
+    monkeypatch.setitem(lab.TARGETS, "999", dict(git="a" * 40, sha256="1" * 64))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unassigned target reached comparison")
+
+    monkeypatch.setattr(complete, "_sealed", unexpected)
+    with pytest.raises(Invalid, match="^vd_release_version$"):
+        lab.run(tmp_path, "999", [])
+
+
 def test_cli_is_closed_to_target_and_version_overrides(campaign, capsys):
     root, old = campaign
-    for version in (61, 134, True, None, "061", "0134", "58", "62", "64"):
+    for version in (61, 134, True, None, "131", "061", "0134", "58", "62", "64"):
         with pytest.raises(Invalid, match="vd_release_version"):
             lab.run(root, version, old)
     argv = _args(root, "60", old)
@@ -300,6 +318,10 @@ def test_full_paired_totals_do_not_hide_equal_gains_and_losses(
     with TemporaryDirectory(dir=tmp_path.resolve()) as tmp:
         root = Path(tmp)
         old = _guide_batches(root, references, monkeypatch)
+        texts = {c["text"] for _, c, _, _ in vd._grid() if c["expected"] in NEW}
+        assert texts
+        texts.update(NEW.values())
+        texts.update(vd.fj._REPLIES[k] for k in NEW)
         for version in ("60", "61", "134"):
             updated = version in ("61", "134")
             pins = _split(root, old, version)
@@ -325,4 +347,6 @@ def test_full_paired_totals_do_not_hide_equal_gains_and_losses(
                     before=6, after=6, gained=count, lost=count
                 )
                 assert stats["controls"]["total"]["changed"] == 0
-            assert b"blind-vd54" not in encode(data)
+            visible = json.dumps(data, ensure_ascii=False)
+            assert "blind-vd54" not in visible
+            assert all(text not in visible for text in texts)
