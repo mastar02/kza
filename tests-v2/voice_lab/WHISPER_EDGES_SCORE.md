@@ -42,6 +42,27 @@ python -m whisper_edges_score "$L" "$BIN" "$ENC" "$READ" --verify "$SCORE"
    diferencia aun si los recuentos agregados coinciden. La comprobación
    de los padres no genera nuevos tokens.
 
+## Reproducción con un evaluador corregido
+
+El encabezado del lector guarda la huella de la matriz de solapamientos.
+El evaluador calcula la misma huella a partir del inventario y exige que
+coincida con la del protocolo. La versión inicial comparaba el objeto
+completo con la cadena de la huella y no generaba un informe válido.
+Se conservaron tanto la caché de codificación como las lecturas selladas.
+
+Para volver a evaluar una corrida anterior, mantener su checkout limpio
+y el binario original. Verificar la revisión y las huellas de ambos
+checkouts. El evaluador corregido debe provenir de un checkout que
+difiera sólo en este archivo, su programa y sus pruebas. Desde el directorio
+del laboratorio productor, mantener su ruta al principio de `PYTHONPATH`
+y ejecutar el archivo del evaluador con `python -BsuP`. Sustituir en los
+dos pasos de puntuación `-m whisper_edges_score` por la ruta absoluta al
+archivo corregido. Con `-P` los módulos importados pertenecen al productor.
+Confirmar la huella de `evaluator` en el índice junto con `source`,
+`overlap`, `encoder` y `reads`. La comprobación debe reconstruir las dos
+tablas completas sin volver a inferir. Para una corrida nueva se usa un
+único checkout.
+
 ## Interpretación
 
 En `words.json`, `all` conserva todas las posiciones. Las síntesis

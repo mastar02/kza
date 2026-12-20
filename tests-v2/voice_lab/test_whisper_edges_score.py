@@ -108,7 +108,10 @@ def parents(inventory, tables, bench, monkeypatch, tmp_path):
     cases, layout, overlap, keys, passes = inventory
     source = {"git": "9" * 40}
     evidence = dict(
-        metrics=tables[3], ledger=tables[3]["ledger"], source=source, overlap=overlap
+        metrics=tables[3],
+        ledger=tables[3]["ledger"],
+        source=source,
+        overlap=w._digest(overlap),
     )
     receipt = w._digest(evidence)
     monkeypatch.setattr(
@@ -118,6 +121,7 @@ def parents(inventory, tables, bench, monkeypatch, tmp_path):
         w.enc.inputs, "load", Mock(return_value=(None, layout, overlap))
     )
     monkeypatch.setattr(w.enc, "_catalog", Mock(return_value=keys))
+    monkeypatch.setattr(w.enc, "OVERLAP", w._digest(overlap))
     monkeypatch.setattr(w.enc, "_source", Mock(return_value=source))
     monkeypatch.setattr(w, "SCRIPTS", w._digest(cases))
     monkeypatch.setattr(w.words, "cases", Mock(return_value=cases))
@@ -141,8 +145,30 @@ def test_recomputed_from_two_sealed_parents_without_text_export(parents):
     assert not header["production_authorized_by_report"]
     assert header["outcomes"] == w._digest(w.route.inspect.return_value)
     assert header["reads"] == ledger
+    assert header["evaluator"] == w.exp.digest(w.Path(w.__file__).resolve())
+    assert header["overlap"] == w._digest(w.enc.inputs.load.return_value[-1])
     with pytest.raises(Invalid, match="wla6_new"):
         w.run(*parents)
+
+
+@pytest.mark.parametrize("alter", ["raw", "other_seal", "changed_input", "wrong_plan"])
+def test_verified_decoder_never_substitutes_overlap_evidence(parents, alter):
+    root, binary, encoder, _ = parents
+    _, keys, reads, evidence = w.read._flight.return_value
+    _, grid, overlap = w.enc.inputs.load.return_value
+    receipt = deepcopy(evidence)
+    if alter in {"changed_input", "wrong_plan"}:
+        w.enc.inputs.load.return_value = (None, grid, dict(overlap, extra=0))
+        if alter == "wrong_plan":
+            receipt["overlap"] = w._digest(w.enc.inputs.load.return_value[-1])
+    else:
+        receipt["overlap"] = overlap if alter == "raw" else "0" * 64
+    pin = w._digest(receipt)
+    w.read._flight.return_value = pin, keys, reads, receipt
+    with pytest.raises(Invalid, match="wla6_rebind"):
+        w.run(root, binary, encoder, pin)
+    w.route.inspect.assert_not_called()
+    assert not (root / w.REPORT).exists()
 
 
 def test_changed_router_result_is_not_hidden_by_equal_totals(parents, monkeypatch):
