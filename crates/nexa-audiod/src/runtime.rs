@@ -2689,6 +2689,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             }
         }
         if let Some(history) = &mut evidence {
+            // A pending secondary score owns no samples or claim. A
+            // primary crossing cancels that timer below, before prepare.
+            // Only a provisional recording, a submission or an actual
+            // delivery can compete for this audio. Keep all three fences.
             let clear = !speaking
                 && playback.as_ref().is_none_or(|p| p.reference.is_none())
                 && !follow_up_window_open
@@ -2697,7 +2701,6 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 && interrupted.frames.is_empty()
                 && provisional.is_none()
                 && standby.is_none()
-                && secondary.pending.is_none()
                 && delivered.0.load(Ordering::Acquire) == 0
                 && !onset.active();
             if !history.observe(
