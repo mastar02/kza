@@ -12,10 +12,9 @@ mod score;
 use super::*;
 use score::{Input, Snapshot};
 
-// Calibration at f20d9238. Replace None with Some(archive::Archive::enable_compact_audio)
-// when the test-only storage implementation is linked.
+// The A/A calibration remains a separate regression when B is linked.
 type Setup = fn(&mut archive::Archive);
-const CANDIDATE: Option<Setup> = None;
+const CANDIDATE: Option<Setup> = Some(archive::Archive::enable_compact_audio);
 const TICK: u64 = 14;
 const COMMAND: Clip = Clip {
     kind: DIRECT,
@@ -206,6 +205,11 @@ async fn compare(cycles: usize, bytes: usize, candidate: Option<Setup>) -> Resul
 #[tokio::test(start_paused = true)]
 async fn rw27_pilot() -> Result<(), BrainError> {
     compare(10, PILOT_BYTES, CANDIDATE).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_format_calibrates_the_archive_study() -> Result<(), BrainError> {
+    compare(10, PILOT_BYTES, None).await
 }
 
 #[tokio::test(start_paused = true)]
