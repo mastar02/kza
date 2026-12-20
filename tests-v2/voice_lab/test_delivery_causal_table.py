@@ -53,6 +53,10 @@ def test_no_closed_island_has_no_exposure(event):
 
 def test_missing_lead_is_not_synthetic_silence():
     ballot, event, tail = _ready()
+    assert table._gates(ballot, event._replace(onset=6), tail)["ipa", "immediate"] == (
+        True,
+        True,
+    )
     event = event._replace(onset=5)
     assert not any(any(v) for v in table._gates(None, event, tail).values())
     with pytest.raises(Invalid):
@@ -206,3 +210,17 @@ def test_inverted_grid_fails_before_scoring(trial):
     values["tape"] = dict(reversed(list(values["tape"].items())))
     with pytest.raises(Invalid):
         table.report(**values)
+
+
+@pytest.mark.parametrize("kind", ["two_of_three", "persistent"])
+def test_additional_veto_has_to_precede_an_adjacent_native_veto(kind):
+    hot = (1.0, 0.2)
+    quiet = (0.0, 0.01)
+    soft = (1.0, 0.001)
+    seq = [hot, quiet, hot, hot] if kind == "two_of_three" else [soft] * 3 + [hot, hot]
+    t = table.veto._observe([quiet] * 51 + seq, 41, 51)
+    assert t.combined.reason == kind and t.original.reason == "adjacent"
+    assert table._wait(t) == dict(immediate=True, original=False, combined=False)
+    changed = t.combined._replace(frames=t.original.frames)
+    with pytest.raises(Invalid):
+        table._wait(t._replace(combined=changed, **{kind: changed}))

@@ -352,6 +352,7 @@ def test_no_optimistic_fallback_when_one_projection_is_missing_or_invalid(data):
     for changes in (
         dict(key="0" * 64),
         dict(named=1),
+        dict(accepted=1),
         dict(requires_veto=0),
         dict(room="fake"),
         dict(text="Nexa"),
@@ -392,3 +393,14 @@ def test_full_reader_schedule_required(data):
     ):
         with pytest.raises(Invalid):
             v.votes(bad, outcomes, PART)
+
+
+@pytest.mark.parametrize(
+    "text", ["Nexa, apagá la luz para dormir", "Nexa, mejor apagá la luz"]
+)
+def test_even_a_possible_benign_word_costs_the_lexical_arm_a_vote(data, text):
+    for name in BASE:
+        _put(data, name, text)
+    result = v.votes(*data, PART)
+    assert result["majority"] == (None, None)
+    assert all(result["unanimous"])

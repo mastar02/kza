@@ -50,7 +50,13 @@ modelos en red, automatizaciones de la casa ni acciones.
    la sala correcta según FT58-S. Cualquier exposición en cualquiera de
    las pasadas cuenta para los riesgos, aunque la otra se abstenga.
    Separar los casos ya detectados por FJ2. No se añade este recuento
-   a los aciertos del sistema ni se permite una segunda ejecución.
+   a los aciertos del sistema. No hay una segunda acción doméstica.
+
+Las lecturas individuales, las parejas y la unanimidad se usan para medir
+también el riesgo de confiar en textos coincidentes que omiten una
+retractación o interpretan mal una negación. Sólo la mayoría añade el
+filtro léxico. Éste puede descartar expresiones legítimas como «para
+dormir» o «mejor apagá». Ningún brazo constituye una autorización.
 
 El tiempo desde el final marcado hasta el borde observado sólo mide el
 requisito de audio. No incluye los modelos, las colas, el arbitraje con
@@ -74,15 +80,17 @@ sello="$(python -BsuP -m delivery_causal_run "${args[@]}" --plan "$plan")"
 python -BsuP -m delivery_causal_run "${args[@]}" --verify "$sello"
 ```
 
-La primera etapa vuelve a unir los votos con cada grabación sin ejecutar
+Los seis sellos de los lectores, los del binario y los de FT67 y FT73
+deben ser distintos. La primera etapa vuelve a unir los votos con cada grabación sin ejecutar
 el binario. La segunda reproduce la tabla de FT73 y sus rutas antes de
 publicar en `ft75-causal1` los totales y el índice, sin textos ni ondas.
 La última repite las operaciones y exige igualdad de bytes. No se amplía
 la muestra por las dos pasadas, los ocho lectores ni las 18 condiciones.
 
 En cada celda, `either` exterior cuenta ondas habilitadas en alguna pasada
-y `both` en ambas. `audio_ms` abarca todas las segundas, incluso las que
-terminan antes del borde marcado. `complete` exige además cobertura del
+y `both` en ambas. `audio_ms` abarca todas las ondas de `both`, incluso las
+que terminan antes del borde marcado. Sus percentiles usan rango más
+próximo por exceso. `complete` exige además cobertura del
 guion. Dentro de cada lector, `repeated` mide coincidencia de categorías
 observables. Los destinos opacos pueden coincidir sin identificar el mismo
 aparato. `partial_light` cuenta una propuesta de cambio de luz con cobertura

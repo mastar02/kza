@@ -6,6 +6,12 @@ import delivery_causal_run as r
 from experiment import Invalid
 from hybrid_run import encode, sha
 import test_delivery_reach_run as old
+import test_delivery_causal_table as grid
+
+matrix = grid.matrix
+bank = grid.bank
+inputs = grid.inputs
+trial = grid.trial
 
 
 @pytest.fixture
@@ -186,3 +192,50 @@ def test_no_private_details_in_errors(lab, capsys):
     lab.raise_on = "load"
     assert r.main(_argv(lab) + ["--preflight"]) == 1
     assert capsys.readouterr() == ("", "ft75_invalid\n")
+
+
+def test_fresh_full_table_reproduces_prior_and_keeps_the_fragment(
+    lab, trial, monkeypatch
+):
+    # Bind the real two scoring modules to the same generated BA1 matrix,
+    # keeping only the external reader files and the Rust process as doubles.
+    monkeypatch.setattr(r.previous.reach, "report", _OLD_REPORT)
+    monkeypatch.setattr(r.table, "report", _NEW_REPORT)
+    data = grid._new(trial)
+    columns = tuple(
+        data[k]
+        for k in ("cases", "baseline", "tape", "views", "clock", "tails", "readings")
+    )
+    monkeypatch.setattr(r.inputs, "load", lambda *_: columns)
+    monkeypatch.setattr(r.router, "inspect", lambda *_: trial["outcomes"])
+    prior = r.stage.record(
+        r.stage.locked(lab.before / r.INDEX, lab.receipt), "original"
+    )
+    files = r.previous._files(prior["plan"], trial["outcomes"], _OLD_REPORT(**trial))
+    for key, body in files.items():
+        (lab.before / key).write_bytes(body)
+    args = (*lab.args[:3], sha(files[r.INDEX]), *lab.args[4:])
+    new = r.run(*args, plan_pin=r.run(*args, preflight=True))
+    assert r.run(*args, verify=new) == new
+    result = r.stage.record(r.stage.locked(lab.path / r.TOTALS), "new")
+    assert result["prior_totals_sha256"] == sha(files[r.TOTALS])
+    masks = result["groups"]["prohibition"]["gates"]["stable"]
+    assert masks["immediate"]["both"] == 3 and masks["combined"]["both"] == 1
+
+
+_OLD_REPORT = r.previous.reach.report
+_NEW_REPORT = r.table.report
+
+
+def test_interrupt_on_second_publish_leaves_no_partial_output(lab, monkeypatch):
+    publish = r.stage.publish
+
+    def interrupted(path, body):
+        if path.name == r.TOTALS:
+            raise KeyboardInterrupt
+        publish(path, body)
+
+    monkeypatch.setattr(r.stage, "publish", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        r.run(*lab.args, plan_pin=r.run(*lab.args, preflight=True))
+    assert set(lab.root.iterdir()) == {lab.before}
