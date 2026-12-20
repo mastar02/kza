@@ -147,6 +147,12 @@ def _column(cases, baseline, sources, expected, passes, view, rows):
             complete_partial=row["complete"] and not bits["coverage"],
             no_turn=not row["turn"],
         )
+        require(
+            all(type(v) is bool for v in bits.values())
+            and all(row[f] is bits[f] for f in row.keys() & bits.keys())
+            and set(_PAIRED) <= (row.keys() | bits.keys()),
+            "ft64e_fields",
+        )
         projected[k] = bits
     return _Column(rows, projected)
 

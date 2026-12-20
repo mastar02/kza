@@ -166,10 +166,10 @@ def _folder(root, pilot):
     return root / ("ft64-pilot1" if pilot else "ft64-run1")
 
 
-def _stored(folder, seal, pilot):
+def _stored(folder, seal, pilot, *, names=FILES):
     require(provenance.digest(seal), "ft64_pin")
     node = stage.private(folder, folder=True)
-    entries = {k: folder / k for k in (INDEX, *FILES)}
+    entries = {k: folder / k for k in (INDEX, *names)}
     require({p.name for p in folder.iterdir()} == entries.keys(), "ft64_files")
     stamps = exp.stamps(entries)
     index = stage.locked(entries[INDEX], seal)
@@ -179,7 +179,7 @@ def _stored(folder, seal, pilot):
         and manifest.get("pilot") is pilot
         and index == encode(manifest)
         and type(manifest.get("outputs")) is dict
-        and manifest["outputs"].keys() == set(FILES),
+        and manifest["outputs"].keys() == set(names),
         "ft64_manifest",
     )
     files = {INDEX: index}
