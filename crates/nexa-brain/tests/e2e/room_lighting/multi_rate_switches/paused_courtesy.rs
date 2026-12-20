@@ -19,6 +19,13 @@ const OFF: (&str, &str) = (
 enum Boundary {
     Inclusive,
     Wake,
+    HighWake,
+    InvalidWake,
+    LowCompression,
+    HighCompression,
+    InvalidCompression,
+    MinCompression,
+    UpperLimits,
     Logprob,
     Silence,
     Late,
@@ -58,6 +65,17 @@ async fn at_boundary((primary, second): (&str, &str), boundary: Boundary) -> Res
     match boundary {
         Inclusive => {}
         Wake => clip.wake_score = clip.wake_score.next_down(),
+        HighWake => clip.wake_score = 1.0_f32.next_up(),
+        InvalidWake => clip.wake_score = f32::NAN,
+        LowCompression => read.compression_ratio = 0.1_f32.next_down(),
+        HighCompression => read.compression_ratio = 2.0_f32.next_up(),
+        InvalidCompression => read.compression_ratio = f32::NAN,
+        MinCompression => read.compression_ratio = 0.1,
+        UpperLimits => {
+            clip.wake_score = 1.0;
+            read.compression_ratio = 2.0;
+            clip.rms = 1.0;
+        }
         Logprob => read.avg_logprob = read.avg_logprob.next_down(),
         Silence => read.no_speech_prob = read.no_speech_prob.next_up(),
         Late => clip.captured_at_unix_ms += 1,
@@ -72,8 +90,13 @@ async fn at_boundary((primary, second): (&str, &str), boundary: Boundary) -> Res
         Infinite => clip.rms = f32::INFINITY,
     }
     h.capture_scripted_at(clip, 5_120 * 16, vec![read]).await?;
-    let accepted = boundary == Inclusive;
+    let accepted = matches!(boundary, Inclusive | MinCompression | UpperLimits);
     verify_turn(&mut events, &id, accepted).await?;
+    assert_eq!(
+        h.tail.requests.lock().await.len(),
+        usize::from(accepted),
+        "{id}"
+    );
     let expected: &[&str] = if accepted {
         assert_eq!(
             receive(&mut h.spoken).await?,
@@ -177,4 +200,96 @@ async fn a_pause_cannot_hide_a_different_or_broken_reading() -> Result {
     assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
     h.stop().await?;
     verify_posts(&ha, &[]).await
+}
+
+// VF144. A pause never changes the evidence required by the common gate.
+#[tokio::test]
+async fn vf144_ordinary_and_paused_clitics_share_the_same_evidence_limits() -> Result {
+    use Boundary::*;
+    let ordinary = ("Nexa, prendeme la luz.", CLITIC.1);
+    for boundary in [
+        HighWake,
+        InvalidWake,
+        LowCompression,
+        HighCompression,
+        InvalidCompression,
+        MinCompression,
+        UpperLimits,
+    ] {
+        at_boundary(ordinary, boundary).await?;
+        at_boundary(CLITIC, boundary).await?;
+    }
+    for boundary in [Zero, Negative, NonFinite, Infinite] {
+        at_boundary(ordinary, boundary).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn vf144_modal_words_and_malformed_commas_are_not_paused_imperatives() -> Result {
+    let (mut h, ha) = setup_fixture(Mode::Healthy, true, 1, true).await?;
+    let mut events = room_events(&mut h).await?;
+    for (on, ordinary, modal, verb) in [
+        (true, ASK_ON, "Nexa… podés prender la luz.", "prendé"),
+        (false, ASK_OFF, "Nexa… podés apagar la luz.", "apagá"),
+    ] {
+        // Only the misplaced comma differs. Folding the words hides the error.
+        let imperative = format!("Nexa… {verb} la luz, por favor.");
+        let broken = format!("Nexa… {verb}, la luz, por favor.");
+        let (imperative, broken) = (imperative.as_str(), broken.as_str());
+        let before = h.tail.requests.lock().await.len();
+        for (i, (a, b, gate)) in [
+            (modal, "", "missing_verifier"),
+            (modal, modal, "outside_pattern"),
+            (modal, ordinary, "outside_pattern"),
+            (ordinary, modal, "outside_pattern"),
+            (modal, imperative, "tokens_disagree"),
+            (imperative, modal, "tokens_disagree"),
+            (broken, broken, "outside_pattern"),
+            (broken, imperative, "outside_pattern"),
+            (imperative, broken, "outside_pattern"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("vf144-{on}-{i}");
+            h.capture_clip(a, multi_rate_clip(&h, &id, b)).await?;
+            let row: Value =
+                serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+            assert_eq!(row["admitted"], false, "{id}");
+            assert_eq!(row["reason"], "unverified_multi_rate_wake", "{id}");
+            assert_eq!(row["multi_rate_gate"], gate, "{id}");
+            assert!(row["transcript"].is_null() && row["normalized"].is_null());
+        }
+        assert_eq!(h.tail.requests.lock().await.len(), before);
+        verify_lamp(&mut h, !on).await?;
+        assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
+        // With the same authorization and both ordinary surfaces, the modal is valid.
+        let id = format!("ordinary-{on}");
+        h.capture_clip(ordinary, multi_rate_clip(&h, &id, ordinary))
+            .await?;
+        verify_turn(&mut events, &id, true).await?;
+        assert_eq!(h.tail.requests.lock().await.len(), before + 1);
+        let reply = if on {
+            "Luz encendida en el escritorio."
+        } else {
+            "Luz apagada en el escritorio."
+        };
+        assert_eq!(receive(&mut h.spoken).await?, reply);
+        h.playback().await?;
+        verify_lamp(&mut h, on).await?;
+        h.clock.advance(12);
+    }
+    h.stop().await?;
+    verify_posts(&ha, &["turn_on", "turn_off"]).await
+}
+
+#[tokio::test]
+async fn vf144_same_paused_imperatives_need_the_operation_grant_and_unique_owner() -> Result {
+    // Positive controls for both comma mutations, with opposite-only and shared controls.
+    for (on, verb) in [(true, "prendé"), (false, "apagá")] {
+        let text = format!("Nexa… {verb} la luz, por favor.");
+        verify_switch_policy(&text, &text, on).await?;
+    }
+    Ok(())
 }
