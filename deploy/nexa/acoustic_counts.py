@@ -114,22 +114,25 @@ def _reads(raw, trials, paired, counts):
     if a != "unavailable" or b != "unavailable":
         return
     counts["without_reads"] += 1
-    counts["without_reads_paired"] += int(paired)
+    if paired:
+        counts["without_reads_paired"] += 1
     stored = []
-    pending = False
+    pending = absent = False
     for name, trial in zip(PROFILES, trials, strict=True):
         state = trial["trial_state"]
         counts[f"without_reads_{name}_{state}"] += 1
         if state == "done":
             stored.append(name)
-            counts[f"without_reads_{name}_sustained"] += int(
-                trial["trial_signal"] == "sustained"
-            )
+            if trial["trial_signal"] == "sustained":
+                counts[f"without_reads_{name}_sustained"] += 1
         pending |= state == "pending"
-    # No result yet is different from no stored text after all available
-    # attempts. Only the latter can be assigned to an exclusive category.
+        absent |= state == "absent"
+    # Restrict only/none/multiple to four terminal observations. An absent
+    # channel never competed. Partition rows pending first, then absent.
     if pending:
         counts["without_reads_pending"] += 1
+    elif absent:
+        counts["without_reads_absent"] += 1
     elif not stored:
         counts["without_reads_none_done"] += 1
     elif len(stored) == 1:
@@ -366,6 +369,8 @@ def collect(
     commands into the observed origin groups. Never retry a weaker projection.
     Adding read_coverage=True requires PX3 and counts the intersection of
     two unavailable rereads with stored trial states, even without pair data.
+    Only rows with four terminal trials contribute to exclusive outcomes.
+    Individual trial counts apply regardless of the other trials' states.
     """
     try:
         _need(type(command_origin) is type(read_coverage) is bool)
