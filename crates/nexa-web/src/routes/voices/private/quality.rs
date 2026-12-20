@@ -2,7 +2,7 @@
 use super::{Panel, Value, json, page_for_panel, query, take_panel};
 use crate::routes::voices::filter_capture_query;
 
-const CAPABILITIES: [&str; 12] = [
+const CAPABILITIES: [&str; 13] = [
     "ambient_signals",
     "signal_windows",
     "paired_windows",
@@ -15,6 +15,7 @@ const CAPABILITIES: [&str; 12] = [
     "signal_bands",
     "acoustic_only",
     "command_origin",
+    "read_coverage",
 ];
 // Readers of the full page. Acoustic panels have disjoint response schemas.
 pub(super) const PANELS: [Panel; 11] = [
@@ -37,7 +38,11 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
     let bare = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
     let negotiated: Vec<_> = PANELS
         .into_iter()
-        .chain([Panel::AcousticOnly, Panel::CommandOrigin])
+        .chain([
+            Panel::AcousticOnly,
+            Panel::CommandOrigin,
+            Panel::ReadCoverage,
+        ])
         .collect();
     for mask in 0u32..(1 << CAPABILITIES.len()) {
         let mut body = bare.clone();
@@ -47,7 +52,7 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
             }
         }
         // The literal branch has exactly one admissible prefix. Exercise it
-        // against all subsets, including both incompatible acoustic options.
+        // against all subsets, including all incompatible acoustic options.
         let mut spanish = body.clone();
         spanish["spanish_pair"] = json!(true);
         for key in ["literal_probe", "cap_levels"] {
@@ -144,10 +149,16 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
     // Private queries accept only scalar fields. An object in room_id
     // tests the type check, not detection of a private key at depth.
     for panel in [
+        Panel::ReadCoverage,
         Panel::CommandOrigin,
         Panel::AcousticOnly,
         Panel::SignalBands,
     ] {
+        if panel == Panel::CommandOrigin
+            && let Some(fields) = complete.as_object_mut()
+        {
+            fields.remove("read_coverage");
+        }
         if panel == Panel::AcousticOnly
             && let Some(fields) = complete.as_object_mut()
         {
@@ -197,6 +208,9 @@ fn ordinary_filters_reject_private_keys_even_in_otherwise_ignored_metadata() {
         "signal_bands",
         "acoustic_only",
         "command_origin",
+        "read_coverage",
+        "second",
+        "third",
         "bands",
     ] {
         let mut nested = plain.clone();
@@ -258,6 +272,7 @@ fn quality_indicators_are_optional_and_only_exposed_to_the_asking_client() {
     }
     assert!(project(&r, Panel::AcousticOnly).is_none());
     assert!(project(&r, Panel::CommandOrigin).is_none());
+    assert!(project(&r, Panel::ReadCoverage).is_none());
     for n in 1..=8 {
         let r = with_code(&json!(n));
         let doc = json!({"rows":[r]});

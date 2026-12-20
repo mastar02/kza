@@ -6,6 +6,8 @@ use super::super::{PAGE, Panel, SAFE_INTEGER, page_for_panel, quality::PANELS};
 use super::{BAD_UPSTREAM, Result, Value, json};
 use crate::routes::voices::projection;
 
+mod coverage;
+
 fn origin_page(doc: Value) -> Result<Value> {
     page_for_panel(doc, "fixture", 0, 80, Panel::CommandOrigin)
 }
@@ -173,8 +175,12 @@ fn project(doc: Value) -> Result<Value> {
 }
 
 fn reject(doc: Value) {
+    assert_bad_upstream(project(doc));
+}
+
+fn assert_bad_upstream(result: Result<Value>) {
     assert_eq!(
-        project(doc).err().map(|e| (e.0, e.1)),
+        result.err().map(|e| (e.0, e.1)),
         Some((BAD_UPSTREAM.0, BAD_UPSTREAM.1))
     );
 }
@@ -200,12 +206,31 @@ fn acoustic_is_disjoint_from_every_text_page_and_omits_room_and_time() {
     {
         assert!(page_for_panel(doc.clone(), "fixture", 0, 80, reader).is_err());
     }
-    for panel in [Panel::AcousticOnly, Panel::CommandOrigin] {
+    for panel in [
+        Panel::AcousticOnly,
+        Panel::CommandOrigin,
+        Panel::ReadCoverage,
+    ] {
         let mut valid = doc.clone();
-        if panel == Panel::CommandOrigin {
+        if panel != Panel::AcousticOnly {
             valid["rows"][0]["command_origin"] = json!("direct");
         }
+        if panel == Panel::ReadCoverage {
+            valid["rows"][0]["read_coverage"] = json!({"second":"done","third":"pending"});
+        }
         assert!(page_for_panel(valid.clone(), "fixture", 0, 80, panel).is_ok());
+        if panel == Panel::ReadCoverage {
+            for (key, value) in [
+                ("room_id", json!("fixture")),
+                ("at_ms", json!(80_000)),
+                ("index", json!(41)),
+                ("text", json!("fixture")),
+            ] {
+                let mut leak = valid.clone();
+                leak["rows"][0]["read_coverage"][key] = value;
+                assert_bad_upstream(page_for_panel(leak, "fixture", 0, 80, panel));
+            }
+        }
         for path in ["/rows/0", "/rows/0/trial_coverage/0"] {
             for (field, value) in [
                 ("literal_probe", json!({"label":1,"band":2})),
@@ -556,9 +581,22 @@ fn no_acoustic_metadata_even_nested_in_an_older_panel_envelope() {
             let mut bad = text_row.clone();
             bad.pointer_mut(path).unwrap()["rounding_contrast"] = json!("live");
             assert!(!read(json!({"rows":[bad]})));
+            let mut bad = text_row.clone();
+            bad.pointer_mut(path).unwrap()["read_coverage"] =
+                json!({"second":"done","third":"done"});
+            assert!(!read(json!({"rows":[bad]})));
+        }
+        // The envelope accepts generic metadata. A single nested key
+        // changes the result, even when the page has no rows.
+        let mut doc = json!({"rows":[], "info":[{"nested":[{"diagnostic":"done"}]}]});
+        assert!(read(doc.clone()));
+        for name in ["read_coverage", "second", "third"] {
+            doc["info"][0]["nested"][0] = json!({(name):"done"});
+            assert_bad_upstream(page_for_panel(doc.clone(), "fixture", 0, 80, panel));
         }
         assert!(read(json!({"rows":[], "info":[{"diagnostic":1}]})));
         for name in [
+            "read_coverage",
             "command_origin",
             "acoustic_only",
             "channel_contrast",
