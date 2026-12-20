@@ -147,7 +147,8 @@ def test_reject_changes_around_preflight(setup, bad):
         h.fail = "drift"
     else:
         header["identity"]["default_beam"] = 5
-    with pytest.raises(Invalid):
+    error = "ft64_changed" if bad in ("code", "weights", "engine") else "ft64_signals"
+    with pytest.raises(Invalid, match=f"^{error}$"):
         run._end(h.root, first, header, data)
     assert not h.decodes
 
@@ -269,7 +270,57 @@ def test_interrupted_second_pass_never_publishes(setup, monkeypatch, capsys):
     assert run.main([str(h.root), "--pilot"]) == 1
     assert logging.root.manager.disable == level
     assert turns == [True] and not run._folder(h.root, True).exists()
-    assert capsys.readouterr() == ("", "")
+    assert capsys.readouterr() == ("", "ft64_failed\n")
+
+
+def test_cli_sends_only_closed_diagnostics(setup, monkeypatch, capsys):
+    path = str(setup.root)
+    assert run.main([path, "--pilot", "--preflight"]) == 0
+    out, err = capsys.readouterr()
+    assert run.provenance.digest(out.strip()) and not err
+    with pytest.raises(SystemExit) as exc:
+        run.main([path, "--preflight", "--verify", "not-public"])
+    assert exc.value.code == 2
+    assert "not-public" not in capsys.readouterr().err
+    for args, expected in (
+        (("ft64_signals",), "ft64_signals"),
+        (("ft64_not_public",), "ft64_invalid"),
+        ((), "ft64_invalid"),
+        (({},), "ft64_invalid"),
+        (("ft64_new", "path"), "ft64_invalid"),
+    ):
+
+        def reject(*a, **kw):
+            raise Invalid(*args)
+
+        monkeypatch.setattr(run, "run", reject)
+        assert run.main([path]) == 1
+        assert capsys.readouterr() == ("", expected + "\n")
+    assert not setup.decodes
+
+
+def test_pilot_reports_drift_and_rechecks_output_after_verifying(setup, monkeypatch):
+    h = setup
+    folder = run._folder(h.root, True)
+    identity = run._identity(h.root, h.source[0])[0]
+
+    async def capture(root, jobs):
+        return _mock(jobs, identity)
+
+    monkeypatch.setattr(run.probe, "capture", capture)
+    seal = run.run(h.root, pilot=True)
+    files = run._stored(folder, seal, True)
+    assert run.stage.record(files["words.json"], "words")["different"] == 120
+    complete = run._end
+
+    def replace(*args):
+        complete(*args)
+        (folder / "metrics.json").write_bytes(b"{}\n")
+
+    monkeypatch.setattr(run, "_end", replace)
+    with pytest.raises(Invalid, match="^ac7_seal$"):
+        run.run(h.root, pilot=True, verify=seal)
+    assert not h.decodes
 
 
 @pytest.mark.parametrize(

@@ -26,6 +26,11 @@ PASSES = ("forward", "reverse")
 INDEX = "index.json"
 FILES = ("forward.json", "reverse.json", "metrics.json", "words.json")
 NATIVE = "native"
+PUBLIC_CODES = frozenset(
+    "ft64_mode ft64_new ft64_pin ft64_signals ft64_plan ft64_identity ft64_changed "
+    "ft64_files ft64_manifest ft64_artifacts ft64_replay ft64_integrity ft64_count "
+    "ft64v_invalid ft64r_gpu ft64r_pcm ft64_volume ft64_size ft64_serialization".split()
+)
 
 
 def _identity(root, source):
@@ -300,11 +305,29 @@ def main(argv=None):
     old = logging.root.manager.disable
     try:
         logging.disable(logging.CRITICAL)
-        print(run(**vars(args)))
+        print(
+            run(
+                args.root,
+                pilot=args.pilot,
+                preflight=args.preflight,
+                verify=args.verify,
+            )
+        )
         return 0
     except KeyboardInterrupt:
         return 130
+    except exp.Invalid as exc:
+        if (
+            len(exc.args) == 1
+            and type(exc.args[0]) is str
+            and exc.args[0] in PUBLIC_CODES
+        ):
+            print(exc.args[0], file=sys.stderr)
+        else:
+            print("ft64_invalid", file=sys.stderr)
+        return 1
     except Exception:
+        print("ft64_failed", file=sys.stderr)
         return 1
     finally:
         logging.disable(old)
