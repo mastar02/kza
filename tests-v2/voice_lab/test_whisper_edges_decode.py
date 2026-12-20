@@ -51,6 +51,31 @@ def test_identical_521_slot_wla3_tape_costs_and_readings(monkeypatch):
     assert prior.COUNT == 521
 
 
+def test_recipe_drift_refused_before_first_read(monkeypatch):
+    net = Net()
+    monkeypatch.setattr(w.model, "RANK", w.model.RANK + 1)
+    with pytest.raises(Invalid, match="wla6_recipe"):
+        w.predict(net, None, PINS[:1], KEYS[:1], toy.ADAPTERS)
+    assert not net.loaded
+
+
+def test_cleanup_restores_masks_even_on_failed_tensor_restore(monkeypatch):
+    net = Net()
+    old = net.begin
+    restore = net.adapter.restore
+
+    def fail_last(torch, raw):
+        if raw == b"initial" and len(net.started) == 6:
+            net.begin = ()
+            raise RuntimeError("restore")
+        restore(torch, raw)
+
+    monkeypatch.setattr(net.adapter, "restore", fail_last)
+    with pytest.raises(RuntimeError, match="restore"):
+        w.predict(net, None, PINS[:1], KEYS[:1], toy.ADAPTERS)
+    assert net.begin is old
+
+
 @pytest.mark.parametrize("n", [1, 2, 7, 8])
 def test_complete_unshifted_cache_and_exact_reverse(n, monkeypatch):
     body, _, (rows, metrics) = run(w, n, monkeypatch)

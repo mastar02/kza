@@ -138,8 +138,9 @@ def _first(pcm, wave, name, parts, source):
         and vd.PINS.fullmatch(key)
         and (type(closed) is bool or (name == "native" and closed is None))
         and (
-            name == "native"
-            or (b % voice.FRAME == 0 and b - a <= voice._LIMIT * voice.FRAME)
+            (b % voice.FRAME == 0 or b - a == vd.CAPTURE_LIMIT or b == wave.size)
+            if name == "native"
+            else b % voice.FRAME == 0 and b - a <= voice._LIMIT * voice.FRAME
         ),
         "wla6_span",
     )
@@ -177,6 +178,7 @@ def _overlap(bank, cases, waves, layout, training):
     require(
         len(texts) == len(more) == 2160
         and first.isdisjoint(extra)
+        and all(type(h) is str and vd.PINS.fullmatch(h) for h in first | extra)
         and all(2160 <= len(s) <= 4320 for s in (first, extra))
         and len(voices) == 3,
         "wla6_training",

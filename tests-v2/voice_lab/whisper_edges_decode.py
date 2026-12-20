@@ -173,15 +173,17 @@ def predict(net, folder, pins, keys, adapters):
                     body.extend(line)
         finally:
             adapter.active = active
-            adapter.restore(torch, initial)
-            for name, value in (
-                ("adapter", adapter),
-                ("torch", torch),
-                ("begin", begin),
-                ("suppressed", skip),
-            ):
-                if getattr(net, name, None) is not value:
-                    setattr(net, name, value)
+            try:
+                adapter.restore(torch, initial)
+            finally:
+                for name, value in (
+                    ("adapter", adapter),
+                    ("torch", torch),
+                    ("begin", begin),
+                    ("suppressed", skip),
+                ):
+                    if getattr(net, name, None) is not value:
+                        setattr(net, name, value)
     check(initial, active)
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     resources = dict(

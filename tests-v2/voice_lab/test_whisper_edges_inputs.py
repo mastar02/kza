@@ -363,3 +363,13 @@ def test_native_cap_retains_the_exact_half_frame_and_no_causal_flag():
     assert pcm[key].size == x.size and x.size % F == F // 2
     with pytest.raises(Invalid):
         edges._first(pcm, x, "short", [cut], {key: x})
+
+
+def test_native_does_not_accept_an_arbitrary_partial_frame():
+    x = np.frombuffer(bytes(2 * F * 4), dtype="<f4")
+    y = x[: F + 1]
+    key = sha(y)
+    cut = dict(key=key, start=0, end=y.size, closed=None)
+    with pytest.raises(Invalid, match="wla6_span"):
+        edges._first({}, x, "native", [cut], {key: y})
+    assert edges._first({}, y, "native", [cut], {key: y}) == cut
