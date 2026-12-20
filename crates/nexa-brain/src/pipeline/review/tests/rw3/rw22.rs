@@ -1,5 +1,8 @@
 //! RW22. Charge only the pair requested on the wire by the real consumer.
 //! Durations are virtual. The ML double supplies no live evidence or marks.
+#[path = "rw24.rs"]
+pub(in crate::pipeline::review) mod rw24;
+
 use super::*;
 use rw19::{CPU_MS, SIGNAL_MS};
 use std::cell::RefCell;
