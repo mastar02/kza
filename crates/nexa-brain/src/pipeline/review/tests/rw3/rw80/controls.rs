@@ -93,7 +93,7 @@ async fn check(event: Event) -> Result<(), BrainError> {
     } else {
         rw19::CPU_MS
     });
-    let mut brain = open(dir.path(), Arc::new(Measured(old))).await?;
+    let mut brain = open(dir.path(), Arc::new(Measured(old, History::Clean))).await?;
     let review = brain.review.clone();
     let mut session = review
         .pair_session(0, brain.now(), AmbientControlStatus::default())
@@ -159,7 +159,7 @@ async fn check(event: Event) -> Result<(), BrainError> {
     });
     let fresh = Arc::get_mut(&mut brain).unwrap();
     fresh.clock = offset.clone();
-    fresh.ml = Arc::new(Measured(newer.clone()));
+    fresh.ml = Arc::new(Measured(newer.clone(), History::Clean));
     let at = |ms| arrival + Duration::from_millis(ms);
     let protected = matches!(event, CompleteRequest | PendingSignal | Failed | Padding);
     let feed = async {

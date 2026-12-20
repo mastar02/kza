@@ -2,7 +2,9 @@
 //! and its attached channel, even after live traffic has stopped?
 //! Drive both clocks together. No expiry overrides, real speech or services.
 mod controls;
+mod terminal;
 use super::*;
+use terminal::History;
 
 const OLD: Clip = Clip {
     kind: TALK,
@@ -73,19 +75,20 @@ fn rw80_identical_trial_voice_bounds_do_not_locate_the_first_pause() {
 }
 
 #[derive(Debug)]
-struct Measured(Arc<Lane>);
+struct Measured(Arc<Lane>, History);
 
 #[tonic::async_trait]
 impl MlClient for Measured {
     async fn transcribe(&self, req: TranscribeRequest) -> Result<TranscribeResponse, Status> {
-        let signal = req.mode() == SttMode::SignalTrial;
-        let cpu = req.mode() == SttMode::Review;
-        let ambient = req.pcm_f32le.len() == AMBIENT.ms as usize * 64;
+        let mode = req.mode();
+        let samples = req.pcm_f32le.len() / 4;
+        let ambient = samples == AMBIENT.ms as usize * 16;
         let mut out = self.0.transcribe(req).await?;
-        if cpu {
+        self.1.adjust(mode, samples, &mut out);
+        if mode == SttMode::Review {
             controls::at_return();
         }
-        if signal {
+        if mode == SttMode::SignalTrial {
             let neutral = ambient
                 && self
                     .0
@@ -183,7 +186,11 @@ fn page(brain: &Brain, room: usize) -> Value {
     serde_json::from_str::<Value>(&page).unwrap()["rows"].take()
 }
 
-fn coverage(brain: &Brain, done: bool) {
+// Count completed views on each new row and available channel pairs from
+// the private page independently of the RPC counters.
+fn coverage(brain: &Brain, done: bool) -> ([usize; 2], usize) {
+    let mut measured = [0; 2];
+    let mut pairs = 0;
     for (clip, index) in [(REQUEST, HISTORY + 1), (AMBIENT, HISTORY + 2)] {
         let rows = page(brain, clip.room);
         assert_eq!(rows.as_array().unwrap().len(), 1);
@@ -193,6 +200,8 @@ fn coverage(brain: &Brain, done: bool) {
         assert_eq!(row["pair_available"], done && clip == REQUEST);
         let views = row["trial_coverage"].as_array().unwrap();
         assert_eq!(views.len(), 4);
+        measured[index - HISTORY - 1] = views.iter().filter(|v| v["trial_state"] == "done").count();
+        pairs += usize::from(row["pair_available"].as_bool().unwrap());
         for (i, view) in views.iter().enumerate() {
             let expected = if i == 1 && clip == AMBIENT {
                 "absent"
@@ -210,9 +219,18 @@ fn coverage(brain: &Brain, done: bool) {
             );
         }
     }
+    (measured, pairs)
 }
 
 async fn observe(gap_ms: u64, pressure: bool) -> Result<bool, BrainError> {
+    Ok(observe_history(History::Clean, gap_ms, pressure).await? == [2, 2, 7])
+}
+
+async fn observe_history(
+    history: History,
+    gap_ms: u64,
+    pressure: bool,
+) -> Result<[usize; 3], BrainError> {
     let lane = Arc::new(Lane {
         clips: vec![OLD, REQUEST, AMBIENT],
         cost: [215, 215, rw19::CPU_MS, rw19::SIGNAL_MS],
@@ -220,7 +238,7 @@ async fn observe(gap_ms: u64, pressure: bool) -> Result<bool, BrainError> {
         calls: Mutex::default(),
     });
     let dir = tempfile::tempdir()?;
-    let brain = open(dir.path(), Arc::new(Measured(lane.clone()))).await?;
+    let brain = open(dir.path(), Arc::new(Measured(lane.clone(), history))).await?;
     let clear = AmbientControlStatus::default();
     let mut session = brain.review.pair_session(0, brain.now(), clear).unwrap();
     advance(Duration::from_secs(10)).await;
@@ -252,10 +270,10 @@ async fn observe(gap_ms: u64, pressure: bool) -> Result<bool, BrainError> {
         // the label timers have drained. Keep every expiry in real order.
         sleep_until(start + gap * HISTORY as u32 + Duration::from_secs(65)).await;
         let retained = work().retained.unwrap();
-        assert_eq!(
-            (retained.rows, retained.completed_with_trials),
-            (HISTORY as u32, HISTORY as u32)
-        );
+        assert_eq!(retained.rows, HISTORY as u32);
+        assert_eq!(retained.any_pending, 0);
+        history.check(&retained, HISTORY as u32, 0);
+        history.verify_rejections(&brain);
         assert_eq!(lane.calls.lock().unwrap().len(), HISTORY * 5);
         advance(arrival - Instant::now()).await;
         assert_eq!(Instant::now(), arrival);
@@ -282,11 +300,13 @@ async fn observe(gap_ms: u64, pressure: bool) -> Result<bool, BrainError> {
             (0, 2, 2)
         );
 
-        // No intervening live work. The original CPU call must stay in
-        // flight but the unrelated conversation must already be gone.
+        // The first expiry must purge without external help. In the clean
+        // control, the original CPU call must still be in flight.
         sleep_until(first_due + Duration::from_millis(1)).await;
-        assert_eq!(work().expired.unwrap().completed_with_trials, 1);
-        {
+        let first = work().expired.unwrap();
+        assert_eq!(first.rows, 1);
+        history.check(&first, 1, 0);
+        if history == History::Clean {
             let calls = lane.calls.lock().unwrap();
             let cpu = calls.last().unwrap();
             assert_eq!((cpu.stage, cpu.row, cpu.result), (CPU, 1, "running"));
@@ -301,15 +321,16 @@ async fn observe(gap_ms: u64, pressure: bool) -> Result<bool, BrainError> {
         let fast = retained.any_pending == 0;
         let completed = if fast { 2 } else { 0 };
         assert_eq!(old.rows, 1 + 35_000 / gap_ms as u32);
-        assert_eq!(old.completed_with_trials, old.rows);
+        history.check(&old, old.rows, 0);
         assert_eq!(now.evicted.unwrap().rows, 0);
         assert_eq!(retained.rows + old.rows, HISTORY as u32 + 2);
-        assert_eq!((retained.any_failed, retained.recheck_pending), (0, 0));
+        history.check(&retained, HISTORY as u32 - old.rows, completed);
+        assert_eq!(retained.recheck_pending, 0);
         assert_eq!(
             (retained.comparison_pending, retained.trials_pending),
             (2 - completed, 2 - completed)
         );
-        coverage(&brain, fast);
+        let (views, pairs) = coverage(&brain, fast);
         let before = {
             let calls = lane.calls.lock().unwrap();
             assert!(calls.iter().all(|c| c.result == "done"));
@@ -317,6 +338,7 @@ async fn observe(gap_ms: u64, pressure: bool) -> Result<bool, BrainError> {
             [1, CPU, SIGNAL].map(|s| calls.iter().filter(|c| c.stage == s).count())
         };
         assert_eq!(before, if fast { [2, 2, 7] } else { [2, 0, 0] });
+        assert_eq!(before[2], views.iter().sum::<usize>());
         if pressure {
             // Identical two-clip burst. Check the actual removals, not a
             // budget estimate. Neither entrant enters the worker before stop.
@@ -338,7 +360,7 @@ async fn observe(gap_ms: u64, pressure: bool) -> Result<bool, BrainError> {
             assert_eq!(after.expired.unwrap(), old);
             assert_eq!(after.retained.unwrap().rows, 2);
             assert_eq!(out.rows + old.rows, HISTORY as u32 + 2);
-            assert_eq!(out.completed_with_trials, out.rows - (2 - completed));
+            history.check(&out, HISTORY as u32 - old.rows, completed);
             assert_eq!(
                 (
                     out.recheck_pending,
@@ -353,7 +375,9 @@ async fn observe(gap_ms: u64, pressure: bool) -> Result<bool, BrainError> {
         } else {
             sleep_until(last_due + Duration::from_secs(24)).await;
             let after = work();
-            assert_eq!(after.expired.unwrap().completed_with_trials, HISTORY as u32);
+            let expired = after.expired.unwrap();
+            assert_eq!(expired.rows, HISTORY as u32);
+            history.check(&expired, HISTORY as u32, 0);
             assert_eq!(after.retained.unwrap().completed_with_trials, 2);
             coverage(&brain, true);
         }
@@ -368,13 +392,13 @@ async fn observe(gap_ms: u64, pressure: bool) -> Result<bool, BrainError> {
             first.map(|c| (c.start - arrival).as_millis())
         };
         eprintln!(
-            "RW80 gap_ms={gap_ms} pressure={pressure} bytes={budget} at_45s={before:?} first_cpu_ms={first_cpu_ms:?} expired={} pending={} evicted_pending={}",
+            "RW80 gap_ms={gap_ms} pressure={pressure} bytes={budget} at_45s={before:?} first_cpu_ms={first_cpu_ms:?} expired={} pending={} evicted_pending={} history={history:?} views_45s={views:?} pairs_45s={pairs}",
             old.rows,
             retained.any_pending,
             work().evicted.unwrap().any_pending
         );
         brain.shutdown();
-        fast
+        before
     };
     let (complete, ()) = tokio::join!(biased; feed, brain.run_command_review());
     Ok(complete)

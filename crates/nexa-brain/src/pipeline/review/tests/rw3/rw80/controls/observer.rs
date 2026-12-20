@@ -21,7 +21,7 @@ struct Cpu {
 async fn race(reader: Reader, padding: bool) -> Result<Cpu, BrainError> {
     let lane = lane(rw19::CPU_MS);
     let dir = tempfile::tempdir()?;
-    let brain = open(dir.path(), Arc::new(Measured(lane.clone()))).await?;
+    let brain = open(dir.path(), Arc::new(Measured(lane.clone(), History::Clean))).await?;
     let review = &brain.review;
     let mut session = review
         .pair_session(0, brain.now(), AmbientControlStatus::default())
