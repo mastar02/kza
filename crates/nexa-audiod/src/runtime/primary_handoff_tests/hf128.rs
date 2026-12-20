@@ -43,7 +43,7 @@ fn kept(frames: &VecDeque<PrerollFrame>) -> usize {
 
 // Evaluate only the two edges. A positive here says nothing about a grant,
 // the trigger, the rest of the capture or the availability of the peer.
-fn margin(frames: &VecDeque<PrerollFrame>, guard: PrefixGuard, tail: PrefixGuard) -> usize {
+fn edge_margin(frames: &VecDeque<PrerollFrame>, guard: PrefixGuard, tail: PrefixGuard) -> usize {
     let base = kept(frames);
     if base >= WIDE
         || frames.len() < WIDE
@@ -71,11 +71,11 @@ fn moving_the_edge_can_erase_a_veto_or_expose_an_earlier_connection() {
         assert_eq!(kept(&frames), 15);
         assert_eq!(guard.clipped_speech(kept(&frames)), old);
         assert_eq!(guard.clipped_speech(WIDE), wide);
-        assert_eq!(margin(&frames, guard, PrefixGuard::default()), extra);
+        assert_eq!(edge_margin(&frames, guard, PrefixGuard::default()), extra);
     }
     let (frames, guard) = scene(&[18, 17, 16, 15, 14, 13, 12]);
     assert_eq!(kept(&frames), 22);
-    assert_eq!(margin(&frames, guard, PrefixGuard::default()), 0);
+    assert_eq!(edge_margin(&frames, guard, PrefixGuard::default()), 0);
 }
 
 #[test]
@@ -87,28 +87,59 @@ fn retirement_does_not_hide_a_disputed_tail_from_the_new_edge() {
     assert_eq!((frames.len(), kept(&frames)), (18, 15));
     assert!(!tail.clipped_tail(15));
     assert!(tail.clipped_tail(18));
-    assert_eq!(margin(&frames, guard, PrefixGuard::default()), 3);
-    assert_eq!(margin(&frames, guard, tail), 0);
+    assert_eq!(edge_margin(&frames, guard, PrefixGuard::default()), 3);
+    assert_eq!(edge_margin(&frames, guard, tail), 0);
 }
 
 #[test]
-fn unknown_shifted_or_skipped_stamp_only_in_the_extra_three() {
-    for fault in 0..5 {
-        let (mut frames, guard) = scene(&[14, 13, 12]);
-        assert_eq!(margin(&frames, guard, PrefixGuard::default()), 3);
-        let missing = frames.len() - 17;
-        let stamp = &mut frames[missing].2;
-        if let Some(origin) = stamp {
+fn continuity_and_source_bounds_are_distinct_at_every_extra_frame() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Fault {
+        Index,
+        Clock,
+        Missing,
+        Zero,
+        Future,
+    }
+    use Fault::*;
+    for before in 16..=WIDE {
+        for (fault, continuous) in [
+            (Index, false),
+            (Clock, false),
+            (Missing, false),
+            (Zero, true),
+            (Future, true),
+        ] {
+            let (mut frames, guard) = scene(&[14, 13, 12]);
+            assert_eq!(edge_margin(&frames, guard, PrefixGuard::default()), 3);
+            let at = frames.len() - before;
+            let Some(mut origin) = frames[at].2 else {
+                panic!("missing fixture stamp")
+            };
             match fault {
-                0 => origin.index += 1,
-                1 => origin.bound.unix_ms += 3,
-                2 => origin.bound.source_bound_ms = 0,
-                3 => origin.bound.source_bound_ms = origin.bound.unix_ms + 1,
-                _ => *stamp = None,
+                Index => origin.index += 1,
+                Clock => origin.bound.unix_ms += 3,
+                Zero => origin.bound.source_bound_ms = 0,
+                Future => origin.bound.source_bound_ms = origin.bound.unix_ms + 1,
+                Missing => (),
+            }
+            frames[at].2 = (fault != Missing).then_some(origin);
+            assert!(continuous_prefix(&frames, frames.len() - kept(&frames)));
+            // Ordinary continuity does not certify the ALSA lower bound.
+            assert_eq!(
+                continuous_prefix(&frames, frames.len() - WIDE),
+                continuous,
+                "{before} {fault:?}"
+            );
+            assert_eq!(edge_margin(&frames, guard, PrefixGuard::default()), 0);
+            #[cfg(feature = "voice-lab")]
+            if continuous {
+                // Check the opt-in LP5 observer separately from the extra
+                // condition imposed by this experiment's edge_margin.
+                let mut history = late_prefix::History::default();
+                assert!(!history.observe(0, Some(origin.bound.at), Some(origin), 0.01, QUIET));
             }
         }
-        assert!(continuous_prefix(&frames, frames.len() - kept(&frames)));
-        assert_eq!(margin(&frames, guard, PrefixGuard::default()), 0);
     }
 }
 
@@ -145,19 +176,27 @@ fn counting_an_extra_vote_would_turn_no_speech_into_complete() {
     let (frames, guard) = scene(&[17, 14, 13]);
     let width = kept(&frames);
     assert_eq!(width, 15);
-    assert_eq!(margin(&frames, guard, PrefixGuard::default()), 3);
-    assert_eq!(close(&frames, width, 0), (NoSpeech, 32 * FRAME_SAMPLES));
+    assert_eq!(edge_margin(&frames, guard, PrefixGuard::default()), 3);
+    let actual = close(&frames, width, 0);
+    assert_eq!(actual, (NoSpeech, 32 * FRAME_SAMPLES));
+    assert!(!actual.0.dispatches());
     assert_eq!(close(&frames, WIDE, 0), (Complete, 15 * FRAME_SAMPLES));
 }
 
 #[test]
 fn three_of_five_completed_windows_cross_the_private_rnnt_length_limit() {
-    // nexa/v1/ml.proto SpanishPairRecipe v1 and review/archive/comparison/spanish.rs.
-    // Length is just one prerequisite. No RNNT or REVIEW request is issued.
+    // Frozen length scenario from ml.proto (ES_RNNT_160_V1), matching
+    // comparison/spanish.rs and ReplayRequest._spanish_requested at 8196f0f3.
+    // Audiod has no shared eligibility API. This models length only,
+    // not future recipe drift or the offline decoder's physical limit.
     let range = 5120..=64_000;
+    assert_eq!(range, 4 * FRAME_SAMPLES..=4 * SAMPLE_RATE as usize);
+    for (samples, within) in [(5119, false), (5120, true), (64000, true), (64001, false)] {
+        assert_eq!(range.contains(&samples), within);
+    }
     let (frames, guard) = scene(&[14, 13, 12]);
     let width = kept(&frames);
-    let extra = margin(&frames, guard, PrefixGuard::default()) * FRAME_SAMPLES;
+    let extra = edge_margin(&frames, guard, PrefixGuard::default()) * FRAME_SAMPLES;
     assert_eq!(extra, 3840);
     for (voice, original, pair) in [
         (22, 47, (true, true)),
