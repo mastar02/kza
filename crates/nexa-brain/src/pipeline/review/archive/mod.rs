@@ -5,6 +5,8 @@ mod channels;
 mod comparison;
 mod incomplete;
 #[cfg(test)]
+mod passive;
+#[cfg(test)]
 mod pcm_storage;
 mod preview;
 mod seal;
@@ -271,6 +273,8 @@ fn streak(count: u8, continued: bool) -> u8 {
 pub(super) struct Archive {
     cipher: Cipher,
     audio_format: audio::Format,
+    #[cfg(test)]
+    passive: Option<passive::Store>,
     count: u64,
     max_bytes: usize,
     used: usize,
@@ -302,6 +306,8 @@ impl Archive {
         Some(Self {
             cipher: Cipher::new()?,
             audio_format: audio::Format::Raw,
+            #[cfg(test)]
+            passive: None,
             count: 0,
             max_bytes: LIMIT_MIB as usize * 1024 * 1024,
             used: 0,
@@ -420,6 +426,13 @@ impl Archive {
             }
             keep
         });
+        #[cfg(test)]
+        if let Some(store) = &mut self.passive {
+            store.expire(now);
+            if self.rows.len() != before {
+                self.rw29_reconcile();
+            }
+        }
         self.rows.len() != before
     }
 
@@ -439,6 +452,11 @@ impl Archive {
             }
             false
         });
+        #[cfg(test)]
+        if let Some(store) = &mut self.passive {
+            store.forget(key);
+            self.rw29_reconcile();
+        }
     }
 
     // This reservation is strictly for audio. Speaker centers have a
@@ -588,6 +606,10 @@ impl Archive {
         {
             return false;
         }
+        #[cfg(test)]
+        if self.passive.as_ref().is_some_and(|s| s.contains(key)) {
+            return false;
+        }
         if !self.verified(room, since, u, now) {
             return false;
         }
@@ -650,6 +672,8 @@ impl Archive {
             + 3 * MAX_TEXT
             + ROW_OVERHEAD
             + signals.as_ref().map_or(0, |_| signal_trials::RESERVATION);
+        #[cfg(test)]
+        let bytes = self.rw29_stage(u, input.charge(), bytes)?;
         if bytes > self.max_bytes {
             return None;
         }
@@ -720,6 +744,10 @@ impl Archive {
             let removed = self.rows.remove(victim)?;
             self.used = self.used.saturating_sub(removed.bytes);
             work::record(&mut self.evicted, &removed);
+            #[cfg(test)]
+            if let Some(store) = &mut self.passive {
+                store.retire(removed, now);
+            }
         }
         // Reserve optional turn trials only from the space left after
         // ordinary admission. Never evict another row to enable them.
@@ -737,6 +765,8 @@ impl Archive {
         self.used += row.bytes;
         self.match_attempts(&mut row);
         self.rows.push_back(row);
+        #[cfg(test)]
+        self.rw29_reconcile();
         Some(())
     }
 
@@ -844,6 +874,8 @@ impl Archive {
         signals.attach_other(audio, pcm_s16le.len());
         row.bytes += bytes;
         self.used += bytes;
+        #[cfg(test)]
+        self.rw29_reconcile();
         true
     }
 
@@ -1345,6 +1377,8 @@ impl Archive {
                 }
                 false
             });
+            #[cfg(test)]
+            self.rw29_reconcile();
         }
         Some(json!({"rows":rows}))
     }

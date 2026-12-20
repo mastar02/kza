@@ -196,6 +196,38 @@ impl Series {
                 .all(|v| matches!(v.check, Check::Done | Check::Failed(_)))
     }
 
+    // RW29 may retain an unissued offer only once the row leaves the
+    // active archive forever. A response in flight is never eligible.
+    #[cfg(test)]
+    pub(super) fn rw29_complete(&self) -> Option<bool> {
+        let unissued = match self.other {
+            Attachment::Waiting { .. } | Attachment::Sealed { .. } => return None,
+            Attachment::Eligible { .. } if self.views[OTHER].is_none() => true,
+            Attachment::Disabled | Attachment::Measured(_) if self.views[OTHER].is_some() => false,
+            _ => return None,
+        };
+        self.views
+            .iter()
+            .enumerate()
+            .all(|(i, view)| match view {
+                None => i == OTHER,
+                Some(view) => view.check == Check::Done && view.text.is_some(),
+            })
+            .then_some(unissued)
+    }
+
+    #[cfg(test)]
+    pub(super) fn rw29_verified(&self, cipher: &Cipher, row: &Segment) -> bool {
+        self.views.iter().zip(PROFILES).all(|(view, (_, part, _))| {
+            view.as_ref().is_none_or(|view| {
+                view.text
+                    .as_ref()
+                    .and_then(|t| cipher.open(row.index, row.room, part, t))
+                    .is_some_and(|v| v.as_slice() == b"ensayo")
+            })
+        })
+    }
+
     pub(super) fn for_request(
         u: &AudioUtterance,
         paired: Option<&channels::Paired>,

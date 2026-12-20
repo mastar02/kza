@@ -4,6 +4,7 @@
 //! The estimate is limited to archive reservations on these two fixtures.
 //! It cannot establish RSS, encryption overhead or processing improvements.
 mod ledger;
+pub(super) mod rw29;
 
 use super::*;
 use ledger::{Clock, Ledger};
@@ -76,6 +77,8 @@ pub(super) struct Audit {
     attempts: Vec<Vec<Job>>,
     ledger: Option<Ledger>,
     reports: Vec<Value>,
+    pub(super) encrypted: bool,
+    actual: Vec<Value>,
 }
 
 impl Audit {
@@ -95,6 +98,11 @@ impl Audit {
         self.arrivals.push((input.clip, input.peer, before, after));
         if let Some(ledger) = &mut self.ledger {
             ledger.arrival(Clock::now(brain), before, after, inputs, lost);
+            if self.encrypted {
+                let state = brain.review.lock();
+                let archive = state.window.as_ref().unwrap().archive.as_ref().unwrap();
+                assert!(ledger.matches(archive));
+            }
         }
     }
 
@@ -114,6 +122,9 @@ impl Audit {
                 })
                 .collect(),
         );
+        if self.encrypted {
+            self.actual.push(rw29::report(brain));
+        }
         if let Some(ledger) = &mut self.ledger {
             self.reports
                 .push(ledger.report(Clock::now(brain), occupancy(brain)));
@@ -121,7 +132,7 @@ impl Audit {
     }
 }
 
-async fn study(cycles: usize, limit: usize) -> Result<(), BrainError> {
+async fn study(cycles: usize, limit: usize, encrypted: bool) -> Result<(), BrainError> {
     let charges = Charges {
         command: calibrate(COMMAND).await?,
         talk: calibrate(TALKING).await?,
@@ -129,19 +140,22 @@ async fn study(cycles: usize, limit: usize) -> Result<(), BrainError> {
     for rooms in [3, 4] {
         let mut reference = Audit::default();
         let mut observed = Audit {
+            encrypted,
             ledger: Some(Ledger::new(limit, charges)),
             ..Default::default()
         };
         let a = run(rooms, cycles, limit, None, Some(&mut reference)).await?;
-        let b = run(rooms, cycles, limit, None, Some(&mut observed)).await?;
+        let setup = encrypted.then_some(archive::Archive::enable_rw29 as Setup);
+        let b = run(rooms, cycles, limit, setup, Some(&mut observed)).await?;
         assert!(reference.arrivals == observed.arrivals && reference.attempts == observed.attempts);
         assert_eq!((a.first_bytes, a.peak_bytes), (b.first_bytes, b.peak_bytes));
         assert_eq!(observed.reports.len(), 2);
         let mut phases = json!({});
-        for (name, left, right, shadow) in [
-            ("load", &a.load, &b.load, &observed.reports[0]),
-            ("recovery", &a.recovery, &b.recovery, &observed.reports[1]),
+        for (i, name, left, right) in [
+            (0, "load", &a.load, &b.load),
+            (1, "recovery", &a.recovery, &b.recovery),
         ] {
+            let shadow = &observed.reports[i];
             assert!(left.same_rows(right) && left.summary == right.summary);
             let direct = &left.summary["evicted"][DIRECT];
             assert_eq!(direct["rows"], shadow["evicted_commands"]);
@@ -158,27 +172,33 @@ async fn study(cycles: usize, limit: usize) -> Result<(), BrainError> {
             let visible = commands + shadow["extra_visible"].as_u64().unwrap();
             assert!(visible <= commands + direct["rows"].as_u64().unwrap());
             phases[name] = json!({"a":left.summary, "shadow":shadow,"visible_commands":visible});
+            if encrypted {
+                let actual = &observed.actual[i];
+                rw29::verify(actual, shadow);
+                phases[name]["encrypted"] = actual.clone();
+            }
         }
         let result = json!({
-            "schema":"rw28-v1","rooms":rooms,"cycles":cycles,"period_s":TICK,
+            "schema":if encrypted { "rw29-v1" } else { "rw28-v1" },"rooms":rooms,"cycles":cycles,"period_s":TICK,
             "recovery_s":180,"limit_bytes":limit,"cost_ms":COST,
             "command_charge_upper_bytes":charges.command.compact,
             "arrivals":reference.arrivals.len(),"phases":phases,
         });
-        eprintln!("\nRW28 {result}");
+        let tag = if encrypted { "RW29" } else { "RW28" };
+        eprintln!("\n{tag} {result}");
     }
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn rw28_pilot() -> Result<(), BrainError> {
-    study(10, PILOT_BYTES).await
+    study(10, PILOT_BYTES, false).await
 }
 
 #[tokio::test(start_paused = true)]
 #[ignore = "RW28 repeat RW27 A with and without the accounting observer, 768 MiB, three and four rooms"]
 async fn rw28_full() -> Result<(), BrainError> {
-    study(3_000, archive::LIMIT_MIB as usize * 1024 * 1024).await
+    study(3_000, archive::LIMIT_MIB as usize * 1024 * 1024, false).await
 }
 
 // The ten-cycle pilot loses its first command before all trials finish.

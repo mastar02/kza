@@ -88,6 +88,7 @@ async fn run(
     setup: Option<Setup>,
     mut audit: Option<&mut rw28::Audit>,
 ) -> Result<Arm, BrainError> {
+    let monitor = audit.as_ref().is_some_and(|audit| audit.encrypted);
     let lane = lane(COST);
     let dir = tempfile::tempdir()?;
     let brain = open(dir.path(), lane.clone()).await?;
@@ -168,8 +169,11 @@ async fn run(
         }
     };
     let worker = TRACE.scope(brain.review.clone(), brain.run_command_review());
-    let (arm, ()) = tokio::join!(biased; feed, worker);
-    Ok(arm)
+    let paired = async { tokio::join!(biased; feed, worker).0 };
+    if monitor {
+        return Ok(rw28::rw29::monitored(&brain, paired).await);
+    }
+    Ok(paired.await)
 }
 
 async fn compare(cycles: usize, bytes: usize, candidate: Option<Setup>) -> Result<(), BrainError> {

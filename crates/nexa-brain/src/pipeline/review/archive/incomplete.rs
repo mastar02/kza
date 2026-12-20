@@ -61,6 +61,10 @@ impl Archive {
         // Session::accept_incomplete compares the counts under this lock
         // including an eviction or a rejected insert, then wakes the worker.
         let _ = self.purge(now);
+        #[cfg(test)]
+        if self.passive.is_some() {
+            return false; // RW29 covers only the two published RW17 fixtures.
+        }
         if self
             .try_incomplete(room, since, msg, pcm, levels, now)
             .is_some()

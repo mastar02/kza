@@ -173,6 +173,10 @@ impl Ledger {
         self.fit(now, None);
     }
 
+    pub(super) fn matches(&self, archive: &archive::Archive) -> bool {
+        archive.rw29_matches(self.visible.deadlines.iter().map(|d| (d.wall, d.tick)))
+    }
+
     pub(super) fn report(&mut self, now: Clock, current: Usage) -> Value {
         self.refresh(current);
         self.fit(now, None);
