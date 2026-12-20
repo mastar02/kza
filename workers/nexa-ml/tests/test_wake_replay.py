@@ -278,6 +278,44 @@ def test_ort_receives_same_verified_bytes_even_if_file_is_replaced(ort):
     assert ort.loaded == list(ort.files)
 
 
+@pytest.fixture
+def replay_clock(monkeypatch):
+    clock = SimpleNamespace(ns=5_000_000_000)
+    monkeypatch.setattr(wr, "monotonic_ns", lambda: clock.ns, raising=False)
+    return clock
+
+
+def fail_sessions(ort, monkeypatch, *failures):
+    create = ort.InferenceSession
+    attempts = []
+
+    def session(data, options, providers):
+        attempts.append(data.decode())
+        if len(attempts) in failures:
+            raise RuntimeError("private session failure")
+        return create(data, options, providers)
+
+    monkeypatch.setattr(ort, "InferenceSession", session)
+    return attempts
+
+
+def test_transient_session_failure_waits_for_another_review(ort, replay_clock, monkeypatch):
+    replay = wr.WakeReplay(ort.root)
+    signal = np.ones(1280, dtype=np.float32)
+    attempts = fail_sessions(ort, monkeypatch, 3)
+    first = list(ort.files)[:3]
+    assert replay.evaluate(signal) is None
+    assert attempts == first and not replay.warm and not ort.names
+    replay_clock.ns += 59_999_999_999
+    assert replay.evaluate(signal) is None
+    assert attempts == first and not replay.warm
+    replay_clock.ns += 1
+    assert wr.valid_base(replay.evaluate(signal), signal.size)
+    assert replay.warm and attempts == first + list(ort.files)
+    assert wr.valid_base(replay.evaluate(signal), signal.size)
+    assert attempts == first + list(ort.files)
+
+
 def test_interrupted_setup_can_retry_without_keeping_pcm_or_features(ort):
     replay = wr.WakeReplay(ort.root)
     cancelled = threading.Event()
