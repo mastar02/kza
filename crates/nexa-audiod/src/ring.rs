@@ -317,7 +317,17 @@ impl CaptureConsumer {
         frame: &[f32; FRAME_SAMPLES],
         pending: usize,
     ) -> bool {
-        if !pending.is_multiple_of(FRAME_SAMPLES) || !self.live_at(pending) {
+        pending.is_multiple_of(FRAME_SAMPLES) && self.matches_periodic_prefix(frame, pending)
+    }
+
+    /// Compare all queued samples, including an incomplete last period.
+    /// A matching prefix alone is never evidence of a complete repetition.
+    pub(crate) fn matches_periodic_prefix(
+        &mut self,
+        frame: &[f32; FRAME_SAMPLES],
+        pending: usize,
+    ) -> bool {
+        if !self.live_at(pending) {
             return false;
         }
         if pending == 0 {

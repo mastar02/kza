@@ -72,6 +72,9 @@ pub(crate) struct FreezeCheck {
     // Amount already queued at the first complete corroborating frame.
     // New arrivals cannot keep moving this boundary on a saturated ring.
     drain: Option<usize>,
+    // A sub-frame offset can persist on every read. Store only the queued
+    // sample count and the number of complete periods since that boundary.
+    shifted: Option<(usize, u8)>,
 }
 
 impl FreezeCheck {
@@ -82,11 +85,13 @@ impl FreezeCheck {
             task: JoinSet::new(),
             corroborated: None,
             drain: None,
+            shifted: None,
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.drain = None;
+        self.shifted = None;
         self.corroborated = None;
         self.retry = RecoveryBackoff::default();
         if !self.task.is_empty() {
@@ -111,8 +116,33 @@ impl FreezeCheck {
             self.drain
                 .map_or(pending, |n| n.saturating_sub(FRAME_SAMPLES))
         });
-        let current = self.drain == Some(0) && consumer.repeats_through_tail(frame, pending);
-        self.on_frozen(signal, idle, current).then_some(pending)
+        let current = if pending.is_multiple_of(FRAME_SAMPLES) {
+            self.shifted = None;
+            self.drain == Some(0) && consumer.repeats_through_tail(frame, pending)
+        } else {
+            // With the consumer advancing by exactly one full, identical
+            // frame per call, equal queue depths place consecutive producer
+            // boundaries exactly one frame apart. Verify every sample up to
+            // each boundary. Require TWO complete new periods at that offset,
+            // never a single partial write. A changed depth starts over.
+            let watching = checking || (idle && self.probe.is_some() && self.retry.ready());
+            self.shifted = (watching
+                && consumer.matches_periodic_prefix(frame, pending)
+                && consumer.live_at(pending))
+            .then(|| {
+                let periods = match self.shifted {
+                    Some((last, n)) if checking && last == pending => n.saturating_add(1),
+                    _ => 0,
+                };
+                (pending, periods)
+            });
+            self.drain == Some(0) && self.shifted.is_some_and(|(_, n)| n >= 2)
+        };
+        let permitted = self.on_frozen(signal, idle, current);
+        if self.task.is_empty() {
+            self.shifted = None;
+        }
+        permitted.then_some(pending)
     }
 
     /// The block starting a GPIO check can never authorize its own retirement.
