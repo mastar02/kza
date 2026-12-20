@@ -42,8 +42,9 @@ def _floor(case):
     mix += noise * ((0.0017 if profile == "far" else 0.00055) / sigma)
     # Match the float32 -> PCM_16 path of the corpus writer. The high
     # word comes from a *rounded* signed sample, not floor(x * 32768).
-    # Keep the noise reconstruction away from either saturation rail.
-    require(np.all(np.abs(mix) < 0.5), "lp6_noise")
+    # The nearest float32 below 1 maps at least 128 units below 2**31.
+    # Exclude either rail without imposing an unrelated half-scale limit.
+    require(np.all(np.abs(mix) < 1.0), "lp6_noise")
     wide = np.rint(mix.astype(np.float64) * (1 << 31)).astype(np.int64)
     return np.right_shift(wide, 16)
 
