@@ -156,8 +156,7 @@ def test_unobserved_trials_do_not_compete_even_when_another_result_exists():
         trial(2, neutral="done", peer="absent"),
         trial(1, neutral="pending", peer="absent"),
     ]
-    for r in rows:
-        r.update(channel_contrast="missing", rounding_contrast="missing")
+    rows[0].update(channel_contrast="missing", rounding_contrast="missing")
     for r in rows[1:]:
         r.update(channel_contrast="zero", rounding_contrast="zero")
     c = summary(inventory(*rows))["living"]["command_direct"]
@@ -167,6 +166,7 @@ def test_unobserved_trials_do_not_compete_even_when_another_result_exists():
     assert c["without_reads_absent"] == 2
     assert c["without_reads_pending"] == 1
     assert c["without_reads_multiple_done"] == c["without_reads_none_done"] == 0
+    assert all(c[f"without_reads_only_{p}"] == 0 for p in ac.PROFILES)
 
 
 @pytest.mark.parametrize("state", ["done", "unavailable"])
@@ -261,19 +261,24 @@ def test_missing_changed_or_unexpected_field_never_falls_back(fault, when, capsy
     assert capsys.readouterr() == ("", "")
 
 
-@pytest.mark.parametrize("origin", [False, True])
-def test_old_request_never_accepts_new_fields(origin):
+@pytest.mark.parametrize(
+    "origin,extra",
+    [(False, "command_origin"), (False, "read_coverage"), (True, "read_coverage")],
+)
+def test_old_request_never_accepts_new_fields(origin, extra, capsys):
     item = trial(1)
     if not origin:
-        del item["command_origin"]
+        del item["command_origin" if extra == "read_coverage" else "read_coverage"]
     local = inventory(item)
     local.flags = (*ac.FLAGS, "command_origin") if origin else ac.FLAGS
-    with pytest.raises(ac.Changed):
+    with pytest.raises(ac.Changed) as refusal:
         local.read(command_origin=origin)
     assert len(local.requests) == len(local.ws.sent) == 2
+    assert not str(refusal.value)
+    assert capsys.readouterr() == ("", "")
 
 
-def test_server_without_projection_is_never_retried_with_weaker_options():
+def test_server_without_projection_is_never_retried_with_weaker_options(capsys):
     local = inventory(trial(1))
     expected = (*ac.FLAGS, "command_origin", "read_coverage")
     local.flags = expected[:-1]
@@ -292,6 +297,8 @@ def test_server_without_projection_is_never_retried_with_weaker_options():
         summary(local)
     assert not str(refusal.value)
     assert asks == [expected] and not local.requests and local.counter == 1
+    assert refusal.value.__cause__ is None and refusal.value.__suppress_context__
+    assert capsys.readouterr() == ("", "")
     assert [v["type"] for v in local.ws.sent] == ["live_hello", "live_reset_ack"]
 
 
