@@ -13,6 +13,7 @@ const WITHDRAWN: &str = "withdrawn_pending_light";
 enum Arrival {
     Desk,
     Living,
+    LivingSilent,
     FollowUp,
     Cut,
     OtherEpoch,
@@ -141,7 +142,7 @@ async fn observe(label: &str, source: Arrival, text: &str, shadow: &str) -> Resu
         Arrival::Ambiguous => c.ambiguous_source = true,
         Arrival::Continued => c.continues_segment = true,
         Arrival::Latency => c.parakeet_latency_ms = 1,
-        Arrival::Living => c.room_id = "living".into(),
+        Arrival::Living | Arrival::LivingSilent => c.room_id = "living".into(),
         Arrival::Cut => c.leading_speech_cut = true,
         Arrival::OtherEpoch => c.capture_epoch += 1,
         Arrival::FollowUp => {
@@ -230,7 +231,7 @@ async fn observe(label: &str, source: Arrival, text: &str, shadow: &str) -> Resu
     } else if !granted {
         expected.push("No pude enviar la orden.");
     }
-    if source == Arrival::Living && text != EXCLAIMED {
+    if source == Arrival::Living {
         expected.push("No hice cambios en la casa.");
     }
     // The other zone can finish its independent notice after B.
@@ -341,7 +342,7 @@ async fn no_withdrawal_on_an_incompatible_source_or_interpretation() -> Result {
             "",
             "unverified_wake",
         ),
-        ("unpaired", "Nexa! No apagues la luz.", "", REJECTED),
+        ("joined_bang", "Nexa!No apagues la luz.", "", REJECTED),
         ("domain", "Nexa.com no apagues la luz.", "", REJECTED),
         ("domain_no", "Nexa.no, no apagues la luz.", "", REJECTED),
         ("double_dot", "Nexa.. no apagues la luz.", "", BUSY),
@@ -433,7 +434,7 @@ async fn an_exclaimed_name_can_only_veto_a_matching_unsent_local_switch() -> Res
             "Nexa, «no apagues la luz».",
             "unverified_wake",
         ),
-        ("remote", Arrival::Living, EXCLAIMED, STOP, REJECTED),
+        ("remote", Arrival::LivingSilent, EXCLAIMED, STOP, REJECTED),
         ("weak", Arrival::WeakWake, EXCLAIMED, STOP, REJECTED),
         ("same_stamp", Arrival::SameStamp, EXCLAIMED, STOP, REJECTED),
         ("new_epoch", Arrival::OtherEpoch, EXCLAIMED, STOP, REJECTED),
@@ -442,6 +443,90 @@ async fn an_exclaimed_name_can_only_veto_a_matching_unsent_local_switch() -> Res
         ("contested", Arrival::Contested, EXCLAIMED, STOP, REJECTED),
         ("ambiguous", Arrival::Ambiguous, EXCLAIMED, STOP, REJECTED),
         ("continues", Arrival::Continued, EXCLAIMED, STOP, REJECTED),
+    ] {
+        let reason = observe(label, source, text, shadow).await?;
+        if reason != expected {
+            unexpected.push((label, reason, expected));
+        }
+    }
+    assert!(unexpected.is_empty(), "{unexpected:?}");
+    Ok(())
+}
+
+// The pending switch is always an authorized OFF. A punctuation-only
+// difference may preserve the veto. Missing words must never be repaired.
+#[tokio::test]
+async fn a_standalone_name_preserves_one_courtesy_but_not_a_second_clause() -> Result {
+    const FRONT: &str = "¡Nexa! Por favor, no apagues la luz.";
+    const BACK: &str = "¡Nexa! No apagues la luz, por favor.";
+    const PLAIN: &str = "Nexa! No apagues la luz.";
+    const COMMA_FRONT: &str = "Nexa, por favor, no apagues la luz.";
+    const COMMA_BACK: &str = "Nexa, no apagues la luz, por favor.";
+
+    use Arrival::{Cut, Desk, LivingSilent, Verifier};
+    let mut unexpected = vec![];
+    for (label, source, text, shadow, expected) in [
+        ("polite_front", Desk, FRONT, "", WITHDRAWN),
+        ("polite_back", Desk, BACK, "", WITHDRAWN),
+        ("no_opening", Desk, PLAIN, "", WITHDRAWN),
+        ("closed_pair", Verifier, FRONT, COMMA_FRONT, WITHDRAWN),
+        ("second_closed", Verifier, COMMA_BACK, BACK, WITHDRAWN),
+        ("asr_pair", Verifier, PLAIN, STOP, WITHDRAWN),
+        // An unmatched opening before a comma already takes the historical
+        // notice path. No separate exclamation is inferred from that mark.
+        (
+            "opening_only",
+            Desk,
+            "¡Nexa, no apagues la luz.",
+            "",
+            WITHDRAWN,
+        ),
+        (
+            "twice",
+            Desk,
+            "¡Nexa! Por favor, no apagues la luz, porfa.",
+            "",
+            REJECTED,
+        ),
+        (
+            "clauses",
+            Desk,
+            "¡Nexa! No apagues la luz. No prendas el aire.",
+            "",
+            REJECTED,
+        ),
+        (
+            "quoted",
+            Desk,
+            "¡Nexa! «No apagues la luz».",
+            "",
+            "unverified_wake",
+        ),
+        (
+            "other",
+            Desk,
+            "Nexa! No apagues el aire, por favor.",
+            "",
+            REJECTED,
+        ),
+        ("remote", LivingSilent, PLAIN, "", REJECTED),
+        (
+            "other_verb",
+            Verifier,
+            BACK,
+            "Nexa, no prendas la luz, por favor.",
+            REJECTED,
+        ),
+        ("omitted", Verifier, FRONT, STOP, REJECTED),
+        (
+            "question",
+            Verifier,
+            BACK,
+            "Nexa, ¿no apagues la luz, por favor?",
+            REJECTED,
+        ),
+        ("no_read", Verifier, PLAIN, "", REJECTED),
+        ("cut_plain", Cut, PLAIN, STOP, "preceding_speech_cut"),
     ] {
         let reason = observe(label, source, text, shadow).await?;
         if reason != expected {

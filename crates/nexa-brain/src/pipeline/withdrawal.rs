@@ -10,7 +10,13 @@ use nexa_nlu::{
     router_engine::{Route, RoutedTurn},
 };
 
-const EXCLAIMED: &str = "¡nexa! ";
+// ASR can omit the inverted opening mark. The closing mark must
+// still touch the literal name and be separated from the prohibition.
+const EXCLAMATION: &str = "! ";
+
+fn after_name(text: &str) -> Option<&str> {
+    text.strip_prefix('¡').unwrap_or(text).strip_prefix("nexa")
+}
 
 /// The standalone vocative is not a notice. Only a rejected negation
 /// can reach the pending switch's full two-reading and target checks.
@@ -18,7 +24,8 @@ pub(super) fn exclaimed_rejection(turn: &RoutedTurn) -> bool {
     matches!(turn.route, Route::Rejected)
         && !turn.acceptance.accept
         && turn.acceptance.reason == GateReason::NonImmediate(GrammarBlock::Negation)
-        && turn.decision.normalized_text.starts_with(EXCLAIMED)
+        && after_name(&turn.decision.normalized_text)
+            .is_some_and(|tail| tail.starts_with(EXCLAMATION))
 }
 
 /// Require a complete, matching prohibition in every available reading.
@@ -34,11 +41,12 @@ pub(super) fn matches(text: &str, shadow: &str, room: &str, pending: &Operation)
 /// Keep the literal name, one pause and at most one courtesy. Stripping the
 /// general wake/alias list here would also erase competing recipients.
 fn addressed_body(text: &str) -> Option<&str> {
-    let tail = text.strip_prefix("nexa")?;
+    let tail = after_name(text)?;
     let paused = tail.trim_start();
     let body = paused
         .strip_prefix("...")
         .or_else(|| paused.strip_prefix(['.', '…', '—', '–']))
+        .or_else(|| tail.strip_prefix(EXCLAMATION))
         .or_else(|| tail.strip_prefix([',', ' ']))?
         .trim_start();
     let terminal = without_terminal_courtesy(body);
@@ -59,11 +67,7 @@ fn prohibition(raw: &str, room: &str, pending: &Operation) -> bool {
         return false;
     }
     let normalized = normalize_utterance(raw);
-    let text = normalized.strip_prefix('¡').unwrap_or(&normalized);
-    let Some(body) = normalized
-        .strip_prefix(EXCLAIMED)
-        .or_else(|| addressed_body(text))
-    else {
+    let Some(body) = addressed_body(&normalized) else {
         return false;
     };
     let body = body.strip_suffix(['.', '!']).unwrap_or(body);
@@ -219,7 +223,13 @@ mod tests {
         let router = RouterEngine::default();
         for (text, recognized) in [
             ("¡Nexa, no apagues la luz!", true),
+            ("¡Nexa, no apagues la luz.", true),
             ("¡Nexa! No apagues la luz.", false),
+            ("Nexa! No apagues la luz.", false),
+            ("¡Nexa! Por favor, no apagues la luz.", false),
+            ("¡Nexa! No apagues la luz, por favor.", false),
+            ("Nexa! Porfa, no apagues la luz.", false),
+            ("Nexa! No apagues la luz, porfa.", false),
         ] {
             let turn = router.route(
                 text,
@@ -247,7 +257,13 @@ mod tests {
         let valid = "¡Nexa! No apagues la luz.";
         for text in [
             "¡Nexa!No apagues la luz.",
-            "Nexa! No apagues la luz.",
+            "Nexa!No apagues la luz.",
+            "Nexa ! No apagues la luz.",
+            "Nexa!! No apagues la luz.",
+            "¡¡Nexa! No apagues la luz.",
+            "Nexa! Por favor, no apagues la luz, por favor.",
+            "¡Nexa! Por favor, no la apagues.",
+            "¡Nexa! Por favor, no apagues la luz. No prendas el aire.",
             "¡Nexa!! No apagues la luz.",
             "«¡Nexa! No apagues la luz.»",
             "¡Nexa! ¿No apagues la luz?",
