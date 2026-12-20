@@ -14,10 +14,20 @@ from hybrid_run import encode, sha
 import voice_design_mix as vd54
 
 
+def _layout(raw):
+    return raw.dtype, raw.shape, raw.strides
+
+
+def _digest(raw):
+    # Hash the native buffer directly for the contiguous arrays from paired().
+    return sha(raw if raw.flags.c_contiguous else raw.tobytes())
+
+
 class _Source(NamedTuple):
     case: dict
     expected: dict
     raw: np.ndarray | None
+    layout: tuple | None
     digest: str | None
 
     def check_case(self):
@@ -33,8 +43,12 @@ class _Source(NamedTuple):
     def check(self):
         # A caller may hold a previous yield while advancing the iterator.
         self.check_case()
-        if self.raw is not None and type(self.raw.base) is not bytes:
-            require(sha(self.raw.tobytes()) == self.digest, "vd86w_changed")
+        # Immutable storage does not freeze the array's interpretation.
+        if self.raw is not None:
+            require(
+                _layout(self.raw) == self.layout and _digest(self.raw) == self.digest,
+                "vd86w_changed",
+            )
 
 
 def _sources(rows):
@@ -52,6 +66,7 @@ def _sources(rows):
     for row, ref in zip(rows, expected, strict=True):
         require(type(row) is tuple and len(row) == 2, "vd86w_row")
         case, raw = row
+        layout = digest = None
         if raw is not None:
             require(
                 type(raw) is np.ndarray
@@ -62,7 +77,8 @@ def _sources(rows):
                 and np.isfinite(raw).all(),
                 "vd86w_native",
             )
-        source = _Source(case, ref, raw, None if raw is None else sha(raw.tobytes()))
+            layout, digest = _layout(raw), _digest(raw)
+        source = _Source(case, ref, raw, layout, digest)
         source.check_case()
         sources.append(source)
     require(sha(encode([s.case for s in sources])) == synthesis.MATRIX, "vd86w_matrix")

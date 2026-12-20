@@ -335,3 +335,13 @@ def test_read_only_view_still_detects_overwritten_native_bytes(at):
     storage[:] = bytes(len(storage))
     with pytest.raises(Invalid, match="vd86w_changed"):
         next(outputs)
+
+
+def test_unchanged_strided_views_produce_identical_playbacks():
+    grid = {0: raw(0.1), 127: raw(-0.1)}
+    strided = {i: np.repeat(x, 2)[::2] for i, x in grid.items()}
+    assert all(not x.flags.c_contiguous for x in strided.values())
+    for direct, view in zip(
+        lab.waves(bank(grid)), lab.waves(bank(strided)), strict=True
+    ):
+        assert direct == view
