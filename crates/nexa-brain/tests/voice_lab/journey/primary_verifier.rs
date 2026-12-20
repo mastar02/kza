@@ -82,8 +82,8 @@ fn clips(mut raw: &[u8], count: usize) -> Result<Vec<Clip>> {
         let mut bytes = vec![0; (n + 2 * PAD) * 4];
         bytes[PAD * 4..(PAD + n) * 4].copy_from_slice(pcm);
         let mut padded = Vec::with_capacity(n + 2 * PAD);
-        for unit in bytes.chunks_exact(4) {
-            let x = f32::from_le_bytes(unit.try_into()?);
+        for &unit in bytes.as_chunks::<4>().0 {
+            let x = f32::from_le_bytes(unit);
             // BA1 native signals round-trip exactly through S16/32768.
             // This rejects non-finite values, negative zero and gain changes off the grid.
             if (f32::from((x * 32768.0) as i16) / 32768.0).to_bits() != x.to_bits() {
