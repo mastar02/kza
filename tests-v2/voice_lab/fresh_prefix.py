@@ -67,16 +67,20 @@ def _groups(case, marks):
         yield f"{split}/{field}/{case[field]}"
     if case["request"]:
         yield f"{split}/goal/{case['goal']}"
-    if case["goal"] == "f02":
-        group = "off_literal" if case["cohort"] == "reference" else "off_local_variant"
-        yield f"{split}/{group}"
+        if case["goal"] == "f02":
+            group = (
+                "off_literal" if case["cohort"] == "reference" else "off_local_variant"
+            )
+            yield f"{split}/{group}"
 
 
 def _bounds(first, marks):
     a, b = (geometry._geometry(clip, marks) for clip in first)
     restored = b["covered_samples"] - a["covered_samples"]
     require(
-        a["lost_end_samples"] == b["lost_end_samples"]
+        first[0]["end"] == first[1]["end"]
+        and first[0]["start"] >= first[1]["start"]
+        and a["lost_end_samples"] == b["lost_end_samples"]
         and restored == a["lost_start_samples"] - b["lost_start_samples"],
         "ft116g_span",
     )
@@ -86,14 +90,15 @@ def _bounds(first, marks):
 def _interval(g):
     def transfers(field, gained):
         before, after = g["a"][field], g["b"][field]
-        both = after - gained
-        require(0 <= both <= before <= g["published"] - gained, "ft116g_transfer")
-        return dict(
-            neither=g["published"] - before - gained,
-            gained=gained,
-            lost=before - both,
-            both=both,
+        # An unchanged end and an earlier start preserve every previous
+        # onset and complete interval. No gain can offset a loss.
+        require(
+            type(before) is type(after) is type(gained) is int
+            and 0 <= before <= after <= g["published"]
+            and gained == after - before,
+            "ft116g_transfer",
         )
+        return dict(neither=g["published"] - after, gained=gained, lost=0, both=before)
 
     return dict(
         a=g["a"],
@@ -106,20 +111,19 @@ def _interval(g):
     )
 
 
-def _summary(slots, runs):
+def _aggregate(slots, runs, edits):
+    """Rebuild numeric groups from aligned first clips and sample deltas."""
     groups = defaultdict(set)
-    marked, active, edits = {}, {}, {}
+    marked, active = {}, {}
     for i, (case, marks, pcm) in enumerate(slots):
         for group in _groups(case, marks):
+            require(i not in groups[group], "ft116g_group")
             groups[group].add(i)
         if pcm is None:
             continue
-        rows = [runs[p][i] for p in _PASSES]
-        added = geometry._compare(rows)
-        if added:
-            edits[i] = added
-        if rows[0]["clips"]:
-            first = [row["clips"][0] for row in rows[:2]]
+        added = edits.get(i, 0)
+        if runs["af"][i]["clips"]:
+            first = [runs[p][i]["clips"][0] for p in ("af", "bf")]
             marked[i], recovered = _bounds(first, marks)
             active[i], signal = _bounds(
                 first, dict(onset=marks["active_onset"], end=marks["active_end"])
@@ -140,7 +144,17 @@ def _summary(slots, runs):
             active=_interval(geometry._group(ids, runs, active, edits)),
         )
 
-    return sorted(edits), {name: count(ids) for name, ids in groups.items()}
+    return {name: count(ids) for name, ids in groups.items()}
+
+
+def _summary(slots, runs):
+    edits = {}
+    for i, (_, _, pcm) in enumerate(slots):
+        if pcm is not None:
+            added = geometry._compare([runs[p][i] for p in _PASSES])
+            if added:
+                edits[i] = added
+    return sorted(edits), _aggregate(slots, runs, edits)
 
 
 def validated(slots, baseline, af: bytes, bf: bytes, br: bytes, ar: bytes):
@@ -157,25 +171,34 @@ def validated(slots, baseline, af: bytes, bf: bytes, br: bytes, ar: bytes):
             ("capture_content_sha256", "ft116g_baseline_content"),
         ):
             require(keys[field] == captures["af"][field], code)
-        changed, groups = _summary(slots, runs)
-        return runs, dict(
-            schema="nexa-synthetic-ft116g-v1",
-            synthetic_only=True,
-            binary_identity_verified=False,
-            independent_validation=False,
-            functional_success_measured=False,
-            physical_actions_measured=False,
-            production_authorized_by_report=False,
-            slots=len(slots),
-            readable=len(indices),
-            matrix_sha256=detection.matrix.MATRIX_SHA256,
-            repeats_match=True if indices else None,
-            baseline_match=True if indices else None,
-            ignored_for_content=list(detection.capture.TIMER_FIELDS),
-            baseline_keys=keys,
-            captures=captures,
-            changed_slots=changed,
-            groups=groups,
-        )
     except detection.capture.BAD:
         raise Invalid("ft116g_input") from None
+
+    changed, groups = _summary(slots, runs)
+    require(
+        all(
+            captures[left][field] == captures[right][field]
+            for left, right in (("af", "ar"), ("bf", "br"))
+            for field in keys
+        ),
+        "ft116g_repeats",
+    )
+    return runs, dict(
+        schema="nexa-synthetic-ft116g-v1",
+        synthetic_only=True,
+        binary_identity_verified=False,
+        independent_validation=False,
+        functional_success_measured=False,
+        physical_actions_measured=False,
+        production_authorized_by_report=False,
+        slots=len(slots),
+        readable=len(indices),
+        matrix_sha256=detection.matrix.MATRIX_SHA256,
+        repeats_match=True if indices else None,
+        baseline_match=True if indices else None,
+        ignored_for_content=list(detection.capture.TIMER_FIELDS),
+        baseline_keys=keys,
+        captures=captures,
+        changed_slots=changed,
+        groups=groups,
+    )

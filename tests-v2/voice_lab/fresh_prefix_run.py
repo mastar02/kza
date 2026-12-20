@@ -40,8 +40,9 @@ FLAGS = dict(
 def _metric():
     import fresh_prefix
 
+    origin = getattr(fresh_prefix, "__file__", None)
     require(
-        Path(fresh_prefix.__file__).resolve() == exp.LAB / "fresh_prefix.py",
+        type(origin) is str and Path(origin).resolve() == exp.LAB / "fresh_prefix.py",
         "ft116_metric",
     )
     return fresh_prefix
@@ -50,6 +51,8 @@ def _metric():
 def _source(metric):
     # The authenticated VD86 receipt and adapter already bind their own
     # acquisition and scoring dependencies. Add the new comparison here.
+    # Source identity is by content. Unlike acquired inputs it is not tied
+    # to an inode and does not attest to code already loaded in the process.
     return dict(
         fresh_prefix_run=exp.digest(Path(__file__)),
         fresh_prefix=exp.digest(Path(metric.__file__)),
@@ -102,8 +105,8 @@ _FIELDS = frozenset(
 
 
 def _counts(value):
-    if isinstance(value, dict):
-        return all(
+    if type(value) is dict:
+        return bool(value) and all(
             type(k) is str and k in _FIELDS and _counts(v) for k, v in value.items()
         )
     return type(value) is int and value >= 0
@@ -118,6 +121,12 @@ def _check(metric, slots, baseline, original, seals, runs, report):
     require(
         type(runs) is dict
         and tuple(runs) == RUNS
+        and type(baseline) is list
+        and len(baseline) == len(slots)
+        and all(
+            (a is None) == (pcm is None)
+            for a, (_, _, pcm) in zip(baseline, slots, strict=True)
+        )
         and 0 < readable == sum(x is not None for x in baseline)
         and _keys(baseline) == reference,
         "ft116_reference",
@@ -131,9 +140,8 @@ def _check(metric, slots, baseline, original, seals, runs, report):
             and all(
                 a is b is None
                 or (
-                    a is not None
-                    and b is not None
-                    and (a["id"], a["sha256"]) == (b["id"], b["sha256"])
+                    type(a) is type(b) is dict
+                    and (a["id"], a["sha256"]) == (b.get("id"), b.get("sha256"))
                 )
                 for a, b in zip(baseline, rows, strict=True)
             ),
@@ -161,29 +169,44 @@ def _check(metric, slots, baseline, original, seals, runs, report):
         "ft116_receipt",
     )
     changed, groups = report["changed_slots"], report["groups"]
+    # Derive the edit list independently from the first starts. The scorer
+    # has already compared both orders and every remaining event field.
+    edits = {}
     scheduled, present = Counter(), Counter()
-    for case, marks, pcm in slots:
+    published, extensions = Counter(), Counter()
+    for i, (case, marks, pcm) in enumerate(slots):
+        if pcm is not None:
+            a, b = runs["af"][i]["clips"], runs["bf"][i]["clips"]
+            require(len(a) == len(b), "ft116_positions")
+            if a and a[0]["start"] != b[0]["start"]:
+                edits[i] = a[0]["start"] - b[0]["start"]
         for group in metric._groups(case, marks):
             scheduled[group] += 1
             present[group] += int(pcm is not None)
+            published[group] += int(pcm is not None and bool(baseline[i]["clips"]))
+            extensions[group] += int(i in edits)
     require(
         type(changed) is list
         and all(
             type(i) is int and 0 <= i < len(slots) and baseline[i] is not None
             for i in changed
         )
-        and changed == sorted(set(changed))
+        and changed == list(edits)
+        and all((captures["bf"][f] != reference[f]) == bool(edits) for f in reference)
         and type(groups) is dict
         and groups.keys() == scheduled.keys()
         and all(
-            _counts(cell)
-            and cell["scheduled"] == scheduled[group]
-            and cell["readable"]
-            == present[group]
-            == cell["published"] + cell["unpublished"]
-            and cell["unavailable"] == scheduled[group] - present[group]
+            type(cell) is dict
+            and _counts(cell)
+            and cell.get("scheduled") == scheduled[group]
+            and cell.get("readable") == present[group]
+            and cell.get("unavailable") == scheduled[group] - present[group]
+            and cell.get("published") == published[group]
+            and cell.get("unpublished") == present[group] - published[group]
+            and cell.get("changed") == extensions[group]
             for group, cell in groups.items()
-        ),
+        )
+        and groups == metric._aggregate(slots, runs, edits),
         "ft116_groups",
     )
 

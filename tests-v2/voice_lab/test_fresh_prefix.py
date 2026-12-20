@@ -102,6 +102,11 @@ def test_replicas_align_to_all_positions_and_first_clip_alone_counts(lab):
     assert all_rows["multiple"] == all_rows["first_multi_rate"] == 1
     assert all_rows["added_frames"] == {"1": 1, "2": 2, "3": 3}
     assert all_rows["changed_cut"] == all_rows["cut"] == 1
+    assert all_rows["marked"]["restored_slots"] == 4
+    assert all_rows["active"]["restored_slots"] == 3
+    assert all_rows["marked"]["onset"] == dict(neither=3, gained=3, lost=0, both=3)
+    assert all_rows["active"]["onset"] == dict(neither=2, gained=3, lost=0, both=4)
+    assert all_rows["marked"]["complete"] == dict(neither=4, gained=3, lost=0, both=2)
     assert groups["evaluation/family/other_name"]["marked"]["complete"]["gained"] == 1
     for name, g in groups.items():
         assert g["scheduled"] == g["readable"] + g["unavailable"]
@@ -130,6 +135,7 @@ def test_replicas_align_to_all_positions_and_first_clip_alone_counts(lab):
                     "covered_samples",
                 ):
                     assert span["a"][metric] == previous["first_" + signal + metric]
+    assert b"synthetic-sentinel" in af and b"blind-vd86" in br
     raw = encode(report)
     assert all(
         s not in raw
@@ -175,7 +181,9 @@ def test_unchanged_clips_need_no_extension_to_count(lab):
     assert report["changed_slots"] == []
     g = report["groups"]["all"]
     assert g["published"] == 9 and g["changed"] == g["added_samples"] == 0
+    assert g["cut"] == 1 and g["changed_cut"] == 0
     for name in ("marked", "active"):
+        assert g[name]["restored_slots"] == 0
         assert g[name]["a"] == g[name]["b"]
         assert g[name]["complete"]["gained"] == g[name]["complete"]["lost"] == 0
 
@@ -193,6 +201,9 @@ def test_empty_population_cannot_claim_a_repeat():
     "edit,code",
     (
         (lambda x: x.pop(), "ft116g_baseline_grid"),
+        (lambda x: x.append(None), "ft116g_baseline_grid"),
+        (lambda x: x[4].pop("id"), "ft116g_input"),
+        (lambda x: x[4]["clips"][1].update(shadow_ms=True), "bad_clip"),
         (lambda x: x.__setitem__(4, None), "ft116g_baseline_grid"),
         (lambda x: x.__setitem__(6, x[4]), "ft116g_baseline_grid"),
         (lambda x: x.__setitem__(4, x[7]), "ea1_order"),
@@ -227,6 +238,9 @@ def test_baseline_can_differ_only_in_validated_timing(lab):
         ("ar", lambda r: r[4]["clips"][0].update(start=31 * F), "ft85m_aa_start"),
         ("br", lambda r: r[516]["clips"][0].update(start=29 * F), "ft85m_bb_start"),
         ("br", lambda r: r[5].update(guard=1), "ft85m_bb_counters"),
+        ("bf", lambda r: r[5].update(guard=1), "ft85m_bb_counters"),
+        ("both", lambda r: r[4]["clips"][0].update(start=31 * F - 1), "bad_clip"),
+        ("both", lambda r: r[4]["clips"][0].update(start=-F), "bad_clip"),
         ("both", lambda r: r[4]["clips"][1].update(shadow="hidden"), "ft85m_ab_shadow"),
         (
             "both",
@@ -261,10 +275,10 @@ def test_drift_is_never_offset_by_the_opposite_pass(lab, passes, edit, code):
     bf, br = _streams(b)
     if passes == "ar":
         ar = _dump(changed, reverse=True)
-    else:
+    if passes in ("br", "both"):
         br = _dump(changed, reverse=True)
-        if passes == "both":
-            bf = _dump(changed)
+    if passes in ("bf", "both"):
+        bf = _dump(changed)
     with pytest.raises(Invalid, match=f"^{code}$"):
         prefix.validated(slots, [a.get(i) for i in range(len(slots))], af, bf, br, ar)
 
@@ -295,3 +309,98 @@ def test_even_valid_rms_cannot_mask_shortening_endpoint_or_score_drift(
     bf, br = _streams(altered)
     with pytest.raises(Invalid, match=f"^{reason}$"):
         prefix.validated(slots, baseline, af, bf, br, ar)
+
+
+def test_f32_clock_bound_and_baseline_shape(lab):
+    slots, baseline, *streams = _inputs(lab)
+    with pytest.raises(Invalid, match="^ft116g_baseline_grid$"):
+        prefix.validated(slots, tuple(baseline), *streams)
+    bad = deepcopy(baseline)
+    bad[4]["trace"][0][2] = bad[4]["max_wake_ms"] = 1.0e39
+    with pytest.raises(Invalid, match="^vd86m_clock$"):
+        prefix.validated(slots, bad, *streams)
+
+
+def test_new_publication_on_idle_cannot_be_an_extension(lab):
+    slots, baseline, af, _, _, ar = _inputs(lab)
+    altered = deepcopy(lab[2])
+    clip = publish(altered[5], 1)
+    x = slots[5][2][clip["start"] : clip["end"]]
+    clip["rms"] = float(np.float32(np.sqrt(np.square(x, dtype=np.float64).mean())))
+    bf, br = _streams(altered)
+    with pytest.raises(Invalid, match="^ft85m_ab_publications$"):
+        prefix.validated(slots, baseline, af, bf, br, ar)
+
+
+@pytest.mark.parametrize(
+    "field, gain",
+    [("onset_covered", "recovered_onset"), ("complete", "gained_complete")],
+)
+@pytest.mark.parametrize("delta", [-1, 0])
+def test_impossible_transfers_cannot_be_reported(lab, monkeypatch, field, gain, delta):
+    group = prefix.geometry._group
+
+    def corrupt(*args):
+        g = group(*args)
+        if g["published"] == 9:
+            g["b"][field] = g["a"][field] - 1
+            g[gain] = delta
+        return g
+
+    monkeypatch.setattr(prefix.geometry, "_group", corrupt)
+    with pytest.raises(Invalid, match="^ft116g_transfer$"):
+        prefix.validated(*_inputs(lab))
+
+
+def test_end_drift_or_inconsistent_nested_coverage_is_invalid(lab, monkeypatch):
+    with pytest.raises(Invalid, match="^ft116g_span$"):
+        prefix._bounds(
+            [dict(start=3, end=8), dict(start=2, end=9)], dict(onset=1, end=10)
+        )
+
+    bounds = prefix._bounds
+
+    def wrong(first, marks):
+        pair, recovered = bounds(first, marks)
+        return pair, recovered if "slot" in marks else recovered + 4 * F
+
+    monkeypatch.setattr(prefix, "_bounds", wrong)
+    with pytest.raises(Invalid, match="^ft116g_accounting$"):
+        prefix.validated(*_inputs(lab))
+
+
+def test_repeated_hashes_must_agree_even_if_rows_are_equal(lab, monkeypatch):
+    stream = detection._stream
+
+    def wrong(slots, indices, data):
+        rows, keys = stream(slots, indices, data)
+        if indices[0] > indices[-1]:
+            keys["asr_input_sha256"] = "0" * 64
+        return rows, keys
+
+    monkeypatch.setattr(detection, "_stream", wrong)
+    with pytest.raises(Invalid, match="^ft116g_repeats$"):
+        prefix.validated(*_inputs(lab))
+
+
+@pytest.mark.parametrize("updates", [dict(goal="f02"), dict(cohort="unrecognized")])
+def test_grid_rejects_reassigned_controls_before_grouping(lab, updates):
+    slots, *args = _inputs(lab)
+    slots = slots.copy()
+    i = next(i for i, (case, _, _) in enumerate(slots) if not case["request"])
+    case, marks, pcm = slots[i]
+    slots[i] = (dict(case, **updates), marks, pcm)
+    with pytest.raises(Invalid, match="^vd86m_position$"):
+        prefix.validated(slots, *args)
+
+
+def test_overlapping_groups_cannot_duplicate_a_slot_within_one_group(lab, monkeypatch):
+    groups = prefix._groups
+
+    def repeated(*args):
+        yield from groups(*args)
+        yield "all"
+
+    monkeypatch.setattr(prefix, "_groups", repeated)
+    with pytest.raises(Invalid, match="^ft116g_group$"):
+        prefix.validated(*_inputs(lab))
