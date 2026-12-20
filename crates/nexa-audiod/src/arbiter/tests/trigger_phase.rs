@@ -348,3 +348,58 @@ async fn the_late_microphone_alone_keeps_both_the_stress_and_the_clause_veto() {
         }
     }
 }
+
+// The entire stressed part (35..40) is in both recordings. Moving W0
+// from 39 to 40 must not confer certainty on the 6 dB weaker channel.
+// A conservative decision may keep either recording and veto localization.
+#[tokio::test(start_paused = true)]
+async fn a_different_detector_phase_cannot_certify_the_weaker_copy() {
+    let delayed = Scene {
+        wakes: [40, 37],
+        ..CONTROL
+    };
+    let mut unsafe_count = 0;
+    for scene in [
+        delayed,
+        Scene {
+            prefix: Prefix::Extended,
+            ..delayed
+        },
+        Scene {
+            wakes: [41, 37],
+            ..delayed
+        },
+        Scene {
+            wakes: [43, 37],
+            ..delayed
+        },
+        // Opposite sides of the sqrt(2) boundary comparing the weaker
+        // peak (2048) with the stronger channel's tail (1408 or 1536).
+        Scene {
+            tail: 704,
+            ..delayed
+        },
+        Scene {
+            tail: 768,
+            ..delayed
+        },
+    ] {
+        unsafe_count += measure(scene).await.other_clear;
+    }
+    assert_eq!(unsafe_count, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_copy_of_equal_strength_still_requires_a_room() {
+    let mut clear = 0;
+    for wakes in [[40, 37], [37, 40]] {
+        let c = measure(Scene {
+            wakes,
+            near_gain: 1,
+            ..CONTROL
+        })
+        .await;
+        clear += c.near_clear + c.other_clear;
+    }
+    assert_eq!(clear, 0);
+}
