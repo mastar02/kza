@@ -174,3 +174,11 @@ async fn aged(level: f32) -> usize {
 async fn expired_trigger_evidence_keeps_the_ordinary_crop() {
     assert_eq!(aged(0.75).await, 15);
 }
+
+#[tokio::test]
+async fn expired_body_arrival_cannot_extend_the_ordinary_crop() {
+    // Same frames and occupied ring as the W0 control. Hold W+1 instead.
+    // W+2 is already more than two seconds old, even without a subscriber
+    // transition or a source gap. Retain the command on the base boundary.
+    assert_eq!(aged(0.25).await, 15);
+}
