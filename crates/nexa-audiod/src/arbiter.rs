@@ -325,6 +325,11 @@ pub(crate) struct SourceEvidence {
     pub ambiguous: bool,
 }
 
+enum PrefixVeto {
+    Voiced,
+    Overflow,
+}
+
 // Only counts and voice/tie flags leave the election for diagnostics.
 // No microphone identifiers, acoustic scores or raw levels in this trace.
 struct SourceTrace {
@@ -337,6 +342,7 @@ struct SourceTrace {
     winner_voiced: bool,
     tied: bool,
     unfinished_lead: bool,
+    prefix_veto: Option<PrefixVeto>,
     replaced_voice: bool,
     unstable_floor: bool,
 }
@@ -363,6 +369,11 @@ impl SourceTrace {
             "peer_unvoiced"
         } else if self.unfinished_lead {
             "unfinished_lead"
+        } else if let Some(cause) = self.prefix_veto {
+            match cause {
+                PrefixVeto::Voiced => "voiced_prefix",
+                PrefixVeto::Overflow => "prefix_overflow",
+            }
         } else if self.tied {
             "voice_tie"
         } else {
@@ -496,6 +507,7 @@ impl Claim {
             winner_voiced: self.sustained_voice > 0.,
             tied: self.sustained_voice == strongest,
             unfinished_lead: false,
+            prefix_veto: None,
             replaced_voice: false,
             unstable_floor: !alone
                 && !ambiguous
@@ -511,30 +523,17 @@ impl Claim {
     /// then the pair cannot rank audio, win a reserve or grant a room.
     fn publication_source<'a>(
         &self,
-        mut active: impl Iterator<Item = &'a Self> + Clone,
+        active: impl Iterator<Item = &'a Self> + Clone,
     ) -> (SourceEvidence, SourceTrace) {
         let (mut source, mut trace) = self.source(active.clone());
         // Keep the ordinary election and the earlier disjoint-silence veto
         // independent of the recent floor. Only a publication can lose its
         // localization here. Never attenuate a peer to manufacture a lead.
         source.ambiguous |= trace.unstable_floor;
-        // A peer may fire just after the strongest syllable. Require the
-        // same advantage when both include complete pre-trigger triples.
-        // Only direct contenders count. Never use these levels for ranking,
-        // for a reserve or to undo any existing veto.
-        if !source.alone && !source.ambiguous {
-            let earlier = active
-                .clone()
-                .filter(|other| other.epoch == self.epoch && self.capture.overlaps(other.capture))
-                .map(|other| other.earlier_voice)
-                .fold(self.yielded_earlier, f32::max);
-            let own = self.sustained_voice.max(self.earlier_voice) * self.source_scale;
-            source.ambiguous = self.pending_earlier.is_none()
-                || (earlier > 0. && !Group::clear_lead(own, earlier));
-        }
-        if !source.alone
+        let contested = !source.alone;
+        if contested
             && !source.ambiguous
-            && active.any(|other| {
+            && active.clone().any(|other| {
                 let [first, last] = other.last_voice;
                 let pending = first.min(last);
                 other.completed_at.is_none()
@@ -567,6 +566,27 @@ impl Claim {
                     source.ambiguous = true;
                     break;
                 }
+            }
+        }
+        // Check this last so it cannot mask a pre-existing reason.
+        // A peer may fire just after the strongest syllable. Require the
+        // same advantage when both include complete pre-trigger triples.
+        // Only direct contenders count. Never use these levels for ranking,
+        // for a reserve or to undo any existing veto.
+        if contested && !source.ambiguous {
+            let earlier = active
+                .filter(|other| other.epoch == self.epoch && self.capture.overlaps(other.capture))
+                .map(|other| other.earlier_voice)
+                .fold(self.yielded_earlier, f32::max);
+            let own = self.sustained_voice.max(self.earlier_voice) * self.source_scale;
+            let contradicted = earlier > 0. && !Group::clear_lead(own, earlier);
+            source.ambiguous = self.pending_earlier.is_none() || contradicted;
+            if source.ambiguous {
+                trace.prefix_veto = Some(if contradicted {
+                    PrefixVeto::Voiced
+                } else {
+                    PrefixVeto::Overflow
+                });
             }
         }
         (source, trace)

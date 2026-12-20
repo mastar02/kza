@@ -253,3 +253,68 @@ fn recovery() {
         }
     }
 }
+
+isolated_test!(
+    only_the_decisive_prefix_veto_changes_the_reported_cause,
+    prefix_causes
+);
+fn prefix_causes() {
+    for (earlier, overflow, prior, cause) in [
+        (2., false, "", "clear_lead"),
+        (8., false, "", "voiced_prefix"),
+        (2., true, "", "prefix_overflow"),
+        (8., true, "", "voiced_prefix"),
+        (8., false, "narrow", "narrow_lead"),
+        (8., false, "pending", "unfinished_lead"),
+        (8., true, "replaced", "replaced_voice"),
+    ] {
+        let ambiguous = cause != "clear_lead";
+        for yielded in [false, true] {
+            if yielded && prior == "pending" {
+                continue; // an unfinished pair only exists in a live peer
+            }
+            let rows = capture(Level::DEBUG, |arb, t| {
+                let at = t + Duration::from_millis(240);
+                let lead = voiced(arb, "private_marker", at, 0.04);
+                let peer = arb.begin_with_floor(
+                    "other_marker",
+                    FrameTime::new(at, at).with_preroll(Some((t, t + Duration::from_millis(160)))),
+                    0.75,
+                    0.02,
+                    VoiceLead {
+                        open: [8.; 2],
+                        earlier,
+                    },
+                    1.,
+                );
+                for _ in 0..3 {
+                    peer.observe_frame(if prior == "narrow" { 0.03 } else { 0.02 }, 0.95, 0.01);
+                }
+                if prior == "pending" {
+                    for _ in 0..2 {
+                        peer.observe_frame(0.08, 0.95, 0.01);
+                    }
+                }
+                // Saturation itself is exercised in trigger_phase::drain.
+                // Isolate how a lost observation is reported on this wire.
+                if overflow {
+                    let mut state = arb.state.lock().unwrap();
+                    let claim = state.claims.iter_mut().find(|c| c.id == lead.id).unwrap();
+                    claim.pending_earlier = None;
+                    if prior == "replaced" {
+                        claim.replaced = None;
+                    }
+                }
+                if yielded {
+                    assert!(matches!(
+                        peer.finish(0., at),
+                        ArbitrationOutcome::Yielded { .. }
+                    ));
+                }
+                winner(lead, at, false, ambiguous);
+            });
+            let level = if ambiguous { "INFO" } else { "DEBUG" };
+            assert_eq!(rows, [expect(level, cause, [1, 1, 0, 0, 0])]);
+        }
+    }
+}
