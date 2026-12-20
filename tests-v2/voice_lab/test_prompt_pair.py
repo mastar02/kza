@@ -24,15 +24,18 @@ NEW_GIT = "96b0f0c69990ec072072ddc8bed7b7758a06dc02"
 NEW_PIN = "b3a81ae61537f0e5ba9a066c6505c0e88bf275177e554e86c6fe6a1a8c684aa7"
 QUIET_GIT = "609683445f465518d669a9d0d10b3ac6b3207590"
 QUIET_PIN = "b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd"
+RISE_GIT = "5a6aee49158b896b54dac5cdc4af841f3e0e1c26"
+RISE_PIN = "d44320dd0fb886aa513df37f720bb5f74e1502959d847bd8a4a5380810dc1687"
 
 
 def test_journey_and_design_select_the_same_pinned_reply_policies():
     # Cross-check the two independent readers. The artifacts themselves
     # are verified on the native host, never by a simulated receipt.
     assert design.TARGETS["60"] == dict(git=OLD, sha256=p.pair.NATIVES[OLD])
-    assert design._ORACLES == {"60": "FJ1", "61": "PJ87", "134": "PJ87"}
+    assert design._ORACLES == {"60": "FJ1", "61": "PJ87", "134": "PJ87", "138": "PJ87"}
     assert design.TARGETS["61"] == dict(git=NEW_GIT, sha256=NEW_PIN)
     assert design.TARGETS["134"] == dict(git=QUIET_GIT, sha256=QUIET_PIN)
+    assert design.TARGETS["138"] == dict(git=RISE_GIT, sha256=RISE_PIN)
     assert p._registry() == {
         target["git"]: target["sha256"]
         for version, target in design.TARGETS.items()
@@ -203,6 +206,9 @@ def series(tmp_path_factory):
                 ("reverse", NEW_GIT, NEW, "reverse"),
                 ("lp134", QUIET_GIT, NEW, "forward"),
                 ("lp134-reverse", QUIET_GIT, NEW, "reverse"),
+                ("lp138", RISE_GIT, NEW, "forward"),
+                ("lp138-reverse", RISE_GIT, NEW, "reverse"),
+                ("lp138-stale", RISE_GIT, fj._REPLIES, "forward"),
                 ("stale", NEW_GIT, fj._REPLIES, "forward"),
                 ("lp134-stale", QUIET_GIT, fj._REPLIES, "forward"),
                 ("future", OLD, NEW, "forward"),
@@ -215,6 +221,8 @@ def series(tmp_path_factory):
             ("variant134-reverse", QUIET_GIT, "reverse", "silent"),
             ("variant134-repeat", QUIET_GIT, "reverse", "silent"),
             ("variant134-other", QUIET_GIT, "forward", "turn_off"),
+            ("variant138", RISE_GIT, "forward", "silent"),
+            ("variant138-reverse", RISE_GIT, "reverse", "silent"),
         ):
             specs[name] = []
             for i in range(2):
@@ -245,6 +253,14 @@ def series(tmp_path_factory):
         ("candidate", "lp134"),
         ("lp134", "candidate"),
         ("lp134", "lp134-reverse"),
+        ("old", "lp138"),
+        ("candidate", "lp138"),
+        ("lp138", "candidate"),
+        ("lp134", "lp138"),
+        ("lp138", "lp134"),
+        ("lp134-reverse", "lp138-reverse"),
+        ("lp138-reverse", "lp134-reverse"),
+        ("lp138", "lp138-reverse"),
     ],
 )
 def test_cli_replay_full_arms_and_provenance(series, a, b, capsys):
@@ -269,17 +285,24 @@ def test_cli_replay_full_arms_and_provenance(series, a, b, capsys):
         )
     assert result["driver_sha256"] == p.identity.SOURCE
     assert result["asr_sha256"] == p.pair.READS
-    repeat = b in ("reverse", "lp134-reverse")
+    repeat = (a, b) in {
+        ("candidate", "reverse"),
+        ("lp134", "lp134-reverse"),
+        ("lp138", "lp138-reverse"),
+    }
     assert result["repetition"] is result["order_changed"] is repeat
     for side, name in (("before", a), ("after", b)):
-        git, digest = (
-            (OLD, p.pair.NATIVES[OLD])
-            if name == "old"
-            else (QUIET_GIT, QUIET_PIN)
-            if name.startswith("lp134")
-            else (NEW_GIT, NEW_PIN)
-        )
+        git, digest = {
+            "old": (OLD, p.pair.NATIVES[OLD]),
+            "candidate": (NEW_GIT, NEW_PIN),
+            "reverse": (NEW_GIT, NEW_PIN),
+            "lp134": (QUIET_GIT, QUIET_PIN),
+            "lp138": (RISE_GIT, RISE_PIN),
+        }[name.removesuffix("-reverse")]
         assert (result[side]["binary"], result[side]["sha256"]) == (git, digest)
+        assert result[side]["options"]["order"] == (
+            "reverse" if name.endswith("reverse") else "forward"
+        )
     assert result["synthetic_only"] and not result["production_authorized_by_report"]
     assert result["delta"]["n"] == 80
     assert result["delta"]["changed"] == result["routes"]["changed"] == 0
@@ -370,6 +393,7 @@ def _loaded(series, side="candidate"):
     [
         ("old", "stale", "after"),
         ("candidate", "lp134-stale", "after"),
+        ("lp134", "lp138-stale", "after"),
         ("future", "candidate", "before"),
     ],
 )
@@ -466,19 +490,24 @@ def test_valid_variant_schedules_with_different_model_conditions_cannot_pair(ser
         p.build(root, original, changed)
 
 
-def test_lp134_cannot_mix_revision_and_binary_with_prior_builds(series):
+@pytest.mark.parametrize("build", ["lp134", "lp138"])
+def test_candidate_cannot_mix_revision_and_binary_with_prior_builds(series, build):
     root, cases, _ = series
-    rows, asr, index = _loaded(series, "lp134")
+    rows, asr, index = _loaded(series, build)
     with pytest.raises(Invalid, match="fj_pair_source"):
         p.pair._origin(index, asr)
     for name, git, pin in (
         ("pj87", NEW_GIT, NEW_PIN),
         ("legacy", OLD, p.pair.NATIVES[OLD]),
+        ("lp134", QUIET_GIT, QUIET_PIN),
+        ("lp138", RISE_GIT, RISE_PIN),
     ):
+        if name == build:
+            continue
         for field, value in (("git", git), ("sha256", pin)):
             altered = deepcopy(index)
             altered["binary"][field] = value
-            spec = _seal(root, f"mixed-{name}-{field}", rows, asr, altered)
+            spec = _seal(root, f"mixed-{build}-{name}-{field}", rows, asr, altered)
             paths = p._inputs(root, spec)
             p.run.verified(root, *paths[0], cases)
             with pytest.raises(Invalid, match="pj_origin"):
@@ -600,12 +629,18 @@ def test_reject_duplicate_series_cross_order_and_extra_cli_switches(series, caps
     for a, b, code in (
         ("old", "old", "pj_unique"),
         ("lp134", "lp134", "pj_unique"),
+        ("lp138", "lp138", "pj_unique"),
+        ("lp138", "old", "pj_origin"),
+        ("lp134", "lp138-reverse", "fj_pair_confound"),
+        ("lp138-reverse", "lp134", "fj_pair_confound"),
         ("lp134", "old", "pj_origin"),
         ("old", "lp134-reverse", "fj_pair_confound"),
         ("lp134", "reverse", "fj_pair_confound"),
         ("old", "reverse", "fj_pair_confound"),
         ("candidate", "lp134-reverse", "fj_pair_confound"),
         ("variant134-reverse", "variant61", "fj_pair_confound"),
+        ("variant138-reverse", "variant134", "fj_pair_confound"),
+        ("variant134", "variant138-reverse", "fj_pair_confound"),
         ("candidate", "old", "pj_origin"),
     ):
         with pytest.raises(Invalid, match=f"^{code}$"):
@@ -682,3 +717,47 @@ def test_the_correction_marker_is_event_only_and_bound_to_each_decision(series):
         changed["positions"] == expected["positions"]
         and changed["digest"] != expected["digest"]
     )
+
+
+@pytest.mark.parametrize(
+    "left,right",
+    [
+        ("variant134", "variant138"),
+        ("variant138", "variant134"),
+        ("variant134-reverse", "variant138-reverse"),
+        ("variant138-reverse", "variant134-reverse"),
+        ("variant138", "variant138-reverse"),
+    ],
+)
+def test_rise_pairs_rebuild_both_variant_pages_in_their_recorded_order(
+    series, left, right
+):
+    root, cases, specs = series
+    data = json.loads(p.build(root, specs[left], specs[right]))
+    repeat = left == "variant138" and right == "variant138-reverse"
+    assert data["repetition"] is data["order_changed"] is repeat
+    assert data["delta"]["n"] == data["routes"]["total"]["n"] == 142
+    assert data["delta"]["changed"] == data["routes"]["changed"] == 0
+    assert [row["id"] for row in data["routes"]["waves"]] == [
+        key for key, case in cases.items() if case["cohort"] == "variant"
+    ]
+    for side, name in (("before", left), ("after", right)):
+        assert data[side]["binary"] == (RISE_GIT if "138" in name else QUIET_GIT)
+        assert data[side]["options"]["model"] == "silent"
+        assert data[side]["options"]["order"] == (
+            "reverse" if name.endswith("-reverse") else "forward"
+        )
+        assert [r["pin"] for r in data[side]["acquisitions"]] == [
+            spec.split("=")[1] for spec in specs[name]
+        ]
+    assert not _exposes_phrase(data, _phrases(cases.values()))
+
+
+def test_rise_rejects_cross_build_or_cross_order_variant_pages(series):
+    root, cases, specs = series
+    first, second = specs["variant138"]
+    old_first, old_second = specs["variant134"]
+    _, reverse = specs["variant138-reverse"]
+    for pages in ([old_first, second], [first, old_second], [first, reverse]):
+        with pytest.raises(Invalid, match="^pj_batches$"):
+            p._candidate(root, cases, p._inputs(root, pages))

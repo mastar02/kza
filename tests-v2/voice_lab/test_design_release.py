@@ -1,4 +1,4 @@
-"""VD60-U / VD61-U / LP134. Numeric signals and the VD54-R receipt doubles only."""
+"""VD60-U / VD61-U / LP134 / LP138. Numeric signals and the VD54-R receipt doubles only."""
 
 from copy import deepcopy
 import json
@@ -67,8 +67,8 @@ def test_cli_versions_and_only_authenticated_b_observes_new_vocabulary(
         return default(*args)
 
     monkeypatch.setattr(vd, "analyze", observe)
-    for version in ("61", "60", "134"):
-        updated = version in ("61", "134")
+    for version in ("61", "60", "134", "138"):
+        updated = version in ("61", "134", "138")
         pins = _split(root, old, version)
         out = _output(root, version)
         argv = _args(root, version, pins)
@@ -108,8 +108,12 @@ def test_cli_versions_and_only_authenticated_b_observes_new_vocabulary(
     assert complete.TARGETS == before
 
 
-def test_lp134_is_the_exact_synthetic_build():
-    assert lab.TARGETS.keys() == lab._ORACLES.keys() == {"60", "61", "134"}
+def test_exact_synthetic_builds_and_reply_policies():
+    assert lab.TARGETS.keys() == lab._ORACLES.keys() == {"60", "61", "134", "138"}
+    assert lab.TARGETS["138"] == dict(
+        git="5a6aee49158b896b54dac5cdc4af841f3e0e1c26",
+        sha256="d44320dd0fb886aa513df37f720bb5f74e1502959d847bd8a4a5380810dc1687",
+    )
     assert lab.TARGETS["134"] == dict(
         git="609683445f465518d669a9d0d10b3ac6b3207590",
         sha256="b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd",
@@ -117,7 +121,15 @@ def test_lp134_is_the_exact_synthetic_build():
 
 
 @pytest.mark.parametrize(
-    ("version", "other"), [("61", "60"), ("134", "61"), ("61", "134"), ("134", "60")]
+    ("version", "other"),
+    [
+        ("61", "60"),
+        ("134", "61"),
+        ("61", "134"),
+        ("134", "60"),
+        ("138", "134"),
+        ("134", "138"),
+    ],
 )
 @pytest.mark.parametrize(
     "bad", ["git", "sha256", "both", "left", "reverse", "block", "asr", "producer"]
@@ -161,16 +173,19 @@ def test_individually_valid_batches_cannot_mix_builds_sides_or_orders(
     assert not _output(root, version).exists()
 
 
-def test_lp134_series_cannot_be_relabelled_as_61(campaign):
+@pytest.mark.parametrize(
+    "version,other", [("134", "61"), ("138", "134"), ("134", "138")]
+)
+def test_sealed_series_cannot_be_relabelled(campaign, version, other):
     root, old = campaign
-    pins = _split(root, old, "134")
+    pins = _split(root, old, version)
     for i in range(5, 15):
-        renamed = _folder(root, i, "134").rename(_folder(root, i, "61"))
+        renamed = _folder(root, i, version).rename(_folder(root, i, other))
         _, _, index = complete.runner.verified(root, renamed, pins[i])
-        assert lab.TARGETS["134"].items() <= index["binary"].items()
+        assert lab.TARGETS[version].items() <= index["binary"].items()
     with pytest.raises(Invalid, match="^vd54u_identity$"):
-        lab.run(root, "61", pins)
-    assert not _output(root, "61").exists()
+        lab.run(root, other, pins)
+    assert not _output(root, other).exists()
 
 
 def test_unassigned_target_has_no_default_reply_policy(monkeypatch, tmp_path):
@@ -187,7 +202,21 @@ def test_unassigned_target_has_no_default_reply_policy(monkeypatch, tmp_path):
 
 def test_cli_is_closed_to_target_and_version_overrides(campaign, capsys):
     root, old = campaign
-    for version in (61, 134, True, None, "131", "061", "0134", "58", "62", "64"):
+    for version in (
+        61,
+        134,
+        138,
+        True,
+        None,
+        "131",
+        "061",
+        "0134",
+        "0138",
+        "lp138",
+        "58",
+        "62",
+        "64",
+    ):
         with pytest.raises(Invalid, match="vd_release_version"):
             lab.run(root, version, old)
     argv = _args(root, "60", old)
@@ -321,8 +350,8 @@ def test_full_paired_totals_do_not_hide_equal_gains_and_losses(
         root = Path(tmp)
         old = _guide_batches(root, references, monkeypatch)
         texts = _phrases(c for _, c, _, _ in vd._grid())
-        for version in ("60", "61", "134"):
-            updated = version in ("61", "134")
+        for version in ("60", "61", "134", "138"):
+            updated = version in ("61", "134", "138")
             pins = _split(root, old, version)
             pin = lab.run(root, version, pins)
             out = _output(root, version)
