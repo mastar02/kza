@@ -10,6 +10,7 @@ import sys
 
 import after_cut_bind as old
 import after_cut_receipts as stamps
+import after_cut_drain as drain
 import experiment as exp
 from experiment import Invalid, require
 from hybrid_run import encode, sha
@@ -22,7 +23,7 @@ PREVIOUS = "71bdeebe27134a4b4a8517444af96e6716b4a2f878039ddfa7cb597d136cf2d6"
 N = 1152
 
 
-def _authenticate(root, proof, pin, legacy, paths):
+def _authenticate(root, proof, pin, legacy, paths, *, inspect=None):
     require(
         type(pin) is str
         and re.fullmatch("[0-9a-f]{64}", pin)
@@ -35,11 +36,16 @@ def _authenticate(root, proof, pin, legacy, paths):
     report, arms = stamps.acquire(root, "cut-proof", *paths[:2], paths[2:] or None)
     require(
         supplied == encode(report)
-        and report["legacy_observation_sha256"] == previous["observation_sha256"]
+        and (
+            inspect is not None
+            or report["legacy_observation_sha256"] == previous["observation_sha256"]
+        )
         and report["waves"] == previous["waves"] == N
         and previous["mode"] == "cut",
         "hf32f_projection",
     )
+    if inspect is not None:
+        return arms, drain.reconcile(legacy, ORIGINAL, inspect, arms, report)
     return arms
 
 
@@ -192,7 +198,7 @@ def _distinct(gaps):
     return len(seen)
 
 
-def bind(root, proof, pin, legacy, previous, paths, out, verify=None):
+def bind(root, proof, pin, legacy, previous, paths, out, verify=None, *, inspect=None):
     stage.private(root, folder=True)
     stage.private(previous, folder=True)
     baseline = stage.record(
@@ -201,7 +207,11 @@ def bind(root, proof, pin, legacy, previous, paths, out, verify=None):
     require(baseline["comparison"] == ORIGINAL, "hf32f_previous")
     source = old.gr.source()
     require(source["analysis"] == old.ANALYSIS, "hf32f_source")
-    captures = _authenticate(root, proof, pin, legacy, paths)
+    result = _authenticate(root, proof, pin, legacy, paths, inspect=inspect)
+    if inspect is not None:
+        captures, delta = result
+    else:
+        captures, delta = result, None
     bank = old.gr.inventory(root)
     _, columns = old.gr.score._prepare(*bank.batch)
     meta, gaps, files = {}, {}, {}
@@ -219,7 +229,8 @@ def bind(root, proof, pin, legacy, previous, paths, out, verify=None):
     files["extended.json"] = encode(gaps)
     index = encode(
         dict(
-            schema="nexa-hf32f-v1",
+            schema="nexa-hf32t-v1" if inspect is not None else "nexa-hf32f-v1",
+            drain_audit=delta,
             synthetic_only=True,
             independent_validation=False,
             physical_actions_measured=False,
@@ -264,10 +275,19 @@ def main(argv=None):
     p.add_argument("--pin", required=True)
     p.add_argument("--captures", required=True, nargs="+", type=Path)
     p.add_argument("--verify")
+    p.add_argument("--audit-drain", type=Path, nargs=2, metavar=("OLD_A", "OLD_B"))
     a = p.parse_args(argv)
     try:
         pin = bind(
-            a.root, a.proof, a.pin, a.legacy, a.previous, a.captures, a.out, a.verify
+            a.root,
+            a.proof,
+            a.pin,
+            a.legacy,
+            a.previous,
+            a.captures,
+            a.out,
+            a.verify,
+            inspect=a.audit_drain,
         )
     except (
         Invalid,
