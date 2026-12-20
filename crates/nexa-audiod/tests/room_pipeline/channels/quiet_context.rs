@@ -40,6 +40,7 @@ struct Wake {
     resume: std::sync::mpsc::Receiver<()>,
     preview: Option<(usize, f32)>,
     bank: Option<f32>,
+    hits: Arc<AtomicUsize>,
 }
 
 impl WakeEngine for Wake {
@@ -61,6 +62,9 @@ impl WakeEngine for Wake {
     }
 
     fn additional_score(&self) -> Option<f32> {
+        if self.bank.is_some_and(|s| s > 0.) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
         self.bank
     }
 }
@@ -174,11 +178,13 @@ async fn with_preview(
     let (tx, blocks) = mpsc::channel(1);
     let pause = Arc::new(Notify::new());
     let (resume, wait) = std::sync::mpsc::channel();
+    let hits = Arc::new(AtomicUsize::new(0));
     let wake = Wake {
         pause: renew.then(|| pause.clone()),
         resume: wait,
         preview,
         bank: None,
+        hits: hits.clone(),
     };
     let (capture, mut observed) = mpsc::unbounded_channel();
     let pipe = RoomPipeline::new(
@@ -218,6 +224,7 @@ async fn with_preview(
     let shadow = observed.recv().await.unwrap();
     stop.send_replace(true);
     worker.await.unwrap().unwrap();
+    assert_eq!(hits.load(Ordering::Relaxed), usize::from(preview.is_some()));
     assert!(plain.next().now_or_never().is_none());
     assert!(review.next().now_or_never().is_none());
     assert!(observed.try_recv().is_err());

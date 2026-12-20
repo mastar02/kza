@@ -277,7 +277,7 @@ fn check_stronger_pair([a, b]: [Signal; 2]) {
     }
 }
 
-async fn exercise(schedule: Schedule) -> ([u64; 2], [u64; 2]) {
+async fn exercise(schedule: Schedule, quiet: bool) -> ([u64; 2], [u64; 2]) {
     use Schedule::*;
     let (_, service) = services();
     let mut stream = service
@@ -322,6 +322,11 @@ async fn exercise(schedule: Schedule) -> ([u64; 2], [u64; 2]) {
         let pipeline =
             RoomPipeline::new(&room(ROOMS[i]), Source(signals[i], rx), Detector, wake, 0.4)
                 .with_arbiter(arbiter.clone());
+        let pipeline = if quiet {
+            pipeline.with_quiet_context()
+        } else {
+            pipeline
+        };
         Mic {
             input,
             progress,
@@ -464,11 +469,6 @@ async fn exercise(schedule: Schedule) -> ([u64; 2], [u64; 2]) {
 }
 
 async fn check(schedule: Schedule, expected: [u64; 2]) {
-    eprintln!("starting {schedule:?}");
-    let (published, yielded) = tokio::time::timeout(GUARD, exercise(schedule))
-        .await
-        .unwrap();
-    assert_eq!(published, expected, "{schedule:?} publications by room");
     let duplicate = matches!(
         schedule,
         Schedule::TwoPrimaries
@@ -476,11 +476,18 @@ async fn check(schedule: Schedule, expected: [u64; 2]) {
             | Schedule::StrongerAfterCommit
             | Schedule::NewAfterYield
     );
-    assert_eq!(
-        yielded,
-        [0, u64::from(duplicate)],
-        "{schedule:?} yields by room"
-    );
+    for quiet in [false, true] {
+        eprintln!("starting {schedule:?} quiet={quiet}");
+        let (published, yielded) = tokio::time::timeout(GUARD, exercise(schedule, quiet))
+            .await
+            .unwrap();
+        assert_eq!(published, expected, "{schedule:?} publications by room");
+        assert_eq!(
+            yielded,
+            [0, u64::from(duplicate)],
+            "{schedule:?} yields by room"
+        );
+    }
 }
 
 mod controls {
