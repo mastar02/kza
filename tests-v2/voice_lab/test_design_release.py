@@ -26,7 +26,7 @@ campaign = original.campaign
 source = receipts.source
 trial = receipts.trial
 references = receipts.references
-PJ87_VERSIONS = ("61", "134", "138", "65")
+PJ87_VERSIONS = ("61", "134", "138", "65", "66")
 
 
 def _folder(root, i, version):
@@ -131,6 +131,8 @@ def test_exact_synthetic_builds_and_reply_policies():
         ("138", "134"),
         ("134", "138"),
         ("65", "138"),
+        ("66", "65"),
+        ("65", "66"),
     ],
 )
 @pytest.mark.parametrize(
@@ -177,7 +179,15 @@ def test_individually_valid_batches_cannot_mix_builds_sides_or_orders(
 
 @pytest.mark.parametrize(
     "version,other",
-    [("134", "61"), ("138", "134"), ("134", "138"), ("138", "65"), ("65", "138")],
+    [
+        ("134", "61"),
+        ("138", "134"),
+        ("134", "138"),
+        ("138", "65"),
+        ("65", "138"),
+        ("65", "66"),
+        ("66", "65"),
+    ],
 )
 def test_sealed_series_cannot_be_relabelled(campaign, version, other):
     root, old = campaign
@@ -208,6 +218,7 @@ def test_cli_is_closed_to_target_and_version_overrides(campaign, capsys):
     for version in (
         61,
         65,
+        66,
         134,
         138,
         True,
@@ -215,6 +226,7 @@ def test_cli_is_closed_to_target_and_version_overrides(campaign, capsys):
         "131",
         "061",
         "065",
+        "066",
         "0134",
         "0138",
         "lp138",
