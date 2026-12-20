@@ -66,14 +66,14 @@ def _server(snapshot, identity, n):
     return ordered
 
 
-def _call(job, client, wire, service_ns, limit):
+def _call(job, client, wire, service_ns, limit, names=NAMES):
     require(type(job) is tuple and len(job) == 3, "ft64v_job")
     key, view, pcm = job
     fields(client, "id view pcm_sha256 samples read worker_ms wall_ns cpu_ns")
     require(
         string(key)
         and type(view) is str
-        and view in NAMES
+        and view in names
         and type(client["id"]) is type(client["view"]) is str
         and (client["id"], client["view"]) == (key, view)
         and type(pcm) is np.ndarray
@@ -178,12 +178,16 @@ def _resources(resources, snapshot, total):
 
 def verify(jobs, record, identity):
     """Return insertion-ordered per-case reads and aggregate, text-free metrics."""
+    return _verify(jobs, record, identity, NAMES)
+
+
+def _verify(jobs, record, identity, names):
     try:
         fields(record, "server client resources")
         server, client = record["server"], record["client"]
         require(
             type(jobs) is type(client) is list
-            and 1 <= len(jobs) == len(client) <= 3432,
+            and 1 <= len(jobs) == len(client) <= 312 * len(names),
             "ft64v_schedule",
         )
         ordered = _server(server, identity, len(jobs))
@@ -193,7 +197,7 @@ def verify(jobs, record, identity):
             jobs, client, ordered, server["calls"], strict=True
         ):
             elapsed = call["elapsed_ns"]
-            read = _call(job, row, wire, elapsed, limit)
+            read = _call(job, row, wire, elapsed, limit, names)
             key, view, _ = job
             case = readings.setdefault(key, {})
             require(view not in case, "ft64v_duplicate")

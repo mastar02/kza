@@ -8,6 +8,8 @@ mod house;
 mod input;
 #[path = "journey/links.rs"]
 mod links;
+#[path = "journey/primary_verifier.rs"]
+mod primary_verifier;
 #[path = "journey/tail_probe.rs"]
 mod tail_probe;
 
@@ -297,6 +299,12 @@ async fn live_synthetic_margin() -> Result {
 #[ignore = "VD54-J, sealed synthetic design adapter and temporary ASR only"]
 async fn live_synthetic_voice_design() -> Result {
     acquire(Trial::VoiceDesign).await
+}
+
+#[test]
+#[ignore = "FT69-O: fixed BA1 synthetic command clips and CPU Parakeet only"]
+fn synthetic_primary_verifier() -> Result {
+    primary_verifier::run()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
