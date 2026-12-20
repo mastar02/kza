@@ -265,7 +265,8 @@ fn early_returns_and_panics_on_either_reader_or_owner_do_not_strand_checks() {
                 )
             }));
             assert_eq!(result.is_err(), fault != 0);
-            if let Ok(Some(read)) = result {
+            if let Ok(read) = result {
+                let read = read.expect("fault zero reaches the readers");
                 assert!(read.voice.is_none() && read.scores.is_none());
             }
             assert_eq!(Arc::strong_count(&wake), 1);
@@ -368,6 +369,7 @@ async fn voice_drift_alone_invalidates_the_comparison() {
     assert_eq!(row["with_wake"]["mismatches"], 1);
     assert_eq!(row["with_wake"]["complete"], 1);
     assert_eq!(row["with_wake"]["stopped_in_callback"], 0);
+    assert_eq!(row["with_wake"]["pass"], false);
     assert_eq!(row["pass"], false);
 }
 
@@ -379,6 +381,24 @@ fn busy_wake_engine_does_not_claim_success_or_revoke_vad() {
         let study = data(2);
         let read = parallel::measure(study.raw(0), &|| true, study.vad.as_ref(), &wake).unwrap();
         assert!(!read.stopped && read.scores.is_none());
+        assert!(read.timing.wake.is_none(), "busy engine never called");
         assert_eq!(read.voice, Some(true));
+    });
+}
+
+#[test]
+fn poisoned_wake_engine_cannot_be_confused_with_a_busy_detector() {
+    bounded(|| {
+        let wake = engines().remove(0);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = wake.lock().unwrap();
+            panic!("synthetic poison");
+        }));
+        assert!(wake.is_poisoned());
+        let study = data(2);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            parallel::measure(study.raw(0), &|| true, study.vad.as_ref(), &wake)
+        }));
+        assert!(result.is_err());
     });
 }

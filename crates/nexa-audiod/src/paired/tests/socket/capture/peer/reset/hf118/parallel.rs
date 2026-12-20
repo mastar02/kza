@@ -265,3 +265,20 @@ fn hf123_wire_replies_deny_the_request_and_the_other_reader_even_after_a_fresh_y
     assert_eq!(calls.get(), 3);
     assert!(abort.load(SeqCst));
 }
+
+#[test]
+fn hf123_unwinding_owner_revokes_the_sibling_before_disconnect() {
+    // A previous reply could still be in flight at the sibling's final
+    // abort check when the next request panics in the owner.
+    let abort = AtomicBool::new(false);
+    let (send, requests) = sync_channel(1);
+    send.send(0).unwrap();
+    drop(send);
+    let (v, _voice) = sync_channel(0);
+    let (w, _wake) = sync_channel(0);
+    let result = std::panic::catch_unwind(|| {
+        relay(&|| panic!("owner lost"), &abort, requests, [v, w])
+    });
+    assert!(result.is_err());
+    assert!(abort.load(SeqCst));
+}
