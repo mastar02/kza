@@ -5,6 +5,9 @@ use super::*;
 type Turns = tonic::Streaming<v1::LiveRuntimeEvent>;
 const TIME: &str = "PATH_TYPE_FAST_TIME";
 const WEATHER: &str = "PATH_TYPE_FAST_WEATHER";
+const UNVERIFIED: &str = "unverified_multi_rate_wake";
+const OUTSIDE: &str = "outside_pattern";
+const INSUFFICIENT: &str = "insufficient_evidence";
 
 async fn turn(events: &mut Turns, id: &str) -> Result<Value> {
     let row: Value = serde_json::from_str(&event(events, Event::Turn, id).await?.payload_json)?;
@@ -14,10 +17,23 @@ async fn turn(events: &mut Turns, id: &str) -> Result<Value> {
     Ok(row)
 }
 
+async fn paired(h: &Harness, events: &mut Turns, id: &str, a: &str, b: &str) -> Result<Value> {
+    let mut clip = multi_rate_clip(h, id, b);
+    clip.wake_score = 0.60;
+    h.capture_clip(a, clip).await?;
+    turn(events, id).await
+}
+
+fn denied(row: &Value, id: &str, reason: &str, gate: &str) {
+    assert_eq!(row["admitted"], false, "{id}");
+    assert_eq!(row["reason"], reason, "{id}");
+    assert_eq!(row["multi_rate_gate"], gate, "{id}");
+}
+
 async fn answered(h: &mut Harness, row: &Value, path: &str) -> Result<bool> {
     if row["admitted"] == false {
-        assert_eq!(row["reason"], "unverified_multi_rate_wake");
-        assert_eq!(row["multi_rate_gate"], "outside_pattern");
+        assert_eq!(row["reason"], UNVERIFIED);
+        assert_eq!(row["multi_rate_gate"], OUTSIDE);
         return Ok(false);
     }
     assert_eq!(row["admitted"], true);
@@ -32,6 +48,40 @@ async fn answered(h: &mut Harness, row: &Value, path: &str) -> Result<bool> {
     assert_eq!(receive(&mut h.spoken).await?, reply);
     h.playback().await?;
     Ok(true)
+}
+
+// Background snapshots and websocket reconnects run on their own clock.
+// Only the cache transport may run, even if a forecast were sent as a GET.
+fn cache_transport(r: &wiremock::Request) -> bool {
+    r.method.as_str() == "GET"
+        && r.url.query().is_none()
+        && r.body.is_empty()
+        && match r.url.path() {
+            "/api/states" => true,
+            "/api/websocket" => r.headers.get("upgrade").is_some_and(|v| v == "websocket"),
+            _ => false,
+        }
+}
+
+#[tokio::test]
+async fn vf153_an_unexpected_get_is_not_a_cache_refresh() -> Result {
+    let (h, ha) = setup_queries().await?;
+    h.stop().await?;
+    let mut refresh = ha
+        .received_requests()
+        .await
+        .ok_or("trace")?
+        .into_iter()
+        .find(|r| r.url.path() == "/api/states")
+        .ok_or("missing snapshot")?;
+    // Mutate a copy of the captured request. Do not send it.
+    assert!(cache_transport(&refresh));
+    refresh.url.set_query(Some("forecast=1"));
+    assert!(!cache_transport(&refresh));
+    refresh.url.set_query(None);
+    refresh.url.set_path("/api/services/weather/get_forecasts");
+    assert!(!cache_transport(&refresh));
+    Ok(())
 }
 
 async fn finish(mut h: Harness, ha: MockServer) -> Result {
@@ -50,7 +100,8 @@ async fn finish(mut h: Harness, ha: MockServer) -> Result {
     h.stop().await?;
     // The fixture intercepts home, forecast and both model endpoints.
     let requests = ha.received_requests().await.ok_or("trace")?;
-    assert!(!requests.is_empty() && requests.iter().all(|r| r.method.as_str() == "GET"));
+    assert!(requests.iter().any(|r| r.url.path() == "/api/states"));
+    assert!(requests.iter().all(cache_transport));
     Ok(())
 }
 
@@ -103,10 +154,14 @@ async fn vf152_a_pause_in_either_reading_keeps_the_direct_local_answer() -> Resu
             ("both", pause, pause),
         ] {
             let id = format!("query-{i}-{side}");
-            let mut clip = multi_rate_clip(&h, &id, &format!("{b} {second}"));
-            clip.wake_score = 0.60;
-            h.capture_clip(&format!("{a} {first}"), clip).await?;
-            let row = turn(&mut events, &id).await?;
+            let row = paired(
+                &h,
+                &mut events,
+                &id,
+                &format!("{a} {first}"),
+                &format!("{b} {second}"),
+            )
+            .await?;
             if !answered(&mut h, &row, path).await? {
                 assert_ne!(side, "plain", "{id}");
                 missed.push(id);
@@ -124,27 +179,37 @@ async fn vf152_a_pause_does_not_erase_quotes_conflicts_or_a_second_intent() -> R
     let mut events = room_events(&mut h).await?;
     let clock = "Nexa… decime la hora.";
     let outside = "Nexa… ¿Cuántos grados hace afuera?";
-    let crossed = [
-        (clock, "Nexa, «decime la hora»"),
-        (clock, "Nexa… decime, la hora."),
+    let polite_time = "Nexa… ¿Qué hora tenés, por favor?";
+    let polite_weather = "Nexa… ¿Cuántos grados hace afuera, por favor?";
+    let row = paired(&h, &mut events, "time-control", polite_time, polite_time).await?;
+    assert!(answered(&mut h, &row, TIME).await?);
+
+    let different_words = [
         (clock, "Nexa… decime la hora, por favor."),
         (clock, "Nexa… decime la fecha."),
         (clock, "Nexa… apagá la luz."),
         (clock, outside),
         (outside, "Nexa, ¿cuántos grados hace?"),
         (outside, "Nexa… ¿cuántos grados hace afuera mañana?"),
+    ];
+    let broken_surface = [
+        (clock, "Nexa… decime, la hora."),
         (outside, "Nexa… “¿Cuántos grados hace afuera?”"),
         (outside, "Nexa… ¿Cuántos grados hace afuera."),
         (
             "Nexa… decime la hora, por favor.",
             "Nexa, decime la hora. Por favor.",
         ),
+        (polite_time, "Nexa… ¿Qué hora, tenés, por favor?"),
+        (
+            polite_weather,
+            "Nexa… ¿Cuántos grados, hace afuera, por favor?",
+        ),
     ];
     let blocked = [
         "Nexa… no me digas la hora.",
         "Nexa… quería saber qué hora tenemos.",
         "Nexa? ¿Qué día tenemos?",
-        "Nexa… decime la hora y apagá la luz.",
         "Nexa… decime la hora, por favor, por favor.",
         "Nexa… decime la hora. Por favor.",
         "Nexa... ¿Cuántos grados hace mañana?",
@@ -156,16 +221,39 @@ async fn vf152_a_pause_does_not_erase_quotes_conflicts_or_a_second_intent() -> R
         "Nexa… dijo que preguntes cuántos grados hace afuera.",
         "Nexa… «cuántos grados hace afuera».",
         "Nexa… ¿Qué temperatura, hace afuera?",
+        "Nexa… ¿Qué temperatura hace afuera, Alexa?",
+        "Nexa… ¿Cuántos grados hace en el living?",
     ];
-    let cases = crossed
+    // A primary quoted request fails before the paired surface check.
+    // A quote in the verifier alone reaches that check with matching words.
+    let quote = "Nexa, «decime la hora»";
+    let compound = "Nexa… decime la hora y apagá la luz.";
+    let cases = different_words
+        .map(|(a, b)| (a, b, "tokens_disagree"))
         .into_iter()
-        .flat_map(|(a, b)| [(a, b), (b, a)])
-        .chain(blocked.map(|s| (s, s)));
-    for (i, (a, b)) in cases.enumerate() {
+        .chain(broken_surface.map(|(a, b)| (a, b, OUTSIDE)))
+        .flat_map(|(a, b, gate)| [(a, b, gate), (b, a, gate)])
+        .chain(blocked.map(|s| (s, s, OUTSIDE)))
+        .chain([
+            (clock, quote, OUTSIDE),
+            (quote, clock, INSUFFICIENT),
+            (compound, compound, INSUFFICIENT),
+        ]);
+    for (i, (a, b, gate)) in cases.enumerate() {
         let id = format!("veto-{i}");
-        h.capture_clip(a, multi_rate_clip(&h, &id, b)).await?;
-        assert_eq!(turn(&mut events, &id).await?["admitted"], false, "{id}");
+        let row = paired(&h, &mut events, &id, a, b).await?;
+        denied(&row, &id, UNVERIFIED, gate);
     }
+    assert!(h.spoken.try_recv().is_err() && h.played.try_recv().is_err());
+    let row = paired(
+        &h,
+        &mut events,
+        "weather-control",
+        polite_weather,
+        polite_weather,
+    )
+    .await?;
+    assert!(answered(&mut h, &row, WEATHER).await?);
     finish(h, ha).await
 }
 
@@ -228,7 +316,12 @@ async fn vf152_agreement_after_a_pause_does_not_lower_the_acoustic_or_time_limit
                     missed.push(path);
                 }
             } else {
-                assert_eq!(row["admitted"], false, "{path} {guard}");
+                let (reason, gate) = match guard {
+                    "cut" => ("preceding_speech_cut", OUTSIDE),
+                    "expired" => (UNVERIFIED, INSUFFICIENT),
+                    _ => (UNVERIFIED, OUTSIDE),
+                };
+                denied(&row, &format!("{path} {guard}"), reason, gate);
             }
             finish(h, ha).await?;
         }
