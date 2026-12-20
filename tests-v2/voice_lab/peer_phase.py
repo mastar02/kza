@@ -178,11 +178,17 @@ HF135_LP_INVENTORY = "ea49f06d51bd59a2d109e6cb1ae439a0a86cf75c3661c567f1225e85e1
 # 40a718e1. LP138 changes quiet_context, its test parent and the new
 # rise tests together. HF6 binds their bytes without exercising the opt-in.
 LP138_INVENTORY = "d7b148431eb4173da1dcaa34b9fb143eb35dd572fe407ceda325e04ee84a900a"
+# 3c7510a0 changes only a runtime comment within this inventory. Bind the
+# new bytes to the complete LP138 tree. These pins do not attest startup
+# configuration in main.rs, journey wiring, or deployment.
+HF144_RUNTIME = "382e3a9a354610827ea5d7c106facebea2cec127cb896deae18bd5f1c829e978"
+HF144_INVENTORY = "1c5a2578201a2b692cea21e60c6731f5c36eb81d35cb348b45255aaf25471a53"
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
     HF81_RUNTIME: (HF81_INVENTORY, HF84_INVENTORY),
     VF107_RUNTIME: (VF107_INVENTORY, HF135_INVENTORY),
     LP131_RUNTIME: (HF135_LP_INVENTORY, LP138_INVENTORY),
+    HF144_RUNTIME: (HF144_INVENTORY,),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -249,7 +255,7 @@ def _bind_handoff(base, baseline):
     module = folder / "hf128.rs"
     require(
         baseline.get("crates/nexa-audiod/src/runtime.rs")
-        in (VF107_RUNTIME, LP131_RUNTIME)
+        in (VF107_RUNTIME, LP131_RUNTIME, HF144_RUNTIME)
         and folder.is_dir()
         and set(folder.iterdir()) == {module},
         "hf6_raw",
@@ -260,7 +266,10 @@ def _bind_handoff(base, baseline):
 def _bind_quiet(base, baseline):
     module = base / "runtime/quiet_context.rs"
     folder = module.with_suffix("")
-    if baseline.get("crates/nexa-audiod/src/runtime.rs") != LP131_RUNTIME:
+    if baseline.get("crates/nexa-audiod/src/runtime.rs") not in (
+        LP131_RUNTIME,
+        HF144_RUNTIME,
+    ):
         require(
             all(not p.exists() and not p.is_symlink() for p in (module, folder)),
             "hf6_raw",
