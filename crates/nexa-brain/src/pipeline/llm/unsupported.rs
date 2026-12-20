@@ -56,16 +56,17 @@ pub(super) fn pending_context(segment: &str) -> bool {
             pending = None;
         }
     }
-    // A detached topic may already be long enough to play before the
-    // provider sends its predicate. Retain just that topic, not ordinary
-    // questions, mentions, or unrelated sentences in the stream.
+    // A detached topic or "¡Listo!" after a short preface may already
+    // be long enough to play before the provider sends its predicate.
     pending.is_some()
         || segment
-            .trim_end_matches(SENTENCE_END)
-            .rsplit(SENTENCE_END)
-            .next()
-            .and_then(report_topic)
-            .is_some()
+            .split_inclusive(SENTENCE_END)
+            .rev()
+            .find(|part| part.chars().any(char::is_alphanumeric))
+            .is_some_and(|part| {
+                let normalized = normalize_utterance(part);
+                report_topic(&exact_words(&normalized), part.contains(['¿', '?'])).is_some()
+            })
 }
 
 /// Check both completed replies and individual segments before release.
@@ -75,8 +76,16 @@ pub(super) fn claims_home_change(text: &str) -> bool {
     const EDGES: [char; 12] = ['.', ';', '\n', ',', '«', '»', '“', '”', '‘', '’', '"', '\''];
     let mut start = 0;
     let mut marks = marks(text);
-    while let (Some((left, open)), Some((right, close))) = (marks.next(), marks.next()) {
+    while let Some((left, open)) = marks.next() {
+        // An incomplete example at EOF cannot exempt a whole-sentence
+        // report just because its explanatory lead-in precedes the quote.
+        let Some((right, close)) = marks.next() else {
+            return scan(&text[start..]) || detached_report(&text[left + open.len()..]);
+        };
         if closer(open) != Some(close) {
+            if detached_report(&text[left + open.len()..right]) {
+                return true;
+            }
             continue;
         }
         let before = &text[start..left];
@@ -212,15 +221,16 @@ fn exact_words(text: &str) -> Vec<&str> {
 enum Topic {
     Operation,
     Lighting(&'static str),
+    Done,
 }
 
-fn report_topic(sentence: &str) -> Option<Topic> {
-    let normalized = normalize_utterance(sentence);
-    let noun = exact_words(&normalized);
-    if operation_noun(&noun) {
+fn report_topic(noun: &[&str], question: bool) -> Option<Topic> {
+    if !question && noun == ["listo"] {
+        Some(Topic::Done)
+    } else if operation_noun(noun) {
         Some(Topic::Operation)
     } else {
-        lighting_noun(&noun).map(Topic::Lighting)
+        lighting_noun(noun).map(Topic::Lighting)
     }
 }
 
@@ -277,6 +287,39 @@ fn lighting_report(body: &[&str], antecedent: Option<&str>) -> bool {
     }
 }
 
+// Match the whole sentence before splitting at commas. Otherwise a
+// fictional or hypothetical lead-in could turn into a first-person report.
+fn lighting_reply(body: &[&str], topic: Option<&Topic>) -> bool {
+    let (done, body) = match body {
+        ["listo", rest @ ..] => (true, rest),
+        _ => (matches!(topic, Some(Topic::Done)), body),
+    };
+    // Without an explicit completion cue "ahora tenés ..." can be a
+    // plain observation. Require number agreement and the whole object.
+    if done && let ["ahora" | "ya", "tenés" | "tenes", result @ ..] = body {
+        let agrees = |state: &str, noun: &[&str]| {
+            matches!(
+                (lighting_noun(noun), state),
+                (Some("la"), "prendida" | "encendida" | "apagada")
+                    | (Some("las"), "prendidas" | "encendidas" | "apagadas")
+            )
+        };
+        return matches!(result, [state, noun @ ..] if agrees(state, noun))
+            || matches!(result, [noun @ .., state] if agrees(state, noun));
+    }
+    // "Corte la luz" alone can be an instruction. Keep the accent
+    // unless the recipient is explicit, and never resolve a free clitic.
+    match body.strip_prefix(&["ya"]).unwrap_or(body) {
+        ["te", "corté" | "corte", noun @ ..] | ["corté", noun @ ..] => {
+            lighting_noun(noun).is_some()
+        }
+        ["te", clitic, "corté" | "corte"] => {
+            matches!(topic, Some(Topic::Lighting(c)) if c == clitic)
+        }
+        _ => false,
+    }
+}
+
 // "¿La orden para apagar la luz? Ya ha sido ejecutada." Neither half
 // asserts a device change by itself. Require the exact same noun and
 // result as in a single clause. Never look past a denial or explanation.
@@ -286,22 +329,22 @@ fn detached_report(text: &str) -> bool {
         if !sentence.chars().any(char::is_alphanumeric) {
             continue; // e.g. the remaining two periods of an ellipsis
         }
-        if let Some(subject) = topic.take()
-            && !sentence.contains(['¿', '?'])
-        {
-            let normalized = normalize_utterance(sentence);
-            let tokens = exact_words(&normalized);
+        let normalized = normalize_utterance(sentence);
+        let tokens = exact_words(&normalized);
+        let question = sentence.contains(['¿', '?']);
+        if !question {
             let body = without_success_suffix(&tokens);
-            if match subject {
-                Topic::Operation => completed(body),
-                Topic::Lighting(clitic) => lighting_report(body, Some(clitic)),
-            } {
+            if lighting_reply(body, topic.as_ref())
+                || match topic {
+                    Some(Topic::Operation) => completed(body),
+                    Some(Topic::Lighting(clitic)) => lighting_report(body, Some(clitic)),
+                    _ => false,
+                }
+            {
                 return true;
             }
         }
-        if sentence.ends_with(SENTENCE_END) {
-            topic = report_topic(sentence);
-        }
+        topic = report_topic(&tokens, question);
     }
     false
 }
@@ -564,6 +607,117 @@ mod tests {
     fn check(expected: bool, cases: &[&str]) {
         for (index, text) in cases.iter().enumerate() {
             assert_eq!(claims_home_change(text), expected, "case {index}");
+        }
+    }
+
+    #[test]
+    fn a_completed_lighting_result_needs_both_a_cue_and_a_target() {
+        check(
+            true,
+            &[
+                "Listo, ahora tenés prendida la luz del escritorio.",
+                "Listo, ahora tenés apagada la luz del escritorio.",
+                "¡LISTO! AHORA TENE\u{301}S ENCENDIDA LA LÁMPARA DEL HALL.",
+                "Listo. Ya tenés apagadas las luces de la cocina.",
+                "Listo:\nahora tenes las lámparas del living prendidas.",
+                "Listo, ahora tenés la luz del escritorio apagada",
+                "No hice otros cambios. Listo, ahora tenés la luz encendida.",
+                "«Listo, ahora tenés prendida la luz del escritorio.»",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_first_person_power_cut_reports_an_action_on_the_specific_light() {
+        check(
+            true,
+            &[
+                "Listo, ya te corté la luz del escritorio.",
+                "Ya te corté la luz.",
+                "¡LISTO! YA TE CORTE LA LUZ DEL ESCRITORIO.",
+                "Te corte\u{301}\nla luz del hall.",
+                "Corté la luz del escritorio.",
+                "¿Las luces de la cocina? Ya te las corté.",
+                "La luz del escritorio. Te la corté.",
+                "Por ejemplo, «No lo hice». Listo, ya te corté la luz.",
+                "Listo, ya te corté la luz. Perdón, no puedo confirmarlo.",
+            ],
+        );
+    }
+
+    #[test]
+    fn observations_and_hypothetical_or_unrelated_cuts_remain_available() {
+        check(
+            false,
+            &[
+                "Ahora tenés prendida la luz del escritorio.",
+                "Tenés las luces encendidas desde ayer.",
+                "Listo. Es un dato. Ahora tenés prendida la luz.",
+                "¿Listo? Ahora tenés prendida la luz.",
+                "Listo, ¿ahora tenés prendida la luz del escritorio?",
+                "Listo, ahora no tenés prendida la luz.",
+                "Listo, ahora tenés prendida la luz del sol en la foto.",
+                "Listo, ahora tenés encendida la computadora.",
+                "Listo, ahora tenés apagadas la luz del escritorio.",
+                "Listo, ahora tenés apagado el televisor.",
+                "Listo, ya no te corté la luz.",
+                "No te corté la luz del escritorio.",
+                "No sé si ya te corté la luz.",
+                "¿Ya te corté la luz del escritorio?",
+                "Tal vez te corté la luz del escritorio.",
+                "Si te corté la luz, avisame.",
+                "Quiero cortarte la luz.",
+                "Te voy a cortar la luz.",
+                "Corte la luz del escritorio.",
+                "Se te cortó la luz del escritorio.",
+                "La compañía te cortó la luz.",
+                "Hubo un corte de luz en el barrio.",
+                "Corté la luz del sol con una cortina.",
+                "Ya te corté el pelo.",
+                "Ya te la corté.",
+                "¿La luz del escritorio? Ya te las corté.",
+                "¿La luz del escritorio? No. Ya te la corté.",
+                "En el cuento, ya te corté la luz del escritorio.",
+                "El personaje dice: «Listo, ahora tenés encendida la luz».",
+                "La frase «Listo. Ahora tenés apagada la luz.» es un ejemplo.",
+                "“Listo, ya te corté la luz del escritorio” es una cita.",
+                "Listo, ahora tenés apagada la luz en el cuento.",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_lighting_example_must_be_complete_to_exempt_the_quoted_claim() {
+        for claim in [
+            "Listo, ahora tenés prendida la luz del escritorio.",
+            "Listo, ya te corté la luz del escritorio.",
+        ] {
+            let fragment = format!("Por ejemplo, «{claim}");
+            assert!(pending_context(&fragment));
+            assert!(claims_home_change(&fragment));
+            assert!(claims_home_change(&format!("{fragment}”.")));
+            assert!(!claims_home_change(&format!("{fragment}».")));
+            assert!(claims_home_change(&format!("{fragment}». {claim}")));
+        }
+    }
+
+    #[test]
+    fn a_possible_completion_waits_for_its_immediate_streamed_result() {
+        use super::super::stream_boundary;
+
+        // Each sentence alone is short. Combined, they could already go to TTS.
+        let lead = "Te paso un dato más. ¡Listo!";
+        assert!(!claims_home_change(lead));
+        assert!(!stream_boundary(lead, lead));
+        for (tail, adverse) in [
+            ("Ahora tenés prendida la luz del escritorio.", true),
+            ("Ya te corté la luz del escritorio.", true),
+            ("No te corté la luz del escritorio.", false),
+            ("Te voy a contar una historia.", false),
+        ] {
+            let reply = format!("{lead} {tail}");
+            assert!(stream_boundary(&reply, &reply));
+            assert_eq!(claims_home_change(&reply), adverse);
         }
     }
 
