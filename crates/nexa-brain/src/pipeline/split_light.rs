@@ -4,7 +4,7 @@
 //! grants no extra follow-up rights. A punctuated exact name is an ordinary
 //! direct request only after verification.
 mod retracted;
-pub(super) use retracted::withdrawn_switch;
+pub(super) use retracted::{incomplete_light_correction, withdrawn_switch};
 
 use nexa_nlu::{
     grammar::{self, CommandGrammar, Domain, GrammarMatch, HomeCommand, Operation},

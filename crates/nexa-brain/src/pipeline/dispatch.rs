@@ -1439,6 +1439,15 @@ impl Brain {
             Some("unverified_modal_lights")
         } else if needs_room && !room_prompt {
             Some("ambiguous_source")
+        } else if admitted
+            && notice.is_none()
+            && name == Address::Nexa
+            && matches!(routed.route, Route::SlowLlm)
+            && super::split_light::incomplete_light_correction(&routed.decision.normalized_text)
+        {
+            // Neither a fresh model proposal nor a general follow-up can
+            // supply the missing correction on the speaker's behalf.
+            Some("incomplete_light_correction")
         } else {
             None
         };

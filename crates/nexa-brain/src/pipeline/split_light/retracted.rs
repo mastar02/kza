@@ -1,4 +1,4 @@
-//! A veto on generative replies only. A spoken destination is checked for
+//! Vetoes on generative replies only. A spoken destination is checked for
 //! syntax, never resolved to a physical device. The prefix is never routed
 //! or compared with an earlier switch that might be in flight.
 
@@ -47,6 +47,26 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
         };
         return beneficiary_question(trimmed, Brain::names_light_location).is_some();
     }
+    named_light_request(head)
+}
+
+/// The speaker started a repair without supplying a replacement. Unlike a
+/// withdrawal this neither acknowledges cancellation nor affects a pending
+/// switch. Keep the entire instruction, including any quotation marks.
+pub(in crate::pipeline) fn incomplete_light_correction(text: &str) -> bool {
+    let text = text.strip_prefix('¡').unwrap_or(text);
+    let body = text
+        .strip_suffix("...")
+        .or_else(|| text.strip_suffix(['.', '!', '…', ',']))
+        .unwrap_or(text);
+    body.strip_suffix("perdón")
+        .or_else(|| body.strip_suffix("perdon"))
+        .or_else(|| body.strip_suffix("digo"))
+        .is_some_and(named_light_request)
+}
+
+fn named_light_request(head: &str) -> bool {
+    let trimmed = head.trim_end();
     let named = match trimmed.strip_suffix([',', '.', '!', ';', '…']) {
         Some(request) => request.trim_end(),
         None if head.len() != trimmed.len() => trimmed,
@@ -89,8 +109,45 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::withdrawn_switch;
+    use super::{incomplete_light_correction, withdrawn_switch};
     use nexa_nlu::normalize::normalize_utterance;
+
+    #[test]
+    fn a_dangling_repair_only_vetoes_a_whole_named_request() {
+        for text in [
+            "Nexa, prende el escritorio. Perdón.",
+            "Nexa, prendé el escritorio. Digo...",
+            "¿Nexa? Por favor, apagá la luz del escritorio, perdon",
+            "Nexa… encendeme las luces, digo…",
+            "¡Nexa, apagá la luz, perdón!",
+            "Nexa, prendé la luz. Digo,",
+        ] {
+            let text = normalize_utterance(text);
+            assert!(incomplete_light_correction(&text), "{text}");
+            assert!(!withdrawn_switch(&text), "{text}");
+        }
+        for text in [
+            "Nexa, ¿cómo está la luz? Perdón.",
+            "Nexa, ¿me prendés la luz? Perdón.",
+            "Nexa, prendé el escritorio. ¿Perdón?",
+            "Nexa, «prendé el escritorio». Perdón.",
+            "Nexa, dije apagá la luz, digo...",
+            "Nexa, te pido perdón.",
+            "Nexa, apagá la luz y encendé la del living. Perdón.",
+            "Nexa, apagá la luz. Perdón, cancelá.",
+            "Nexa, prendé el escritorio. Digo, la luz.",
+            "Nexa, prendé el escritorio. Mejor no.",
+            "Nexa, prendé el escritorio.",
+            "Nexa, prende el escritoriodigo...",
+            "Nexa, prende el escritorio. Código.",
+            "Alexa, prendé el escritorio. Perdón.",
+        ] {
+            assert!(
+                !incomplete_light_correction(&normalize_utterance(text)),
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn veto_only_complete_settings_and_single_interleaved_courtesies() {
