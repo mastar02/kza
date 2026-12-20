@@ -74,9 +74,13 @@ fn withdrawn_percentage(head: &str, closed: bool) -> bool {
     let Some(request) = after_name(clause) else {
         return false;
     };
-    // An exclamation opened *inside* the request can close either before
-    // the marker or after the withdrawal, including its final courtesy.
+    // The courtesy can precede an inner exclamation or be inside it.
+    // Keep the one-courtesy limit across that boundary. A period next
+    // to the separator does not itself close an inner exclamation.
+    let lead = after_leading_courtesy(request);
+    let request = lead.unwrap_or(request);
     let body = if let Some(inner) = request.strip_prefix('¡') {
+        let inner = inner.strip_suffix('.').unwrap_or(inner);
         let Some(inner) = inner.strip_suffix('!').or_else(|| closed.then_some(inner)) else {
             return false;
         };
@@ -84,7 +88,11 @@ fn withdrawn_percentage(head: &str, closed: bool) -> bool {
     } else {
         request.strip_suffix(['.', '!']).unwrap_or(request)
     };
-    grammar::has_light_percentage(without_one_courtesy(body))
+    grammar::has_light_percentage(if lead.is_some() {
+        body
+    } else {
+        without_one_courtesy(body)
+    })
 }
 
 /// The speaker started a repair without supplying a replacement. Unlike a
@@ -112,11 +120,14 @@ fn after_name(named: &str) -> Option<&str> {
         .map(str::trim_start)
 }
 
-fn without_one_courtesy(request: &str) -> &str {
+fn after_leading_courtesy(request: &str) -> Option<&str> {
     ["por favor, ", "porfa, ", "por favor ", "porfa "]
         .into_iter()
         .find_map(|lead| request.strip_prefix(lead))
-        .unwrap_or_else(|| without_terminal_courtesy(request))
+}
+
+fn without_one_courtesy(request: &str) -> &str {
+    after_leading_courtesy(request).unwrap_or_else(|| without_terminal_courtesy(request))
 }
 
 fn named_light_request(head: &str) -> bool {

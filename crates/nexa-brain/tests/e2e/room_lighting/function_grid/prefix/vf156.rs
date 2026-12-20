@@ -667,8 +667,14 @@ async fn vf159_courtesy_before_the_withdrawal_never_turns_into_chat() -> Result 
 async fn vf161_retracted_level_never_queries_the_model_or_the_lamp() -> Result {
     for (tag, text) in [
         ("mixed-inner", "¡Nexa! ¡Poné la luz al 40%., cancelá!"),
-        ("outer-courtesy", "¡Nexa! Por favor, ¡poné la luz al 40%!, cancelá."),
-        ("last-sign", "Nexa… Porfa, ¡poneme al 40% el brillo de la luz, mejor no!"),
+        (
+            "outer-courtesy",
+            "¡Nexa! Por favor, ¡poné la luz al 40%!, cancelá.",
+        ),
+        (
+            "last-sign",
+            "Nexa… Porfa, ¡poneme al 40% el brillo de la luz, mejor no!",
+        ),
     ] {
         check(tag, text, Primary, Withdrawn).await?;
         check(&format!("{tag}.without-grant"), text, NoGrant, Withdrawn).await?;
