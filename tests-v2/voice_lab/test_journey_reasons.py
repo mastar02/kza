@@ -244,6 +244,21 @@ def test_generic_repeat_is_separate_from_room_and_model(cases):
     assert labels["response"] == "model" and labels["prompt"] == "none"
 
 
+def test_accepted_withdrawal_is_not_a_confirmation_or_an_admission_failure(cases):
+    raw = _raw(cases, CONTROL)
+    _say(raw[1], NEGATIVE, "PATH_TYPE_FAST_HOUSEHOLD", admitted=True)
+    turn = raw[1]["events"][1]["body"]["value"]
+    turn["reason"] = "withdrawn_light_switch"
+    result = _series(cases, raw)[CONTROL]
+    assert result["decisions"][0]["reason"] == "withdrawn_light_switch"
+    assert result["labels"]["denial"] == "not_denied"
+    assert result["labels"]["prompt"] == "no_change"
+    assert result["labels"]["response"] == "negative"
+    assert not result["bits"]["success"] and not result["bits"]["reply"]
+    turn["reason"] += CANARY
+    assert _series(cases, raw)[CONTROL]["decisions"][0]["reason"] == "other"
+
+
 def test_negative_is_literal_and_never_confirms_the_request(cases):
     raw = _denial(cases, "non_immediate:negation", True)
     v = _series(cases, raw)[CONTROL]

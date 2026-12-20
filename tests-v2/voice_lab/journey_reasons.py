@@ -60,7 +60,7 @@ _REASONS = (
     withdrawn_reminder_read withdrawn_household_query uncontested_local_light
     unverified_light_state reminder_shadow_veto ambiguous_wake recovered_room
     duplicate_effect_collapsed overlapping_device_effects unverified_device_effects
-    home_unavailable compound_security_refusal
+    home_unavailable compound_security_refusal withdrawn_light_switch
 """.split()
     )
 )
