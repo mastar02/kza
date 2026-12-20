@@ -211,3 +211,58 @@ async fn a_question_about_the_adjustment_is_not_a_final_withdrawal() -> Result {
     )
     .await
 }
+
+mod withdrawals {
+    use super::*;
+
+    // Each prefix has a complete direct counterpart in the voice tests. Its
+    // recognition as a withdrawal must not depend on the model's reply.
+    macro_rules! retired {
+        ($id:ident, $text:literal, $start:expr) => {
+            #[tokio::test]
+            async fn $id() -> Result {
+                trial(stringify!($id), $text, $start, Goal::Withdrawn).await
+            }
+        };
+    }
+    retired!(
+        color_beneficiary,
+        "Nexa, cambiame la luz a amarillo. Cancelá.",
+        false
+    );
+    retired!(
+        color_noun,
+        "Nexa, cambiá el color de la luz a amarillo. Mejor no.",
+        false
+    );
+    retired!(
+        brightness_beneficiary,
+        "Nexa, bajame el brillo de la luz al cuarenta por ciento. Cancelá.",
+        true
+    );
+    retired!(
+        brightness_first,
+        "Nexa, poneme al cuarenta por ciento el brillo de la luz. Mejor no.",
+        true
+    );
+    retired!(
+        medial_on,
+        "Nexa, prendeme porfa el escritorio. Cancelá.",
+        false
+    );
+    retired!(
+        medial_off,
+        "Nexa, apagá por favor el escritorio. Mejor no.",
+        true
+    );
+    retired!(
+        medial_off_paused,
+        "¿Nexa? Apagame, por favor, el escritorio. Cancelá.",
+        true
+    );
+    retired!(
+        color_front,
+        "Nexa, poneme amarilla la luz del escritorio, por favor. Cancelá.",
+        false
+    );
+}
