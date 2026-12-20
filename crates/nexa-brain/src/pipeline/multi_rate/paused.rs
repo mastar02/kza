@@ -5,8 +5,9 @@ use super::{
     Brain, ClockQuery, Domain, HomeStateQuery, PathType, Route, RoutedTurn, Slots, WeatherHorizon,
     body, words,
 };
+use nexa_nlu::grammar::{CommandGrammar, GrammarMatch, HomeCommand, Operation};
 use nexa_nlu::router_engine::RouteContext;
-use nexa_proto::v1::AudioUtterance;
+use nexa_proto::v1::{AudioUtterance, UtteranceKind};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Clause<'a> {
@@ -65,6 +66,79 @@ fn accepted(turn: &RoutedTurn) -> bool {
 }
 
 impl Brain {
+    /// An explicit, complete local imperative. The routed command and the
+    /// grammar applied to the entire body must independently agree. No
+    /// phrase can supply a missing article, target, action or color.
+    fn local_plan_or_color<'a>(
+        &self,
+        u: &AudioUtterance,
+        turn: &'a RoutedTurn,
+        clause: &Clause<'_>,
+    ) -> Option<&'a HomeCommand> {
+        let Route::Domotics(cmd) = &turn.route else {
+            return None;
+        };
+        let room = u.room_id.as_str();
+        if clause.interrogative
+            || !super::bounded_onset(u)
+            || !u.rms.is_finite()
+            || u.rms <= 0.0
+            || !accepted(turn)
+            || turn.decision.path != PathType::FastDomotics
+            || cmd.domain != Domain::Light
+            || cmd.room.as_deref() != Some(room)
+            || !u.uncontested_wake
+            || u.ambiguous_source
+            || u.leading_speech_cut
+            || u.continues_segment
+            || !u.follow_up_of.is_empty()
+            || !(0.60..=1.0).contains(&u.wake_score)
+        {
+            return None;
+        }
+        match clause.core.split_once(' ')? {
+            (
+                "prendé" | "prende" | "encendé" | "encende" | "enciende" | "apagá" | "apaga",
+                "el escritorio",
+            ) if room == "escritorio"
+                && self.is_room_lighting(cmd)
+                && matches!(cmd.operation, Operation::On | Operation::Off)
+                && cmd.slots == Slots::default()
+                && self.resolve_voice_action(cmd, room).is_some() => {}
+            ("poné" | "pone" | "pon", "la luz amarilla" | "la luz amarillo")
+                if !cmd.room_only
+                    && cmd.target.is_empty()
+                    && cmd.operation == Operation::SetLight
+                    && cmd.slots
+                        == (Slots {
+                            rgb_color: Some([255, 255, 0]),
+                            ..Default::default()
+                        }) => {}
+            _ => return None,
+        }
+        matches!(CommandGrammar::default().parse(clause.core, Some(room)), GrammarMatch::Command(checked) if &checked == cmd)
+            .then_some(cmd)
+    }
+
+    /// Only a wake punctuation variant missing from the ordinary path.
+    /// Multi-rate input must also pass paired_pause before dispatch.
+    pub(in crate::pipeline) fn separated_light<'a>(
+        &self,
+        u: &AudioUtterance,
+        turn: &'a RoutedTurn,
+    ) -> Option<&'a HomeCommand> {
+        match u.kind() {
+            UtteranceKind::Command if u.parakeet_shadow_text.is_empty() => {}
+            UtteranceKind::MultiRateWake if !u.parakeet_shadow_text.trim().is_empty() => {}
+            _ => return None,
+        }
+        let text = &turn.decision.normalized_text;
+        if body(text).is_some() {
+            return None;
+        }
+        self.local_plan_or_color(u, turn, &clause(text)?)
+    }
+
     /// Called from the standard two-reader gate and only when a name
     /// boundary was not recognized. Both original strings must route.
     pub(super) fn paired_pause(
@@ -125,6 +199,9 @@ impl Brain {
                 turn.route = Route::HomeState(query);
                 turn.decision.path = PathType::FastDomotics;
                 true
+            }
+            _ if let Some(command) = self.local_plan_or_color(u, turn, &first) => {
+                self.local_plan_or_color(u, &other, &second) == Some(command)
             }
             _ => {
                 first.switch()

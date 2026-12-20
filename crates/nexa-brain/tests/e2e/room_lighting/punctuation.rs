@@ -281,11 +281,33 @@ async fn removing_one_space_preserves_the_switch_and_only_its_effects() -> Resul
     Ok(())
 }
 
+// An ASR may render one pause as either an ellipsis character or
+// exactly three dots followed by a space. Neither grants a plan on
+// an unbound wake, two commands or arbitrary repeated separators.
+#[tokio::test]
+async fn one_spaced_ellipsis_preserves_the_confirmed_local_plan() -> Result {
+    for prefix in ["Nexa… ", "Nexa... "] {
+        for (body, on) in [
+            ("Prendé el escritorio.", true),
+            ("Apagá el escritorio.", false),
+        ] {
+            let text = format!("{prefix}{body}");
+            let a = observe(&text, clip(0.91), !on, Tail::Quiet).await?;
+            assert!(a.confirmed(true, on), "{text} {a:?}");
+            observe(&text, clip(0.59), !on, Tail::Quiet)
+                .await?
+                .no_action(&text);
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn spacing_does_not_repair_quotes_questions_aliases_or_multiple_delimiters() -> Result {
     for (prefix, body) in [
         ("Nexa!!", "Prendé la luz."),
-        ("Nexa...", "Prendé el escritorio."),
+        ("Nexa..", "Prendé el escritorio."),
+        ("Nexa....", "Prendé el escritorio."),
         ("Nexa,,", "Prendé el escritorio."),
         ("Nexa.!", "Prendé el escritorio."),
         ("Nexa!", "¿Prendé la luz?"),
@@ -311,6 +333,11 @@ async fn spacing_does_not_repair_quotes_questions_aliases_or_multiple_delimiters
         }
     }
     for text in [
+        "Nexa...Prendé el escritorio.",
+        "Nexa…Prendé el escritorio.",
+        "Nexa... ¿Prendé el escritorio?",
+        "Nexa... «Prendé el escritorio».",
+        "Nexa... Prendé el escritorio. No.",
         "Nexaapagá el escritorio.",
         "Nexaprendé la luz.",
         "Next up,prendé el escritorio.",
