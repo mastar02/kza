@@ -12,6 +12,8 @@ mod echo;
 pub mod endpoint;
 pub mod grpc;
 pub mod hw;
+#[cfg(feature = "voice-lab")]
+pub mod lab_intervals;
 pub mod ma1260;
 mod output_watchdog;
 mod paired;
