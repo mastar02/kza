@@ -299,6 +299,9 @@ struct Claim {
     sustained_voice: f32,
     earlier_voice: f32,
     yielded_earlier: f32,
+    // A delayed reader can reach an earlier peer's prefix after it yields.
+    // None means the bound was exceeded. Never transfer these to a new claim.
+    pending_earlier: Option<Vec<(Instant, f32)>>,
     source_scale: f32,
     wake_score: f32,
     won: bool,
@@ -396,6 +399,50 @@ impl SourceTrace {
 }
 
 impl Claim {
+    fn note_earlier(&mut self, other: &Self) {
+        let level = other.earlier_voice;
+        if other.epoch != self.epoch || level <= self.yielded_earlier {
+            return;
+        }
+        if self.capture.overlaps(other.capture) {
+            self.yielded_earlier = level;
+            return;
+        }
+        // Both prefixes and the peer's final span are fixed. Only our
+        // trigger-to-last interval can still grow. A prefix wholly before
+        // our trigger cannot bridge the gap to the peer's trigger.
+        if other.capture.trigger > self.capture.last
+            && let Some(pending) = &mut self.pending_earlier
+        {
+            let first = other
+                .capture
+                .prefix
+                .map(|(start, _)| start)
+                .filter(|&start| start > self.capture.last)
+                .unwrap_or(other.capture.trigger);
+            // Same ceiling as replaced voices, independent storage. Keep
+            // each date and level together even if microphones retire out
+            // of order. Overflow only removes confidence in this claim.
+            if pending.len() == REPLACEMENT_LIMIT {
+                self.pending_earlier = None;
+            } else {
+                pending.push((first, level));
+            }
+        }
+    }
+
+    // Release the deferred dates before we clone a closed claim, make a
+    // reserve or keep a winner for deduplication.
+    fn close_earlier(&mut self) {
+        if let Some(pending) = &mut self.pending_earlier {
+            for (first, level) in std::mem::take(pending) {
+                if first <= self.capture.last {
+                    self.yielded_earlier = self.yielded_earlier.max(level);
+                }
+            }
+        }
+    }
+
     fn source_voice(&self) -> f32 {
         self.sustained_voice * self.source_scale
     }
@@ -482,7 +529,8 @@ impl Claim {
                 .map(|other| other.earlier_voice)
                 .fold(self.yielded_earlier, f32::max);
             let own = self.sustained_voice.max(self.earlier_voice) * self.source_scale;
-            source.ambiguous = earlier > 0. && !Group::clear_lead(own, earlier);
+            source.ambiguous = self.pending_earlier.is_none()
+                || (earlier > 0. && !Group::clear_lead(own, earlier));
         }
         if !source.alone
             && !source.ambiguous
@@ -1109,6 +1157,7 @@ impl WakeArbiter {
             sustained_voice: 0.,
             earlier_voice: sanitize(lead.earlier),
             yielded_earlier: 0.,
+            pending_earlier: Some(Vec::new()),
             source_scale: sanitize(source_scale).min(1.),
             wake_score: sanitize(wake_score),
             won: false,
@@ -1252,6 +1301,7 @@ impl WakeArbiter {
         state.note_activity(now);
         state.claims[index].completed_at = Some(now);
         state.claims[index].capture.last = arrived.max(state.claims[index].capture.trigger);
+        state.claims[index].close_earlier();
         let current = state.claims[index].clone();
 
         if state
@@ -1393,9 +1443,7 @@ impl WakeArbiter {
             if current.sustained_voice > 0. {
                 #[cfg(feature = "voice-lab")]
                 peer.note_tie(&current);
-                if peer.epoch == current.epoch && peer.capture.overlaps(current.capture) {
-                    peer.yielded_earlier = peer.yielded_earlier.max(current.earlier_voice);
-                }
+                peer.note_earlier(&current);
                 peer.voiced_yields = peer.voiced_yields.saturating_add(1);
                 peer.yielded_voices
                     .record(&current.room_id, current.sustained_voice);

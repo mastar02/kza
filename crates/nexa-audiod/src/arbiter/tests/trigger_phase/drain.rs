@@ -173,3 +173,89 @@ fn two_yields_keep_each_level_with_its_own_first_contact() {
     }
     assert_eq!((false_clear, false_veto), (0, 0));
 }
+
+fn two_claims() -> (Claim, Claim) {
+    let arb = WakeArbiter::default();
+    let start = Instant::now();
+    let at = |n: u64| start + Duration::from_millis(n * 80);
+    let stamp = |n| FrameTime::new(at(n), at(n)).in_epoch(7);
+    let a = arb.begin_with_lead(ROOMS[0], stamp(0), 0.9, 0.04, [0.; 2]);
+    for n in 0..=16 {
+        a.observe_frame_at(0.04, 0.95, 0.01, Some(stamp(n)));
+    }
+    let b = arb.begin_with_floor(
+        ROOMS[1],
+        stamp(20).with_preroll(Some((at(17), at(19)))),
+        0.9,
+        0.02,
+        VoiceLead {
+            open: [8.; 2],
+            earlier: 8.,
+        },
+        1.,
+    );
+    for n in 20..=33 {
+        b.observe_frame_at(0.02, 0.95, 0.01, Some(stamp(n)));
+    }
+    let state = arb.state.lock().unwrap();
+    (state.claims[0].clone(), state.claims[1].clone())
+}
+
+#[test]
+fn the_queue_does_not_close_a_one_millisecond_gap() {
+    let (leader, peer) = two_claims();
+    let first = peer.capture.prefix.unwrap().0;
+    let delta = Duration::from_millis(1);
+    for end in [first - delta, first, first + delta] {
+        let mut delayed = leader.clone();
+        delayed.note_earlier(&peer);
+        delayed.capture.last = end;
+        delayed.close_earlier();
+        delayed.voiced_yields = 1;
+        delayed
+            .yielded_voices
+            .record(&peer.room_id, peer.sustained_voice);
+        let source = delayed.publication_source(std::iter::empty()).0;
+        let mut active = leader.clone();
+        active.capture.last = end;
+        assert_eq!(active.capture.overlaps(peer.capture), end >= first);
+        assert_eq!(
+            active
+                .publication_source(std::iter::once(&peer))
+                .0
+                .ambiguous,
+            end >= first
+        );
+        assert_eq!(source.ambiguous, end >= first);
+    }
+}
+
+// Force pressure independently of microphone turnover. Do not pretend a
+// real 24-frame queue could buffer seventeen full consecutive endpoints.
+#[test]
+fn pending_evidence_is_bounded_and_only_overflow_vetoes_a_disjoint_leader() {
+    let (mut leader, peer) = two_claims();
+    for _ in 0..REPLACEMENT_LIMIT {
+        leader.note_earlier(&peer);
+    }
+    let mut excess = leader.clone();
+    excess.note_earlier(&peer);
+    for (mut claim, overflow) in [(leader, false), (excess, true)] {
+        claim.close_earlier();
+        assert!(
+            claim
+                .pending_earlier
+                .as_ref()
+                .is_none_or(|p| p.capacity() == 0)
+        );
+        let input = std::iter::once(&peer);
+        assert!(!claim.source(input.clone()).0.ambiguous);
+        assert_eq!(claim.publication_source(input).0.ambiguous, overflow);
+    }
+    println!(
+        "HF81-P pending bytes: claim={} field={} entry={} limit={REPLACEMENT_LIMIT}",
+        size_of::<Claim>(),
+        size_of::<Option<Vec<(Instant, f32)>>>(),
+        size_of::<(Instant, f32)>()
+    );
+}
