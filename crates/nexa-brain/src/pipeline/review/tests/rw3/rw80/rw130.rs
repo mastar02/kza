@@ -152,3 +152,127 @@ async fn rw130_settled_expiries_do_not_exhaust_the_long_comparison_reservation()
     assert_eq!(expiration(2000).await?, ready);
     Ok(())
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Queue {
+    Padding,
+    Second,
+    Signal,
+    Owner(u64),
+}
+
+async fn boundary(case: Queue) -> Result<(), BrainError> {
+    let lane = Arc::new(Lane {
+        clips: vec![OLD, REQUEST, AMBIENT],
+        cost: [215, 215, 750, rw19::SIGNAL_MS],
+        residual: false,
+        calls: Mutex::default(),
+    });
+    let dir = tempfile::tempdir()?;
+    let brain = open(dir.path(), Arc::new(Measured(lane.clone(), History::Clean))).await?;
+    let clear = AmbientControlStatus::default();
+    let review = &brain.review;
+    let mut session = review.pair_session(0, brain.now(), clear).unwrap();
+    advance(Duration::from_secs(10)).await;
+    let start = Instant::now();
+    let ttl = Duration::from_secs(u64::from(vault::MAX_HOURS) * 3600 - 60);
+    let due = start + ttl - Duration::from_millis(OLD.ms);
+    let edge = due - ACTIVE_RPC;
+    admit(&brain, &mut session, &ReviewGrant::default(), 0, OLD);
+    tokio::select! {
+        _ = sleep_until(start + Duration::from_secs(16)) => (),
+        _ = brain.run_command_review() => panic!("early shutdown"),
+    }
+    let arrival = match case {
+        Queue::Owner(ms) => edge + Duration::from_millis(ms + AMBIENT.ms) - ttl,
+        _ => edge - Duration::from_secs(16),
+    };
+    advance(arrival - Instant::now()).await;
+    let grant = session.renew(&clear, brain.now()).unwrap();
+    admit(&brain, &mut session, &grant, 1, AMBIENT);
+    if matches!(case, Queue::Second | Queue::Signal) {
+        attempt(&brain, &mut session, 2);
+    }
+    // Build a queue between RPCs. A 750 ms fake CPU cost leaves a
+    // 250 ms gap before the worker can actually open the ready signal.
+    let until = if case == Queue::Signal { 7800 } else { 5500 };
+    tokio::select! {
+        _ = sleep_until(arrival + Duration::from_millis(until)) => (),
+        _ = brain.run_command_review() => panic!("early shutdown"),
+    }
+    {
+        let calls = lane.calls.lock().unwrap();
+        assert!(calls.iter().all(|c| c.result == "done"));
+        let got = calls[5..]
+            .iter()
+            .map(|c| (c.row, c.stage))
+            .collect::<Vec<_>>();
+        match case {
+            Queue::Second => assert_eq!(got, [(1, 1)]),
+            Queue::Signal => assert_eq!(got, [(1, 1), (2, 1), (1, CPU)]),
+            _ => assert_eq!(got, [(2, 1)]),
+        }
+    }
+    advance(edge - Instant::now()).await;
+    assert_eq!(Instant::now(), edge);
+    {
+        let mut state = review.lock();
+        let window = state.window.as_mut().unwrap();
+        assert_eq!(window.next_expiry(brain.now()), Some(due));
+        if let Queue::Owner(ms) = case {
+            assert_eq!(
+                window.expiry_for(brain.now(), edge, true),
+                Some(edge + Duration::from_millis(ms))
+            );
+        }
+        if case == Queue::Padding {
+            window
+                .save("control", &[0; 4], "ensayo", brain.now())
+                .unwrap();
+        }
+    }
+    let pick = || {
+        review
+            .schedule(brain.now(), "es", false, edge)
+            .1
+            .map(|(_, job)| job.input.mode())
+    };
+    assert!(review.schedule(brain.now(), "es", true, edge).1.is_none());
+    assert!(
+        review
+            .schedule_if(brain.now(), "es", false, edge, || false)
+            .1
+            .is_none()
+    );
+    if let Queue::Owner(ms) = case {
+        let pause = review.register_change().unwrap();
+        assert!(pick().is_none());
+        drop(pause);
+        assert_eq!(pick(), (ms > 18_000).then_some(SttMode::Review));
+    } else {
+        assert!(pick().is_none(), "{case:?}");
+        advance(ACTIVE_RPC).await;
+        let expected = match case {
+            Queue::Padding => SttMode::Command,
+            Queue::Second => SttMode::Ambient,
+            Queue::Signal => SttMode::SignalTrial,
+            Queue::Owner(_) => unreachable!(),
+        };
+        assert_eq!(pick(), Some(expected), "{case:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw130_keep_own_deadline_and_short_queue_priority() -> Result<(), BrainError> {
+    for case in [
+        Queue::Owner(18_000),
+        Queue::Owner(18_001),
+        Queue::Padding,
+        Queue::Second,
+        Queue::Signal,
+    ] {
+        boundary(case).await?;
+    }
+    Ok(())
+}

@@ -908,7 +908,7 @@ impl Review {
         // Dispatch reserves the slot and charges the attempt. Check for
         // earlier notifications under this same lock, after purging but
         // before opening audio or changing any queue or retry counters.
-        if expiry <= Instant::now() + ACTIVE_RPC || !arm() {
+        if !arm() {
             return (idle, None);
         }
         // Use the same clock sample for both reservations. A second

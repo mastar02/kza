@@ -229,13 +229,22 @@ impl Vault {
         expiry: Instant,
         comparison_expiry: Instant,
     ) -> Option<super::Work> {
+        // Decide once for both queues, including any fallback between them.
+        let short = (expiry > Instant::now() + super::ACTIVE_RPC).then_some(expiry);
         let archive = |v: &mut Self| {
             v.archive
                 .as_mut()?
-                .dispatch(language, now, expiry, comparison_expiry)
+                .dispatch(language, now, short, comparison_expiry)
         };
         let padding = |v: &mut Self| v.next(language).map(super::Work::from);
-        let job = if self.padding_streak >= PADDING.len() {
+        // A short RPC cannot cross any audio expiry. Never spend a
+        // padding attempt or let a long read overtake one waiting here.
+        let job = if short.is_none() {
+            if self.clips.iter().any(|clip| clip.trials.contains(&None)) {
+                return None;
+            }
+            archive(self)
+        } else if self.padding_streak >= PADDING.len() {
             archive(self).or_else(|| padding(self))
         } else {
             padding(self).or_else(|| archive(self))

@@ -1010,7 +1010,7 @@ impl Archive {
         now: u64,
         expiry: Instant,
     ) -> Option<super::Work> {
-        self.dispatch(language, now, expiry, expiry)
+        self.dispatch(language, now, Some(expiry), expiry)
     }
 
     /// A missing or unreadable candidate never consumes both opportunities.
@@ -1019,7 +1019,7 @@ impl Archive {
         &mut self,
         language: &str,
         now: u64,
-        expiry: Instant,
+        short: Option<Instant>,
         comparison_expiry: Instant,
     ) -> Option<super::Work> {
         use super::{COMPARISON_RPC, Purpose, Work};
@@ -1034,6 +1034,21 @@ impl Archive {
                 input,
                 purpose: Purpose::Comparison,
             })
+        };
+        // Only a comparison can retire unrelated settled conversations
+        // during its RPC. Preserve every waiting short read. Probe signal
+        // readiness without that shared expiry solely as a veto: no slot
+        // is taken and views awaiting their own comparison are not ready.
+        let Some(expiry) = short else {
+            if comparison_expiry <= Instant::now() + COMPARISON_RPC
+                || self.rows.iter().any(|r| r.check == Check::Ready)
+                || self.signal_slot(now, comparison_expiry).is_some()
+            {
+                return None;
+            }
+            let job = compare(self)?;
+            self.order.passes_since_signal = streak(self.order.passes_since_signal, true);
+            return Some(job);
         };
         let read = |archive: &mut Self| {
             let (id, input) = archive.next(language)?;

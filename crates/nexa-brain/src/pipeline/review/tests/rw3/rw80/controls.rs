@@ -35,6 +35,8 @@ enum Event {
     RaceExpiry,
     CompleteRequest,
     PendingSignal,
+    Incoming,
+    Guests,
     Failed,
     Padding,
 }
@@ -86,7 +88,12 @@ fn counters(review: &Review) -> CommandReviewStatus {
 }
 
 async fn check(event: Event) -> Result<(), BrainError> {
+    check_at(event, 10_000).await
+}
+
+async fn check_at(event: Event, due_ms: u64) -> Result<(), BrainError> {
     use Event::*;
+    let interrupt_ms = due_ms - 1900;
     let dir = tempfile::tempdir()?;
     let old = lane(if event == Failed {
         20_000
@@ -140,13 +147,13 @@ async fn check(event: Event) -> Result<(), BrainError> {
         OLD
     };
     let due = start + Duration::from_millis(vault::MAX_HOURS as u64 * 3_600_000 - 60_000 - clip.ms);
-    let arrival = due - Duration::from_secs(10);
+    let arrival = due - Duration::from_millis(due_ms);
     advance(arrival - Instant::now()).await;
     attempt(&brain, &mut session, HISTORY);
 
     let newer = lane(match event {
         Timeout => 20_000,
-        Simultaneous => 4000,
+        Simultaneous => due_ms - 6000,
         _ => rw19::CPU_MS,
     });
     let offset = Arc::new(Offset {
@@ -163,7 +170,7 @@ async fn check(event: Event) -> Result<(), BrainError> {
     let at = |ms| arrival + Duration::from_millis(ms);
     let protected = matches!(event, CompleteRequest | PendingSignal | Failed | Padding);
     let feed = async {
-        sleep_until(at(8100)).await;
+        sleep_until(at(interrupt_ms)).await;
         let cpu = || {
             let calls = newer.calls.lock().unwrap();
             calls
@@ -174,13 +181,27 @@ async fn check(event: Event) -> Result<(), BrainError> {
         if protected {
             assert!(cpu().is_none(), "{event:?}");
         } else {
-            let (start, result, _) = cpu().unwrap();
+            let (start, result, _) = cpu().unwrap_or_else(|| panic!("missing CPU for {event:?}"));
             assert_eq!((start, result), (at(6000), "running"), "{event:?}");
         }
         // Hold a pending transition through the cutoff. Purging must not
         // require its completion or an external status or page request.
         let _pause = (event == Pause).then(|| review.register_change().unwrap());
         match event {
+            Guests => {
+                let closed = review.lock().window.as_ref().unwrap().closed.clone();
+                let status = review
+                    .configure(request_state(false, ""), brain.clock.clone())
+                    .await
+                    .unwrap();
+                assert!(!status.enabled && status.private_mode && closed.is_cancelled());
+                assert!(review.lock().window.is_none());
+                assert_eq!(cpu(), Some((at(6000), "dropped", at(interrupt_ms))));
+                assert_eq!(newer.calls.lock().unwrap().len(), 2);
+                brain.shutdown();
+                return;
+            }
+            Incoming => attempt(&brain, &mut session, HISTORY + 1),
             Erase => review.forget(&utterance_id(HISTORY)),
             Voice => review.activity(),
             ExternalExpiry => {
@@ -189,7 +210,11 @@ async fn check(event: Event) -> Result<(), BrainError> {
             OwnerExpiry => offset.shift.store(DAY, Ordering::Relaxed),
             _ => {}
         }
-        let boundary = if event == Civil { at(9000) } else { due };
+        let boundary = if event == Civil {
+            at(due_ms - 1000)
+        } else {
+            due
+        };
         sleep_until(boundary - Duration::from_millis(1)).await;
         let before = counters(&review);
         assert_eq!(
@@ -228,7 +253,7 @@ async fn check(event: Event) -> Result<(), BrainError> {
         assert_eq!(work.evicted.unwrap().rows, 0);
         assert_eq!(
             rows.rows + retired.rows,
-            prior.rows + 1 - u32::from(event == Erase)
+            prior.rows + 1 + u32::from(event == Incoming) - u32::from(event == Erase)
         );
         assert_eq!(rows.comparison_failed, u32::from(event == Timeout));
         match event {
@@ -245,9 +270,13 @@ async fn check(event: Event) -> Result<(), BrainError> {
                 assert_eq!((result, ended), ("done", end));
                 assert_eq!(rows.comparison_pending, 0);
             }
-            Pause | Erase | ExternalExpiry | Voice => {
-                assert_eq!((result, ended), ("dropped", at(8100)), "{event:?}");
-                assert_eq!(rows.comparison_pending, u32::from(event != Erase));
+            Guests => unreachable!(),
+            Pause | Erase | ExternalExpiry | Voice | Incoming => {
+                assert_eq!((result, ended), ("dropped", at(interrupt_ms)), "{event:?}");
+                assert_eq!(
+                    rows.comparison_pending,
+                    u32::from(event != Erase) + u32::from(event == Incoming)
+                );
             }
             Timeout => assert_eq!((result, ended), ("dropped", started + COMPARISON_RPC)),
             OwnerExpiry | RaceExpiry => {
@@ -315,6 +344,37 @@ async fn rw80_pending_failed_and_padding_keep_the_full_reservation() -> Result<(
         Event::Padding,
     ] {
         check(event).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw130_short_boundary_keeps_retirement_preemption_and_timeout() -> Result<(), BrainError> {
+    // 5 s idle + 1 s short pass spacing, then exactly 2 s to expiry.
+    // Exercise the same guards during the RPC and on the return poll.
+    for event in [
+        Event::Civil,
+        Event::Monotonic,
+        Event::OwnerExpiry,
+        Event::Simultaneous,
+        Event::ExternalExpiry,
+        Event::Timeout,
+        Event::Voice,
+        Event::Incoming,
+        Event::Guests,
+        Event::Pause,
+        Event::Erase,
+        Event::RaceNotice,
+        Event::RacePause,
+        Event::RaceExpiry,
+        Event::CompleteRequest,
+        Event::PendingSignal,
+        Event::Failed,
+        Event::Padding,
+    ] {
+        // The 1 s wall-clock advance must still leave the transcript a
+        // full 2 s reservation. Its following CPU slot then sees 1.5 s.
+        check_at(event, if event == Event::Civil { 8500 } else { 8000 }).await?;
     }
     Ok(())
 }
