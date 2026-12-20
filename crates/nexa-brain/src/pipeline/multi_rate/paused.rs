@@ -192,7 +192,23 @@ impl Brain {
             }
             _ => return false,
         }
-        if first.core.contains(',') || second.core.contains(',') {
+        // Full words already agree, including any courtesy. Only these two
+        // local reads may trim a terminal courtesy comma on each surface.
+        let direct: Option<fn(&str) -> bool> = match turn.route {
+            Route::Time(ClockQuery::Time) => Some(super::direct_time),
+            Route::Weather(WeatherHorizon::Current) => Some(super::direct_weather),
+            _ => None,
+        };
+        if let Some(check) = direct {
+            let (Some(a), Some(b)) = (super::question(first.core), super::question(second.core))
+            else {
+                return false;
+            };
+            let core = words(a);
+            if core != words(b) || !check(&core) {
+                return false;
+            }
+        } else if first.core.contains(',') || second.core.contains(',') {
             return false;
         }
         let other = self.router.route(
@@ -227,14 +243,8 @@ impl Brain {
             turn.decision.path = PathType::FastDomotics;
             return true;
         }
-        match text.as_str() {
-            "que hora es" => {
-                matches!(turn.route, Route::Time(ClockQuery::Time)) && turn.route == other.route
-            }
-            "que temperatura hace" => {
-                matches!(turn.route, Route::Weather(WeatherHorizon::Current))
-                    && turn.route == other.route
-            }
+        match direct {
+            Some(_) => turn.route == other.route,
             _ if let Some(command) = self.local_plan_or_color(u, turn, &first) => {
                 self.local_plan_or_color(u, &other, &second) == Some(command)
             }

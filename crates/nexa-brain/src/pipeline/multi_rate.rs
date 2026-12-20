@@ -71,6 +71,17 @@ fn direct_time(input: &str) -> bool {
     ) || (request.is_some() && time == "la hora")
 }
 
+// Only the configured current outdoor reading, never a forecast or HVAC.
+fn direct_weather(input: &str) -> bool {
+    matches!(
+        input,
+        "que temperatura hace"
+            | "que temperatura hace afuera"
+            | "cuantos grados hace"
+            | "cuantos grados hace afuera"
+    )
+}
+
 fn named_light_status(input: &str, room: &str) -> bool {
     matches!(
         input.strip_suffix(room),
@@ -154,17 +165,9 @@ impl Brain {
                 return (input == "que hora es" && u.uncontested_wake)
                     || (unique && direct_time(&core));
             }
-            // The current outdoor reading only uses the configured local
-            // cache. Never extend this exception to forecasts or HVAC.
             if unique
                 && matches!(turn.route, Route::Weather(WeatherHorizon::Current))
-                && matches!(
-                    core.as_str(),
-                    "que temperatura hace"
-                        | "que temperatura hace afuera"
-                        | "cuantos grados hace"
-                        | "cuantos grados hace afuera"
-                )
+                && direct_weather(&core)
             {
                 return true;
             }
