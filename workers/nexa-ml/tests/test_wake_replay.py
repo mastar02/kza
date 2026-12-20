@@ -395,7 +395,9 @@ def test_interrupted_retry_stays_cold_and_does_not_consume_a_failure(ort, replay
     partial = list(ort.files)[:1] + list(ort.files)[:opened]
     assert attempts == partial and not replay.warm
     assert replay.evaluate(signal) is None and attempts == partial
-    replay_clock.ns += 60_000_000_000
+    replay_clock.ns += 59_999_999_999
+    assert replay.evaluate(signal) is None and attempts == partial
+    replay_clock.ns += 1
     assert wr.valid_base(replay.evaluate(signal), signal.size)
     assert replay.warm and attempts == partial + list(ort.files)
     assert replay._retry_at_ns is None
