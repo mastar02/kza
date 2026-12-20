@@ -5,13 +5,12 @@ use nexa_proto::v1::{CommandTailState, WaitForCommandTailRequest};
 
 #[tokio::test]
 async fn one_voiced_frame_before_the_boundary_is_recovered_or_marked() {
-    tokio::time::timeout(Duration::from_secs(8), async {
-        // The parent checks both streams, the shadow, exact samples through
-        // the quiet endpoint, paired totals, ordered nonzero clocks and the same cut bit.
-        // W-16 is now above the VAD threshold. The 180/32768 marker at W-17
-        // in Isolated touches that voice here, unlike the detached control.
-        for active in [0, 1] {
-            for (case, onset) in [(Case::Quiet, 16usize), (Case::Isolated, 17)] {
+    // The parent checks both streams, the shadow, exact samples through
+    // the quiet endpoint, paired totals, ordered clocks and the same cut.
+    // The 180/32768 marker at W-17 now touches voice at W-16.
+    for active in [0, 1] {
+        for (case, onset) in [(Case::Quiet, 16usize), (Case::Isolated, 17)] {
+            tokio::time::timeout(Duration::from_secs(4), async {
                 let mut lost_ms = Vec::new();
                 for frames in 47..=51 {
                     let body = frames - (15 + 1 + 8);
@@ -31,11 +30,11 @@ async fn one_voiced_frame_before_the_boundary_is_recovered_or_marked() {
                 }
                 let loss = (onset - 15) * 80;
                 assert_eq!(lost_ms, [0, loss, loss, loss, 0]);
-            }
+            })
+            .await
+            .unwrap();
         }
-    })
-    .await
-    .unwrap();
+    }
 }
 
 // Identical samples at W-15. Only its VAD changes, from 1 to 0.20.
@@ -62,6 +61,9 @@ async fn trace(
         .map(|i| {
             let live = match i {
                 W0 => 24576,
+                // One prior voiced frame, preceded by an energetic but
+                // unvoiced W-17, activates the ordinary energy bridge.
+                _ if prior == 1 && i == BASE - 2 => 256,
                 _ if (BASE - prior..end - 8).contains(&i) => 4096 + i as i16,
                 _ => 32 + i as i16,
             };
@@ -139,9 +141,11 @@ async fn trace(
 
 #[tokio::test]
 async fn two_voiced_frames_survive_a_vad_dip_or_keep_the_original_clip_with_a_veto() {
-    tokio::time::timeout(Duration::from_secs(8), async {
-        for active in [0, 1] {
-            for frames in 47..=51 {
+    for active in [0, 1] {
+        for frames in 47..=51 {
+            // Each comparison has its own pipelines and clocks. Bound one
+            // complete set rather than sharing a deadline across 60 runs.
+            tokio::time::timeout(Duration::from_secs(4), async {
                 // With uninterrupted VAD, W-17 goes through the existing primary
                 // extension, independent of the optional three-frame budget.
                 let (full, expected, cut) = trace(active, frames, 2, false, true).await;
@@ -172,9 +176,26 @@ async fn two_voiced_frames_survive_a_vad_dip_or_keep_the_original_clip_with_a_ve
                 // although the PCM and paired totals are still identical.
                 let (blocked, paired, cut) = trace(active, frames, 3, true, true).await;
                 assert!(cut && blocked == plain && paired == totals);
-            }
+            })
+            .await
+            .unwrap();
         }
-    })
-    .await
-    .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_ordinary_energy_bridge_keeps_its_original_prefix_even_at_the_limit() {
+    for active in [0, 1] {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            for frames in 47..=51 {
+                let (base, stats, cut) = trace(active, frames, 1, false, false).await;
+                let (opted, paired, marked) = trace(active, frames, 1, false, true).await;
+                assert!(!cut && !marked && opted == base && paired == stats);
+                assert_eq!(base.len(), (frames + 6) * FRAME_SAMPLES * 4);
+                assert_eq!(stats.voice_frames as usize, frames + 1 - 8);
+            }
+        })
+        .await
+        .unwrap();
+    }
 }
