@@ -104,7 +104,8 @@ def make(native):
             baseline=d.delivery.offline.BASELINE,
             readers=d._digest(native),
             arms={
-                name: {side: dict(groups=groups()) for side in sides} for name in native
+                name: {side: dict(groups=groups()) for side in sides}
+                for name in d.ext.arms(native)
             },
         ),
         words=dict(
@@ -118,6 +119,10 @@ def make(native):
 
 @pytest.fixture
 def fixed(tmp_path, monkeypatch):
+    return scenario(tmp_path, monkeypatch)
+
+
+def scenario(tmp_path, monkeypatch):
     root = tmp_path.resolve()
     root.chmod(0o700)
     pins = {n: sha(("new-" + n).encode()) for n in d.delivery.ALTERNATIVES}
@@ -366,6 +371,30 @@ def test_native_aligned_light_cannot_count_all_requests_or_only_non_cut():
     arm["request"]["n"] = arm["light"]["n"] = 14
     with pytest.raises(Invalid, match="ft59_light_population"):
         d._validate(tables, native)
+
+
+def test_validate_every_single_and_paired_arm():
+    native = dict.fromkeys(d.p.readers.NAMES, 0)
+    assert len(d.ext.arms(native)) == 21
+    for k in ("nano+turbo", "unplanned"):
+        tables = make(native)
+        records = tables["projection"]["arms"]
+        if k in records:
+            del records[k]
+        else:
+            records[k] = {}
+        with pytest.raises(Invalid, match="ft59_tables"):
+            d._validate(tables, native)
+
+
+def test_verification_failure_keeps_publication_absent(fixed):
+    with (
+        patch.object(d.vd, "_verify", side_effect=Invalid("injected")),
+        pytest.raises(Invalid, match="injected"),
+    ):
+        d.run(*fixed)
+    assert {p.name for p in fixed[0].iterdir()} == {"ft58-projection"}
+    assert d.run(*fixed)
 
 
 def test_failed_report_never_prints_input(fixed, capsys):

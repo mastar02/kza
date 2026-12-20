@@ -1,4 +1,4 @@
-"""FT59. Cross-check the sealed speech-window study and actual first deliveries.
+"""FT59/61. Compare speech windows and actual first deliveries on sealed input.
 
 Use only the fixed synthetic house, the authenticated aggregate of FT58 and
 the original first-call evidence. No inference, address changes or dispatch.
@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+import delivery_extension as ext
 import delivery_fence
 import delivery_projection
 import delivery_replay as delivery
@@ -69,7 +70,7 @@ def _schedule(root, parent, pins):
     return batch, primary
 
 
-def _score(root, binary, parent, batch, primary):
+def _score(root, binary, parent, batch, primary, *, extend=False):
     cases, views, frames, readings, ledger, baseline = batch
     o = p.router.inspect(root, binary, p.BINARY, readings)
     require(
@@ -88,13 +89,16 @@ def _score(root, binary, parent, batch, primary):
     # Bind the order of the warning evidence before comparing different cut points.
     tails = p.veto.align(root, cases, views, frames)
     require(_digest(tails) == previous["overlay"]["tails"], "ft59_tails")
-    del previous
     observed = delivery_projection.report(cases, ledger, baseline, primary, d)
     lexical = delivery_words.report(cases, ledger, views, primary, readings)
     fence = delivery_fence.report(
         cases, ledger, baseline, views, frames, tails, primary, d, readings, o
     )
-    return dict(projection=observed, words=lexical, fence=fence)
+    tables = dict(projection=observed, words=lexical, fence=fence)
+    if extend:
+        tables.update(ext.report(batch, tails, primary, d, o))
+        ext.check(tables, previous["overlay"])
+    return tables
 
 
 def _validate(tables, primary):
@@ -109,6 +113,7 @@ def _validate(tables, primary):
         and fence["repeats_are_independent"] is False
         and fence["arms"].keys() == primary.keys()
         and words["engines"].keys() == primary.keys() == set(p.readers.NAMES)
+        and projection["arms"].keys() == ext.arms(primary)
         and projection["ledger"] == fence["ledger"] == delivery.LEDGER
         and projection["baseline"] == fence["baseline"] == delivery.offline.BASELINE
         and projection["readers"] == _digest(primary),
@@ -156,7 +161,9 @@ def _validate(tables, primary):
                 )
 
 
-def run(root: Path, binary: Path, parent_pin: str, pins: dict, verify=None):
+def run(
+    root: Path, binary: Path, parent_pin: str, pins: dict, verify=None, *, extend=None
+):
     stage.private(root, folder=True)
     require(
         type(pins) is dict
@@ -165,7 +172,8 @@ def run(root: Path, binary: Path, parent_pin: str, pins: dict, verify=None):
         and len(set(pins.values())) == len(pins),
         "ft59_pins",
     )
-    out = root / "ft59-projection"
+    extra = extend is not None
+    out = root / ("ft61-projection" if extra else "ft59-projection")
     if verify is None:
         require(not out.exists() and not out.is_symlink(), "ft59_exists")
     else:
@@ -175,16 +183,23 @@ def run(root: Path, binary: Path, parent_pin: str, pins: dict, verify=None):
     source = p._source()
     parent = _parent(root, parent_pin)
     require(set(parent["readers"].values()).isdisjoint(pins.values()), "ft59_reused")
+    if extra:
+        old = ext.previous(root, extend, parent_pin, pins)
     stamp = p.router._target(binary, p.BINARY)
     batch, native = _schedule(root, parent, pins)
     proof = _digest((batch, native))
-    tables = _score(root, binary, parent, batch, native)
+    if extra:
+        tables = _score(root, binary, parent, batch, native, extend=True)
+        ext.reproduce(old, proof, tables)
+    else:
+        tables = _score(root, binary, parent, batch, native)
     _validate(tables, native)
     require(_digest((batch, native)) == proof, "ft59_mutated")
     del batch, native
     require(
         _digest(_schedule(root, parent, pins)) == proof
         and parent == _parent(root, parent_pin)
+        and (not extra or old == ext.previous(root, extend, parent_pin, pins))
         and stamp == p.router._target(binary, p.BINARY)
         and source == p._source(),
         "ft59_drift",
@@ -192,7 +207,8 @@ def run(root: Path, binary: Path, parent_pin: str, pins: dict, verify=None):
     files = {k + ".json": encode(v) for k, v in tables.items()}
     files["index.json"] = encode(
         dict(
-            schema="nexa-synthetic-ft59-v1",
+            schema="nexa-synthetic-ft61-v1" if extra else "nexa-synthetic-ft59-v1",
+            **(dict(previous=extend) if extra else {}),
             **p.POLICY,
             source=source,
             parent=parent_pin,
@@ -207,8 +223,13 @@ def run(root: Path, binary: Path, parent_pin: str, pins: dict, verify=None):
     )
     require(all(0 < len(v) <= stage.LIMIT for v in files.values()), "ft59_size")
     if verify is None:
-        stage.store_new(root, out, files)
         verify = sha(files["index.json"])
+        # Install only a complete, verified directory. No rollback by
+        # pathname if a different writer won or a later read fails.
+        with stage.pending(root, out) as temp:
+            for name, body in files.items():
+                stage.publish(temp / name, body)
+            vd._verify(temp, verify, files)
     vd._verify(out, verify, files)
     return verify
 
@@ -218,6 +239,9 @@ def main(argv=None):
     parser.add_argument("root", type=Path)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--parent", required=True)
+    parser.add_argument(
+        "--extend", help="FT59 index SHA-256 for the separate FT61 comparison"
+    )
     for name in delivery.ALTERNATIVES:
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--verify")
@@ -230,6 +254,7 @@ def main(argv=None):
                 args.parent,
                 {k: getattr(args, k) for k in delivery.ALTERNATIVES},
                 args.verify,
+                extend=args.extend,
             )
         )
     except (Invalid, OSError, subprocess.SubprocessError, *BAD):
