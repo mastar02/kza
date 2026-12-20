@@ -3,6 +3,7 @@
 //! attachment means an actual pending opposite view, never a measured pair.
 use super::*;
 use crate::control::rw31::exchange;
+use crate::pipeline::review::{pair::Delivery, vault::MAX_HOURS};
 use tokio::time::timeout;
 use v1::{ReviewFrame, review_directive::Body as Directive, review_frame::Body as Frame};
 
@@ -241,17 +242,19 @@ async fn rw31_controls_exact_fit_shortfall_and_no_balance() -> Result<(), BrainE
         for free in [A + C - 1, A] {
             let short = observe(order, free, Replies::Valid).await?.unwrap();
             assert_eq!((short.pending, short.debit), ([true, false, false], A));
+            assert!(short.renewed);
         }
     }
     let exact = observe(ACB, A + C, Replies::Valid).await?.unwrap();
     assert_eq!((exact.pending, exact.debit), ([true, false, true], A + C));
+    assert!(exact.renewed);
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn rw31_controls_invalid_expired_or_revoked_is_not_budget_pressure() -> Result<(), BrainError>
 {
-    for free in [A + C, A + B + C] {
+    for free in [A, A + C, A + B + C] {
         let invalid = observe(ABC, free, Replies::WrongEnergy).await?.unwrap();
         assert_eq!(
             invalid,
@@ -272,5 +275,70 @@ async fn rw31_controls_invalid_expired_or_revoked_is_not_budget_pressure() -> Re
         }
     );
     assert_eq!(observe(ABC, A + B + C, Replies::Paused).await?, None);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw31_no_space_consumes_the_ticket_and_only_expiry_interrupts() -> Result<(), BrainError> {
+    for expire in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let brain = open(dir.path(), lane(COST)).await?;
+        let review = &brain.review;
+        advance(Duration::from_secs(3)).await;
+        // An older, much smaller row cannot pay for A even if purged.
+        let mut old = command(2, brain.now());
+        old.channels = None;
+        old.pcm_f32le.truncate(1280 * 4);
+        old.audio_start_bound_unix_ms = brain.now() - 160;
+        old.captured_at_unix_ms = brain.now() - 80;
+        review.attempt(&old, brain.now());
+        let (rows, older) = occupancy(&brain);
+        assert!(rows == 1 && older < A);
+        let expiry = old.audio_start_bound_unix_ms + (u64::from(MAX_HOURS) * 3600 - 60) * 1000;
+        advance(Duration::from_millis(expiry - brain.now() - 3100)).await;
+        let clear = AmbientControlStatus::default();
+        let mut session = review.pair_session(0, brain.now(), clear).unwrap();
+        advance(Duration::from_secs(3)).await;
+        review.attempt(&command(0, brain.now()), brain.now());
+        let fetch = session.next().now_or_never().unwrap().unwrap();
+        let pcm = Zeroizing::new((-1024i16).to_le_bytes().repeat(fetch.samples as usize));
+        let reply = seal(&fetch, pcm).unwrap();
+        let (rows, used) = occupancy(&brain);
+        assert_eq!(rows, 2);
+        // Exhaust the remaining balance after the offer without adding work.
+        review
+            .lock()
+            .window
+            .as_mut()
+            .unwrap()
+            .archive
+            .as_mut()
+            .unwrap()
+            .cap_at_current_usage();
+        assert!(review.change.notified().now_or_never().is_some());
+        let interrupted = review.change.notified();
+        if expire {
+            advance(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            session.receive(reply.clone(), &clear, brain.now()),
+            Delivery::NoSpace
+        );
+        assert_eq!(interrupted.now_or_never().is_some(), expire);
+        assert!(review.change.notified().now_or_never().is_none());
+        let remaining = if expire { (1, used - older) } else { (2, used) };
+        assert_eq!(occupancy(&brain), remaining);
+        assert_eq!(
+            session.renew(&clear, brain.now()).unwrap().session,
+            fetch.session
+        );
+        assert_eq!(
+            session.receive(reply, &clear, brain.now()),
+            Delivery::Rejected
+        );
+        assert!(review.change.notified().now_or_never().is_none());
+        assert_eq!(occupancy(&brain), remaining);
+        brain.shutdown();
+    }
     Ok(())
 }

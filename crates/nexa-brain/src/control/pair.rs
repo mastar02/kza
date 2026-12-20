@@ -2,6 +2,7 @@
 //! UDS ownership alone is insufficient: the peer also has to be the current
 //! process listening on the configured audio socket.
 use super::*;
+use crate::pipeline::review::pair::Delivery;
 use nexa_proto::v1::{
     ReviewDirective, ReviewFrame,
     review_directive::Body as Directive,
@@ -128,8 +129,11 @@ impl ReviewIngress for Ingress {
                         let Ok(current)=brain.ambient_control().await else {break};
                         match body {
                             Frame::Sealed(sealed) => {
-                                if !session.accept(sealed,&current,brain.now()) { break }
-                                tracing::debug!("private paired reading attached");
+                                match session.receive(sealed, &current, brain.now()) {
+                                    Delivery::Attached => tracing::debug!("private paired reading attached"),
+                                    Delivery::NoSpace => continue,
+                                    Delivery::Rejected => break,
+                                }
                             }
                             Frame::Incomplete(observation) => {
                                 // A stale optional measurement cannot tear down the

@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
-use super::{speakers::Speakers, vault::MAX_HOURS};
+use super::{pair::Delivery, speakers::Speakers, vault::MAX_HOURS};
 pub(super) use comparison::{Failure, classify};
 use seal::{Cipher, Part, Sealed};
 pub(super) use signal_dsp::expand_s16;
@@ -830,25 +830,27 @@ impl Archive {
 
     /// A bad or late response consumes the one delivery opportunity. Never
     /// insert a row or lengthen its life to accommodate the other channel.
-    pub(super) fn attach_other(
+    pub(super) fn attach_other_until(
         &mut self,
         room: usize,
         index: u64,
         pcm_s16le: &[u8],
         now: u64,
-    ) -> bool {
-        // Session::accept checks for removal even when the attachment
+        transit: Instant,
+    ) -> Delivery {
+        // Session::receive checks for removal even when the attachment
         // fails. Only that caller has access to the consumer's notifier.
         let _ = self.purge(now);
         let Some(row) = self.rows.iter_mut().rev().find(|r| r.index == index) else {
-            return false;
+            return Delivery::Rejected;
         };
         let Some(signals) = row.signals.as_mut() else {
-            return false;
+            return Delivery::Rejected;
         };
         let Some(deadline) = signals.consume_request(now) else {
-            return false;
+            return Delivery::Rejected;
         };
+        let deadline = deadline.min(row.deadline).min(transit);
         if row.room != room
             || row.kind != Source::Published(UtteranceKind::Command)
             || !matches!(row.origin, "direct" | "ambiguous")
@@ -857,26 +859,41 @@ impl Archive {
                 .channels
                 .as_ref()
                 .is_some_and(|p| p.matches_other(pcm_s16le))
+            || Instant::now() >= deadline
         {
-            return false;
+            return Delivery::Rejected;
         }
         let bytes = signal_trials::other_reservation(pcm_s16le.len());
         if bytes > self.max_bytes.saturating_sub(self.used) {
-            return false;
+            // Concurrent offers can fit individually but not together.
+            return Delivery::NoSpace;
         }
         let Some(audio) = self.cipher.seal(index, room, Part::OtherAudio, pcm_s16le) else {
-            return false;
+            return Delivery::Rejected;
         };
         let audio = Zeroizing::new(audio);
-        if Instant::now() >= deadline.min(row.deadline) {
-            return false;
+        if Instant::now() >= deadline {
+            return Delivery::Rejected;
         }
         signals.attach_other(audio, pcm_s16le.len());
         row.bytes += bytes;
         self.used += bytes;
         #[cfg(test)]
         self.rw29_reconcile();
-        true
+        Delivery::Attached
+    }
+
+    // Archive-only fixtures have no wire ticket. The row and response
+    // deadlines still apply, and only a stored view counts as an attachment.
+    #[cfg(test)]
+    fn attach_other(&mut self, room: usize, index: u64, pcm_s16le: &[u8], now: u64) -> bool {
+        self.attach_other_until(
+            room,
+            index,
+            pcm_s16le,
+            now,
+            Instant::now() + super::pair::TRANSIT,
+        ) == Delivery::Attached
     }
 
     /// Fill in the first recognition when it becomes available. A missed
