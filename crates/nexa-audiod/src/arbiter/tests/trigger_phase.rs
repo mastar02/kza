@@ -238,7 +238,7 @@ async fn play(scene: Scene, names: &[&str], reverse: bool, close_reverse: bool) 
     assert_eq!(clip.kind(), UtteranceKind::Command);
     assert_eq!(clip.uncontested_wake, names.len() == 1);
     let expected_cut = match scene.prefix {
-        Prefix::Origin(stimulus) => stimulus.clause[winner],
+        Prefix::Origin(stimulus) => stimulus.clause[..names.len()].contains(&true),
         _ => scene.prefix == Prefix::PriorClause,
     };
     assert_eq!(clip.leading_speech_cut, expected_cut);

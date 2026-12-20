@@ -95,17 +95,17 @@ async fn contrast(stimulus: Stimulus, expected: (usize, bool)) {
     let (winner, ambiguous) = expected;
     eprintln!(
         "AR163-M {stimulus:?} n={n} winner={winner} ambiguous={ambiguous} cut={}",
-        stimulus.clause[winner]
+        stimulus.clause.contains(&true)
     );
     assert_eq!(n, 24);
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_omitted_clause_can_make_the_only_cut_microphone_win() {
+async fn an_omitted_clause_cannot_promote_a_transient_over_measured_voice() {
     contrast(PAIR, (0, false)).await;
-    // The cut removes the two open voice frames in room 1. Without a
-    // complete triple the pair falls back to peaks and room 1 wins.
-    contrast(MARKED, (1, true)).await;
+    // The cut removes the two open frames in room 1. A single peak
+    // must not invert the result or discard the evidence of missing words.
+    contrast(MARKED, (0, true)).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -127,7 +127,7 @@ async fn a_third_voice_frame_or_no_spike_preserves_the_other_recording() {
             third: true,
             ..MARKED
         },
-        (0, false),
+        (0, true),
     )
     .await;
 }
@@ -139,7 +139,7 @@ async fn the_clearer_microphones_own_clause_always_retains_its_mark() {
             clause: [true, false],
             ..PAIR
         },
-        (0, false),
+        (0, true),
     )
     .await;
     contrast(
@@ -148,7 +148,7 @@ async fn the_clearer_microphones_own_clause_always_retains_its_mark() {
             third: true,
             ..PAIR
         },
-        (0, false),
+        (0, true),
     )
     .await;
 }
