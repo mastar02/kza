@@ -19,6 +19,13 @@ fn clause(text: &str) -> Option<Clause<'_>> {
     marked(text).filter(|s| !s.core.contains(','))
 }
 
+fn after_name(text: &str) -> Option<&str> {
+    ["nexa… ", "nexa... ", "nexa? ", "¿nexa? "]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+        .or_else(|| body(text))
+}
+
 // Keep a possible courtesy comma intact for the full imperative parser.
 // All other callers of clause() still require an uninterrupted surface.
 fn marked(text: &str) -> Option<Clause<'_>> {
@@ -29,10 +36,7 @@ fn marked(text: &str) -> Option<Clause<'_>> {
     let (core, interrogative) = if let Some((s, end)) = outer {
         (s.strip_suffix(end)?, end == '?')
     } else {
-        let s = ["nexa… ", "nexa... ", "nexa? ", "¿nexa? "]
-            .iter()
-            .find_map(|prefix| text.strip_prefix(prefix))
-            .or_else(|| body(text))?;
+        let s = after_name(text)?;
         if let Some(s) = s.strip_prefix('¿') {
             (s.strip_suffix('?')?, true)
         } else if let Some(s) = s.strip_prefix('¡') {
@@ -204,6 +208,25 @@ impl Brain {
         if !accepted(&other) {
             return false;
         }
+        // A statement about a room is not a question. For yes/no forms
+        // check both sets of original marks, including the opening ¿.
+        // Both readers must resolve an identical local read, never a switch.
+        if let Some(query @ HomeStateQuery::Light(_)) = self.router.home_state_query(turn, room) {
+            let explicit =
+                |s| after_name(s).is_some_and(|q| super::marked_state_question(q, &query));
+            if !matches!(&query, HomeStateQuery::Light(target) if target == room)
+                || self.router.home_state_query(&other, room).as_ref() != Some(&query)
+                || !(super::direct_light_status(&text)
+                    || super::named_light_status(&text, room)
+                    || super::named_plural_status(&text, room)
+                    || (explicit(&turn.decision.normalized_text) && explicit(shadow)))
+            {
+                return false;
+            }
+            turn.route = Route::HomeState(query);
+            turn.decision.path = PathType::FastDomotics;
+            return true;
+        }
         match text.as_str() {
             "que hora es" => {
                 matches!(turn.route, Route::Time(ClockQuery::Time)) && turn.route == other.route
@@ -211,21 +234,6 @@ impl Brain {
             "que temperatura hace" => {
                 matches!(turn.route, Route::Weather(WeatherHorizon::Current))
                     && turn.route == other.route
-            }
-            "como esta la luz" | "como esta la luz del escritorio" => {
-                let Some(query @ HomeStateQuery::Light(_)) =
-                    self.router.home_state_query(turn, room)
-                else {
-                    return false;
-                };
-                if !matches!(&query, HomeStateQuery::Light(target) if target == room)
-                    || self.router.home_state_query(&other, room).as_ref() != Some(&query)
-                {
-                    return false;
-                }
-                turn.route = Route::HomeState(query);
-                turn.decision.path = PathType::FastDomotics;
-                true
             }
             _ if let Some(command) = self.local_plan_or_color(u, turn, &first) => {
                 self.local_plan_or_color(u, &other, &second) == Some(command)

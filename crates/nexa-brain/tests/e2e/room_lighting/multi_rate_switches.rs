@@ -4,6 +4,8 @@ use super::*;
 
 #[path = "multi_rate_switches/paused_courtesy.rs"]
 mod paused_courtesy;
+#[path = "multi_rate_switches/plural.rs"]
+mod plural;
 
 const ON: &str = "Nexa, por favor, préndeme la luz.";
 const OTHER: &str = "Nexa, por favor, prendeme la luz.";
