@@ -3,6 +3,8 @@
 
 #[path = "quiet_context/barriers.rs"]
 mod barriers;
+#[path = "quiet_context/width.rs"]
+mod width;
 
 use super::*;
 use futures_util::FutureExt;
