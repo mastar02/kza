@@ -248,13 +248,22 @@ pub enum InferredActionLimit {
     Standard,
 }
 
+/// Only an unambiguous second person can address the assistant.
+/// An ASR result may omit accents and question marks. "Podré" still
+/// describes the speaker; "podría" can refer to the speaker or a third party.
+pub(crate) fn addressed_modal(lead: &str) -> bool {
+    matches!(lead, "podes" | "puedes" | "podrias")
+}
+
+pub(super) fn after_modal(body: &str) -> Option<&str> {
+    let (lead, tail) = body.split_once(' ')?;
+    addressed_modal(lead).then_some(tail)
+}
+
 fn polite_switch(body: &str) -> bool {
-    let Some((lead, tail)) = body.split_once(' ') else {
+    let Some(tail) = after_modal(body) else {
         return false;
     };
-    if !matches!(lead, "podes" | "puedes" | "podrias" | "podria" | "podre") {
-        return false;
-    }
     let tail = tail.strip_prefix("por favor ").unwrap_or(tail);
     tail.split_whitespace().next().is_some_and(|verb| {
         action(verb).is_some() || matches!(verb, "encenderme" | "prenderme" | "apagarme")
@@ -281,7 +290,8 @@ pub(crate) fn inferred_action_limit(text: &str, wakes: &[String]) -> InferredAct
         || folded.split_whitespace().any(|w| {
             matches!(
                 w,
-                "no" | "nunca"
+                "puedo" | "podre" | "podria"
+                    | "no" | "nunca"
                     | "jamas"
                     | "tampoco"
                     | "ni"
@@ -337,9 +347,7 @@ pub(crate) fn inferred_action_limit(text: &str, wakes: &[String]) -> InferredAct
                 | "explicame"
                 | "consulta"
         )
-        || ((matches!(first, "podes" | "puedes" | "podrias" | "podria" | "podre")
-            || text.contains(['?', '¿']))
-            && !polite_switch(&folded))
+        || ((addressed_modal(first) || text.contains(['?', '¿'])) && !polite_switch(&folded))
     {
         Block
     } else {
@@ -362,10 +370,7 @@ pub(crate) fn inferred_home_command(
         core.trim_start_matches(['¿', '¡'])
             .trim_end_matches(['.', '?', '!']),
     );
-    let body = ["podes ", "puedes ", "podrias "]
-        .iter()
-        .find_map(|lead| folded.strip_prefix(lead))
-        .unwrap_or(&folded);
+    let body = after_modal(&folded).unwrap_or(&folded);
     let body = body.strip_prefix("por favor ").unwrap_or(body);
     // Check the full stop *before* removing the suffix. Otherwise
     // "luz. por favor" becomes "luz." and the parser can erase it.

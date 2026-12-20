@@ -193,6 +193,8 @@ describe('hypothetical signal trials within one direct crop', () => {
     '¿Nexa? Jamás apagues las luces.', '¿Nexa? “Apagá la luz”', 'Nexa, prended la luz.',
     'Nexa, encended las luces.', 'Nexa, apagad y prended la luz.',
     'Nexa, pagá la luz', 'Nexa, pagad la luz', 'Nexa, ¿podés pagar la luz?',
+    'Nexa, ¿podré apagar la luz?', 'Nexa, ¿podría apagar la luz?', 'Nexa, puedo apagar la luz',
+    'Nexa, buenos días, podré apagar la luz.', 'Nexa… podria apagar la luz', 'Nexa, podre apagar la luz',
   ])('a name or a polite opening alone cannot support a switch (%#)', text => {
     expect(simulatedOutcome(inspect(done(text, 'light_off', 'living')), 'other_neutral')).toBeNull()
   })
