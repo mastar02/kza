@@ -124,6 +124,51 @@ CAPPED_WIRE = {
     "crates/nexa-proto/src/pair/incomplete.rs": "17f6d240c40bf8184a3c64e6b06631c78464b6695314aa25ff96e097a6ce9cd4",
     "crates/nexa-proto/src/review_wire.rs": "966f9df1e29847a4fa057ea697e41ef870a628b6b79f2fa463b4cddcb09e827d",
 }
+# 090db91b and 27786c1b share the HF25 floor and review wire. A different
+# echo tail or continuation after a cut can change admission. HF6 compares
+# cold windows *conditional on admitted pairs*, never live availability.
+# Seal each whole inventory, including the contracts of the turn boundary.
+AFTER_CUT_RUNTIME = "0d483882dc8d60bf301e229420dac59169a52ae56bb8a29f94bff93c2879707e"
+CAPPED_INVENTORY = "562b1f6f25ec0cca00fd946844baa3d615da16dd5a6ecd2c99bc4e8a018b1dab"
+AFTER_CUT_INVENTORY = "fa162b3ed5d7f40e80449641cc183d286e5f2755c6911e4ed06ac8f6474537f0"
+TURN_INPUTS = (
+    "echo.rs",
+    "endpoint.rs",
+    "grpc.rs",
+    "runtime/onset_debt.rs",
+    "runtime/prefix_time.rs",
+    "ambient_guard.rs",
+    "arbiter.rs",
+    "arbiter/delivery.rs",
+    "barge_in.rs",
+    "capture_seal.rs",
+    "command_tail.rs",
+    "grpc/microphone_frames.rs",
+    "hw/onnx/mod.rs",
+    "hw/onnx/wake.rs",
+    "hw/onnx/wake/private.rs",
+    "output_watchdog.rs",
+    "paired/incomplete/coverage/starts.rs",
+    "ring/arrival.rs",
+    "signal_watchdog/repetition.rs",
+    "traits.rs",
+)
+TURN_WIRE = (
+    "crates/nexa-proto/proto/nexa/v1/audio.proto",
+    "crates/nexa-proto/proto/nexa/v1/common.proto",
+    "crates/nexa-proto/src/lib.rs",
+    "crates/nexa-proto/src/pair.rs",
+)
+# Include the cfg(test) files added with this tree. The withdrawn HF30
+# endpoint is now confined to those tests. No HF6 observation uses it.
+AFTER_CUT_ONLY = (
+    "runtime/primary_continuity.rs",
+    "runtime/primary_handoff_tests.rs",
+    "endpoint/soft_onnx.rs",
+    "endpoint/soft_onnx/candidate.rs",
+    "endpoint/soft_onnx/sealed.rs",
+    "endpoint/soft_onnx/tests.rs",
+)
 ORT = "1.24.3"
 ITEMS = {
     0: "on",
@@ -136,6 +181,27 @@ ITEMS = {
 STRIDE = hf.FRAMES * 4
 LIMIT = 8 * 2**20
 PATTERN = r"hf6-phase-[a-z0-9-]{1,48}"
+
+
+def _raw_pin(path):
+    require(path.is_file() and not path.is_symlink(), "hf6_raw")
+    return exp.digest(path)
+
+
+def _bind_capped(base, baseline, after_cut):
+    paths = [base / name for name in TURN_INPUTS]
+    paths.extend(exp.ROOT / name for name in TURN_WIRE)
+    added = [base / name for name in AFTER_CUT_ONLY]
+    if after_cut:
+        paths.extend(added)
+    else:
+        require(all(not p.exists() and not p.is_symlink() for p in added), "hf6_raw")
+    extra = {p.relative_to(exp.ROOT).as_posix(): _raw_pin(p) for p in paths}
+    expected = AFTER_CUT_INVENTORY if after_cut else CAPPED_INVENTORY
+    require(sha(encode(baseline | extra)) == expected, "hf6_raw")
+    # Preserve the original HF25 report keys after checking its full tree.
+    if after_cut:
+        baseline.update(extra)
 
 
 def _source():
@@ -170,20 +236,22 @@ def _source():
     }
     if signature in additions:
         files = additions[signature]
-        if signature == RECHECK_BASE:
-            runtime = base / "runtime.rs"
-            require(runtime.is_file() and not runtime.is_symlink(), "hf6_raw")
-            if exp.digest(runtime) == MARGIN_FILES["runtime.rs"]:
-                files = MARGIN_FILES
+        runtime = base / "runtime.rs"
+        if (
+            signature == RECHECK_BASE
+            and _raw_pin(runtime) == MARGIN_FILES["runtime.rs"]
+        ):
+            files = MARGIN_FILES
         expected = {base / name: pin for name, pin in files.items()}
         if signature == CAPPED_BASE:
             expected.update({exp.ROOT / name: pin for name, pin in CAPPED_WIRE.items()})
+            if _raw_pin(runtime) == AFTER_CUT_RUNTIME:
+                expected[runtime] = AFTER_CUT_RUNTIME
         for path, pin in expected.items():
-            require(
-                path.is_file() and not path.is_symlink() and exp.digest(path) == pin,
-                "hf6_raw",
-            )
+            require(_raw_pin(path) == pin, "hf6_raw")
             baseline[path.relative_to(exp.ROOT).as_posix()] = pin
+        if signature == CAPPED_BASE:
+            _bind_capped(base, baseline, expected[runtime] == AFTER_CUT_RUNTIME)
     elif signature in (SOFT_BASE, SOFT_VOICE_BASE):
         channel = base / "channel_comparison.rs"
         key = channel.relative_to(exp.ROOT).as_posix()

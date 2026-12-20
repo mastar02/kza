@@ -320,16 +320,96 @@ PRE_CAP = {
 CAP_COVERAGE = "35caa7327afba234794c63a5e515212b62609602a176a0ce95d6930d4755c357"
 
 
+# Independently read from Git. Only these five existing audiod files differ
+# between 090db91b and 27786c1b. Six modules were introduced in between.
+HF25 = {
+    "runtime.rs": "08a68c9eaa54e52ce69911aa6272c831bea06d87f5d8e451fbfdd3a8a88c22b3",
+    "echo.rs": "94c937dc040851f1968545150be70723500b701f52368a1d4a6895aabfa4a249",
+    "endpoint.rs": "195bc95c5115c0d6a3e649c7e738eaac8c448852e555ca63555a5708ae56588b",
+    "grpc.rs": "e7f702ebcfd3a933e06af2606b4aaf86c77388140b17aa965af2dd0b6d2c21a2",
+    "runtime/onset_debt.rs": "2a45366efc6faad1186cc28e9f6b0cbfd6e547597e4ccd27c3009169339ec797",
+}
+TURN_CONTRACTS = (
+    "echo.rs",
+    "endpoint.rs",
+    "grpc.rs",
+    "runtime/onset_debt.rs",
+    "runtime/prefix_time.rs",
+    "ambient_guard.rs",
+    "arbiter.rs",
+    "arbiter/delivery.rs",
+    "barge_in.rs",
+    "capture_seal.rs",
+    "command_tail.rs",
+    "grpc/microphone_frames.rs",
+    "hw/onnx/mod.rs",
+    "hw/onnx/wake.rs",
+    "hw/onnx/wake/private.rs",
+    "output_watchdog.rs",
+    "paired/incomplete/coverage/starts.rs",
+    "ring/arrival.rs",
+    "signal_watchdog/repetition.rs",
+    "traits.rs",
+)
+TURN_WIRE = (
+    "crates/nexa-proto/proto/nexa/v1/audio.proto",
+    "crates/nexa-proto/proto/nexa/v1/common.proto",
+    "crates/nexa-proto/src/lib.rs",
+    "crates/nexa-proto/src/pair.rs",
+)
+NEW_MODULES = (
+    "runtime/primary_continuity.rs",
+    "runtime/primary_handoff_tests.rs",
+    "endpoint/soft_onnx.rs",
+    "endpoint/soft_onnx/candidate.rs",
+    "endpoint/soft_onnx/sealed.rs",
+    "endpoint/soft_onnx/tests.rs",
+)
+
+# Earlier integrations of the echo handoff (c8a6eb56), primary clock
+# (f5e6fcf8, 9a611a49), and HF31 with HF30 still active (30a84a7d).
+INTERMEDIATE = {
+    "echo.rs": ("78bebcda6cf395d098fe1de828863c472078c4297b6adf3a2c3d7202d9be81ca",),
+    "grpc.rs": ("748520187fb09a209358227e33914b59733fa0a63e4b189c1aea6d9b939f3e99",),
+    "runtime/primary_continuity.rs": (
+        "6c35f09bc2ebb5f62159c1a6ca25e3cbf2453a621306bb8651400c4698713085",
+    ),
+    "runtime.rs": (
+        "5a010bdcf18d23d5791b839f3e76b7b0879c864cc89f26ae68d706984de5b12a",
+        "7d73f11897f22c4f26551978505e722b51bd3341d78a9258fb059c3e8a38be2e",
+    ),
+    "endpoint.rs": (
+        "fe3d08a6874b63ac42414a6f89e47dd648db5cdb582164ba28da125436ebb743",
+    ),
+}
+
+
 def _references():
     for ref, overlay, extra in _historical():
         prior = {k: PRE_CAP[k] for k in (*CORE, *extra) if k in PRE_CAP}
         yield ref, prior | overlay, extra
         if ref == "a0f2d274":
-            yield "090db91b", {}, (*extra, *CAP_ONLY)
+            cap = (*extra, *CAP_ONLY)
+            yield "090db91b", HF25, cap
+            yield "27786c1b", {}, (*cap, *TURN_CONTRACTS, *TURN_WIRE, *NEW_MODULES)
 
 
 def _key(name):
-    return name if name in (*HF5_DOCUMENTS, *WIRE) else NATIVE + name
+    return name if name in (*HF5_DOCUMENTS, *WIRE, *TURN_WIRE) else NATIVE + name
+
+
+def _view(monkeypatch, overlay):
+    root = study.exp.ROOT
+    original = study.exp.digest
+    pins = {root / _key(key): value for key, value in overlay.items()}
+    monkeypatch.setattr(study.exp, "digest", lambda p: pins.get(p) or original(p))
+    absent = set()
+    if overlay == HF25:
+        absent.update(root / _key(name) for name in NEW_MODULES)
+        exists, regular = Path.exists, Path.is_file
+        monkeypatch.setattr(Path, "exists", lambda p: p not in absent and exists(p))
+        monkeypatch.setattr(Path, "is_file", lambda p: p not in absent and regular(p))
+    return pins, absent
 
 
 @pytest.mark.parametrize(
@@ -346,8 +426,7 @@ def test_new_floor_requires_all_the_paired_s16_sources(
     monkeypatch.setattr(hf, "_source", dict)
     root = study.exp.ROOT
     original = study.exp.digest
-    pins = {root / _key(key): value for key, value in overlay.items()}
-    monkeypatch.setattr(study.exp, "digest", lambda p: pins.get(p) or original(p))
+    pins, _ = _view(monkeypatch, overlay)
     info = study._source()["hf6"]
     actual = {k for k in info if k.startswith("crates/") or k in HF5_DOCUMENTS}
     expected = {_key(path) for path in (*CORE, *extra, *HF5_DOCUMENTS)}
@@ -362,6 +441,8 @@ def test_new_floor_requires_all_the_paired_s16_sources(
         # Also try every other registered version of this component,
         # including the current file in the historical inventories.
         wrong.add(original(root / key))
+        if "runtime/incomplete.rs" in extra:
+            wrong.update(INTERMEDIATE.get(target, ()))
         if target in PRE_CAP:
             wrong.add(PRE_CAP[target])
         wrong.update(old[target] for _, old, _ in _references() if target in old)
@@ -385,17 +466,23 @@ def test_new_floor_requires_all_the_paired_s16_sources(
 
 
 @pytest.mark.parametrize(
-    "name",
+    "overlay,name",
     [
-        name
-        for ref, _, extra in _references()
-        if ref == "090db91b"
-        for name in (*CORE, *HF5_DOCUMENTS, *extra)
+        pytest.param(overlay, name, id=f"{ref}-{name}")
+        for ref, overlay, extra in _references()
+        if ref in ("090db91b", "27786c1b")
+        for name in (
+            *CORE,
+            *HF5_DOCUMENTS,
+            *extra,
+            *((*TURN_CONTRACTS, *TURN_WIRE) if ref == "090db91b" else ()),
+        )
     ],
 )
 @pytest.mark.parametrize("file_check", ("is_file", "is_symlink"))
-def test_cap_inventory_requires_regular_files(monkeypatch, name, file_check):
+def test_cap_inventory_requires_regular_files(monkeypatch, overlay, name, file_check):
     monkeypatch.setattr(hf, "_source", dict)
+    _view(monkeypatch, overlay)
     target = study.exp.ROOT / _key(name)
     original = getattr(Path, file_check)
     monkeypatch.setattr(
@@ -408,9 +495,23 @@ def test_cap_inventory_requires_regular_files(monkeypatch, name, file_check):
         study._source()
 
 
+@pytest.mark.parametrize("name", (*TURN_CONTRACTS, *TURN_WIRE, *NEW_MODULES))
+def test_original_cap_cannot_take_just_one_new_dependency(monkeypatch, name):
+    monkeypatch.setattr(hf, "_source", dict)
+    pins, absent = _view(monkeypatch, HF25)
+    target = study.exp.ROOT / _key(name)
+    if name in NEW_MODULES:
+        absent.remove(target)
+    elif name in HF25:
+        del pins[target]  # Substitute the current Git blob.
+    else:
+        pins[target] = sha(b"unregistered")
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+
+
 def test_cap_and_margin_match_independent_git_inventories(monkeypatch):
     monkeypatch.setattr(hf, "_source", dict)
-    original = study.exp.digest
     for ref, signature in (
         (
             "a0f2d274",
@@ -420,13 +521,17 @@ def test_cap_and_margin_match_independent_git_inventories(monkeypatch):
             "090db91b",
             "088e6b19db77b158441a41444d0d6645ed1053910374a5d7c74fcb32236b9e23",
         ),
+        (
+            "27786c1b",
+            "fa162b3ed5d7f40e80449641cc183d286e5f2755c6911e4ed06ac8f6474537f0",
+        ),
     ):
         overlay, extra = next(
             (pins, paths) for name, pins, paths in _references() if name == ref
         )
-        pins = {study.exp.ROOT / _key(k): value for k, value in overlay.items()}
-        monkeypatch.setattr(study.exp, "digest", lambda p: pins.get(p) or original(p))
-        info = study._source()["hf6"]
+        with monkeypatch.context() as view:
+            _view(view, overlay)
+            info = study._source()["hf6"]
         inventory = {
             _key(name): info[_key(name)] for name in (*CORE, *extra, *HF5_DOCUMENTS)
         }
@@ -477,6 +582,12 @@ def test_cli_with_doubles_reuse_and_verified_without_engine(
     monkeypatch.setattr(hf, "_engine", lambda *_: pytest.fail("unexpected model load"))
     monkeypatch.setattr(hf, "peaks", lambda *_: pytest.fail("unexpected inference"))
     assert study.main([*args, "--verify", seal]) == 0
+    # Even identical inputs, peaks and Git labels cannot transfer a report
+    # between the two valid producer inventories.
+    with monkeypatch.context() as prior:
+        _view(prior, HF25)
+        with pytest.raises(Invalid, match="hf6_replay"):
+            study.run(root, out, seal)
     assert study.main(args) == 2
     assert study.main([*args, "--verify", "a" * 64]) == 2
     assert study.main([*args, "--verify", ""]) == 2

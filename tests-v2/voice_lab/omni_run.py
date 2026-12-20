@@ -212,10 +212,10 @@ def execute(root, label, verify=None):
     )
     require(config == cpu.contract(root) and origin == source(), "om54_source_changed")
     pin = sha(body)
+    # The decoder and the sealed acquisition live in different processes.
+    # Reopen the original evidence after either operation, including replay.
+    require(inputs.inventory(root).identity() == bank.identity(), "om54_inputs_changed")
     if verify is None:
-        require(
-            inputs.inventory(root).identity() == bank.identity(), "om54_inputs_changed"
-        )
         stage.store_new(root, folder, {paired.REPORT: body, paired.ROWS: raw})
     else:
         require(pin == verify, "om54_pin")

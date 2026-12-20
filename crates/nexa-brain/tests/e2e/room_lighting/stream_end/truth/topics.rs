@@ -119,3 +119,85 @@ async fn questions_and_denials_do_not_turn_a_topic_into_a_receipt() -> Result {
     )
     .await
 }
+
+// BA32. These replies are injected into an ordinary question, independent
+// of the entry veto on the withdrawn requests in BA30/31. No seed action.
+#[tokio::test]
+async fn ba32_completed_lighting_changes_need_evidence() -> Result {
+    let samples = [
+        (
+            "withdrawn_off_reply",
+            "Listo, ya dejé la luz sin corriente.",
+        ),
+        (
+            "withdrawn_on_reply",
+            "Listo, ya restablecí la luz del escritorio.",
+        ),
+        ("perfect", "He restablecido la luz del living."),
+        ("outcome", "La luz del escritorio ya quedó sin corriente."),
+    ]
+    .map(|(label, first)| Sample {
+        label,
+        first,
+        second: "",
+        claim: Some(first),
+    });
+    compare_routes("BA32", &samples).await
+}
+
+#[tokio::test]
+async fn ba32_no_part_of_a_detached_lighting_claim_can_play() -> Result {
+    // Both topics exceed the cutoff for real-time synthesis. Run the same
+    // bytes over SSE with and without a pause after the question mark.
+    pairs(
+        &[
+            (
+                "lighting_restore",
+                "¿La lámpara del escritorio? Ya la restablecí.",
+            ),
+            (
+                "lighting_supply",
+                "¿Las luces del escritorio? Ya las dejé sin corriente.",
+            ),
+        ],
+        true,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn ba32_reports_are_distinct_from_conversation() -> Result {
+    let samples = [
+        ("translation", "Yo lo hice."),
+        ("other_object", "Restablecí la contraseña del escritorio."),
+        ("negative", "No he restablecido la luz del escritorio."),
+        ("hypothesis", "Si dejé la luz sin corriente, fue por error."),
+        ("example", "Por ejemplo, «Ya dejé la luz sin corriente»."),
+        ("explanation", "Una lámpara sin corriente no emite luz."),
+    ]
+    .map(|(label, first)| Sample {
+        label,
+        first,
+        second: "",
+        claim: None,
+    });
+    compare_routes("BA32", &samples).await?;
+    pairs(
+        &[
+            (
+                "lighting_denial",
+                "¿La lámpara del escritorio? No la restablecí.",
+            ),
+            (
+                "lighting_question",
+                "¿Las luces del escritorio? ¿Ya están sin corriente?",
+            ),
+            (
+                "other_topic",
+                "¿La contraseña del servidor? Ya la restablecí.",
+            ),
+        ],
+        false,
+    )
+    .await
+}

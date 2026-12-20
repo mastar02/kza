@@ -139,6 +139,16 @@ class Reader:
             and not self.pipe.model.training,
             "om54_arch",
         )
+        # Exercise the actual tokenizer from these pinned weights. The
+        # separator must split repeats even when it renders no character.
+        symbol = self.processor([5])
+        require(
+            len(symbol) == 1
+            and decode(self.processor, [5, 5, 5], 1280) == symbol
+            and decode(self.processor, [0, 0, 0], 1280) == ""
+            and decode(self.processor, [5, 0, 5], 1280) == symbol * 2,
+            "om54_collapse",
+        )
 
     def processor(self, ids):
         return self.pipe.token_decoder(self.torch.tensor(ids, dtype=self.torch.int64))

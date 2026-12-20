@@ -93,6 +93,8 @@ pub(super) struct Capture {
     clips: Vec<Value>,
     published: Option<usize>,
     after_cut: bool,
+    // Only the opt-in HF32 trial with the pinned BA15 manifest sets this.
+    synthetic_proof: bool,
 }
 
 impl Capture {
@@ -140,6 +142,15 @@ impl Capture {
             let clip = self.clips.last_mut().unwrap();
             clip["wake_score"] = json!(u.wake_score);
             clip["shadow_nonempty"] = json!(!u.parakeet_shadow_text.trim().is_empty());
+            if self.synthetic_proof
+                && matches!(kind, UtteranceKind::Command | UtteranceKind::MultiRateWake)
+            {
+                assert!(!late, "unobserved tail for a synthetic wake");
+                assert!(u.rms.is_finite() && (0.0..=1.0).contains(&u.rms));
+                assert!(u.parakeet_shadow_text.len() <= 4096);
+                clip["rms"] = json!(u.rms);
+                clip["shadow"] = json!(u.parakeet_shadow_text);
+            }
         }
     }
 

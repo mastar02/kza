@@ -84,6 +84,22 @@ def test_signed_boundaries_match_pcm16_even_one_float32_step_before(monkeypatch)
     np.testing.assert_array_equal(lp._floor(case)[: len(probes)], q[: len(probes)])
 
 
+@pytest.mark.parametrize("level", [-0.97, -0.50, 0.50, 0.97, 1.0, -1.0])
+def test_dc_is_limited_by_pcm_range_not_half_scale(monkeypatch, level):
+    signal = pytest.importorskip("scipy.signal")
+    # The dispersion fixes the gain, but says nothing about a DC component.
+    # Force the original gain and check both extremes with the WAV writer.
+    _, case = _guard()
+    noise = np.tile([level - 0.00055, level + 0.00055], case["samples"] // 2)
+    monkeypatch.setattr(signal, "lfilter", lambda *_: noise)
+    if abs(level) == 1:
+        with pytest.raises(Invalid, match="lp6_noise"):
+            lp._floor(case)
+    else:
+        _, expected = _wave(noise.astype(np.float32))
+        np.testing.assert_array_equal(lp._floor(case), expected)
+
+
 def _measure(monkeypatch, raw, case, q):
     begin = case["onset"] + FRAME
     end = begin + FRAME
