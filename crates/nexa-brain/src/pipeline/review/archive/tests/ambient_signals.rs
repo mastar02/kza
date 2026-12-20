@@ -1,6 +1,8 @@
 //! Synthetic conversations only. A signal pass cannot grant authority,
 //! displace a recording or alter any of the three independent readings.
 #![allow(clippy::unwrap_used)]
+mod rw23;
+
 use super::{signal_trials as trial, *};
 use crate::pipeline::review::{ACTIVE_RPC, Purpose};
 
