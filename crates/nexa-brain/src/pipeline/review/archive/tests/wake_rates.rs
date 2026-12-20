@@ -1,6 +1,7 @@
 //! RW2. No text, permission or possible-miss label can come from these peaks.
 
 mod literal_probe;
+mod spanish_pair;
 
 use super::*;
 use nexa_proto::v1::{WakeRates, WakeReplay};

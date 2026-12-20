@@ -21,6 +21,7 @@ pub(super) enum Part {
     OtherNeutral,
     LiteralProbe,
     CapLevels,
+    SpanishPair,
 }
 
 pub(super) struct Cipher {
@@ -69,6 +70,11 @@ impl Cipher {
         SystemRandom::new().fill(&mut *key).ok()?;
         Some(Self { key, seq: 0 })
     }
+    #[cfg(test)]
+    pub(super) fn limit_remaining_seals(&mut self, remaining: u8) {
+        self.seq = self.seq.max(u64::MAX - u64::from(remaining));
+    }
+
     fn live(&self) -> Option<LessSafeKey> {
         UnboundKey::new(&CHACHA20_POLY1305, &*self.key)
             .ok()
@@ -144,6 +150,7 @@ mod tests {
             Part::Centers,
             Part::LiteralProbe,
             Part::CapLevels,
+            Part::SpanishPair,
         ];
         for (i, part) in parts.iter().copied().enumerate() {
             let mut blob = key.seal(9, 2, part, b"synthetic").unwrap();

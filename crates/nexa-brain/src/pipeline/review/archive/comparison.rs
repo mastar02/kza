@@ -3,12 +3,14 @@
 //! even to update this archive on pause, expiry, erasure or replacement.
 #[cfg(test)]
 mod rw19;
+mod spanish;
 
 use super::{
     Archive, Check, Cipher, LIFETIME, Part, Sealed, Segment, SttMode, TranscribeRequest,
     TranscribeResponse, Value, preview, readable,
 };
 use crate::pipeline::review::{COMPARISON_RPC, valid_comparison, vault::fingerprint};
+use nexa_proto::v1::SpanishPairRecipe;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -191,12 +193,15 @@ impl Check {
 enum Literal {
     #[default]
     Absent,
-    Pending(u32),
+    Pending {
+        samples: u32,
+        spanish: SpanishPairRecipe,
+    },
     Measured(Sealed),
 }
 
 impl Literal {
-    fn request(pcm: &[u8]) -> Self {
+    fn request(row: &Segment, pcm: &[u8]) -> Self {
         let (samples, tail) = pcm.as_chunks::<4>();
         if !tail.is_empty() || !(5120..=112_000).contains(&samples.len()) {
             return Self::Absent;
@@ -208,23 +213,27 @@ impl Literal {
                 return Self::Absent;
             }
         }
-        Self::Pending(samples.len() as u32)
+        let samples = samples.len() as u32;
+        Self::Pending {
+            samples,
+            spanish: spanish::recipe(row, samples),
+        }
     }
 
     fn seal(
-        self,
+        &self,
         cipher: &mut Cipher,
         id: u64,
         room: usize,
         result: &TranscribeResponse,
     ) -> Option<Sealed> {
-        let Self::Pending(samples) = self else {
+        let Self::Pending { samples, .. } = self else {
             return None;
         };
         let probe = result.wake_replay.as_ref()?.literal_probe.as_ref()?;
         let (label, band) = (probe.label?, probe.band?);
         if probe.recipe != "char-es-wn9-v1"
-            || probe.samples != Some(samples)
+            || probe.samples != Some(*samples)
             || label > 4
             || band > 3
             || (label == 0) != (band == 0)
@@ -241,6 +250,7 @@ pub(super) struct Comparison {
     pub(super) replay: Option<Replay>,
     pub(super) rate_replay: Option<RateReplay>,
     literal: Literal,
+    spanish: Option<Zeroizing<Sealed>>,
     pub(super) check: Check,
     pub(super) changed: bool,
     pub(super) named: bool,
@@ -273,6 +283,7 @@ impl Comparison {
             replay: None,
             rate_replay: None,
             literal: Literal::Absent,
+            spanish: None,
             check: Check::Ready,
             changed: false,
             named: false,
@@ -291,6 +302,20 @@ impl Comparison {
             return None;
         };
         Some(serde_json::json!({"label": label, "band": band}))
+    }
+
+    // For a separately negotiated private projection. No transcript panel
+    // or acoustic summary consumes this measurement.
+    #[cfg_attr(not(test), allow(dead_code, reason = "pending private projection"))]
+    pub(super) fn spanish_pair(
+        &self,
+        cipher: &Cipher,
+        id: u64,
+        room: usize,
+    ) -> Option<Zeroizing<[u8; 8]>> {
+        let clear = cipher.open(id, room, Part::SpanishPair, self.spanish.as_ref()?)?;
+        let codes = Zeroizing::new(clear.as_slice().try_into().ok()?);
+        spanish::valid(&codes).then_some(codes)
     }
 
     pub(super) fn compare_first(&mut self, cipher: &Cipher, index: u64, room: usize, text: &str) {
@@ -437,7 +462,11 @@ impl Archive {
             .cipher
             .open(row.index, row.room, Part::Audio, &row.audio)?;
         row.comparison.check = Check::Running;
-        row.comparison.literal = Literal::request(&pcm);
+        row.comparison.literal = Literal::request(row, &pcm);
+        let spanish = match row.comparison.literal {
+            Literal::Pending { spanish, .. } => spanish,
+            _ => SpanishPairRecipe::Off,
+        };
         self.order.transcripts_since_comparison = 0;
         self.order.foreground_comparisons = super::streak(
             self.order.foreground_comparisons,
@@ -452,7 +481,8 @@ impl Archive {
                 mode: SttMode::Review.into(),
                 beam_size: 1,
                 include_wake_rates: true,
-                include_literal_probe: matches!(row.comparison.literal, Literal::Pending(_)),
+                include_literal_probe: matches!(row.comparison.literal, Literal::Pending { .. }),
+                spanish_pair_recipe: spanish.into(),
                 ..Default::default()
             },
         ))
@@ -550,9 +580,20 @@ impl Archive {
             && row.comparison.rate_replay.is_some()
             && let Ok(result) = response
             && valid_comparison(result)
-            && let Some(sealed) = pending.seal(&mut self.cipher, id, row.room, result)
         {
-            row.comparison.literal = Literal::Measured(sealed);
+            if let Some(sealed) = pending.seal(&mut self.cipher, id, row.room, result) {
+                row.comparison.literal = Literal::Measured(sealed);
+            }
+            // Each optional result stands alone. Give the older probe first
+            // use of the remaining nonce space even when both were requested.
+            if let Some(codes) = spanish::checked(pending, result)
+                && row.deadline > Instant::now()
+            {
+                row.comparison.spanish = self
+                    .cipher
+                    .seal(id, row.room, Part::SpanishPair, &codes[..])
+                    .map(Zeroizing::new);
+            }
         }
     }
 
