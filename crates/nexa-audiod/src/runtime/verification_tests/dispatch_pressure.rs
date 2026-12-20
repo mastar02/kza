@@ -96,6 +96,7 @@ fn drain(release: sync::Sender<()>) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Poll {
     BeforeRelease,
+    BeforeReleaseKeepOpen,
     AfterCompletion(u64),
 }
 
@@ -181,7 +182,9 @@ async fn simulate(ms: u64, delay: Delay, poll: Poll, rival: Rival, expected: Out
         assert_eq!(calls.load(Ordering::SeqCst), before);
         assert_eq!(shadow.permit.available_permits(), 0);
         // Lab::replay can finish the room before the blocked job starts.
-        stop.send_replace(true);
+        if poll != Poll::BeforeReleaseKeepOpen {
+            stop.send_replace(true);
+        }
     } else {
         assert_eq!(early, (0, 0));
     }
@@ -189,7 +192,7 @@ async fn simulate(ms: u64, delay: Delay, poll: Poll, rival: Rival, expected: Out
     assert_eq!(now() - start, Duration::from_millis(ms));
     assert_eq!(shadow.permit.available_permits(), 1);
     let after = calls.load(Ordering::SeqCst);
-    let skipped = cancelled && delay == Delay::Dispatch;
+    let skipped = cancelled && delay == Delay::Dispatch && poll == Poll::BeforeRelease;
     assert_eq!(after, usize::from(!skipped));
     if let Poll::AfterCompletion(when) = poll {
         time::advance(Duration::from_millis(when - ms)).await;
@@ -204,6 +207,10 @@ async fn simulate(ms: u64, delay: Delay, poll: Poll, rival: Rival, expected: Out
             time::advance(Duration::from_millis(2)).await;
             poll_pending(publisher.as_mut()).await;
         }
+    } else if poll == Poll::BeforeReleaseKeepOpen {
+        // The abandoned reply cannot produce a delayed or duplicate delivery.
+        poll_pending(publisher.as_mut()).await;
+        assert_eq!(counts(&service).await, early);
     }
     stop.send_replace(true);
     publisher.await;
@@ -309,6 +316,27 @@ fn a_timely_completion_can_be_observed_after_the_deadline() {
     runtime().block_on(async {
         for delay in [Dispatch, InModel] {
             simulate(1799, delay, AfterCompletion(1802), Rival::None, Secondary).await;
+        }
+    });
+}
+
+// Characterizations of the current implementation, not desired guarantees.
+#[test]
+fn a_queued_job_can_enter_the_model_after_its_timeout_while_the_gate_is_open() {
+    // Same queue and deadline as the closed-gate control above.
+    runtime().block_on(async {
+        let poll = Poll::BeforeReleaseKeepOpen;
+        simulate(1801, Dispatch, poll, Rival::None, WorkerTimeout).await;
+    });
+}
+
+#[test]
+fn a_late_poll_currently_publishes_even_an_overdue_worker_result() {
+    // As in the timely completion control, both futures are ready when polled
+    // at 1802 ms. Only the completion time changes, from 1799 to 1801 ms.
+    runtime().block_on(async {
+        for delay in [Dispatch, InModel] {
+            simulate(1801, delay, AfterCompletion(1802), Rival::None, Secondary).await;
         }
     });
 }
