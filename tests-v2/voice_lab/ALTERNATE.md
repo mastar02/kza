@@ -52,3 +52,39 @@ la mención expresa de la misma sala en los casos definidos por FT58.
 Los percentiles son tiempos de audio relativos al fin de la señal directa.
 Pueden ser negativos y excluyen cómputo, transporte y respuesta. La estabilidad
 entre órdenes no mide la confiabilidad en otra casa, hablante o día.
+
+## Ejecución y procedencia de los dos intérpretes
+
+El ejecutable de FT75 y el de la revisión de gramática de 2.5.58 tienen
+huellas distintas. Para no confundir la transferencia entre voces con el
+cambio de gramática, se guardan dos tablas, `ft75` y `ft77`. La primera usa
+el intérprete con el que se midió BA1. La segunda usa el de la candidata.
+Ambas comparten el mismo audio, los seis recibos de reconocimiento, ambos
+recorridos de inferencia fonética y la política de primera pausa. Se
+comprueban ambos ejecutables por SHA-256 antes y después del ensayo.
+
+En Linux, como `yo`, usar un checkout limpio con su destino de Cargo
+exclusivo. Compilar la prueba `transfer_router` en release con el código
+nativo de `f08d5ab6` y conservar el ejecutable con el nombre de Cargo.
+La variable `BIN` indica ese archivo, dentro de `target/release/build`.
+Verificar la identidad del ejecutable previo del ensayo FT75 contra el
+índice de control de esa campaña y ubicar una copia fuera de Git en
+`target/release/deps` con el mismo nombre base, sin sustituir archivos.
+La constante `PREVIOUS` fija su huella y `CURRENT` la de `BIN`.
+
+Desde el entorno local del laboratorio sin red, con la raíz privada
+de evidencia en `L` y los seis sellos de FT56-C en el orden indicado,
+verificar cada salida antes de continuar.
+
+```sh
+args=("$L" "$BIN" "$CURRENT" "$RNNTE" "$CTCES" "$TURBO" "$Q17" "$NANO" "$COHERE")
+plan=$(python -BsP -m alternate_run "${args[@]}" --preflight)
+seal=$(python -BsP -m alternate_run "${args[@]}" --plan "$plan")
+python -BsP -m alternate_run "${args[@]}" --verify "$seal"
+```
+
+La primera orden verifica la procedencia y calcula el plan. La segunda
+ejecuta el detector y los dos intérpretes. La tercera sólo reconstruye
+los votos y las tablas a partir de las dos pasadas selladas, vuelve a
+ejecutar los intérpretes locales y exige igualdad de todos los bytes.
+El informe queda en `ft77-alternate1`. No admite entradas de producción.

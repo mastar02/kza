@@ -183,5 +183,25 @@ def test_malformed_evidence_fails_closed(bank, alter):
         slots[242] = slots[2]
     else:
         tape["0"] = tape.pop("0")
+        assert list(tape)[-1] == "0"
+    with pytest.raises(
+        Invalid,
+        match={
+            "ordinal": "ft77_grid",
+            "synthesis": "ft77_repeat",
+            "mirror": "ft77_mirror",
+        }.get(alter),
+    ):
+        alt.report(*bank)
+
+
+def test_missing_wave_cannot_be_labeled_available(bank):
+    bank[0][0][-1]["status"] = "ok"
+    with pytest.raises(Invalid, match="ft77_unavailable"):
+        alt.report(*bank)
+
+
+def test_no_missing_or_extra_positions(bank):
+    bank[0].pop()
     with pytest.raises(Invalid):
         alt.report(*bank)
