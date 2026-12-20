@@ -29,9 +29,10 @@ def _geometry(data, scores):
     require(
         type(scores) is list
         and len(scores) == len(inv.slots) == n
-        and encode(scores[:half]) == encode(scores[half:]),
+        and len(columns["short"]) == len(columns["pause"]) == n,
         "ft77i_population",
     )
+    require(encode(scores[:half]) == encode(scores[half:]), "ft77i_score_mirror")
     pcm, layout = {}, {}
     views, clock, tails = [], [], []
     for i, (slot, values, pause, short) in enumerate(

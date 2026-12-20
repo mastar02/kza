@@ -182,19 +182,47 @@ def test_exact_engine_inventory_before_io(fault, tmp_path):
         pins["q17"] = "A" * 64
     else:
         tmp_path = alt.Path("relative")
-    with patch.object(compare, "_source") as source, pytest.raises(Invalid):
+    with (
+        patch.object(compare, "_source") as source,
+        pytest.raises(Invalid, match="^ft77i_selection$"),
+    ):
         alt.load(tmp_path, pins)
     source.assert_not_called()
 
 
+@pytest.mark.parametrize("error", [OSError, ValueError])
+def test_load_hides_nested_error_details(tmp_path, error, capsys):
+    pins = {name: sha(name.encode()) for name in alt.NAMES}
+    with (
+        patch.object(compare, "_source", side_effect=error("private detail")),
+        pytest.raises(Invalid, match="^fj_invalid$") as bad,
+    ):
+        alt.load(tmp_path, pins)
+    assert bad.value.__suppress_context__
+    assert capsys.readouterr() == ("", "")
+
+
 @pytest.mark.parametrize(
-    "fault", ["slot", "score", "mirror", "gap", "width", "later", "precision", "pulse"]
+    "fault,reason",
+    [
+        ("short", "ft77i_population"),
+        ("pause", "ft77i_population"),
+        ("score", "ft77i_hole"),
+        ("mirror", "ft77i_score_mirror"),
+        ("gap", "ft77i_scores"),
+        ("width", "ft58t_channels"),
+        ("later", "ft77i_segment"),
+        ("precision", "ft58v_precision"),
+        ("primary", "ft77i_wake"),
+        ("bank", "ft77i_wake"),
+        ("probe", "ft77i_wake"),
+    ],
 )
-def test_no_repaired_or_borrowed_evidence(bank, monkeypatch, fault):
+def test_no_repaired_or_borrowed_evidence(bank, monkeypatch, fault, reason):
     inv, originals, columns = bank.data
     columns, scores = deepcopy(columns), deepcopy(bank.scores)
-    if fault == "slot":
-        columns["short"].pop()
+    if fault in ("short", "pause"):
+        columns[fault].pop()
     elif fault == "score":
         scores[90] = scores[330] = []
     elif fault == "mirror":
@@ -209,46 +237,64 @@ def test_no_repaired_or_borrowed_evidence(bank, monkeypatch, fault):
     elif fault == "precision":
         scores[80][0] = scores[320][0] = 0.1
     else:
-        monkeypatch.setattr(
-            alt, "Frame", lambda v, *_: alt.timing.Frame(v, 0.0, 0.0, 1.0)
-        )
-    with pytest.raises(Invalid), alt.journey._evidence():
+
+        def injected(*values):
+            return alt.timing.Frame(*values)._replace(**{fault: 1.0})
+
+        monkeypatch.setattr(alt, "Frame", injected)
+    # Call the geometry guards directly to surface any unexpected exception.
+    with pytest.raises(Invalid, match=f"^{reason}$"):
         alt._geometry((inv, originals, columns), scores)
 
 
 @pytest.mark.parametrize(
-    "bad",
+    "bad,reason",
     [
-        "ft56-intervals/scores.json",
-        "ft56c-rnnte/passes.json",
-        "ft56c-rnnte/forward-short_160.json",
-        "ft56c-rnnte/extra.json",
+        ("ft56-intervals/scores.json", "ac7_seal"),
+        ("ft56c-rnnte/passes.json", "ac7_seal"),
+        ("ft56c-rnnte/forward-short_160.json", "ac7_seal"),
+        ("ft56c-rnnte/extra.json", "vd54i_index"),
     ],
 )
-def test_even_unreported_files_must_verify(bound, bad):
+def test_even_unreported_files_must_verify(bound, bad, reason):
     root, pins = bound
     (root / bad).write_bytes(b"{}")
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match=f"^{reason}$"):
         alt.load(root, pins)
 
 
 def test_swapped_engine_is_not_the_same_receipt(bound):
     root, pins = bound
     pins["rnnte"], pins["ctces"] = pins["ctces"], pins["rnnte"]
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match="^ac7_seal$"):
         alt.load(root, pins)
 
 
-def test_drift_after_the_first_verification_is_rejected(bound, monkeypatch):
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "ft56-intervals/scores.json",
+        "ft56-intervals/columns.json",
+        "ft56c-q17/reverse-pause_160.json",
+    ],
+)
+def test_drift_after_the_first_verification_is_rejected(bound, monkeypatch, bad):
     root, pins = bound
+    read = alt._readings
 
     def changed(*args):
-        (root / "ft56c-q17/reverse-pause_160.json").write_bytes(b"{}")
-        return {}
+        readings = read(*args)
+        assert tuple(readings) == alt.NAMES
+        (root / bad).write_bytes(b"{}")
+        return readings
 
     monkeypatch.setattr(alt, "_readings", changed)
-    with pytest.raises(Invalid):
+    with (
+        patch.object(alt, "_recheck", wraps=alt._recheck) as recheck,
+        pytest.raises(Invalid, match="^ac7_seal$"),
+    ):
         alt.load(root, pins)
+    recheck.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -270,7 +316,7 @@ def test_verified_pass_order_and_disagreement_are_binding(bank, fault):
         changed = False
     with (
         patch.object(compare, "_passes", return_value=(pair, changed)),
-        pytest.raises(Invalid),
+        pytest.raises(Invalid, match="^ft77i_passes$"),
     ):
         alt._readings(None, None, bank.data, [("nano", "")])
 
@@ -281,6 +327,6 @@ def test_evaluator_drift_cannot_reuse_the_historical_identity(bound, monkeypatch
     monkeypatch.setattr(alt, "_readings", lambda *_: {})
     with (
         patch.object(compare, "_source", side_effect=[before, after]),
-        pytest.raises(Invalid),
+        pytest.raises(Invalid, match="^ft77i_drift$"),
     ):
         alt.load(*bound)
