@@ -24,6 +24,10 @@ struct Stats {
     low_voice: [usize; 4],
     low_wake: [usize; 4],
     load: Arc<Load>,
+    rounds: usize,
+    overlapping: usize,
+    saturated: usize,
+    peak: usize,
 }
 
 fn cell(bits: [Option<bool>; 2]) -> usize {
@@ -62,19 +66,32 @@ impl Stats {
         }
     }
 
+    // Take one maximum per joined batch. Overlap means at least two
+    // callbacks in flight, not concurrent CPU execution throughout the batch.
+    fn finish_round(&mut self, rooms: usize) {
+        let peak = self.load.peak.swap(0, SeqCst);
+        assert!(peak <= rooms);
+        self.peak = self.peak.max(peak);
+        self.rounds += 1;
+        self.overlapping += usize::from(peak > 1);
+        self.saturated += usize::from(peak == rooms);
+    }
+
     fn report(&mut self, rooms: usize, extra: bool, levels: bool) -> Value {
-        let init = percentiles(&mut self.prep).unwrap();
+        let init = percentiles(&mut self.prep);
         let worker = percentiles(&mut self.elapsed);
-        let timing = rooms > 1 || (init[2] <= 1_000 && worker.is_some_and(|p| p[2] <= 250_000));
-        let peak = self.load.peak.load(SeqCst);
+        let prep_ok = init.is_some_and(|p| p[2] <= 1_000);
+        let worker_ok = worker.is_some_and(|p| p[2] <= 250_000);
         let pass = self.n > 0
             && self.complete == self.n
             && self.mismatch == 0
             && self.elapsed.len() == self.n
             && self.vad.len() == 2 * self.n
             && self.oww.len() == usize::from(extra) * 2 * self.n
-            && peak == rooms
-            && timing
+            && self.rounds * rooms == self.n
+            && self.peak == rooms
+            && prep_ok
+            && worker_ok
             && self.late == 0;
         json!({
             "opportunities":self.n, "no_job":self.n-self.elapsed.len(),
@@ -84,7 +101,10 @@ impl Stats {
             "stopped_in_callback":self.stopped, "elapsed_ge_500ms":self.late,
             "missing_ge_500ms":self.missing_late,
             "missing_lt_500ms":self.n-self.complete-self.missing_late,
-            "peak_concurrency":peak, "vad_calls":self.vad.len(),"wake_calls":self.oww.len(),
+            "rounds":self.rounds,"overlapping_rounds":self.overlapping,
+            "full_concurrency_rounds":self.saturated,"peak_concurrency":self.peak,
+            "vad_calls":self.vad.len(),"wake_calls":self.oww.len(),
+            "prep_p99_le_1ms":prep_ok, "worker_p99_le_250ms":worker_ok,
             "voice_neither_peer_live_both":self.voice,
             "wake_neither_peer_live_both":extra.then_some(self.wake),
             "lower_live_voice_neither_peer_live_both":levels.then_some(self.low_voice),
@@ -113,7 +133,9 @@ pub(super) async fn compare<const R: usize>(
     case: Condition,
     count: usize,
 ) -> Value {
+    assert!(matches!(case, Condition::Identity | Condition::Levels));
     let levels = case == Condition::Levels;
+    assert_eq!(count, study.span(levels), "incomplete sweep");
     let mut stats = [Stats::default(), Stats::default()];
     let (mut lost_peer, mut lost_reset, mut gained_reset) = (0, 0, 0);
     let mut exposures = vec![0usize; study.peaks.len()];
@@ -129,6 +151,7 @@ pub(super) async fn compare<const R: usize>(
                 &stats[arm].load,
             );
             arms[arm] = timeout(Duration::from_secs(10), run).await.unwrap();
+            stats[arm].finish_round(R);
             for trial in &arms[arm] {
                 stats[arm].add(trial, extra, levels);
             }
@@ -141,10 +164,8 @@ pub(super) async fn compare<const R: usize>(
             gained_reset += usize::from(!a.pair && b.pair);
         }
     }
-    if matches!(case, Condition::Levels | Condition::Identity) {
-        assert!(exposures[..count].iter().all(|&n| n == R));
-        assert!(exposures[count..].iter().all(|&n| n == 0));
-    }
+    assert!(exposures[..count].iter().all(|&n| n == R));
+    assert!(exposures[count..].iter().all(|&n| n == 0));
     let base = stats[0].report(R, false, levels);
     let extra = stats[1].report(R, true, levels);
     json!({
@@ -155,22 +176,27 @@ pub(super) async fn compare<const R: usize>(
     })
 }
 
-#[test]
-fn a_late_join_is_separate_from_an_uncredited_or_unobserved_read() {
-    let mut stats = Stats::default();
-    let mut trial = Trial {
+fn credited() -> Trial {
+    Trial {
         prep: Duration::from_micros(10),
         elapsed: LIMIT,
         worker: true,
         observed: true,
         trace: worker::Trace {
             voice: [Some(true); 2],
+            vad: vec![Duration::from_micros(4); 2],
             ..Default::default()
         },
         peer: true,
         pair: true,
         index: 0,
-    };
+    }
+}
+
+#[test]
+fn a_late_join_is_separate_from_an_uncredited_or_unobserved_read() {
+    let mut stats = Stats::default();
+    let mut trial = credited();
     stats.add(&trial, false, false);
     trial.pair = false;
     stats.add(&trial, false, false);
@@ -186,4 +212,84 @@ fn a_late_join_is_separate_from_an_uncredited_or_unobserved_read() {
     assert_eq!(report["missing_lt_500ms"], 1);
     assert_eq!(report["no_job"], 1);
     assert_eq!(report["unobserved_blocks"], 1);
+}
+
+#[test]
+fn empty_or_unstarted_work_cannot_pass_or_invent_a_worker_duration() {
+    let mut stats = Stats::default();
+    let empty = stats.report(1, false, false);
+    assert_eq!(empty["pass"], false);
+    for key in ["prep_us", "worker_us", "vad_us", "wake_us"] {
+        assert!(empty[key].is_null());
+    }
+    let mut row = credited();
+    row.worker = false;
+    assert!(!row.complete(false));
+    row.trace = worker::Trace::default();
+    row.peer = false;
+    row.pair = false;
+    row.elapsed = Duration::from_micros(10);
+    stats.add(&row, false, false);
+    stats.finish_round(1);
+    let none = stats.report(1, false, false);
+    assert_eq!(none["pass"], false);
+    assert_eq!(none["no_job"], 1);
+    assert_eq!(none["complete"], 0);
+    assert!(none["worker_us"].is_null());
+    assert_eq!(none["worker_p99_le_250ms"], false);
+    assert_eq!(none["rounds"], 1);
+    assert_eq!(none["full_concurrency_rounds"], 0);
+}
+
+#[test]
+fn both_room_counts_enforce_both_p99_limits_and_every_deadline() {
+    for rooms in [1, 4] {
+        let measure = |prep, worker, slow| {
+            let mut stats = Stats::default();
+            let mut row = credited();
+            row.prep = prep;
+            for i in 0..100 {
+                row.elapsed = if i == 0 { slow } else { worker };
+                stats.add(&row, false, false);
+                if (i + 1) % rooms == 0 {
+                    stats.load.peak.store(rooms, SeqCst);
+                    stats.finish_round(rooms);
+                }
+            }
+            stats.report(rooms, false, false)
+        };
+        let prep = Duration::from_millis(1);
+        let work = Duration::from_millis(250);
+        let tick = Duration::from_nanos(1);
+        let valid = measure(prep, work, LIMIT - tick);
+        assert_eq!(valid["pass"], true);
+        assert_eq!(valid["elapsed_ge_500ms"], 0);
+        assert_eq!(valid["full_concurrency_rounds"], 100 / rooms);
+        for failed in [
+            measure(prep + tick, work, work),
+            measure(prep, work + tick, work),
+        ] {
+            assert_eq!(failed["pass"], false);
+            assert_ne!(failed["prep_p99_le_1ms"], failed["worker_p99_le_250ms"]);
+            assert_eq!(failed["elapsed_ge_500ms"], 0);
+        }
+        let late = measure(prep, work, LIMIT);
+        assert_eq!(late["pass"], false);
+        assert_eq!(late["elapsed_ge_500ms"], 1);
+        assert_eq!(late["worker_p99_le_250ms"], true);
+    }
+}
+
+#[test]
+fn an_isolated_peak_cannot_hide_serial_rounds() {
+    let mut stats = Stats::default();
+    for peak in [1, 4, 2, 1] {
+        stats.load.peak.fetch_max(peak, SeqCst);
+        stats.finish_round(4);
+    }
+    let snapshot = stats.report(4, false, false);
+    assert_eq!(snapshot["rounds"], 4);
+    assert_eq!(snapshot["peak_concurrency"], 4);
+    assert_eq!(snapshot["overlapping_rounds"], 2);
+    assert_eq!(snapshot["full_concurrency_rounds"], 1);
 }

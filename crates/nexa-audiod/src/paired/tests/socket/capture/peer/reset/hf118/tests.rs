@@ -1,4 +1,4 @@
-use super::worker::{Condition, Load};
+use super::worker::Condition;
 use super::*;
 use std::cell::Cell;
 
@@ -113,21 +113,14 @@ fn incomplete_and_interrupted_passes_cannot_keep_an_early_hit() {
 
 #[tokio::test]
 async fn a_missing_side_or_expired_source_never_becomes_a_negative_pair() {
-    let study = Arc::new(data(4));
-    let readers = engines();
-    for case in [Condition::NoPeer, Condition::Short, Condition::Expired] {
-        let trial = worker::batch::<1>(&study, Some(&readers), 0, case, &Arc::new(Load::default()))
-            .await
-            .pop()
-            .unwrap();
-        assert!(!trial.pair && !trial.complete(true));
-        assert_eq!(trial.peer, case == Condition::Short);
-        assert_eq!(trial.trace.vad.len(), usize::from(case == Condition::Short));
-        assert_eq!(trial.trace.oww.len(), trial.trace.vad.len());
-        if case == Condition::Expired {
-            assert!(trial.elapsed >= LIMIT);
-        }
-    }
+    let report = worker::controls(&Arc::new(data(4)), &engines()).await;
+    assert_eq!(report.as_object().unwrap().len(), 4);
+    assert_eq!(report["closed_during_wake"]["observed"], false);
+    assert!(report["closed_during_wake"]["peer_assessed"].is_null());
+    assert_eq!(report["closed_during_wake"]["stopped_in_callback"], true);
+    assert_eq!(report["expired_at_entry"]["elapsed_ge_500ms"], true);
+    assert_eq!(report["no_peer"]["observed"], true);
+    assert_eq!(report["short"]["peer_assessed"], true);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -138,6 +131,9 @@ async fn actual_sealed_window_preserves_both_directions_and_the_two_clocks() {
     for name in ["baseline", "with_wake"] {
         let r = &report[name];
         assert_eq!(r["complete"], 16, "{r}");
+        assert_eq!(r["rounds"], 4);
+        assert_eq!(r["vad_calls"], 32);
+        assert_eq!(r["stopped_in_callback"], 0);
         assert_eq!(r["mismatches"], 0);
         assert_eq!(r["unobserved_blocks"], 0);
         assert!(r["lower_live_voice_neither_peer_live_both"].is_null());
@@ -205,4 +201,35 @@ async fn same_crossing_does_not_hide_a_single_wrong_score() {
     assert_eq!(report["with_wake"]["complete"], 1);
     assert_eq!(report["with_wake"]["mismatches"], 1);
     assert_eq!(report["pass"], false);
+}
+
+#[test]
+#[should_panic(expected = "invalid grid index")]
+fn oversized_index_is_rejected_before_offset_arithmetic() {
+    data(2).raw(usize::MAX);
+}
+
+#[test]
+#[should_panic(expected = "missing twin")]
+fn an_incomplete_asymmetric_grid_cannot_wrap_to_the_first_crop() {
+    data(5).span(true);
+}
+
+#[tokio::test]
+#[should_panic(expected = "invalid batch extent")]
+async fn fewer_crops_than_rooms_cannot_silently_repeat_a_source() {
+    worker::batch::<4>(
+        &Arc::new(data(2)),
+        None,
+        0,
+        Condition::Identity,
+        &Arc::default(),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "incomplete sweep")]
+async fn a_partial_sweep_never_claims_coverage() {
+    stats::compare::<1>(&Arc::new(data(4)), &engines(), Condition::Identity, 3).await;
 }

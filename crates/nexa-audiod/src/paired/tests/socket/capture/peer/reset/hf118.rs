@@ -82,7 +82,25 @@ struct Study {
 }
 
 impl Study {
+    fn span(&self, levels: bool) -> usize {
+        let n = self.peaks.len();
+        assert!((1..=WINDOWS).contains(&n), "invalid grid length");
+        assert_eq!(self.pcm.len(), n * BYTES);
+        assert_eq!(self.reference.len(), n);
+        if levels {
+            let paired = n.min(180);
+            assert!((0..paired).all(|i| opposite(i) < paired), "missing twin");
+            paired
+        } else {
+            n
+        }
+    }
+
     fn raw(&self, index: usize) -> &[u8] {
+        assert!(
+            index < self.peaks.len() && index < WINDOWS,
+            "invalid grid index"
+        );
         &self.pcm[index * BYTES..(index + 1) * BYTES]
     }
 
@@ -96,6 +114,11 @@ impl Study {
     // a previous copy versus a cold start. A reset must reproduce all bits.
     // A continuous OWW history can still matter at frame 25 (QD2).
     fn references(&mut self, engine: &mut dyn WakeEngine) -> serde_json::Value {
+        assert!(
+            (1..=WINDOWS).contains(&self.peaks.len()),
+            "invalid grid length"
+        );
+        assert!(self.reference.is_empty());
         assert_eq!(self.pcm.len(), self.peaks.len() * BYTES);
         let mut changed = [0usize; 3];
         for i in 0..self.peaks.len() {

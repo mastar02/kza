@@ -11,7 +11,10 @@ pub(super) enum Condition {
     Levels,
     NoPeer,
     Short,
+    // Date all 25 synthetic frames 500 ms back within the live grant.
+    // The worker is already late at entry, not interrupted mid-model.
     Expired,
+    ClosedDuringWake,
 }
 
 #[derive(Default)]
@@ -45,8 +48,13 @@ impl Trial {
     // Results from inside a callback are tentative. Even two successful
     // callbacks cannot stand in for the real worker's final permit check.
     pub fn complete(&self, extra: bool) -> bool {
-        self.observed
+        self.worker
+            && self.observed
+            && self.peer
             && self.pair
+            && self.trace.vad.len() == 2
+            && self.trace.voice.iter().all(Option::is_some)
+            && self.trace.oww.len() == usize::from(extra) * 2
             && !self.trace.stopped
             && !self.trace.mismatch
             && (!extra || self.trace.wake.iter().all(Option::is_some))
@@ -71,6 +79,7 @@ fn observer(
     Arc::new(move |pcm, valid| {
         let mut trace = record.try_lock().unwrap();
         let index = trace.vad.len();
+        assert!(index < expected.len(), "unexpected third callback");
         let (pin, voice, wake) = &expected[index];
         assert!(digest(&SHA256, pcm).as_ref() == pin.as_ref());
         let busy = load.active.fetch_add(1, SeqCst) + 1;
@@ -243,11 +252,16 @@ pub(super) async fn batch<const R: usize>(
     load: &Arc<Load>,
 ) -> Vec<Trial> {
     assert!(matches!(R, 1 | 4));
-    let n = if case == Condition::Levels {
-        180
+    let n = study.span(case == Condition::Levels);
+    assert!(offset < n && n >= R, "invalid batch extent");
+    if let Some(readers) = engines {
+        assert!(readers.len() >= R, "missing reader");
+        for i in 0..R {
+            assert!(readers[..i].iter().all(|w| !Arc::ptr_eq(w, &readers[i])));
+        }
     } else {
-        study.peaks.len()
-    };
+        assert!(case != Condition::ClosedDuringWake);
+    }
     let inputs = InputFrames::install(std::array::from_fn::<_, R, _>(|i| (ROOMS[i], i as i16)));
     let mut rooms = Vec::new();
     for (i, mut input) in inputs.into_iter().enumerate() {
@@ -259,13 +273,22 @@ pub(super) async fn batch<const R: usize>(
         };
         let indices = [peer, index];
         let record = Arc::new(Mutex::default());
-        Arc::get_mut(&mut input.source).unwrap().hub.peer = Some(observer(
-            study,
-            indices,
-            engines.map(|v| v[i].clone()),
-            record.clone(),
-            load.clone(),
-        ));
+        let wake = engines.map(|v| {
+            let engine = v[i].clone();
+            if case == Condition::ClosedDuringWake {
+                let close = CloseDuringWake {
+                    engine,
+                    room: input._room.clone(),
+                    frames: 0,
+                };
+                let reader: Wake = Arc::new(Mutex::new(Box::new(close)));
+                reader
+            } else {
+                engine
+            }
+        });
+        Arc::get_mut(&mut input.source).unwrap().hub.peer =
+            Some(observer(study, indices, wake, record.clone(), load.clone()));
         rooms.push(Room {
             input,
             indices,
@@ -286,5 +309,70 @@ pub(super) async fn batch<const R: usize>(
     assert_eq!(out.len(), R);
     assert_eq!(load.active.load(SeqCst), 0);
     out.sort_by_key(|v| v.index);
+    assert!(out.windows(2).all(|t| t[0].index < t[1].index));
     out
+}
+
+// Close the real room gate inside the active-channel callback after a full
+// peer read and 16 active scores. The final score and any earlier crossing
+// are tentative until validity is checked again.
+struct CloseDuringWake {
+    engine: Wake,
+    room: watch::Sender<bool>,
+    frames: usize,
+}
+
+impl WakeEngine for CloseDuringWake {
+    fn reset(&mut self) {
+        self.engine.try_lock().unwrap().reset();
+    }
+
+    fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        self.frames += 1;
+        let result = self.engine.try_lock().unwrap().wake_score(samples);
+        if self.frames == FRAMES + 16 {
+            self.room.send(true).unwrap();
+        }
+        result
+    }
+}
+
+pub(super) async fn controls(study: &Arc<Study>, engines: &[Wake]) -> serde_json::Value {
+    let mut rows = serde_json::Map::new();
+    for (name, case, calls) in [
+        ("no_peer", Condition::NoPeer, 0),
+        ("short", Condition::Short, 1),
+        ("expired_at_entry", Condition::Expired, 0),
+        ("closed_during_wake", Condition::ClosedDuringWake, 2),
+    ] {
+        let row = batch::<1>(study, Some(engines), 0, case, &Arc::default())
+            .await
+            .pop()
+            .unwrap();
+        let closed = case == Condition::ClosedDuringWake;
+        let expired = case == Condition::Expired;
+        assert!(row.worker, "{name}: no worker");
+        assert_eq!(row.observed, !closed, "{name}: block availability");
+        assert!(!row.pair && !row.complete(true));
+        assert_eq!(row.peer, case == Condition::Short);
+        assert_eq!(row.trace.stopped, closed);
+        assert!(!row.trace.mismatch);
+        assert_eq!(row.elapsed >= LIMIT, expired);
+        assert_eq!(row.trace.vad.len(), calls);
+        assert_eq!(row.trace.oww.len(), calls);
+        assert_eq!(row.trace.voice.iter().flatten().count(), calls);
+        assert_eq!(row.trace.wake[0].is_some(), calls > 0);
+        assert!(row.trace.wake[1].is_none());
+        rows.insert(
+            name.into(),
+            serde_json::json!({
+                "worker":row.worker,"observed":row.observed,
+                "peer_assessed":row.observed.then_some(row.peer),"reset_pair":row.observed.then_some(row.pair),
+                "vad_calls":row.trace.vad.len(),"wake_calls":row.trace.oww.len(),
+                "mismatch":row.trace.mismatch,"stopped_in_callback":row.trace.stopped,
+                "elapsed_ge_500ms":row.elapsed>=LIMIT,
+            }),
+        );
+    }
+    serde_json::Value::Object(rows)
 }

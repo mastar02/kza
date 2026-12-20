@@ -78,21 +78,10 @@ async fn measured_reset_stereo() -> Result<(), Box<dyn std::error::Error>> {
             pass &= row["pass"] == true;
         }
     }
-    for condition in [Condition::NoPeer, Condition::Short, Condition::Expired] {
-        let row = worker::batch::<1>(&study, Some(&engines), 0, condition, &Arc::default())
-            .await
-            .pop()
-            .unwrap();
-        assert!(!row.complete(true) && !row.pair);
-        assert_eq!(row.peer, condition == Condition::Short);
-        assert_eq!(
-            row.trace.oww.len(),
-            usize::from(condition == Condition::Short)
-        );
-    }
+    let controls = worker::controls(&study, &engines).await;
     println!(
         "HF118 {}",
-        serde_json::json!({"controls_excluded":3,"pass":pass})
+        serde_json::json!({"controls_excluded":4,"controls":controls,"pass":pass})
     );
     assert!(pass, "HF118 incomplete, inconsistent, or over budget");
     Ok(())
