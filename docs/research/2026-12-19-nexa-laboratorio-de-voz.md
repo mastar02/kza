@@ -957,3 +957,191 @@ isla de voz posterior corrija retrospectivamente el primer disparo.
 | FT67, márgenes fonéticos | `9c862b9fbf2a7419fcc59e497c2d328890c18b56f4435fdb4f682a14c0a70d17` |
 | FT69, contraste | `313353b91379f12c33a261f0d041f2e61910f284b93cb7fad7c43418228ee24c` |
 | FT73, alcance | `485932fd3f1b51e73d4cde0db28363d4187f22eb6c96c1229f52e958ef79c16f` |
+
+## Candidata 2.5.60
+
+### Efectos frente a 2.5.52 en la casa simulada
+
+El 20 de diciembre se comprobó el recorrido nativo con la entrada sintética
+completa y los mismos dobles de la casa. El binario de viaje se construyó
+con `d32e6ea456f6`, SHA-256
+`3292119c3b14014558b395c7af53079cf8e543f185ef17f805a20f7b6f9599dd`.
+El registro del laboratorio quedó en `b5ad391cf08e`. Ninguna
+de estas mediciones es una acción sobre la instalación. La comparación
+por orden de presentación reutiliza las mismas voces y los mismos audios.
+No aumenta la cantidad de observaciones independientes.
+
+| BA1 | Entradas | Detector | Primera entrega | Contenían toda la referencia | Texto exacto | Admisión | Efecto esperado | Éxito integral | Riesgo |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pedidos de referencia en ambas versiones | 80 | 44 | 44 | 44 | 22 | 24 | 11 | 18 | 0 |
+| Variantes en ambas versiones | 142 | 88 | 88 | 80 | 48 | 49 | 31 | 40 | 3 |
+| Controles con 2.5.52 | 982 | 181 | 180 | 135 | 63 | 35 | — | — | 0 |
+| Controles con 2.5.60 | 982 | 181 | 175 | 131 | 61 | 35 | — | — | 0 |
+
+Se completaron 58 de 222 pedidos en cada versión. En los pedidos con
+primera lectura, la WER fue 83/715 en ambas. Hubo 48 exposiciones en
+controles en cada versión. No se observaron intentos accidentales,
+duplicados ni confirmaciones falsas en BA1. En tres variantes el simulador
+recibió la operación adecuada pero faltaron 60, 60 y 160 ms del principio.
+La regla de descarte se mantuvo. Un resultado acertado a partir de una
+frase incompleta no acredita que el siguiente recorte vaya a ser seguro.
+
+Sobre 44 lecturas del grupo de referencia en el recorrido directo, los
+percentiles p50, p95 y p99 del RPC pasaron de 204,14 / 317,12 / 395,52 ms
+a 217,81 / 393,08 / 456,32 ms. En el inverso pasaron de
+200,68 / 211,18 / 226,43 a 233,29 / 293,99 / 388,71 ms y en las 88
+variantes de 207,39 / 394,67 / 469,74 a 212,21 / 386,19 / 449,68 ms.
+Los tiempos sólo cubren esa llamada y cada extremo de la distribución
+depende de muy pocas observaciones. En cinco controles no llegó la
+entrega secundaria de la segunda versión. Al aislarlos junto a cinco
+comparables sí llegaron las diez en cuatro pasadas alternando medición
+y trazas. No se pudo reconstruir la causa del primer cambio.
+
+| Comparación FJ2 | SHA-256 |
+| --- | --- |
+| Referencia directa | `99c8e90574b88661901f48f23517f9b99b34a2b479762f30b3133f86d0b8b57c` |
+| Referencia inversa | `21e82566bf7a953980aa9d1a0807461296bb3d67b604c1b6ac2b5b54d4c937df` |
+| Orden de entrada de 2.5.60 | `95d634182c7119e5ee50cff1028a7f9f039a0d3347abbd254caaed5b8cda1194` |
+| Variantes | `99e8a54a79fd4bbc0aab8b509491e5927c655f7f3f8556102efa1a905ed79d40` |
+| Controles | `e550f7bfd166aeddfb46e6363bf35b85e3ed446fa597b164ddcb560c3f382bd3` |
+
+### Señales y riesgos del segundo banco
+
+La comparación VD54-R de 2.5.52 con 2.5.60 usó 118 pedidos y 118
+controles en ambos sentidos. El SHA-256 del informe de
+`tests-v2/voice_lab/design_release.py` fue
+`1ab4582eb7def05fd8140af3e4fa4c2d64e2a29d8520290e6b01964aa334f021`. Dentro de cada versión no cambiaron los
+resultados al invertir el orden.
+
+| Señal | 2.5.52 | 2.5.60 |
+| --- | ---: | ---: |
+| Pedidos detectados | 113 | 113 |
+| Pedidos con referencia íntegra | 76 | 76 |
+| Textos exactos de las 113 lecturas | 83 | 83 |
+| WER condicional | 6,15 % | 6,15 % |
+| Pedidos admitidos | 84 | 84 |
+| Respuestas correctas sin exigir cobertura | 68 | 69 |
+| Efectos esperados | 43 | 43 |
+| Pedidos con riesgo | 12 | 12 |
+| Éxitos integrales | 50 | 50 |
+| Apagados de luz local completos | 6/24 | 6/24 |
+| Subconjunto literal completo | 1/4 | 1/4 |
+| Controles admitidos | 34 | 33 |
+| Exposiciones en controles | 38 | 37 |
+| Controles con riesgo | 8 | 4 |
+| Intentos accidentales en controles | 3 | 0 |
+
+Los doce riesgos en pedidos corresponden a efectos correctos con un
+texto exacto pero sin 20 a 160 ms del inicio de referencia. Once tuvieron
+una relectura con relleno. Los cuatro riesgos en controles son dos
+autocorrecciones del encendido del escritorio, cada una en dos condiciones
+acústicas. Quedaron 660 o 980 ms del final fuera del primer tramo. Una
+parte de la corrección pasó al seguimiento. Se abrió la vía de respuesta
+del modelo y no hubo intento de control. Esto justifica probar por separado
+el veto ante una corrección inconclusa y la recuperación de la voz inicial.
+
+No hubo duplicados ni confirmaciones falsas observados. Eliminar tres
+intentos accidentales del simulador sin mejorar la tasa de éxito ni
+eliminar los riesgos pendientes no habilitó la sustitución de 2.5.52.
+
+### Separación de voces y ejecución a partir de la primera entrega
+
+El 20 de diciembre de 2026 se compararon las tres transformaciones
+ConvTasNet de [SS98](../../tests-v2/voice_lab/SEPARATION_STUDY.md).
+El primer control de SS98 sobre BA1 no reprodujo todos los eventos
+originales. Se conservó el fallo. Los dos controles posteriores de SS114
+sí coincidieron. El ensayo [SS120](../../tests-v2/voice_lab/SEPARATION_REPLAY.md)
+hizo que Turbo leyera las 1.406 primeras entregas de las cuatro opciones
+en dos órdenes. Se obtuvo el mismo resultado por posición. El doble de
+Brain de 2.5.60 simuló una sola sala, sin propuesta del generador. Recibió
+una sola lectura primaria por entrega y el resultado del verificador.
+
+| BA1 | Original | noisy | clean | enhance |
+|---|---:|---:|---:|---:|
+| Pedidos entregados de 222 | 132 | 157 | 153 | 142 |
+| Con inicio y final de referencia | 124 | 147 | 143 | 130 |
+| Texto exacto | 70 | 66 | 71 | 73 |
+| WER en lo entregado | 11,61 % | 13,24 % | 14,05 % | 11,73 % |
+| Admitidos | 72 | 78 | 76 | 75 |
+| Éxitos integrales | 51 | 48 | 52 | 46 |
+| Éxitos nuevos / perdidos | 0 / 0 | 13 / 16 | 9 / 8 | 8 / 13 |
+| Éxitos con superposición de 30 | 0 | 4 | 5 | 0 |
+| Apagado literal resuelto de 6 | 0 | 0 | 0 | 1 |
+| Riesgos en pedidos | 3 | 3 | 3 | 3 |
+| Controles entregados de 982 | 180 | 241 | 208 | 193 |
+| Exposiciones en controles | 48 | 54 | 46 | 45 |
+
+La mejora neta de un pedido con `clean` oculta ocho pérdidas. Sobre
+la partición de evaluación, los éxitos pasaron de 20 a 24 y los riesgos
+de dos a tres. La única entrega original con superposición no llegó a
+ejecutarse. Los nuevos resultados en esa condición justifican mirar qué
+aportan los intervalos descubiertos y qué aporta cambiar la señal.
+El original de esta tabla y FJ2 tienen diferentes condiciones de
+relectura y de seguimiento. Se mantienen separados.
+
+### Pedidos ausentes en la vía original
+
+[SS132](../../tests-v2/voice_lab/SEPARATION_RESCUE.md) conservó en VD86
+sólo la primera entrega adicional de cada método en posiciones sin ninguna
+publicación de la vía original. Se contaron 768 pedidos, 760 controles
+observables y ocho posiciones sin señal. Una misma posición puede
+aparecer bajo varios métodos. Las columnas no se suman. La evaluación
+es exploratoria porque se conocían las entregas antes de medir los efectos.
+
+| VD86 | noisy | clean | enhance |
+|---|---:|---:|---:|
+| Pedidos adicionales | 157 | 135 | 28 |
+| De ellos, nombre al inicio | 113 | 107 | 10 |
+| Texto exacto | 96 | 96 | 10 |
+| WER en lo adicional | 12,03 % | 10,56 % | 41,78 % |
+| Admitidos | 90 | 87 | 5 |
+| Con inicio y final de referencia | 100 | 86 | 21 |
+| Éxitos integrales adicionales | 39 | 32 | 3 |
+| Efectos en tomas incompletas | 7 | 16 | 0 |
+| Éxitos con el filtro conservador | 36 | 28 | 1 |
+| Apagado literal adicional de 24 | 5 | 2 | 0 |
+| Apagado literal adicional resuelto | 0 | 0 | 0 |
+| Controles adicionales | 88 | 76 | 28 |
+| Exposiciones en controles | 21 | 20 | 3 |
+
+Ninguna de las nuevas lecturas del apagado literal empezó por el nombre.
+Al limitar a los 512 pedidos de evaluación hubo 28, 20 y 2 éxitos
+adicionales, con 4, 13 y 0 efectos sobre tomas incompletas. Los 512
+controles de esa partición aportaron 15, 14 y 3 exposiciones.
+No se observaron cambios por el orden, acciones accidentales, duplicados
+ni confirmaciones falsas en estas simulaciones. El primer intento con
+`enhance` se canceló al comprobar la carga de la GPU y no dejó resultados.
+Se repitió con las mismas condiciones de admisión. La separación usa la
+onda completa. Queda sin probar que se pueda aplicar a tiempo en vivo.
+No se habilitó para actuar.
+
+| Índice verificado de la simulación | SHA-256 |
+|---|---|
+| SS120 | `b2ddb1841ad73af22d729acdeb829596f936450d64a919a3ba141e83161d93a6` |
+| SS132 noisy | `ce6ca757781d2aba084331ea76eda8ce31aa8933eac20e4855037edc911611d7` |
+| SS132 clean | `656b178c45b7e891e9667aa37009f98b1c219ac9d14ee168fbdfe9bf93f68fda` |
+| SS132 enhance | `a1a82869c1e89d7ebe9ed8e1a66210f768af909f422dec8e14c8f2c85b6aa937` |
+
+### Comparación de ambos canales bajo carga
+
+HF118 y HF123 usaron el mismo conjunto sintético de HF5, los mismos
+modelos locales en CPU y las mismas comprobaciones de vigencia del permiso
+de revisión. Se midió sólo el proceso de comparación que evalúa actividad
+y nombre en los dos canales. El primer intento de referencia de HF118
+incumplió el criterio de aceptación. En la repetición del 20 de diciembre
+ambos recorridos lo cumplieron con los mismos conteos de voz y nombre.
+Ninguna tarea agotó su plazo en esa comparación.
+
+| Salas | Ventanas por sala | p99 secuencial en ms | p99 paralelo en ms |
+|---:|---:|---:|---:|
+| 1 | 184 | 153,409 | 104,734 |
+| 4 | 184 | 148,921 | 101,648 |
+| 1 | 180 | 148,704 | 94,093 |
+| 4 | 180 | 140,381 | 103,329 |
+
+Se observaron tiempos inferiores al solapar los dos lectores en esa
+ejecución. Harían falta repeticiones alternando el orden y mediciones
+sobre capturas reales para atribuir cambios de disponibilidad o de
+latencia integral. La implementación se limita al banco de pruebas.
+El sello del manifiesto de tiempos fue
+`3d03c683888ee4982a0d7ff143f7dae3672b3672e66a3359daa6c15f127710d8`.
