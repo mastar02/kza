@@ -196,8 +196,21 @@ async fn vf149_a_paused_state_question_cannot_borrow_marks_or_its_meaning() -> R
     ]);
     // Agreement on malformed wording or an unresolved room is not enough.
     let invalid = [foreign, ambiguous, no_open, no_close, inverted, quoted];
+    let outer = "¿Nexa, están apagadas las luces del escritorio?";
+    let malformed = [
+        "Nexa, están apagadas las luces del escritorio?",
+        "¿Nexa, están apagadas las luces del escritorio",
+        "¡Nexa, están apagadas las luces del escritorio!",
+        "¿Nexa, están apagadas las luces del escritorio!",
+        "¿Nexa, ¿están apagadas las luces del escritorio??",
+        "Nexa, están apagadas las luces del escritorio.",
+        "¿Nexa, están apagadas las luces del living?",
+        "¿Nexa, están prendidas las luces del escritorio?",
+        "¿Nexa, apagá las luces del escritorio?",
+    ];
     let denied = crossed
         .flat_map(|(a, b)| [(a, b), (b, a)])
+        .chain(malformed.into_iter().flat_map(|s| [(outer, s), (s, outer)]))
         .chain(invalid.map(|s| (s, s)));
     for (i, (a, b)) in denied.enumerate() {
         let id = format!("state-conflict-{i}");
@@ -268,7 +281,6 @@ async fn vf151_scoped_status_reads_admit_alternate_stops_but_no_new_actions() ->
     let (mut h, ha) = setup_fixture(Mode::Healthy, true, 60, true).await?;
     let mut events = room_events(&mut h).await?;
     verify_lamp(&mut h, false).await?;
-    let mut missed = vec![];
     let inside = "Nexa, ¿Están apagadas las luces del escritorio?";
     let outside = "¿Nexa, están apagadas las luces del escritorio?";
     for (i, (primary, shadow)) in [
@@ -305,10 +317,6 @@ async fn vf151_scoped_status_reads_admit_alternate_stops_but_no_new_actions() ->
             .await?;
         let turn: Value =
             serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
-        if turn["admitted"] == false {
-            missed.push((i, turn["multi_rate_gate"].clone()));
-            continue;
-        }
         assert_eq!(turn["admitted"], true, "{id}");
         assert_eq!(turn["reason"], "verified_multi_rate_query", "{id}");
         assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS", "{id}");
@@ -318,6 +326,5 @@ async fn vf151_scoped_status_reads_admit_alternate_stops_but_no_new_actions() ->
         h.playback().await?;
     }
     finish_read_only(h, ha).await?;
-    assert!(missed.is_empty(), "{missed:?}");
     Ok(())
 }

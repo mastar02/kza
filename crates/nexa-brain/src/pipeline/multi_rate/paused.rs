@@ -212,8 +212,15 @@ impl Brain {
         // check both sets of original marks, including the opening ¿.
         // Both readers must resolve an identical local read, never a switch.
         if let Some(query @ HomeStateQuery::Light(_)) = self.router.home_state_query(turn, room) {
-            let explicit =
-                |s| after_name(s).is_some_and(|q| super::marked_state_question(q, &query));
+            let explicit = |s: &str| {
+                if let Some(tail) = s.strip_prefix("¿nexa, ") {
+                    // Remove only the vocative inside the original question.
+                    // The grammar still requires its own final question mark.
+                    super::marked_state_question(&format!("¿{tail}"), &query)
+                } else {
+                    after_name(s).is_some_and(|q| super::marked_state_question(q, &query))
+                }
+            };
             if !matches!(&query, HomeStateQuery::Light(target) if target == room)
                 || self.router.home_state_query(&other, room).as_ref() != Some(&query)
                 || !(super::direct_light_status(&text)
