@@ -2,6 +2,9 @@ use super::worker::Condition;
 use super::*;
 use std::cell::Cell;
 
+#[path = "hf123.rs"]
+mod hf123;
+
 // Scoring starts on frame sixteen, with prefix-dependent state beyond it.
 // This exercises the observer, never stands in for the measured Linux run.
 #[derive(Default)]

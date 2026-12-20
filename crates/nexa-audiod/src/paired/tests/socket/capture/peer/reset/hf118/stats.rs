@@ -1,6 +1,6 @@
 //! Inclusive wall times. The last clock includes scheduling, pin checks,
 //! both reads, cleanup and joining. A slow join alone proves no lost credit.
-use super::worker::{Condition, Load, Trial, batch};
+use super::worker::{Condition, Load, Readers, Trial, batch};
 use super::*;
 use serde_json::{Value, json};
 
@@ -133,6 +133,17 @@ pub(super) async fn compare<const R: usize>(
     case: Condition,
     count: usize,
 ) -> Value {
+    compare_with::<R>(study, Readers::Serial(engines), case, count).await
+}
+
+pub(super) async fn compare_with<const R: usize>(
+    study: &Arc<Study>,
+    engines: Readers<'_>,
+    case: Condition,
+    count: usize,
+) -> Value {
+    let scoped = matches!(engines, Readers::Scoped(_));
+    let mut calls = Vec::new();
     assert!(matches!(case, Condition::Identity | Condition::Levels));
     let levels = case == Condition::Levels;
     assert_eq!(count, study.span(levels), "incomplete sweep");
@@ -154,6 +165,11 @@ pub(super) async fn compare<const R: usize>(
             stats[arm].finish_round(R);
             for trial in &arms[arm] {
                 stats[arm].add(trial, extra, levels);
+                if scoped && extra {
+                    assert_eq!(trial.trace.scoped.len(), trial.trace.vad.len());
+                    assert_eq!(trial.trace.scoped.len(), trial.trace.oww.len());
+                    calls.extend_from_slice(&trial.trace.scoped);
+                }
             }
         }
         for (a, b) in arms[0].iter().zip(&arms[1]) {
@@ -167,7 +183,22 @@ pub(super) async fn compare<const R: usize>(
     assert!(exposures[..count].iter().all(|&n| n == R));
     assert!(exposures[count..].iter().all(|&n| n == 0));
     let base = stats[0].report(R, false, levels);
-    let extra = stats[1].report(R, true, levels);
+    let mut extra = stats[1].report(R, true, levels);
+    if scoped {
+        let mut wall: Vec<_> = calls.iter().map(|c| c.wall).collect();
+        let mut overlap: Vec<_> = calls.iter().map(|c| c.overlap).collect();
+        // Elapsed overlap includes checks and scheduler waits. It does not
+        // prove simultaneous execution of model kernels on separate cores.
+        extra["scoped"] = json!({
+            "callbacks":calls.len(),
+            "overlapping":overlap.iter().filter(|d| !d.is_zero()).count(),
+            "vad_returned":calls.iter().filter(|c| c.voice_returned).count(),
+            "wake_returned":calls.iter().filter(|c| c.scores_returned).count(),
+            "both_returned":calls.iter().filter(|c| c.voice_returned && c.scores_returned).count(),
+            "relayed_checks":calls.iter().map(|c| c.checks).sum::<usize>(),
+            "wall_us":percentiles(&mut wall), "overlap_us":percentiles(&mut overlap),
+        });
+    }
     json!({
         "rooms":R,"windows":count,"asymmetric":levels,
         "lost_peer":lost_peer, "lost_reset":lost_reset, "gained_reset":gained_reset,

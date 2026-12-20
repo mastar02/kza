@@ -12,6 +12,7 @@ use std::time::Instant;
 
 #[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
 mod native;
+mod parallel;
 mod stats;
 mod tests;
 mod worker;

@@ -1,6 +1,6 @@
 //! Linux lab only. Model::reset_grid authenticates every synthetic S16
 //! window in order, verifies Silero and initializes the offline CPU runtime.
-use super::worker::Condition;
+use super::worker::{Condition, Readers};
 use super::*;
 use crate::hw::onnx::{OpenWakeWord, peer::Model};
 use std::path::PathBuf;
@@ -41,6 +41,17 @@ fn primary() -> PathBuf {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "HF118-S: sealed synthetic HF5 grid and local CPU models only"]
 async fn measured_reset_stereo() -> Result<(), Box<dyn std::error::Error>> {
+    measure(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "HF123-P: same sealed HF5 grid and CPU models, scoped readers per side"]
+async fn hf123_parallel_reset_stereo() -> Result<(), Box<dyn std::error::Error>> {
+    measure(true).await
+}
+
+async fn measure(scoped: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let tag = if scoped { "HF123" } else { "HF118" };
     let (model, pcm, peaks) =
         Model::reset_grid().map_err(|_| "HF118 synthetic reference unavailable")?;
     assert_eq!(peaks.len(), WINDOWS);
@@ -64,25 +75,30 @@ async fn measured_reset_stereo() -> Result<(), Box<dyn std::error::Error>> {
         engines.push(Arc::new(Mutex::new(Box::new(engine))));
     }
     assert!(primary() == path);
+    let readers = if scoped {
+        Readers::Scoped(&engines)
+    } else {
+        Readers::Serial(&engines)
+    };
     println!(
-        "HF118 {}",
+        "{tag} {}",
         serde_json::json!({"reference":reference,"load_us":stats::percentiles(&mut prep)})
     );
     let mut pass = true;
     for (condition, n) in [(Condition::Identity, WINDOWS), (Condition::Levels, 180)] {
         for row in [
-            stats::compare::<1>(&study, &engines, condition, n).await,
-            stats::compare::<4>(&study, &engines, condition, n).await,
+            stats::compare_with::<1>(&study, readers, condition, n).await,
+            stats::compare_with::<4>(&study, readers, condition, n).await,
         ] {
-            println!("HF118 {row}");
+            println!("{tag} {row}");
             pass &= row["pass"] == true;
         }
     }
-    let controls = worker::controls(&study, &engines).await;
+    let controls = worker::controls_with(&study, readers).await;
     println!(
-        "HF118 {}",
+        "{tag} {}",
         serde_json::json!({"controls_excluded":4,"controls":controls,"pass":pass})
     );
-    assert!(pass, "HF118 incomplete, inconsistent, or over budget");
+    assert!(pass, "{tag} incomplete, inconsistent, or over budget");
     Ok(())
 }
