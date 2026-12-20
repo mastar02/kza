@@ -1716,6 +1716,7 @@ mod tests {
     #[cfg(feature = "voice-lab")]
     mod stable_rank;
     mod trigger_phase;
+    mod withdrawn_prefix;
 
     #[test]
     fn secondary_proof_never_blocks_or_outlives_a_primary_or_its_reserve() {
