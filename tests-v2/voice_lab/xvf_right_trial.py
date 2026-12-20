@@ -170,12 +170,54 @@ def _route(dev, profile, guard):
             _restore(dev, trial)
 
 
-def _probe(watch, audio, room):
+def _capture(watch, payload, previous, uptime):
+    # A private measurement can be unavailable for an otherwise healthy
+    # room. Check the capture service independently of any such omission.
+    active = {}
+    for tag, raw in watch.fields(payload, watch._PC2_SNAPSHOT):
+        if tag != 3:
+            continue
+        name, metrics = watch.room_metrics_from_fields(watch.microphone_fields(raw))
+        frames, age = metrics["frames"], metrics["age_ms"]
+        _need(
+            name in _ROOMS
+            and name not in active
+            and metrics["state"] == 2
+            and not metrics["stale"]
+            and not metrics["bad"]
+            and type(age) is int
+            and 0 <= age < 2000
+            and type(frames) is int
+            and frames > 0
+        )
+        faults = metrics["signal_faults"]
+        stamp = (
+            metrics["recoveries"],
+            metrics["failed"],
+            faults["clipping"],
+            faults["frozen"],
+        )
+        since = uptime
+        if previous is not None:
+            old, seen, before = previous[name]
+            _need(frames >= old and before == stamp)
+            if frames == old:
+                _need(0 <= uptime - seen < 1000)
+                since = seen
+        active[name] = (frames, since, stamp)
+    _need(active.keys() == _ROOMS)
+    return active
+
+
+def _probe(watch, audio, room, gaps=None):
+    _need(type(room) is str and room in _ROOMS)
     health = audio.unary_unary("/nexa.v1.AudioService/GetHealth")
+    microphones = audio.unary_unary("/nexa.v1.AudioService/GetMicrophones")
     previous = None
+    capture = None
 
     def sample():
-        nonlocal previous
+        nonlocal previous, capture
         msg = health(b"", timeout=1, wait_for_ready=False)
         uptime, state, counts, _ = watch.service_info(
             watch.fields(msg), b"nexa-audiod", _HEALTH
@@ -183,11 +225,26 @@ def _probe(watch, audio, room):
         _need(state == 1 and uptime > 0)
         if previous is not None:
             _need(uptime >= previous[0] and counts == previous[1])
-        previous = (uptime, counts)
+        capture = _capture(
+            watch, microphones(b"", timeout=1, wait_for_ready=False), capture, uptime
+        )
         rows = watch.coverage_snapshot(audio, raw_pairs=True)
-        _need(rows.keys() == _ROOMS and all(rows.values()))
-        for data in rows.values():
-            monitor.check(watch, data, True)
+        _need(rows.keys() == _ROOMS and rows[room] is not None)
+        for name, data in rows.items():
+            if data is None:
+                # Only while observing. A control room's optional closed
+                # block cannot stand in for signal health, or vice versa.
+                _need(
+                    gaps is not None
+                    and name in gaps
+                    and name != room
+                    and previous is not None
+                )
+                gaps[name] += 1
+            else:
+                _need(bool(data))
+                monitor.check(watch, data, True)
+        previous = (uptime, counts)
         return rows[room]
 
     return sample
@@ -247,7 +304,8 @@ def measure(watch, audio, rooms, room, profile, blocks, guard):
         and type(profile) is str
         and profile in _PROFILES
     )
-    fetch = _probe(watch, audio, room)
+    gaps = {}
+    fetch = _probe(watch, audio, room, gaps)
 
     def check():
         _need(guard() is True)
@@ -257,12 +315,16 @@ def measure(watch, audio, rooms, room, profile, blocks, guard):
     check()
     with device(rooms, room) as dev:
         with _route(dev, profile, check) as route:
+            gaps.update(dict.fromkeys(_ROOMS - {room}, 0))
             counts = _observe(dev, route, watch, fetch, guard, blocks)
+            missing = gaps.copy()
+            gaps.clear()
         _confirm(dev, _REF)
         _unmuted(dev)
         check()
     return dict(
-        schema="xvf-right-hf110-v2",
+        schema="xvf-right-hf110-v3",
+        other_room_unavailable_polls=missing,
         room=room,
         profile=profile,
         blocks=blocks,

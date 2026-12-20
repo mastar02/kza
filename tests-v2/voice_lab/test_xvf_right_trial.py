@@ -282,16 +282,109 @@ def test_probe_rejects_health_change(monkeypatch, problem):
         get()
 
 
+def test_other_block_can_be_absent_only_during_observation(monkeypatch):
+    watch, audio, rows = probe_doubles(monkeypatch)
+    gaps = {}
+    get = trial._probe(watch, audio, "living", gaps)
+    get()
+    rows["hall"] = None
+    with pytest.raises(ValueError):
+        get()
+    gaps["hall"] = 0
+    assert get() == rows["living"]
+    assert gaps == {"hall": 1}
+    gaps.clear()
+    with pytest.raises(ValueError):
+        get()
+    gaps["living"] = 0
+    rows["hall"] = rows["living"]
+    rows["living"] = None
+    with pytest.raises(ValueError):
+        get()
+
+
+@pytest.mark.parametrize("which", ["hall", "living"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "stale",
+        "state",
+        "bad",
+        "removed",
+        "age",
+        "unknown_age",
+        "recoveries",
+        "failed",
+        "clipping",
+        "frozen",
+        "no_progress",
+        "reset",
+    ],
+)
+def test_monitor_all_rooms_while_one_other_block_absent(monkeypatch, which, change):
+    watch, audio, rows = probe_doubles(monkeypatch)
+    gaps = {"hall": 0}
+    get = trial._probe(watch, audio, "living", gaps)
+    get()
+    rows["hall"] = None
+    a = audio.ports[which]
+    if change == "stale":
+        a["stale"] = True
+    if change == "state":
+        a["state"] = 1
+    if change == "bad":
+        a["bad"] = True
+    if change == "removed":
+        del audio.ports[which]
+    if change == "age":
+        a["age_ms"] = 2000
+    if change == "unknown_age":
+        a["age_ms"] = None
+    if change in ("recoveries", "failed"):
+        a[change] += 1
+    if change in ("clipping", "frozen"):
+        a["signal_faults"][change] += 1
+    if change == "reset":
+        a["frames"] -= 1
+    if change == "no_progress":
+        audio.uptime += 999
+        get()
+        audio.uptime += 1
+        for r, d in audio.ports.items():
+            if r != which:
+                d["frames"] += 12
+    with pytest.raises(ValueError):
+        get()
+
+
 def probe_doubles(monkeypatch):
     rows = {room: {"measured_frames": 750} for room in trial._ROOMS}
     audio = SimpleNamespace(counters={"count": 0}, uptime=10, state=1)
+    audio.ports = {
+        name: dict(
+            frames=500,
+            age_ms=10,
+            state=2,
+            stale=False,
+            bad=False,
+            recoveries=0,
+            failed=0,
+            signal_faults=dict(clipping=0, frozen=0, near_zero=14),
+        )
+        for name in trial._ROOMS
+    }
 
     def unary(path):
-        assert path == "/nexa.v1.AudioService/GetHealth"
+        assert path in (
+            "/nexa.v1.AudioService/GetHealth",
+            "/nexa.v1.AudioService/GetMicrophones",
+        )
 
         def call(request, *, timeout, wait_for_ready):
             assert request == b"" and timeout == 1 and wait_for_ready is False
-            return b"health"
+            if path.endswith("GetHealth"):
+                return b"health"
+            return [(3, item) for item in audio.ports.items()]
 
         return call
 
@@ -309,7 +402,12 @@ def probe_doubles(monkeypatch):
 
     audio.unary_unary = unary
     watch = SimpleNamespace(
-        fields=lambda x: x, service_info=service, coverage_snapshot=coverage
+        fields=lambda x, *args: x,
+        service_info=service,
+        coverage_snapshot=coverage,
+        _PC2_SNAPSHOT={},
+        microphone_fields=lambda x: x,
+        room_metrics_from_fields=lambda x: x,
     )
     monkeypatch.setattr(trial.monitor, "check", check)
     return watch, audio, rows
@@ -322,7 +420,7 @@ def probe_doubles(monkeypatch):
 def test_measure_usb_binding_and_postcondition(monkeypatch, profile, blocks, late_mute):
     import sys
 
-    watch, audio, _ = probe_doubles(monkeypatch)
+    watch, audio, rows = probe_doubles(monkeypatch)
     rooms = [
         dict(room_id=r, mic_usb_port=f"1-{i}.1", mic_channel=0)
         for i, r in enumerate(sorted(trial._ROOMS), 1)
@@ -360,6 +458,12 @@ def test_measure_usb_binding_and_postcondition(monkeypatch, profile, blocks, lat
             and route == dev.route == trial._PROFILES[profile]
         )
         assert guard() is True and fetch() and n == blocks
+        other = rooms[0]["room_id"]
+        saved = rows[other]
+        rows[other] = None
+        assert fetch() == rows[selected]
+        assert fetch() == rows[selected]
+        rows[other] = saved
         return totals
 
     monkeypatch.setattr(trial, "_observe", observe)
@@ -383,7 +487,9 @@ def test_measure_usb_binding_and_postcondition(monkeypatch, profile, blocks, lat
             trial.measure(*args)
     else:
         assert trial.measure(*args) == dict(
-            schema="xvf-right-hf110-v2",
+            schema="xvf-right-hf110-v3",
+            other_room_unavailable_polls=dict.fromkeys(trial._ROOMS - {selected}, 0)
+            | {rooms[0]["room_id"]: 2},
             room=selected,
             profile=profile,
             blocks=blocks,
