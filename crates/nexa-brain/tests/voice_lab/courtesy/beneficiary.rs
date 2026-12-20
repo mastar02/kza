@@ -236,7 +236,12 @@ enum Delivery {
 async fn blocked_delivery(text: &str, delivery: Delivery) -> Result {
     use Delivery::*;
     const ID: &str = "guard-beneficiary";
-    let server = mock_home(Some(On)).await;
+    let state = fixture(false, false);
+    let original = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .snapshot();
+    let server = serve_home(Some(On), state.clone()).await;
     let mut h = Harness::start_with_sync(|cfg| {
         configure(cfg, &server);
         if matches!(delivery, ConfiguredShadow) {
@@ -300,7 +305,10 @@ async fn blocked_delivery(text: &str, delivery: Delivery) -> Result {
             }
         })
         .await??;
-        assert!(h.modes.try_recv().is_err());
+        assert!(matches!(
+            h.modes.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
         assert!(h.tail.requests.lock().await.is_empty());
     } else {
         let turn: Value =
@@ -326,8 +334,9 @@ async fn blocked_delivery(text: &str, delivery: Delivery) -> Result {
             .count();
         assert!((1..=2).contains(&reads), "{delivery:?} {turn}");
     }
-    let speech = std::iter::from_fn(|| h.spoken.try_recv().ok()).collect::<Vec<_>>();
-    assert_ne!(speech.join(" "), "Listo.", "{delivery:?} {text}");
+    // Include a late message in the check even if it arrives after
+    // playback returns. "Listo." is the exact mock model proposal.
+    let mut speech = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
     let receipts = h
         .client
         .list_ha_actions(v1::ListHaActionsRequest {
@@ -338,8 +347,24 @@ async fn blocked_delivery(text: &str, delivery: Delivery) -> Result {
         .into_inner()
         .receipts;
     h.stop().await?;
+    let spoken = std::iter::from_fn(|| speech.try_recv().ok()).collect::<Vec<_>>();
+    assert!(!spoken.join(" ").contains("Listo."), "{delivery:?} {text}");
+    assert!(matches!(
+        speech.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+    ));
+    assert_eq!(
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot(),
+        original,
+        "{delivery:?} {text}"
+    );
     assert!(receipts.is_empty(), "{delivery:?} {text}");
+    let mut proposals = 0;
     for request in server.received_requests().await.ok_or("missing mock log")? {
+        assert!(request.url.query().is_none(), "{delivery:?}");
         if request.method == "POST" {
             assert_eq!(
                 request.url.path(),
@@ -347,8 +372,20 @@ async fn blocked_delivery(text: &str, delivery: Delivery) -> Result {
                 "{delivery:?} {text}"
             );
             assert!(!matches!(delivery, OrphanFollowUp));
+            proposals += 1;
+        } else {
+            assert_eq!(request.method.as_str(), "GET");
+            let path = request.url.path();
+            assert!(
+                matches!(path, "/api/states" | "/api/config" | "/api/websocket")
+                    || path
+                        .strip_prefix("/api/states/")
+                        .is_some_and(|id| matches!(id, GROUP | LAMP | COSMOS | AIR | WEATHER)),
+                "{delivery:?} {path}"
+            );
         }
     }
+    assert!(proposals <= 1, "{delivery:?} {text}");
     Ok(())
 }
 

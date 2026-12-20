@@ -362,6 +362,19 @@ fn local_verb(body: &str, unknown_room: bool) -> Option<(&str, Operation)> {
     requested_switch(frame, word, question)
 }
 
+/// A full second-person modal can lose both question marks in ASR.
+/// Keep the first-person beneficiary, local singular noun and infinitive
+/// mandatory. Never trim an address, a location or a second clause here.
+fn local_beneficiary(body: &str) -> Option<(&str, Operation)> {
+    let (frame, infinitive) = body.strip_suffix(" la luz")?.rsplit_once(' ')?;
+    if !matches!(frame, "me podés" | "me podes")
+        || !matches!(infinitive, "apagar" | "prender" | "encender")
+    {
+        return None;
+    }
+    requested_switch(frame, infinitive, true)
+}
+
 /// Require both an actual question and a first-person beneficiary. A
 /// capability question alone is not a request. Keep a named destination
 /// intact so the independent parse must also resolve the local room.
@@ -537,25 +550,29 @@ impl Brain {
         let direct = u.kind() == nexa_proto::v1::UtteranceKind::Command
             && u.follow_up_of.is_empty()
             && !u.ambiguous_source;
-        let (instruction, operation) = if let Some(existing) =
-            local_request(&normalized, unknown_room)
-        {
-            existing
-        } else if direct && let Some(explicit) = named_closing(&normalized, room) {
-            explicit
-        } else if direct
-            && !unknown_room
-            && !ordinary_shadow
-            && u.parakeet_latency_ms == 0
-            && let Some((core, op)) = plural_imperative(text).or_else(|| local_question(text, room))
-        {
-            canonical = core;
-            (canonical.as_str(), op)
-        } else {
-            let (verb, op) = local_verb(body, unknown_room)?;
-            canonical = format!("{verb} la luz");
-            (canonical.as_str(), op)
-        };
+        let (instruction, operation) =
+            if let Some(existing) = local_request(&normalized, unknown_room) {
+                existing
+            } else if direct && let Some(explicit) = named_closing(&normalized, room) {
+                explicit
+            } else if direct
+                && !unknown_room
+                && !ordinary_shadow
+                && u.parakeet_latency_ms == 0
+                && let Some((core, op)) = plural_imperative(text)
+                    .or_else(|| local_question(text, room))
+                    .or_else(|| {
+                        let (verb, op) = local_beneficiary(body.strip_suffix('.').unwrap_or(body))?;
+                        Some((format!("{verb} la luz"), op))
+                    })
+            {
+                canonical = core;
+                (canonical.as_str(), op)
+            } else {
+                let (verb, op) = local_verb(body, unknown_room)?;
+                canonical = format!("{verb} la luz");
+                (canonical.as_str(), op)
+            };
         let GrammarMatch::Command(command) =
             CommandGrammar::default().parse(instruction, Some(room))
         else {

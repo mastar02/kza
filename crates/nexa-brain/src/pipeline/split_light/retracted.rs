@@ -2,7 +2,10 @@
 //! syntax, never resolved to a physical device. The prefix is never routed
 //! or compared with an earlier switch that might be in flight.
 
-use super::{Brain, beneficiary_question, direct_switch, fold, grammar, without_terminal_courtesy};
+use super::{
+    Brain, beneficiary_question, direct_switch, fold, grammar, local_beneficiary,
+    without_terminal_courtesy,
+};
 
 /// Preserve all punctuation after a single separated name. Only the
 /// withdrawal veto may see this equivalent comma, never an action parser.
@@ -58,7 +61,7 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
     };
     let request = request.trim_start();
     // Look for a single internal courtesy before stripping an outer one.
-    if Brain::names_medial_switch(request) {
+    if Brain::names_medial_switch(request) || local_beneficiary(request).is_some() {
         return true;
     }
     let body = ["por favor, ", "porfa, ", "por favor ", "porfa "]
@@ -92,6 +95,9 @@ mod tests {
     #[test]
     fn veto_only_complete_settings_and_single_interleaved_courtesies() {
         for text in [
+            "Nexa, me podés apagar la luz. Mejor no.",
+            "Nexa me podes prender la luz cancelá",
+            "Nexa. Me podés encender la luz, cancela.",
             "Nexa, cambiame la luz a amarillo. Cancelá.",
             "Nexa, cambiá el color de la luz a amarillo. Mejor no.",
             "Nexa… porfa, bajame el brillo de la luz al cuarenta por ciento. Cancelá.",
@@ -103,6 +109,10 @@ mod tests {
             assert!(withdrawn_switch(&normalize_utterance(text)), "{text}");
         }
         for text in [
+            "Nexa, me puedo apagar la luz. Mejor no.",
+            "Nexa, él me puede prender la luz, cancela.",
+            "Nexa, «me podés encender la luz». Mejor no.",
+            "Nexa, me podés apagar la luz del living. Cancelá.",
             "Nexa, «cambiame la luz a amarillo». Cancelá.",
             "Nexa, cambiá el color de la luz a amarillo. ¿Mejor no?",
             "Nexa, cambiame la luz a amarillo, dijo él. Cancelá.",
