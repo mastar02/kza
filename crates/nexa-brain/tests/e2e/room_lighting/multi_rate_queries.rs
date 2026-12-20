@@ -2,6 +2,9 @@
 //! intercepted by the same loopback fixture as the home commands.
 use super::*;
 
+#[path = "multi_rate_queries/paused.rs"]
+mod paused;
+
 async fn setup_queries() -> Result<(Harness, MockServer)> {
     setup_fixture(Mode::Healthy, true, 1, true).await
 }
