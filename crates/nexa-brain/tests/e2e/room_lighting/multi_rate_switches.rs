@@ -510,14 +510,41 @@ async fn vf106_light_off_still_needs_an_off_grant_and_an_unshared_group() -> Res
 
 #[tokio::test]
 async fn vf106_two_readings_cannot_restore_a_missing_guard() -> Result {
+    use tokio::sync::mpsc::error::TryRecvError::Empty;
+
+    async fn rejected(
+        events: &mut tonic::Streaming<v1::LiveRuntimeEvent>,
+        id: &str,
+        cut: bool,
+    ) -> Result {
+        let turn: Value =
+            serde_json::from_str(&event(events, Event::Turn, id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], false, "{id} {turn}");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        let reason = if cut {
+            "preceding_speech_cut"
+        } else {
+            "unverified_multi_rate_wake"
+        };
+        assert_eq!(turn["reason"], reason, "{id} {turn}");
+        Ok(())
+    }
+
     let (mut h, ha, mut events) = lit_fixture().await?;
     let unmarked = "Nexa podrias apagar la luz";
     let ask = "Nexa, ¿cómo está la luz del escritorio, por favor?";
     let status = "Nexa como esta la luz del escritorio por favor";
     let short = "Nexa, ¿cómo está la luz del escritorio, porfa?";
-    for (i, (first, other)) in [(ask, status), (status, ask), (short, short)]
-        .into_iter()
-        .enumerate()
+    let short_plain = "Nexa como esta la luz del escritorio porfa";
+    for (i, (first, other)) in [
+        (ask, status),
+        (status, ask),
+        (short, short),
+        (short, short_plain),
+        (short_plain, short),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let id = format!("vf106-clear-question-{i}");
         h.capture_clip(first, multi_rate_clip(&h, &id, other))
@@ -550,7 +577,7 @@ async fn vf106_two_readings_cannot_restore_a_missing_guard() -> Result {
                 _ => clip.leading_speech_cut = true,
             }
             h.capture_clip(a, clip).await?;
-            verify_turn(&mut events, &id, false).await?;
+            rejected(&mut events, &id, check == 3).await?;
         }
     }
     for (i, (a, b)) in [
@@ -568,13 +595,40 @@ async fn vf106_two_readings_cannot_restore_a_missing_guard() -> Result {
             let id = format!("vf106-mixed-{i}-{side}");
             h.capture_clip(first, multi_rate_clip(&h, &id, other))
                 .await?;
-            verify_turn(&mut events, &id, false).await?;
+            rejected(&mut events, &id, false).await?;
         }
     }
     verify_lamp(&mut h, true).await?;
-    assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
+    assert!(matches!(h.spoken.try_recv(), Err(Empty)));
+    assert!(matches!(h.queries.try_recv(), Err(Empty)));
+    // Same light, policy and readings as the veto cases above. Restore the lamp
+    // in between to require a real transition on both orders of the readings.
+    let marked = "Nexa, ¿podrías apagar la luz?";
+    for (i, (first, other, lit)) in [
+        (marked, unmarked, false),
+        (ON, OTHER, true),
+        (unmarked, marked, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("vf106-same-fixture-{i}");
+        h.capture_clip(first, multi_rate_clip(&h, &id, other))
+            .await?;
+        verify_turn(&mut events, &id, true).await?;
+        let reply = if lit {
+            "Luz encendida en el escritorio."
+        } else {
+            "Luz apagada en el escritorio."
+        };
+        assert_eq!(receive(&mut h.spoken).await?, reply);
+        h.playback().await?;
+        h.clock.advance(12);
+        verify_lamp(&mut h, lit).await?;
+    }
+    assert!(matches!(h.queries.try_recv(), Err(Empty)));
     h.stop().await?;
-    verify_posts(&ha, &["turn_on"]).await
+    verify_posts(&ha, &["turn_on", "turn_off", "turn_on", "turn_off"]).await
 }
 
 #[tokio::test]

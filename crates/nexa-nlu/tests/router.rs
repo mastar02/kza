@@ -1939,6 +1939,15 @@ fn courtesy_inside_a_status_question_still_requires_one_known_target() {
         ("Nexa, ¿cómo está la luz del patio, por favor?", Clarify),
         ("Nexa, ¿cómo está la luz del escritorioporfa?", Clarify),
         ("Nexa, ¿cómo está la luz del escritorio porfa.?", Clarify),
+        ("Nexa, ¿cómo está la luz del escritorio porfa!?", Clarify),
+        ("Nexa, ¿cómo está la luz del escritorio porfa. ?", Clarify),
+        ("Nexa, ¿cómo está la luz del escritorio porfa,?", Clarify),
+        ("Nexa, ¿cómo está la luz del escritorio porfa;?", Clarify),
+        ("Nexa, ¿cómo está la luz del escritorio porfa…?", Clarify),
+        (
+            "Nexa, ¿cómo está la luz del escritorio porfa porfa?",
+            Clarify,
+        ),
         (
             "Nexa, ¿cómo está la luz de la cocina del living, por favor?",
             Clarify,
@@ -1967,6 +1976,14 @@ fn courtesy_inside_a_status_question_still_requires_one_known_target() {
             Some(expected),
             "{question}"
         );
+    }
+    for other in [
+        "Nexa, ¿porfa?",
+        "Nexa, ¿ porfa?",
+        "Nexa, ¿podrías apagar la luz, por favor?",
+    ] {
+        let turn = router.route(other, clear_wake());
+        assert_eq!(router.home_state_query(&turn, "living"), None, "{other}");
     }
 }
 
