@@ -725,12 +725,17 @@ async fn multi_rate_wake_cannot_block_a_peer_during_verification_or_on_timeout()
                     .unwrap()
                     .into_inner();
                 let counts = status.microphones[0].wake.as_ref().unwrap();
+                assert_eq!(counts.published, 0);
                 if counts.dropped > 0 {
-                    assert_eq!(counts.published, 0);
+                    assert_eq!(counts.dropped, 1);
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            // The secondary's quiet proof starts before hall. Its expiry
+            // cannot separate the next primary from hall's own 1.5 s window.
+            // Keep the quiet check beyond the inclusive overlap boundary.
+            tokio::time::sleep_until((now + Duration::from_millis(1_500)).into()).await;
             assert_quiet(&mut stream).await;
             frames(&sender, 1, 0.8).await;
             frames(&sender, 7, 0.04).await;
@@ -738,6 +743,19 @@ async fn multi_rate_wake_cannot_block_a_peer_during_verification_or_on_timeout()
             let next = stream.next().await.unwrap().unwrap();
             assert_eq!(next.kind(), UtteranceKind::Command);
             assert!(next.parakeet_shadow_text.is_empty());
+            let status = service
+                .get_microphones(Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner();
+            let mic = &status.microphones[0];
+            assert_eq!(mic.recoveries, 0);
+            let counts = mic.wake.as_ref().unwrap();
+            assert_eq!(
+                (counts.detected, counts.selected, counts.yielded),
+                (2, 2, 0)
+            );
+            assert_eq!((counts.published, counts.dropped), (1, 1));
             stop.send_replace(true);
             worker.await.unwrap().unwrap();
         }

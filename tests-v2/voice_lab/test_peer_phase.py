@@ -1,7 +1,7 @@
 """HF6-S synthetic test doubles. No model execution or external input."""
 
 from collections import Counter
-from itertools import product
+from itertools import permutations, product
 from pathlib import Path
 
 import numpy as np
@@ -173,7 +173,8 @@ FLOOR = "paired/incomplete/coverage/floor.rs"
 PEER = "paired/incomplete/coverage/peer.rs"
 WATCHDOG = "signal_watchdog.rs"
 RING = "ring.rs"
-# SHA-256 of the 63 or 64 path-to-digest entries per Git tree, independent
+HF135_LP = "539596fa+235a100b"
+# SHA-256 of each scoped Git inventory (63, 64 or 67 entries), independent
 # of the reader's allowlist. These certify provenance, not verifier timing.
 GIT_INVENTORIES = {
     "c58e75da": "c3aaf42c8d3841ac36ee00632b66bf584a4d49a989a7ca0b105bbbb1f3cd93f4",
@@ -183,13 +184,25 @@ GIT_INVENTORIES = {
     "55ce9ca6": "4f71c0d8bcef4e5ada4556ed1cae9ccae6b42b740dea8b97a3b8a14a71fe14ad",
     "63c5fcc7": "290ebdf3d41d10677a807300051dcf64b1fe2f2544c32bd13be4ae534c99b412",
     "539596fa": "2ca12ef68a6ce083fe59118b5ba0208594197602e732d9a8b7536d35b1e7b01f",
+    HF135_LP: "ea49f06d51bd59a2d109e6cb1ae439a0a86cf75c3661c567f1225e85e148f632",
 }
 HF84_ARBITER = "2d16295d2b0407c67b6d8f061abbad05d08fb71fa0972745cc730e2eea41def6"
 VF107_RUNTIME = "846e46fc3ae6ebaa2c873e19cecde8b1cf00da200c0da4af734951a28399217d"
+BEFORE_LP131 = {"runtime.rs": VF107_RUNTIME}
+LP131_RUNTIME = "02af3f1237ffdc7d43b63ef97681efc829869e43299a4935ce9c4a20a33c1560"
+PRE_GUARD = "99f0ab1cd6f42b5abc820a27372d140839bebdbb7a73d7dfdd1364510389d4b8"
+PRE_TICKET_TESTS = "35cb11b37a0331e94bc20bb7880d7b53662903ed8cbcd76174a64050ad57ca58"
+QUIET_MODULES = (
+    "runtime/quiet_context.rs",
+    "runtime/quiet_context/tests.rs",
+    "runtime/quiet_context/tests/tickets.rs",
+)
+QUIET_DIRS = ("runtime/quiet_context", "runtime/quiet_context/tests")
 HANDOFF = "runtime/primary_handoff_tests.rs"
 HANDOFF_DIR = "runtime/primary_handoff_tests"
 HF128 = "runtime/primary_handoff_tests/hf128.rs"
 BEFORE_HF135 = {
+    **BEFORE_LP131,
     HANDOFF: "def1d5170252a290d40c9e6b198319f217e921f2868a712f5d8b7ff2da9a9dd1",
 }
 # Git 55ce9ca6 through 349cb422 share all 63 inputs before VF107.
@@ -486,7 +499,9 @@ def _references():
             yield "48f28265", BEFORE_HF84, (*after_cut, *ML_INPUTS)
             yield "55ce9ca6", BEFORE_VF107, (*after_cut, *ML_INPUTS)
             yield "63c5fcc7", BEFORE_HF135, (*after_cut, *ML_INPUTS)
-            yield "539596fa", {}, (*after_cut, *ML_INPUTS, HF128)
+            paired = (*after_cut, *ML_INPUTS, HF128)
+            yield "539596fa", BEFORE_LP131, paired
+            yield HF135_LP, {}, (*paired, *QUIET_MODULES)
 
 
 def _key(name):
@@ -497,17 +512,28 @@ def _key(name):
     )
 
 
+# Only exact historical pin sets may hide files from the current tree.
+# Explicit mutations stay visible, including empty or invalid pins.
+_LAYOUTS = {frozenset(pins.items()): files for _, pins, files in _references()}
+
+
 def _view(monkeypatch, overlay):
     root = study.exp.ROOT
     original = study.exp.digest
     pins = {root / _key(key): value for key, value in overlay.items()}
-    monkeypatch.setattr(study.exp, "digest", lambda p: pins.get(p) or original(p))
+    monkeypatch.setattr(
+        study.exp, "digest", lambda p: pins[p] if p in pins else original(p)
+    )
     absent = set()
-    if overlay == HF25:
-        absent.update(root / _key(name) for name in NEW_MODULES)
-    if overlay not in ({}, LEGACY_PROTO):
-        pins[root / _key(HANDOFF)] = BEFORE_HF135[HANDOFF]
-        absent.update(root / _key(name) for name in (HANDOFF_DIR, HF128))
+    files = _LAYOUTS.get(frozenset(overlay.items()))
+    if files is not None:
+        if overlay == HF25:
+            absent.update(root / _key(name) for name in NEW_MODULES)
+        if QUIET_MODULES[0] not in files:
+            absent.update(root / _key(name) for name in (*QUIET_MODULES, *QUIET_DIRS))
+        if HF128 not in files:
+            pins.setdefault(root / _key(HANDOFF), BEFORE_HF135[HANDOFF])
+            absent.update(root / _key(name) for name in (HANDOFF_DIR, HF128))
     if absent:
         exists, regular, directory = Path.exists, Path.is_file, Path.is_dir
         monkeypatch.setattr(Path, "is_dir", lambda p: p not in absent and directory(p))
@@ -520,7 +546,10 @@ def _full_signature(info):
     inventory = {
         k: v for k, v in info.items() if k.startswith("crates/") or k in HF5_DOCUMENTS
     }
-    assert len(inventory) == 63 + int(_key(HF128) in inventory)
+    quiet = {_key(name) for name in QUIET_MODULES}
+    enabled = inventory[_key("runtime.rs")] == LP131_RUNTIME
+    assert inventory.keys() & quiet == (quiet if enabled else set())
+    assert len(inventory) == 63 + int(_key(HF128) in inventory) + 3 * enabled
     return sha(encode(inventory))
 
 
@@ -558,6 +587,10 @@ def test_new_floor_requires_all_the_paired_s16_sources(
         if target in PRE_CAP:
             wrong.add(PRE_CAP[target])
         wrong.update(old[target] for _, old, _ in _references() if target in old)
+        if target == "runtime.rs":
+            wrong.add(PRE_GUARD)
+        if target == QUIET_MODULES[1]:
+            wrong.add(PRE_TICKET_TESTS)
         if target == CHANNEL:
             wrong.add(
                 "6457b81d92a196e27ba6c5a955f607cb858fca58ec0024ed9fd02b5bffe6d875"
@@ -612,6 +645,7 @@ def test_new_floor_requires_all_the_paired_s16_sources(
             "55ce9ca6",
             "63c5fcc7",
             "539596fa",
+            HF135_LP,
         )
         for name in (
             *CORE,
@@ -660,12 +694,13 @@ def test_original_cap_cannot_take_just_one_new_dependency(monkeypatch, name):
     [
         HF25,
         HF31,
-        HF65 | LEGACY_PROTO,
-        BEFORE_HF81 | LEGACY_PROTO,
-        BEFORE_HF84 | LEGACY_PROTO,
-        BEFORE_VF107 | LEGACY_PROTO,
-        BEFORE_HF135 | LEGACY_PROTO,
-        LEGACY_PROTO,
+        BEFORE_HF76,
+        BEFORE_HF81,
+        BEFORE_HF84,
+        BEFORE_VF107,
+        BEFORE_HF135,
+        BEFORE_LP131,
+        {},
     ],
     ids=[
         "090db91b",
@@ -676,6 +711,7 @@ def test_original_cap_cannot_take_just_one_new_dependency(monkeypatch, name):
         "55ce9ca6",
         "63c5fcc7",
         "539596fa",
+        HF135_LP,
     ],
 )
 @pytest.mark.parametrize(
@@ -691,6 +727,10 @@ def test_only_matching_proto_trees_belong_to_each_runtime(
     monkeypatch.setattr(hf, "_source", dict)
     root = study.exp.ROOT
     pins, _ = _view(monkeypatch, overlay)
+    # Start with a known topology, then substitute protocol files explicitly.
+    if overlay == BEFORE_HF76:
+        pins.update({root / _key(name): digest for name, digest in HF65.items()})
+    pins.update({root / name: digest for name, digest in LEGACY_PROTO.items()})
     # The four protocol files must move together. HF25 predates RT55 and
     # HF65 requires all four changed files.
     for name, current in zip(LEGACY_PROTO, choices, strict=True):
@@ -716,6 +756,7 @@ def test_only_matching_proto_trees_belong_to_each_runtime(
         BEFORE_HF84,
         BEFORE_VF107,
         BEFORE_HF135,
+        BEFORE_LP131,
         {},
     ],
     ids=[
@@ -728,6 +769,7 @@ def test_only_matching_proto_trees_belong_to_each_runtime(
         "55ce9ca6",
         "63c5fcc7",
         "539596fa",
+        HF135_LP,
     ],
 )
 @pytest.mark.parametrize(
@@ -852,24 +894,84 @@ def test_rejected_verifier_revisions_match_their_git_trees(
         study._source()
 
 
-@pytest.mark.parametrize("parent", ("original", "hf128"))
-@pytest.mark.parametrize("child", ("absent", "c00130aa", "final"))
-def test_handoff_parent_and_child_are_atomic(monkeypatch, parent, child):
+@pytest.mark.parametrize(
+    "overlay",
+    [
+        {HANDOFF: sha(b"edited")},
+        {HANDOFF: ""},
+        BEFORE_LP131 | {HANDOFF: sha(b"edited")},
+        BEFORE_LP131 | {HF128: sha(b"edited")},
+        {QUIET_MODULES[-1]: ""},
+    ],
+    ids=("parent", "empty", "edited-vf-parent", "edited-vf-child", "empty-ticket"),
+)
+def test_explicit_override_cannot_downgrade_or_restore_a_pin(monkeypatch, overlay):
     monkeypatch.setattr(hf, "_source", dict)
     root = study.exp.ROOT
-    final = study._source()["hf6"]
+    pins, absent = _view(monkeypatch, overlay)
+    assert not absent
+    assert pins == {root / _key(name): value for name, value in overlay.items()}
+    assert all(study.exp.digest(path) == value for path, value in pins.items())
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+
+
+def test_repinning_the_current_handoff_keeps_the_live_tree(monkeypatch):
+    monkeypatch.setattr(hf, "_source", dict)
+    digest = study.exp.digest(study.exp.ROOT / _key(HANDOFF))
+    _view(monkeypatch, {HANDOFF: digest})
+    assert _full_signature(study._source()["hf6"]) == GIT_INVENTORIES[HF135_LP]
+
+
+@pytest.mark.parametrize("overlay", (BEFORE_VF107, BEFORE_HF135), ids=("hf84", "vf107"))
+def test_missing_handoff_tree_rejects_linked_runtime_parent(monkeypatch, overlay):
+    monkeypatch.setattr(hf, "_source", dict)
+    _view(monkeypatch, overlay)
+    folder = study.exp.ROOT / _key(HANDOFF_DIR)
+    assert not folder.exists()
+    original = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda p: p == folder.parent or original(p))
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+
+
+@pytest.mark.parametrize("parent", ("original", "hf128"))
+@pytest.mark.parametrize("child", ("absent", "c00130aa", "final"))
+@pytest.mark.parametrize("lp", (False, True))
+def test_handoff_parent_and_child_are_atomic(monkeypatch, parent, child, lp):
+    monkeypatch.setattr(hf, "_source", dict)
+    root = study.exp.ROOT
+    with monkeypatch.context() as view:
+        _view(view, {} if lp else BEFORE_LP131)
+        final = study._source()["hf6"]
     draft = "00aaaa0c1769f4d3c19e5cbdebef0ca08c4743220258b23ff8522e0834b7544e"
     assert _full_signature(final | {_key(HF128): draft}) == (
-        "50ab303e388e2bf37abb72da4f22d581c4f280a271a71f4238986623e7025450"
+        "fdaf0ce5dd2b67b77dd5886c83013a411a0c3fefc4957e85eab7f9c205258717"
+        if lp
+        else "50ab303e388e2bf37abb72da4f22d581c4f280a271a71f4238986623e7025450"
     )
     pins, absent = _view(monkeypatch, BEFORE_HF135)
+    if lp:
+        del pins[root / _key("runtime.rs")]
+        absent.difference_update(root / _key(n) for n in (*QUIET_DIRS, *QUIET_MODULES))
+        # 235a100b alone was a precursor and cannot be replayed as this build.
+        del final[_key(HF128)]
+        final[_key(HANDOFF)] = BEFORE_HF135[HANDOFF]
+        assert (
+            _full_signature(final)
+            == "df9340b1a6aa80c4aaac5c8ed91276eec7de8a4f6c8233bc7e01590dffe9103c"
+        )
     if parent == "hf128":
         del pins[root / _key(HANDOFF)]
     if child != "absent":
         absent.difference_update(root / _key(n) for n in (HANDOFF_DIR, HF128))
     if child == "c00130aa":
         pins[root / _key(HF128)] = draft
-    valid = {("original", "absent"): "63c5fcc7", ("hf128", "final"): "539596fa"}
+    valid = (
+        {("hf128", "final"): HF135_LP}
+        if lp
+        else {("original", "absent"): "63c5fcc7", ("hf128", "final"): "539596fa"}
+    )
     if ref := valid.get((parent, child)):
         assert _full_signature(study._source()["hf6"]) == GIT_INVENTORIES[ref]
     else:
@@ -878,8 +980,10 @@ def test_handoff_parent_and_child_are_atomic(monkeypatch, parent, child):
 
 
 @pytest.mark.parametrize("mutation", ("link", "extra", "empty", "file"))
-def test_handoff_module_tree_is_closed(monkeypatch, mutation):
+@pytest.mark.parametrize("overlay", (BEFORE_LP131, {}), ids=("hf135", "hf135-lp"))
+def test_handoff_module_tree_is_closed(monkeypatch, mutation, overlay):
     monkeypatch.setattr(hf, "_source", dict)
+    _view(monkeypatch, overlay)
     folder = study.exp.ROOT / _key(HANDOFF_DIR)
     if mutation in ("link", "file"):
         method = "is_symlink" if mutation == "link" else "is_dir"
@@ -900,12 +1004,142 @@ def test_handoff_module_tree_is_closed(monkeypatch, mutation):
 
 
 @pytest.mark.parametrize(
-    "overlay", [pytest.param(pins, id=ref) for ref, pins, _ in _references() if pins]
+    "overlay",
+    [
+        pytest.param(pins, id=ref)
+        for ref, pins, files in _references()
+        if HF128 not in files
+    ],
 )
 def test_unrelated_runtimes_reject_an_orphan_handoff_test(monkeypatch, overlay):
     monkeypatch.setattr(hf, "_source", dict)
     _, absent = _view(monkeypatch, overlay)
     absent.difference_update(study.exp.ROOT / _key(n) for n in (HANDOFF_DIR, HF128))
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+
+
+@pytest.mark.parametrize(
+    "runtime,signature",
+    [
+        pytest.param(
+            PRE_GUARD,
+            "bc810db3f3ca23f10b7fd00fff858f44e61b66d576386e346ca7f59d49dfd26a",
+            id="18fbdbcc",
+        ),
+        pytest.param(
+            LP131_RUNTIME,
+            "40b6e7d0465c8b52e6ce2f8115f7f1ecf1bed9b157d1c3f51f8dc791d518f587",
+            id="ec7ed34a",
+        ),
+    ],
+)
+@pytest.mark.parametrize("handoff", (False, True))
+def test_pre_ticket_revisions_are_not_lp131(monkeypatch, runtime, signature, handoff):
+    monkeypatch.setattr(hf, "_source", dict)
+    info = study._source()["hf6"]
+    files = {
+        k: v for k, v in info.items() if k.startswith("crates/") or k in HF5_DOCUMENTS
+    }
+    files[_key("runtime.rs")] = runtime
+    files[_key(QUIET_MODULES[1])] = PRE_TICKET_TESTS
+    del files[_key(QUIET_MODULES[2])]
+    root = study.exp.ROOT
+    pins, absent = _view(monkeypatch, BEFORE_HF135)
+    absent.difference_update(root / _key(n) for n in (*QUIET_MODULES, *QUIET_DIRS))
+    if handoff:
+        absent.difference_update(root / _key(n) for n in (HANDOFF_DIR, HF128))
+        assert len(files) == 66 and sha(encode(files)) == (
+            "d390a5d080fea1eb46bbc6c045ba494a616698dd1ca6558086df7608fc11e46c"
+            if runtime == PRE_GUARD
+            else "c8cf48032136c49c60060f54b1068eec0988f8f963f247676181b3e676bbb573"
+        )
+    else:
+        del files[_key(HF128)]
+        files[_key(HANDOFF)] = BEFORE_HF135[HANDOFF]
+        assert len(files) == 65 and sha(encode(files)) == signature
+    pins.update({root / key: digest for key, digest in files.items()})
+    folder = root / _key(QUIET_DIRS[0])
+    original = Path.iterdir
+    monkeypatch.setattr(
+        Path,
+        "iterdir",
+        lambda p: iter([folder / "tests.rs"]) if p == folder else original(p),
+    )
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+
+
+@pytest.mark.parametrize("handoff", (False, True))
+def test_lp131_rejects_tickets_before_revocation_coverage(monkeypatch, handoff):
+    monkeypatch.setattr(hf, "_source", dict)
+    inventory = study._source()["hf6"]
+    # Git 32cf13f8 has the same runtime and paths, but predates LP134-T.
+    key = _key("runtime/quiet_context/tests/tickets.rs")
+    old = "5ffd38a1c5439e5cad56438f10cdea8e4ba7a67f65fbccd6a3409a1435c758d6"
+    if not handoff:
+        del inventory[_key(HF128)]
+        inventory[_key(HANDOFF)] = BEFORE_HF135[HANDOFF]
+    assert _full_signature(inventory | {key: old}) == (
+        "2befecb2614bfcf6cc84fc05142e2a3433cc7e5116774806314b1be9b3a892f6"
+        if handoff
+        else "ca56a95ad5fb18ab18712985152a3dad9eb44edd8df98045d5b7d815cd76dcbc"
+    )
+    pins, absent = _view(monkeypatch, {} if handoff else BEFORE_HF135)
+    if not handoff:
+        del pins[study.exp.ROOT / _key("runtime.rs")]
+        absent.difference_update(
+            study.exp.ROOT / _key(n) for n in (*QUIET_MODULES, *QUIET_DIRS)
+        )
+    pins[study.exp.ROOT / key] = old
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+
+
+def test_lp131_rejects_permuted_modules(monkeypatch):
+    monkeypatch.setattr(hf, "_source", dict)
+    paths = tuple(study.exp.ROOT / _key(name) for name in QUIET_MODULES)
+    digests = tuple(map(study.exp.digest, paths))
+    pins, _ = _view(monkeypatch, {})
+    for order in permutations(digests):
+        if order != digests:
+            pins.update(zip(paths, order, strict=True))
+            with pytest.raises(Invalid, match="hf6_raw"):
+                study._source()
+
+
+@pytest.mark.parametrize("name", QUIET_DIRS)
+@pytest.mark.parametrize("mutation", ("extra", "link", "missing"))
+def test_lp131_requires_closed_module_tree(monkeypatch, name, mutation):
+    monkeypatch.setattr(hf, "_source", dict)
+    folder = study.exp.ROOT / _key(name)
+    if mutation == "extra":
+        original = Path.iterdir
+        monkeypatch.setattr(
+            Path,
+            "iterdir",
+            lambda p: iter([*original(p), p / "extra.rs"])
+            if p == folder
+            else original(p),
+        )
+    else:
+        method = "is_symlink" if mutation == "link" else "is_dir"
+        original = getattr(Path, method)
+        monkeypatch.setattr(
+            Path, method, lambda p: mutation == "link" if p == folder else original(p)
+        )
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+
+
+@pytest.mark.parametrize("name", (QUIET_MODULES[0], QUIET_DIRS[0]))
+@pytest.mark.parametrize(
+    "ref,overlay", [(ref, overlay) for ref, overlay, _ in _references() if overlay]
+)
+def test_earlier_trees_cannot_retain_lp131_sources(monkeypatch, name, ref, overlay):
+    monkeypatch.setattr(hf, "_source", dict)
+    _, absent = _view(monkeypatch, overlay)
+    absent.remove(study.exp.ROOT / _key(name))
     with pytest.raises(Invalid, match="hf6_raw"):
         study._source()
 
@@ -940,7 +1174,8 @@ def test_cap_and_margin_match_independent_git_inventories(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "current,earlier", [("63c5fcc7", "55ce9ca6"), ("539596fa", "63c5fcc7")]
+    "current,earlier",
+    [("63c5fcc7", "55ce9ca6"), ("539596fa", "63c5fcc7"), (HF135_LP, "539596fa")],
 )
 def test_cli_with_doubles_reuse_and_verified_without_engine(
     request, monkeypatch, capsys, current, earlier
@@ -999,6 +1234,9 @@ def test_cli_with_doubles_reuse_and_verified_without_engine(
     assert (previous / "peaks.f32le").read_bytes() == (out / "peaks.f32le").read_bytes()
     inventory = report["source"]["hf6"]
     assert _full_signature(inventory) == GIT_INVENTORIES[current]
+    if current == HF135_LP:
+        for name in QUIET_MODULES:
+            del inventory[_key(name)]
     if current == "539596fa":
         del inventory[_key(HF128)]
         inventory[_key(HANDOFF)] = BEFORE_HF135[HANDOFF]
@@ -1031,6 +1269,7 @@ def test_cli_with_doubles_reuse_and_verified_without_engine(
         BEFORE_HF81,
         BEFORE_HF84,
         BEFORE_VF107,
+        *((BEFORE_HF135,) if current == HF135_LP else ()),
     ):
         with monkeypatch.context() as prior:
             _view(prior, overlay)
