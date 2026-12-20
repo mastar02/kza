@@ -530,7 +530,7 @@ def _key(name):
     )
 
 
-# Only exact historical pin sets may hide files from the current tree.
+# Only exact historical pin sets prepopulate absences in the current tree.
 # Explicit mutations stay visible, including empty or invalid pins.
 _LAYOUTS = {frozenset(pins.items()): files for _, pins, files in _references()}
 
@@ -554,14 +554,19 @@ def _view(monkeypatch, overlay):
         if HF128 not in files:
             pins.setdefault(root / _key(HANDOFF), BEFORE_HF135[HANDOFF])
             absent.update(root / _key(name) for name in (HANDOFF_DIR, HF128))
-        children = Path.iterdir
-        monkeypatch.setattr(
-            Path, "iterdir", lambda p: (c for c in children(p) if c not in absent)
-        )
-        exists, regular, directory = Path.exists, Path.is_file, Path.is_dir
-        monkeypatch.setattr(Path, "is_dir", lambda p: p not in absent and directory(p))
-        monkeypatch.setattr(Path, "exists", lambda p: p not in absent and exists(p))
-        monkeypatch.setattr(Path, "is_file", lambda p: p not in absent and regular(p))
+
+    # Every overlay supports later changes to absent. Keep real links
+    # visible so simulated absence cannot bypass a source check.
+    def visible(path):
+        return path not in absent or path.is_symlink()
+
+    def present(check):
+        return lambda path, **kwargs: visible(path) and check(path, **kwargs)
+
+    children = Path.iterdir
+    monkeypatch.setattr(Path, "iterdir", lambda p: filter(visible, children(p)))
+    for name in ("is_dir", "exists", "is_file"):
+        monkeypatch.setattr(Path, name, present(getattr(Path, name)))
     return pins, absent
 
 
@@ -958,6 +963,57 @@ def test_repinning_the_current_handoff_keeps_the_live_tree(monkeypatch):
     digest = study.exp.digest(study.exp.ROOT / _key(HANDOFF))
     _view(monkeypatch, {HANDOFF: digest})
     assert _full_signature(study._source()["hf6"]) == GIT_INVENTORIES[HF144]
+
+
+def test_noncanonical_view_tracks_late_absences_and_restores_source(monkeypatch):
+    monkeypatch.setattr(hf, "_source", dict)
+    source = study._source()["hf6"]
+    overlay = {HANDOFF: source[_key(HANDOFF)]}
+    assert frozenset(overlay.items()) not in _LAYOUTS
+    _, absent = _view(monkeypatch, overlay)
+    assert not absent
+    assert study._source()["hf6"] == source
+
+    child = study.exp.ROOT / _key(HF128)
+    folder = child.parent
+    absent.add(child)
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+    assert not child.exists() and not child.is_file()
+    assert child not in folder.iterdir()
+    absent.add(folder)
+    assert not folder.exists() and not folder.is_dir()
+    assert folder not in folder.parent.iterdir()
+
+    absent.clear()
+    assert study._source()["hf6"] == source
+
+
+@pytest.mark.parametrize(
+    "overlay", ({}, {HANDOFF: sha(b"synthetic")}), ids=("live", "partial")
+)
+def test_view_keeps_real_links_visible_in_simulated_absences(
+    monkeypatch, tmp_path, overlay
+):
+    monkeypatch.setattr(study.exp, "ROOT", tmp_path)
+    base = tmp_path / NATIVE
+    folder = base / HANDOFF_DIR
+    folder.mkdir(parents=True)
+    (base / HF128).write_bytes(b"child")
+    _, absent = _view(monkeypatch, overlay)
+    runtime = {_key("runtime.rs"): HF144_RUNTIME}
+    bound = runtime.copy()
+    study._bind_handoff(base, bound)
+    assert bound == runtime | {_key(HF128): sha(b"child")}
+
+    # The same valid child now sits behind a directory link.
+    target = folder.rename(tmp_path / "target")
+    folder.symlink_to(target, target_is_directory=True)
+    absent.add(folder)
+    assert folder.is_symlink() and folder.exists() and folder.is_dir()
+    assert folder in folder.parent.iterdir()
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._bind_handoff(base, runtime)
 
 
 @pytest.mark.parametrize("overlay", (BEFORE_VF107, BEFORE_HF135), ids=("hf84", "vf107"))
