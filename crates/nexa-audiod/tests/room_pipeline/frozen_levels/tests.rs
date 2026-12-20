@@ -53,6 +53,31 @@ async fn a_settled_final_half_frame_does_not_admit_a_longer_utterance() {
 }
 
 #[tokio::test]
+async fn a_second_wake_reuses_the_first_opportunity_but_is_not_a_passive_reply() {
+    let frames: Vec<_> = (0..100)
+        .map(|i| {
+            let (power, vad) = if (14..=37).contains(&i) || (52..=75).contains(&i) {
+                (3800 + i, 0.91)
+            } else {
+                (20 + i, 0.01)
+            };
+            (power, vad, if i == 24 || i == 61 { 0.9 } else { 0. }, 0.)
+        })
+        .collect();
+    let slot = fixture(&frames);
+    for enabled in [false, true] {
+        let r = tokio::time::timeout(Duration::from_secs(6), run(slot.clone(), enabled))
+            .await
+            .unwrap();
+        assert_eq!(r["published"], 2);
+        assert_eq!(r["followups"], 0);
+        assert!(r["clips"][0]["parent"].is_null());
+        assert_eq!(r["clips"][1]["parent"], 0);
+        assert_eq!(r["clips"][1]["kind"], UtteranceKind::Command as i32);
+    }
+}
+
+#[tokio::test]
 async fn a_follow_up_keeps_its_parent_without_becoming_a_new_wake() {
     let frames: Vec<_> = (0..84)
         .map(|i| {
