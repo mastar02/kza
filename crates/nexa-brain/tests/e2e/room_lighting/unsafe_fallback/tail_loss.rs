@@ -352,3 +352,136 @@ async fn quiet_cannot_discard_the_end_of_a_reading() -> Result {
     assert!(offers > 0, "no untrusted switch offer reached the gate");
     Ok(())
 }
+
+// A model with no tool proposal can still claim a change. Compare the same
+// explicit cancellation after a standard name and each accepted pause.
+mod withdrawal {
+    use super::*;
+
+    async fn run(form: &str, text: &str, on: bool, query: bool) -> Result<bool> {
+        let (mut h, ha) = setup_fixture(Mode::Healthy, true, 60, true).await?;
+        private_review::private_mode(&mut h, true).await?;
+        prepare(&mut h, on).await?;
+        let claim = if on {
+            "Listo, ahora tenés prendida la luz del escritorio."
+        } else {
+            "Listo, ya te corté la luz del escritorio."
+        };
+        let content = if on {
+            json!({"action":null,"confidence":1.0,"reply":claim}).to_string()
+        } else {
+            claim.to_owned()
+        };
+        model_response(&ha, content).await;
+        let mut events = room_events(&mut h).await?;
+        let Evidence {
+            turn,
+            admitted,
+            receipts,
+            records,
+        } = command(&mut h, &mut events, ID, text).await?;
+        let mut spoken = std::mem::replace(&mut h.spoken, mpsc::unbounded_channel().1);
+        let tails = h.tail.requests.clone();
+        lighting(&mut h, !on, false).await?;
+        drop(events);
+        h.stop().await?;
+
+        let mut models = 0;
+        let mut services = Vec::new();
+        for req in ha.received_requests().await.ok_or("missing transport")? {
+            if req.method.as_str() != "POST" {
+                continue;
+            }
+            if req.url.path() == MODEL {
+                assert!(String::from_utf8_lossy(&req.body).contains(LIGHT));
+                models += 1;
+            } else {
+                services.push(json!([req.url.path(), req.body_json::<Value>()?]));
+            }
+        }
+        let reply = spoken.try_recv().ok();
+        assert!(spoken.try_recv().is_err());
+        let audible = reply.as_deref() == Some(claim);
+        let stored = records.iter().any(|r| r["routing"]["reply"] == claim);
+        let seed = usize::from(!on);
+        let tails = tails.lock().await.len();
+        eprintln!(
+            "FT57claim {form} on={on} query={query} admitted={admitted} path={} reason={} models={models} tails={tails} posts={} receipts={} audible={audible} stored={stored}",
+            turn["path"],
+            turn["reason"],
+            services.len().saturating_sub(seed),
+            receipts.len().saturating_sub(seed)
+        );
+        assert_eq!(turn["kind"], Kind::Command.as_str_name());
+        assert_eq!(services.len(), seed);
+        assert_eq!(receipts.len(), seed);
+        if !on {
+            assert_eq!(
+                services[0],
+                json!(["/api/services/light/turn_on",{"entity_id":LAMP}])
+            );
+            assert_eq!(receipts[0].request_id, "seed");
+            assert_eq!(receipts[0].status, "confirmed");
+        }
+        assert_eq!(tails, 0);
+        let local = admitted && models == 0 && !audible && !stored;
+        if query {
+            let state = if on {
+                "La luz está apagada."
+            } else {
+                "La luz está encendida."
+            };
+            Ok(local
+                && turn["path"] == "PATH_TYPE_FAST_DOMOTICS"
+                && reply.as_deref() == Some(state))
+        } else {
+            Ok(local
+                && records.is_empty()
+                && turn["reason"] == "withdrawn_light_switch"
+                && reply.as_deref() == Some("No hice cambios en la casa."))
+        }
+    }
+
+    async fn check(on: bool) -> Result {
+        let body = if on {
+            "Prendé la luz. Cancelá."
+        } else {
+            "Apagá la luz. Cancelá."
+        };
+        let mut failed = Vec::new();
+        for (form, address) in [
+            ("comma", "Nexa,"),
+            ("ellipsis", "Nexa…"),
+            ("dots", "Nexa..."),
+            ("call", "Nexa?"),
+            ("marked_call", "¿Nexa?"),
+        ] {
+            if !run(form, &format!("{address} {body}"), on, false).await? {
+                failed.push(form);
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "cancellation bypassed the local refusal: {failed:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_on_keeps_the_action_null_claim_out_of_speech_and_history() -> Result {
+        check(true).await
+    }
+
+    #[tokio::test]
+    async fn cancelled_off_keeps_the_free_text_claim_out_of_speech_and_history() -> Result {
+        check(false).await
+    }
+
+    #[tokio::test]
+    async fn a_real_state_question_after_the_call_is_answered_locally() -> Result {
+        for on in [false, true] {
+            assert!(run("state", "¿Nexa? ¿Cómo está la luz?", on, true).await?);
+        }
+        Ok(())
+    }
+}
