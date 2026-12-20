@@ -168,10 +168,13 @@ HF84_INVENTORY = "4f71c0d8bcef4e5ada4556ed1cae9ccae6b42b740dea8b97a3b8a14a71fe14
 # to HF84. The synthetic HF6 windows do not exercise verifier scheduling.
 VF107_RUNTIME = "846e46fc3ae6ebaa2c873e19cecde8b1cf00da200c0da4af734951a28399217d"
 VF107_INVENTORY = "290ebdf3d41d10677a807300051dcf64b1fe2f2544c32bd13be4ae534c99b412"
+# 539596fa changes only primary_handoff_tests and its new HF128 child in
+# HF6's scope. This binds these inputs, not unrelated tests or the checkout.
+HF135_INVENTORY = "2ca12ef68a6ce083fe59118b5ba0208594197602e732d9a8b7536d35b1e7b01f"
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
     HF81_RUNTIME: (HF81_INVENTORY, HF84_INVENTORY),
-    VF107_RUNTIME: (VF107_INVENTORY,),
+    VF107_RUNTIME: (VF107_INVENTORY, HF135_INVENTORY),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -228,6 +231,22 @@ PATTERN = r"hf6-phase-[a-z0-9-]{1,48}"
 def _raw_pin(path):
     require(path.is_file() and not path.is_symlink(), "hf6_raw")
     return exp.digest(path)
+
+
+def _bind_handoff(base, baseline):
+    folder = base / "runtime/primary_handoff_tests"
+    require(not folder.is_symlink(), "hf6_raw")
+    if not folder.exists():
+        return
+    module = folder / "hf128.rs"
+    require(
+        baseline.get("crates/nexa-audiod/src/runtime.rs") == VF107_RUNTIME
+        and not folder.parent.is_symlink()
+        and folder.is_dir()
+        and set(folder.iterdir()) == {module},
+        "hf6_raw",
+    )
+    baseline[module.relative_to(exp.ROOT).as_posix()] = _raw_pin(module)
 
 
 def _bind_capped(base, baseline, after_cut, *, hf65):
@@ -307,14 +326,6 @@ def _source():
         for path, pin in expected.items():
             require(_raw_pin(path) == pin, "hf6_raw")
             baseline[path.relative_to(exp.ROOT).as_posix()] = pin
-        if signature in (CAPPED_BASE, HF65_BASE):
-            _bind_capped(
-                base,
-                baseline,
-                expected[runtime] == AFTER_CUT_RUNTIME
-                or expected[runtime] in AFTER_HF65,
-                hf65=signature == HF65_BASE,
-            )
     elif signature in (SOFT_BASE, SOFT_VOICE_BASE):
         channel = base / "channel_comparison.rs"
         key = channel.relative_to(exp.ROOT).as_posix()
@@ -322,6 +333,15 @@ def _source():
         require(baseline[key] == SOFT_CHANNEL, "hf6_channel")
     else:
         require(signature in BASES, "hf6_hf5")
+    _bind_handoff(base, baseline)
+    if signature in (CAPPED_BASE, HF65_BASE):
+        revision = baseline["crates/nexa-audiod/src/runtime.rs"]
+        _bind_capped(
+            base,
+            baseline,
+            revision == AFTER_CUT_RUNTIME or revision in AFTER_HF65,
+            hf65=signature == HF65_BASE,
+        )
     runners = (
         exp.LAB / n
         for n in (
