@@ -54,7 +54,8 @@ message TranscribeRequest {
   bool include_trial_voice = 9;
   // Private REVIEW only, after wake replay and both rates. Never live evidence.
   bool include_literal_probe = 10;
-  // Explicit opt-in for a private REVIEW with rates and the literal probe.
+  // Private REVIEW only. Version 1 requires both rates and the literal
+  // probe request and 5120..64000 original samples (at most four seconds).
   SpanishPairRecipe spanish_pair_recipe = 11;
 }
 
@@ -97,7 +98,7 @@ enum SpanishPairRecipe {
 
 message SpanishPair {
   SpanishPairRecipe recipe = 1;
-  optional uint32 samples = 2; // original mono 16 kHz, 5120..109440, no neighbouring PCM
+  optional uint32 samples = 2; // unpadded mono 16 kHz count, within the negotiated limit
   SpanishMarks plain = 3;
   SpanishMarks lead160 = 4; // exactly the original, prefixed by 2560 digital zeros
 }

@@ -13,6 +13,18 @@ macro_rules! redact {
 }
 
 redact!(
+    v1::TranscribeRequest,
+    v1::TranscribeResponse,
+    v1::WakeReplay,
+    v1::WakeRates,
+    v1::TrialVoice,
+    v1::LiteralProbe,
+    v1::SpanishPair,
+    v1::SpanishMarks,
+);
+
+#[cfg(feature = "private-pair")]
+redact!(
     v1::ReviewFrame,
     v1::review_frame::Body,
     v1::ReviewDirective,
@@ -24,7 +36,7 @@ redact!(
     v1::ReviewIncomplete,
 );
 
-#[cfg(test)]
+#[cfg(all(test, feature = "private-pair"))]
 mod tests {
     use crate::v1::{
         ReviewDirective, ReviewFetch, ReviewFrame, ReviewGrant, ReviewHello, ReviewSealed,
@@ -93,6 +105,64 @@ mod tests {
         check(reply.clone())?;
         check(ReviewFrame {
             body: Some(Frame::Sealed(reply)),
+        })
+    }
+}
+
+#[cfg(test)]
+mod recognition {
+    use crate::v1::{
+        LiteralProbe, SpanishMarks, SpanishPair, TranscribeRequest, TranscribeResponse, TrialVoice,
+        WakeRates, WakeReplay,
+    };
+    use prost::Message;
+
+    fn redacted<T: Message + PartialEq + Default>(v: T) -> Result<(), prost::DecodeError> {
+        let r = T::decode(v.encode_to_vec().as_slice())?;
+        assert_eq!(v, r);
+        assert_eq!(format!("{r:?}"), "[private review]");
+        assert_eq!(format!("{r:#?}"), "[private review]");
+        Ok(())
+    }
+
+    #[test]
+    fn never_log_source_audio_words_or_diagnostic_codes() -> Result<(), prost::DecodeError> {
+        let marks = SpanishMarks {
+            address: Some(2),
+            caution: Some(0),
+            target: Some(1),
+            action: Some(2),
+        };
+        redacted(marks)?;
+        let pair = SpanishPair {
+            recipe: 1,
+            samples: Some(64000),
+            plain: Some(marks),
+            lead160: Some(SpanishMarks {
+                address: Some(0),
+                caution: Some(0),
+                target: Some(0),
+                action: Some(0),
+            }),
+        };
+        redacted(pair)?;
+        redacted(TrialVoice::default())?;
+        redacted(LiteralProbe::default())?;
+        redacted(WakeRates::default())?;
+        let replay = WakeReplay {
+            spanish_pair: Some(pair),
+            ..Default::default()
+        };
+        redacted(replay.clone())?;
+        redacted(TranscribeRequest {
+            pcm_f32le: vec![1, 2, 3, 4],
+            hotwords: "fixture".into(),
+            ..Default::default()
+        })?;
+        redacted(TranscribeResponse {
+            text: "fixture".into(),
+            wake_replay: Some(replay),
+            ..Default::default()
         })
     }
 }
