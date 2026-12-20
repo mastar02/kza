@@ -1,4 +1,4 @@
-"""VD60-U / VD61-U / LP134 / LP138. Numeric signals and the VD54-R receipt doubles only."""
+"""VD60-U / VD61-U / LP134 / LP138 / PJ146. Numeric signals and the VD54-R receipt doubles only."""
 
 from copy import deepcopy
 import json
@@ -26,6 +26,7 @@ campaign = original.campaign
 source = receipts.source
 trial = receipts.trial
 references = receipts.references
+PJ87_VERSIONS = ("61", "134", "138", "65")
 
 
 def _folder(root, i, version):
@@ -67,8 +68,8 @@ def test_cli_versions_and_only_authenticated_b_observes_new_vocabulary(
         return default(*args)
 
     monkeypatch.setattr(vd, "analyze", observe)
-    for version in ("61", "60", "134", "138"):
-        updated = version in ("61", "134", "138")
+    for version in ("60", *PJ87_VERSIONS):
+        updated = version in PJ87_VERSIONS
         pins = _split(root, old, version)
         out = _output(root, version)
         argv = _args(root, version, pins)
@@ -109,7 +110,7 @@ def test_cli_versions_and_only_authenticated_b_observes_new_vocabulary(
 
 
 def test_exact_synthetic_builds_and_reply_policies():
-    assert lab.TARGETS.keys() == lab._ORACLES.keys() == {"60", "61", "134", "138"}
+    assert lab.TARGETS.keys() == lab._ORACLES.keys() == {"60", *PJ87_VERSIONS}
     assert lab.TARGETS["138"] == dict(
         git="5a6aee49158b896b54dac5cdc4af841f3e0e1c26",
         sha256="d44320dd0fb886aa513df37f720bb5f74e1502959d847bd8a4a5380810dc1687",
@@ -129,6 +130,7 @@ def test_exact_synthetic_builds_and_reply_policies():
         ("134", "60"),
         ("138", "134"),
         ("134", "138"),
+        ("65", "138"),
     ],
 )
 @pytest.mark.parametrize(
@@ -174,7 +176,8 @@ def test_individually_valid_batches_cannot_mix_builds_sides_or_orders(
 
 
 @pytest.mark.parametrize(
-    "version,other", [("134", "61"), ("138", "134"), ("134", "138")]
+    "version,other",
+    [("134", "61"), ("138", "134"), ("134", "138"), ("138", "65"), ("65", "138")],
 )
 def test_sealed_series_cannot_be_relabelled(campaign, version, other):
     root, old = campaign
@@ -204,12 +207,14 @@ def test_cli_is_closed_to_target_and_version_overrides(campaign, capsys):
     root, old = campaign
     for version in (
         61,
+        65,
         134,
         138,
         True,
         None,
         "131",
         "061",
+        "065",
         "0134",
         "0138",
         "lp138",
@@ -219,6 +224,9 @@ def test_cli_is_closed_to_target_and_version_overrides(campaign, capsys):
     ):
         with pytest.raises(Invalid, match="vd_release_version"):
             lab.run(root, version, old)
+    with pytest.raises(SystemExit) as err:
+        lab.main(_args(root, "065", old))
+    assert err.value.code == 2
     argv = _args(root, "60", old)
     for extra in (
         ["--version", "61"],
@@ -350,8 +358,8 @@ def test_full_paired_totals_do_not_hide_equal_gains_and_losses(
         root = Path(tmp)
         old = _guide_batches(root, references, monkeypatch)
         texts = _phrases(c for _, c, _, _ in vd._grid())
-        for version in ("60", "61", "134", "138"):
-            updated = version in ("61", "134", "138")
+        for version in ("60", *PJ87_VERSIONS):
+            updated = version in PJ87_VERSIONS
             pins = _split(root, old, version)
             pin = lab.run(root, version, pins)
             out = _output(root, version)
