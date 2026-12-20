@@ -67,6 +67,9 @@ async fn vf148_a_subject_correction_or_question_never_confirms_a_plural_switch()
     let before = h.tail.requests.lock().await.len();
     let vetoes = [
         "Nexa… ¿apagame las luces del escritorio, por favor?",
+        "¿Nexa, ¿apagame las luces del escritorio, por favor?",
+        "Nexa… ¿¿apagame las luces del escritorio, por favor?",
+        "¿¿Nexa, apagame las luces del escritorio, por favor?",
         "Nexa… ella apaga las luces del escritorio, por favor.",
         "Nexa… apagame, no, prendeme las luces del escritorio, por favor.",
         "Nexa… apagame las luces del escritorio, digo, las del living.",
@@ -136,23 +139,33 @@ async fn vf148_a_pause_keeps_verified_plural_state_questions_read_only() -> Resu
             let mut clip = multi_rate_clip(&h, &id, shadow);
             clip.wake_score = wake;
             h.capture_clip(primary, clip).await?;
-            let turn: Value =
-                serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
-            assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
-            assert!(turn["executed_entity"].is_null() && turn["executed_status"].is_null());
-            assert_eq!(turn["admitted"], true, "{id}");
-            assert_eq!(turn["reason"], "verified_multi_rate_query", "{id}");
-            assert_eq!(turn["multi_rate_gate"], "matched", "{id}");
-            assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS", "{id}");
-            assert_eq!(receive(&mut h.spoken).await?, "La luz está apagada.");
-            h.playback().await?;
+            status_answer(&mut h, &mut events, &id).await?;
         }
         finish_read_only(h, ha).await?;
     }
     Ok(())
 }
 
+async fn status_answer(
+    h: &mut Harness,
+    events: &mut tonic::Streaming<v1::LiveRuntimeEvent>,
+    id: &str,
+) -> Result {
+    let turn: Value = serde_json::from_str(&event(events, Event::Turn, id).await?.payload_json)?;
+    assert_eq!(turn["kind"], Kind::MultiRateWake.as_str_name(), "{id}");
+    assert_eq!(turn["admitted"], true, "{id}");
+    assert_eq!(turn["reason"], "verified_multi_rate_query", "{id}");
+    assert_eq!(turn["multi_rate_gate"], "matched", "{id}");
+    assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS", "{id}");
+    assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+    assert!(turn["executed_entity"].is_null() && turn["executed_status"].is_null());
+    assert_eq!(receive(&mut h.spoken).await?, "La luz está apagada.");
+    h.playback().await?;
+    Ok(())
+}
+
 async fn finish_read_only(mut h: Harness, ha: MockServer) -> Result {
+    assert!(h.played.try_recv().is_err());
     assert!(h.tail.requests.lock().await.is_empty());
     assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
     verify_lamp(&mut h, false).await?;
@@ -163,7 +176,32 @@ async fn finish_read_only(mut h: Harness, ha: MockServer) -> Result {
     Ok(())
 }
 
-// VF149. A yes/no question requires both question marks on each reading.
+#[tokio::test]
+async fn vf157_only_the_direct_polar_read_can_use_an_unmarked_verifier() -> Result {
+    let (mut h, ha) = setup_fixture(Mode::Healthy, true, 60, true).await?;
+    let mut events = room_events(&mut h).await?;
+    let direct = "Nexa, ¿Están apagadas las luces del escritorio?";
+    let outer = "¿Nexa, están apagadas las luces del escritorio?";
+    let unmarked = "Nexa, están apagadas las luces del escritorio";
+    // Without a paused vocative the existing read-only path requires
+    // explicit marks on the primary only. Swapping the readers matters.
+    h.capture_clip(direct, multi_rate_clip(&h, "direct", unmarked))
+        .await?;
+    status_answer(&mut h, &mut events, "direct").await?;
+    for (id, a, b) in [
+        ("reversed", unmarked, direct),
+        ("outer", outer, unmarked),
+        ("verifier", unmarked, outer),
+        ("neither", unmarked, unmarked),
+    ] {
+        h.clock.advance(12);
+        h.capture_clip(a, multi_rate_clip(&h, id, b)).await?;
+        verify_turn(&mut events, id, false).await?;
+    }
+    finish_read_only(h, ha).await
+}
+
+// VF149. A paused yes/no question requires both marks on each reading.
 // Keep at least one paused name in every pair, including swapped readings.
 #[tokio::test]
 async fn vf149_a_paused_state_question_cannot_borrow_marks_or_its_meaning() -> Result {
@@ -204,6 +242,10 @@ async fn vf149_a_paused_state_question_cannot_borrow_marks_or_its_meaning() -> R
         "¡Nexa, están apagadas las luces del escritorio!",
         "¿Nexa, están apagadas las luces del escritorio!",
         "¿Nexa, ¿están apagadas las luces del escritorio??",
+        "¿Nexa, ¿están apagadas las luces del escritorio?",
+        "¿¿Nexa, están apagadas las luces del escritorio?",
+        "¿Nexa… están apagadas las luces del escritorio?",
+        "¿Nexa, están apagadas las luces del escritorio? Apagalas.",
         "Nexa, están apagadas las luces del escritorio.",
         "¿Nexa, están apagadas las luces del living?",
         "¿Nexa, apagá las luces del escritorio?",
@@ -217,8 +259,21 @@ async fn vf149_a_paused_state_question_cannot_borrow_marks_or_its_meaning() -> R
         "¿Nexa? ¿Apagá las luces del escritorio?",
         "Nexa? ¿Prendé las luces?",
     ];
+    // Keep the same words on both sides so the disagreement veto cannot
+    // mask a failure to check the opening or final mark of an open question.
+    let broken_open = [
+        "¿Nexa, ¿cómo están las luces del escritorio?",
+        "¿Nexa, cómo están las luces del escritorio!",
+        "¿Nexa, cómo están las luces del escritorio",
+        "Nexa… ¿¿Cómo están las luces del escritorio?",
+    ];
     let denied = crossed
         .flat_map(|(a, b)| [(a, b), (b, a)])
+        .chain(
+            broken_open
+                .into_iter()
+                .flat_map(|s| [(open, s), (s, open), (s, s)]),
+        )
         .chain([(outer, opposite), (opposite, outer)])
         .chain(
             malformed
@@ -320,6 +375,11 @@ async fn vf151_alternate_stops_preserve_local_status_reads_in_both_orders() -> R
             "Nexa, cómo están las luces del escritorio por favor",
         ),
         (outside, inside),
+        (
+            "¿Nexa, cómo están las luces del escritorio?",
+            "Nexa… ¿Cómo están las luces del escritorio?",
+        ),
+        ("¿NEXA,  están apagadas las luces del escritorio?", inside),
     ]
     .into_iter()
     .flat_map(|(a, b)| [(a, b), (b, a), (a, a)])
@@ -329,16 +389,7 @@ async fn vf151_alternate_stops_preserve_local_status_reads_in_both_orders() -> R
         let id = format!("state-form-{i}");
         h.capture_clip(primary, multi_rate_clip(&h, &id, shadow))
             .await?;
-        let turn: Value =
-            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
-        assert_eq!(turn["admitted"], true, "{id}");
-        assert_eq!(turn["reason"], "verified_multi_rate_query", "{id}");
-        assert_eq!(turn["multi_rate_gate"], "matched", "{id}");
-        assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS", "{id}");
-        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
-        assert!(turn["executed_entity"].is_null() && turn["executed_status"].is_null());
-        assert_eq!(receive(&mut h.spoken).await?, "La luz está apagada.");
-        h.playback().await?;
+        status_answer(&mut h, &mut events, &id).await?;
     }
     finish_read_only(h, ha).await?;
     Ok(())
