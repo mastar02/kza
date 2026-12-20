@@ -5,6 +5,8 @@ use super::*;
 use nexa_household::Clock;
 
 const STOP: &str = "Nexa, no apagues la luz.";
+const EXCLAIMED: &str = "¡Nexa! No apagues la luz.";
+const REJECTED: &str = "non_immediate:negation";
 const WITHDRAWN: &str = "withdrawn_pending_light";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -15,6 +17,14 @@ enum Arrival {
     Cut,
     OtherEpoch,
     WithoutGrant,
+    Contested,
+    Ambiguous,
+    Continued,
+    Verifier,
+    Latency,
+    WeakWake,
+    SameStamp,
+    Age(u64),
 }
 
 fn direct(id: &str) -> v1::AudioUtterance {
@@ -60,6 +70,9 @@ async fn observe(label: &str, source: Arrival, text: &str, shadow: &str) -> Resu
         60,
         true,
         |cfg| {
+            if source == Arrival::Verifier {
+                cfg.core.audio.parakeet_model = "stt/fixture".into();
+            }
             if !granted {
                 cfg.ha_controls.room_lighting.remove("escritorio");
                 for id in [LIGHT, LAMP] {
@@ -98,7 +111,11 @@ async fn observe(label: &str, source: Arrival, text: &str, shadow: &str) -> Resu
     let frame = receive(&mut h.played).await?;
     h.clock.advance(3);
     h.tail.answer("b", v1::CommandTailState::Quiet).await;
-    h.capture_clip(OFF, direct("b")).await?;
+    let mut switch = direct("b");
+    if source == Arrival::Verifier {
+        switch.parakeet_shadow_text = OFF.into();
+    }
+    h.capture_clip(OFF, switch).await?;
     let b: Value = serde_json::from_str(&event(&mut events, Event::Turn, "b").await?.payload_json)?;
     assert_eq!(b["admitted"], true);
     assert_eq!(b["path"], "PATH_TYPE_FAST_DOMOTICS");
@@ -108,11 +125,22 @@ async fn observe(label: &str, source: Arrival, text: &str, shadow: &str) -> Resu
 
     // Separate captures, same epoch unless deliberately changed. The test
     // clock advances independently of the held cancellation acknowledgement.
-    h.clock.advance(3);
+    if source != Arrival::SameStamp {
+        h.clock.advance(3);
+    }
     let mut c = direct("c");
     c.parakeet_shadow_text = shadow.into();
     match source {
-        Arrival::Desk | Arrival::WithoutGrant => (),
+        Arrival::Desk
+        | Arrival::WithoutGrant
+        | Arrival::Verifier
+        | Arrival::SameStamp
+        | Arrival::Age(_) => (),
+        Arrival::Contested => c.uncontested_wake = false,
+        Arrival::WeakWake => c.wake_score = 0.,
+        Arrival::Ambiguous => c.ambiguous_source = true,
+        Arrival::Continued => c.continues_segment = true,
+        Arrival::Latency => c.parakeet_latency_ms = 1,
         Arrival::Living => c.room_id = "living".into(),
         Arrival::Cut => c.leading_speech_cut = true,
         Arrival::OtherEpoch => c.capture_epoch += 1,
@@ -125,11 +153,30 @@ async fn observe(label: &str, source: Arrival, text: &str, shadow: &str) -> Resu
         }
     }
     let room = c.room_id.clone();
-    h.capture_clip(text, c).await?;
+    if let Arrival::Age(age) = source {
+        c.captured_at_unix_ms = u64::try_from(h.clock.now())?;
+        c.audio_start_bound_unix_ms = c.captured_at_unix_ms - 2_001;
+        c.rms = 0.3;
+        c.follow_up_of = "b".into();
+        h.clock.advance_ms(i64::try_from(age)?);
+        let read = v1::TranscribeResponse {
+            text: text.into(),
+            avg_logprob: -0.1,
+            compression_ratio: 1.1,
+            no_speech_prob: 0.01,
+            ..Default::default()
+        };
+        h.capture_scripted_at(c, 40960, vec![read]).await?;
+    } else {
+        h.capture_clip(text, c).await?;
+    }
     let verdict = event(&mut events, Event::Turn, "c").await?;
     assert_eq!(verdict.room_id, room);
     let later: Value = serde_json::from_str(&verdict.payload_json)?;
     assert_eq!(later["admitted"], false, "{label}: {later}");
+    if text == EXCLAIMED && shadow.contains('«') {
+        assert_eq!(later["wake_gate"], "conflicting_address");
+    }
     let reason = later["reason"]
         .as_str()
         .ok_or("missing decision")?
@@ -183,7 +230,7 @@ async fn observe(label: &str, source: Arrival, text: &str, shadow: &str) -> Resu
     } else if !granted {
         expected.push("No pude enviar la orden.");
     }
-    if source == Arrival::Living {
+    if source == Arrival::Living && text != EXCLAIMED {
         expected.push("No hice cambios en la casa.");
     }
     // The other zone can finish its independent notice after B.
@@ -248,6 +295,7 @@ async fn a_prohibition_only_controls_the_original_room_and_epoch() -> Result {
                 Arrival::Living | Arrival::FollowUp => "non_immediate:negation",
                 Arrival::Cut => "preceding_speech_cut",
                 Arrival::OtherEpoch | Arrival::WithoutGrant => "busy_recovery",
+                _ => unreachable!("unexpected source"),
             },
             "{label}"
         );
@@ -259,7 +307,6 @@ async fn a_prohibition_only_controls_the_original_room_and_epoch() -> Result {
 async fn no_withdrawal_on_an_incompatible_source_or_interpretation() -> Result {
     const PAUSE: &str = "Nexa. No apagues la luz.";
     const BUSY: &str = "busy_recovery";
-    const REJECTED: &str = "non_immediate:negation";
     for (label, text, shadow, expected) in [
         ("shadow_quote", PAUSE, "Nexa. «No apagues la luz».", BUSY),
         ("shadow_question", PAUSE, "Nexa. ¿No apagues la luz?", BUSY),
@@ -294,14 +341,7 @@ async fn no_withdrawal_on_an_incompatible_source_or_interpretation() -> Result {
             "",
             "unverified_wake",
         ),
-        // A standalone exclamation after the name does not pass the
-        // rejection gate for local notices. No extra recognition route.
-        (
-            "name_exclamation",
-            "¡Nexa! No apagues la luz.",
-            "",
-            REJECTED,
-        ),
+        ("unpaired", "Nexa! No apagues la luz.", "", REJECTED),
         ("domain", "Nexa.com no apagues la luz.", "", REJECTED),
         ("domain_no", "Nexa.no, no apagues la luz.", "", REJECTED),
         ("double_dot", "Nexa.. no apagues la luz.", "", BUSY),
@@ -343,12 +383,71 @@ async fn a_pause_after_the_name_or_an_opening_courtesy_preserves_the_prohibition
 
 #[tokio::test]
 async fn a_paused_prohibition_can_also_stop_the_unsent_on() -> Result {
-    let trial = probe_switch(ON, "Nexa. No enciendas la luz.", false, "").await?;
-    assert!(trial.pending_at_c);
-    assert_eq!(trial.checks, ["b"]);
-    assert_eq!(trial.later["admitted"], false);
-    assert_eq!(trial.later["reason"], WITHDRAWN, "{trial:?}");
-    assert_eq!(trial.playback["status"], "cancelled");
-    assert!(trial.posts.is_empty());
+    for text in ["Nexa. No enciendas la luz.", "¡Nexa! No enciendas la luz."] {
+        let trial = probe_switch(ON, text, false, "").await?;
+        assert!(trial.pending_at_c);
+        assert_eq!(trial.checks, ["b"]);
+        assert_eq!(trial.later["admitted"], false);
+        assert_eq!(trial.later["reason"], WITHDRAWN, "{trial:?}");
+        assert_eq!(trial.playback["status"], "cancelled");
+        assert!(trial.posts.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_exclaimed_name_can_only_veto_a_matching_unsent_local_switch() -> Result {
+    let mut unexpected = vec![];
+    for (label, source, text, shadow, expected) in [
+        ("name_exclamation", Arrival::Desk, EXCLAIMED, "", WITHDRAWN),
+        ("readers", Arrival::Verifier, EXCLAIMED, STOP, WITHDRAWN),
+        ("second", Arrival::Verifier, STOP, EXCLAIMED, WITHDRAWN),
+        (
+            "fresh",
+            Arrival::Age(9_999),
+            EXCLAIMED,
+            EXCLAIMED,
+            WITHDRAWN,
+        ),
+        (
+            "expired",
+            Arrival::Age(10_000),
+            EXCLAIMED,
+            EXCLAIMED,
+            REJECTED,
+        ),
+        ("no_second", Arrival::Verifier, EXCLAIMED, "", REJECTED),
+        ("empty", Arrival::Latency, EXCLAIMED, "", REJECTED),
+        ("whitespace", Arrival::Desk, EXCLAIMED, " ", REJECTED),
+        (
+            "other_operation",
+            Arrival::Desk,
+            EXCLAIMED,
+            "Nexa, no prendas la luz.",
+            REJECTED,
+        ),
+        (
+            "quote",
+            Arrival::Desk,
+            EXCLAIMED,
+            "Nexa, «no apagues la luz».",
+            "unverified_wake",
+        ),
+        ("remote", Arrival::Living, EXCLAIMED, STOP, REJECTED),
+        ("weak", Arrival::WeakWake, EXCLAIMED, STOP, REJECTED),
+        ("same_stamp", Arrival::SameStamp, EXCLAIMED, STOP, REJECTED),
+        ("new_epoch", Arrival::OtherEpoch, EXCLAIMED, STOP, REJECTED),
+        ("followup", Arrival::FollowUp, EXCLAIMED, STOP, REJECTED),
+        ("cut", Arrival::Cut, EXCLAIMED, STOP, "preceding_speech_cut"),
+        ("contested", Arrival::Contested, EXCLAIMED, STOP, REJECTED),
+        ("ambiguous", Arrival::Ambiguous, EXCLAIMED, STOP, REJECTED),
+        ("continues", Arrival::Continued, EXCLAIMED, STOP, REJECTED),
+    ] {
+        let reason = observe(label, source, text, shadow).await?;
+        if reason != expected {
+            unexpected.push((label, reason, expected));
+        }
+    }
+    assert!(unexpected.is_empty(), "{unexpected:?}");
     Ok(())
 }

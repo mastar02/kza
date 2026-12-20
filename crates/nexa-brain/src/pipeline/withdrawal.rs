@@ -1,9 +1,25 @@
 //! Narrow veto of a pending local lamp switch. The caller verifies the
-//! no-change route, direct address, source, freshness and pending ownership.
+//! rejection, direct address, source, freshness and pending ownership.
 //! This comparison cannot select an entity, dispatch anything or undo a POST.
 
 use nexa_ha::Operation;
-use nexa_nlu::normalize::{fold, normalize_utterance, without_terminal_courtesy, words};
+use nexa_nlu::{
+    gate::GateReason,
+    grammar::GrammarBlock,
+    normalize::{fold, normalize_utterance, without_terminal_courtesy, words},
+    router_engine::{Route, RoutedTurn},
+};
+
+const EXCLAIMED: &str = "¡nexa! ";
+
+/// The standalone vocative is not a notice. Only a rejected negation
+/// can reach the pending switch's full two-reading and target checks.
+pub(super) fn exclaimed_rejection(turn: &RoutedTurn) -> bool {
+    matches!(turn.route, Route::Rejected)
+        && !turn.acceptance.accept
+        && turn.acceptance.reason == GateReason::NonImmediate(GrammarBlock::Negation)
+        && turn.decision.normalized_text.starts_with(EXCLAIMED)
+}
 
 /// Require a complete, matching prohibition in every available reading.
 /// Check grammar before comparing tokens: words() alone loses quotes and '?'.
@@ -44,7 +60,10 @@ fn prohibition(raw: &str, room: &str, pending: &Operation) -> bool {
     }
     let normalized = normalize_utterance(raw);
     let text = normalized.strip_prefix('¡').unwrap_or(&normalized);
-    let Some(body) = addressed_body(text) else {
+    let Some(body) = normalized
+        .strip_prefix(EXCLAIMED)
+        .or_else(|| addressed_body(text))
+    else {
         return false;
     };
     let body = body.strip_suffix(['.', '!']).unwrap_or(body);
@@ -191,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn the_exclaimed_name_misses_both_the_notice_and_the_pending_match() {
+    fn an_exclaimed_name_is_only_a_pending_veto_never_a_notice() {
         use nexa_nlu::{
             gate::GateReason,
             grammar::GrammarBlock,
@@ -218,7 +237,30 @@ mod tests {
                 GateReason::NonImmediate(GrammarBlock::Negation)
             );
             assert_eq!(router.rejected_light_switch(&turn), recognized);
-            assert_eq!(matches(text, "", "escritorio", &TurnOff), recognized);
+            assert_eq!(super::exclaimed_rejection(&turn), !recognized);
+            assert!(matches(text, "", "escritorio", &TurnOff));
+        }
+    }
+
+    #[test]
+    fn a_standalone_vocative_cannot_supply_an_address_or_repair_quotes() {
+        let valid = "¡Nexa! No apagues la luz.";
+        for text in [
+            "¡Nexa!No apagues la luz.",
+            "Nexa! No apagues la luz.",
+            "¡Nexa!! No apagues la luz.",
+            "«¡Nexa! No apagues la luz.»",
+            "¡Nexa! ¿No apagues la luz?",
+            "¡Nexa! «No apagues la luz».",
+            "¡Nexa! Alexa, no apagues la luz.",
+            "¡Nexa! No apagues la luz del living.",
+            "¡Nexa! No apagues la luz de pie.",
+            "¡Nexa! No apagues la luz y cerrá la puerta.",
+            "¡Nexa! No prendas la luz.",
+            "¡Nexa! No la apagues.",
+        ] {
+            assert!(!matches(text, "", "escritorio", &TurnOff), "{text}");
+            assert!(!matches(valid, text, "escritorio", &TurnOff), "{text}");
         }
     }
 
