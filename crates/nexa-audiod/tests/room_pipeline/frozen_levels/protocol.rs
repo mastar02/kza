@@ -32,6 +32,102 @@ fn u32le(b: &[u8]) -> usize {
     u32::from_le_bytes(b.try_into().unwrap()) as usize
 }
 
+// Whole-stream receipts from the independently rebuilt FT97 sources.
+// Check the exact input before feeding even the first frame to the pipeline.
+// This is a closed regression fixture. A new bank needs its own review.
+const BA1: (usize, &str) = (
+    404_346_336,
+    "963cf00b5672dbd0e47a41cea7e52a8ebadc775974655cfd945d817c43e95448",
+);
+const VD54: (usize, &str) = (
+    83_922_832,
+    "70333a31d46e4b67fc50f432a95d8419a472d64c5e5fae597381512eacf23386",
+);
+const VD86: (usize, &str) = (
+    549_802_768,
+    "4fb69b0b271134ca9b92a7253515c9e0b8e6e5ef058e99b03d653b3c490158c9",
+);
+
+fn fingerprint(digest: Context) -> String {
+    digest
+        .finish()
+        .as_ref()
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            use std::fmt::Write;
+            write!(s, "{b:02x}").unwrap();
+            s
+        })
+}
+
+fn read_bound(mut input: impl Read, header: [u8; 16], receipt: (usize, &str)) -> Checked<Vec<u8>> {
+    let (size, expected) = receipt;
+    let mut bytes = Vec::with_capacity(size);
+    bytes.extend_from_slice(&header);
+    input
+        .by_ref()
+        .take((size - header.len()) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "input")?;
+    if bytes.len() != size {
+        return Err("truncated bank");
+    }
+    let mut digest = Context::new(&SHA256);
+    digest.update(&bytes);
+    if fingerprint(digest) != expected {
+        return Err("changed bank");
+    }
+    match input.read(&mut [0; 1]) {
+        Ok(0) => Ok(bytes),
+        _ => Err("trailing input"),
+    }
+}
+
+pub(super) fn verified(mut input: impl Read) -> Checked<(Vec<u8>, &'static str)> {
+    let header = read::<16>(&mut input)?;
+    let bank = Bank::open(&mut &header[..])?;
+    let receipt = match bank.total {
+        1204 => BA1,
+        240 => VD54,
+        1536 => VD86,
+        _ => return Err("unknown receipt"),
+    };
+    let bytes = read_bound(&mut input, header, receipt)?;
+    Ok((bytes, receipt.1))
+}
+
+#[test]
+fn receipt_binds_header_payload_and_eof_before_replay() {
+    let header = [7; 16];
+    let body = [8, 9, 10];
+    let mut digest = Context::new(&SHA256);
+    digest.update(&header);
+    digest.update(&body);
+    let hash = fingerprint(digest);
+    let receipt = (19, hash.as_str());
+    assert_eq!(
+        read_bound(&body[..], header, receipt).unwrap(),
+        [&header[..], &body[..]].concat()
+    );
+    assert_eq!(
+        read_bound(&body[..], [9; 16], receipt).unwrap_err(),
+        "changed bank"
+    );
+    assert_eq!(
+        read_bound(&[8, 10, 9][..], header, receipt).unwrap_err(),
+        "changed bank"
+    );
+    assert_eq!(
+        read_bound(&body[..2], header, receipt).unwrap_err(),
+        "truncated bank"
+    );
+    assert_eq!(
+        read_bound(&[8, 9, 10, 0][..], header, receipt).unwrap_err(),
+        "trailing input"
+    );
+    assert_eq!(verified(&header[..]).unwrap_err(), "version");
+}
+
 impl Bank {
     pub(super) fn open(input: &mut impl Read) -> Checked<Self> {
         if read::<8>(input)? != *b"LP154v1\0" {
@@ -103,15 +199,7 @@ impl Bank {
         }
         self.next = index + 1;
         self.left -= 1;
-        let seal = digest
-            .finish()
-            .as_ref()
-            .iter()
-            .fold(String::with_capacity(64), |mut s, b| {
-                use std::fmt::Write;
-                write!(s, "{b:02x}").unwrap();
-                s
-            });
+        let seal = fingerprint(digest);
         Ok(Some(Arc::new(Slot {
             index,
             seal,

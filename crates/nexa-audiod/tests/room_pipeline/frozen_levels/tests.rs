@@ -1,5 +1,80 @@
 use super::*;
 
+fn fixture(f: &[(i16, f32, f32, f32)]) -> Arc<Slot> {
+    let p = packet(0, f);
+    Bank::open(&mut header(240, 236).as_slice())
+        .unwrap()
+        .next(&mut p.as_slice())
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn only_unique_starts_and_exact_final_half_frames_are_measurable() {
+    let item = fixture(&[(2, 0., 0., 0.), (3, 0., 0., 0.), (2, 0., 0., 0.)]);
+    let sample = &item.pcm[FRAME_SAMPLES..5 * FRAME_SAMPLES / 2];
+    assert_eq!(position(&item, sample), Some(FRAME_SAMPLES));
+    assert_eq!(position(&item, &sample[..sample.len() - 1]), None);
+    let mut changed = sample.to_vec();
+    *changed.last_mut().unwrap() = 0.;
+    assert_eq!(position(&item, &changed), None);
+    assert_eq!(position(&item, &item.pcm[..FRAME_SAMPLES]), None);
+    assert_eq!(position(&item, &[]), None);
+    assert_eq!(position(&item, &item.pcm[1..FRAME_SAMPLES + 1]), None);
+}
+
+#[tokio::test]
+async fn a_settled_final_half_frame_does_not_admit_a_longer_utterance() {
+    for (last, expected) in [(94, 1), (95, 0)] {
+        let frames: Vec<_> = (0..114)
+            .map(|i| {
+                let (power, vad) = if (26..=last).contains(&i) {
+                    (4150 + i, 0.91)
+                } else {
+                    (19 + i, 0.02)
+                };
+                (power, vad, if i == 39 { 0.9 } else { 0. }, 0.)
+            })
+            .collect();
+        let slot = fixture(&frames);
+        for enabled in [false, true] {
+            let r = tokio::time::timeout(Duration::from_secs(6), run(slot.clone(), enabled))
+                .await
+                .unwrap();
+            assert_eq!(r["published"], expected);
+            assert_eq!(r["incomplete"], 1 - expected);
+            if expected == 1 {
+                let clip = &r["clips"][0];
+                assert_eq!(clip["start"], 30_720);
+                assert_eq!(clip["end"], 131_200);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_follow_up_keeps_its_parent_without_becoming_a_new_wake() {
+    let frames: Vec<_> = (0..84)
+        .map(|i| {
+            let (power, vad) = if (14..=37).contains(&i) || (52..=60).contains(&i) {
+                (3700 + i, 0.91)
+            } else {
+                (20 + i, 0.01)
+            };
+            (power, vad, if i == 24 { 0.9 } else { 0. }, 0.)
+        })
+        .collect();
+    let slot = fixture(&frames);
+    for enabled in [false, true] {
+        let r = tokio::time::timeout(Duration::from_secs(6), run(slot.clone(), enabled))
+            .await
+            .unwrap();
+        assert_eq!(r["published"], 1);
+        assert_eq!(r["followups"], 1);
+        assert_eq!(r["clips"].as_array().unwrap().len(), 1);
+    }
+}
+
 fn header(total: u32, n: u32) -> Vec<u8> {
     let mut raw = b"LP154v1\0".to_vec();
     raw.extend(total.to_le_bytes());

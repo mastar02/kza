@@ -75,24 +75,46 @@ impl WakeEngine for Frozen {
     }
 }
 
-struct Observer;
+struct Observer(Arc<Slot>);
 impl ShadowStt for Observer {
     fn additional_only(&self) -> bool {
         true
     }
-    fn transcribe(&mut self, _: &[f32]) -> Result<String, AudioError> {
-        // No recognizer, words or devices. Exercise the secondary transport.
-        Ok("synthetic".into())
+    fn transcribe(&mut self, samples: &[f32]) -> Result<String, AudioError> {
+        // Only the verifier sees 320 ms of silence on either side. Bind
+        // its unpadded input to the exact interval on the public stream.
+        const PAD: usize = 4 * FRAME_SAMPLES;
+        assert!(samples.len() > 2 * PAD);
+        assert!(
+            samples[..PAD]
+                .iter()
+                .chain(&samples[samples.len() - PAD..])
+                .all(|v| v.to_bits() == 0)
+        );
+        let body = &samples[PAD..samples.len() - PAD];
+        let Some(start) = position(&self.0, body) else {
+            panic!("unbound secondary");
+        };
+        Ok(format!("synthetic {start} {}", start + body.len()))
     }
 }
 
-fn clip(slot: &Slot, u: AudioUtterance) -> Value {
-    assert!(matches!(
-        u.kind(),
-        UtteranceKind::Command | UtteranceKind::MultiRateWake
-    ));
-    assert!(u.follow_up_of.is_empty() && u.sample_rate == 16_000);
-    assert!(!u.pcm_f32le.is_empty() && u.pcm_f32le.len().is_multiple_of(4 * FRAME_SAMPLES));
+fn position(slot: &Slot, samples: &[f32]) -> Option<usize> {
+    // The five-second cap can end 40 ms into the last 80 ms frame.
+    // Only the start must be a frame boundary. Bind every final sample.
+    if samples.is_empty() || !samples.len().is_multiple_of(FRAME_SAMPLES / 2) {
+        return None;
+    }
+    let mut hits = (0..=slot.pcm.len().checked_sub(samples.len())?)
+        .step_by(FRAME_SAMPLES)
+        .filter(|&n| slot.pcm[n..n + samples.len()] == *samples);
+    let first = hits.next()?;
+    hits.next().is_none().then_some(first)
+}
+
+fn interval(slot: &Slot, u: &AudioUtterance) -> (usize, usize) {
+    assert_eq!(u.sample_rate, 16_000);
+    assert!(u.pcm_f32le.len().is_multiple_of(4));
     let samples: Vec<_> = u
         .pcm_f32le
         .as_chunks::<4>()
@@ -100,14 +122,24 @@ fn clip(slot: &Slot, u: AudioUtterance) -> Value {
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect();
-    let mut hits = (0..=slot.pcm.len().checked_sub(samples.len()).unwrap())
-        .step_by(FRAME_SAMPLES)
-        .filter(|&n| slot.pcm[n..n + samples.len()] == samples);
-    let Some(start) = hits.next() else {
-        panic!("delivery outside the original waveform");
+    let Some(start) = position(slot, &samples) else {
+        panic!("missing or ambiguous interval");
     };
+    (start, start + samples.len())
+}
+
+fn clip(slot: &Slot, u: AudioUtterance) -> Value {
+    let (start, end) = interval(slot, &u);
+    match u.kind() {
+        UtteranceKind::Command => assert!(u.parakeet_shadow_text.is_empty()),
+        UtteranceKind::MultiRateWake => {
+            assert!(u.parakeet_shadow_text == format!("synthetic {start} {end}"))
+        }
+        _ => panic!("unexpected kind"),
+    }
+    assert!(u.follow_up_of.is_empty());
     json!({
-        "start":start, "end":start+samples.len(), "matches":1+hits.count(),
+        "start":start, "end":end, "matches":1,
         "kind":u.kind, "score":u.wake_score, "rms":u.rms,
         "solo":u.uncontested_wake, "ambiguous":u.ambiguous_source,
         "leading_speech_cut":u.leading_speech_cut,
@@ -139,12 +171,14 @@ async fn run(slot: Arc<Slot>, enabled: bool) -> Value {
     };
     let worker = tokio::spawn(pipe.run(
         service.clone(),
-        Arc::new(SharedShadow::new(Observer)),
+        Arc::new(SharedShadow::new(Observer(slot.clone()))),
         shutdown,
     ));
     let mut clips = vec![];
     let mut settled = false;
     let mut followups = 0;
+    let mut parents = std::collections::HashSet::new();
+    let mut disputed_since = None;
     let counts = loop {
         assert!(!worker.is_finished(), "early shutdown");
         let state = service
@@ -155,10 +189,20 @@ async fn run(slot: Arc<Slot>, enabled: bool) -> Value {
         if let Some(r) = state.microphones.first() {
             assert_eq!(r.recoveries, 0);
             if let Some(w) = r.wake {
-                let done = r.frames_captured as usize == frames
+                let complete = r.frames_captured as usize == frames
                     && complete.iter().all(|v| v.load(Ordering::Acquire) == frames)
                     && w.selected <= w.published + w.dropped
                     && w.published as usize == clips.len();
+                // A drop can precede selection. Allow a final verification
+                // (1.8 s) and quiet proof (1.5 s) to finish when in doubt.
+                // A publication of either kind must have been selected.
+                let done = if complete && w.selected > w.published {
+                    disputed_since.get_or_insert_with(Instant::now).elapsed()
+                        >= Duration::from_millis(3500)
+                } else {
+                    disputed_since = None;
+                    complete && w.selected == w.published
+                };
                 if done && settled {
                     break w;
                 }
@@ -168,8 +212,18 @@ async fn run(slot: Arc<Slot>, enabled: bool) -> Value {
         tokio::select! {
             event=events.next()=>{
                 let u=event.unwrap().unwrap();
-                if u.kind()==UtteranceKind::FollowUp{followups+=1;}
-                else {clips.push(clip(&slot,u));}
+                if u.kind()==UtteranceKind::FollowUp{
+                    assert!(!u.follow_up_of.is_empty() && parents.remove(&u.follow_up_of));
+                    assert!(u.parakeet_shadow_text.is_empty());
+                    interval(&slot,&u);
+                    followups+=1;
+                }
+                else {
+                    if u.kind()==UtteranceKind::Command{
+                        assert!(!u.utterance_id.is_empty() && parents.insert(u.utterance_id.clone()));
+                    }
+                    clips.push(clip(&slot,u));
+                }
                 settled=false;
             }
             _=tokio::time::sleep(Duration::from_millis(2))=>{}
@@ -226,7 +280,12 @@ async fn frozen_bank() {
         Ok("ba") => [true, false],
         _ => panic!("missing LP154 order"),
     };
-    let mut input = std::io::BufReader::new(std::io::stdin());
+    let (bytes, receipt) = protocol::verified(std::io::stdin().lock()).unwrap();
+    let mut input = bytes.as_slice();
+    println!(
+        "\nLP154 SOURCE {receipt} {}",
+        std::env::var("NEXA_LP154_ORDER").unwrap()
+    );
     let mut bank = Bank::open(&mut input).unwrap();
     let mut n = 0;
     while let Some(slot) = bank.next(&mut input).unwrap() {
