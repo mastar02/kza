@@ -20,7 +20,7 @@ impl History {
             SttMode::Review if OLD.matches(CPU, samples) => match self {
                 Self::NoSpeechThird => result.no_speech_prob = 0.99,
                 Self::MalformedThird => result.no_speech_prob = f32::NAN,
-                Self::WrongModel => result.model_id.clear(),
+                Self::WrongModel => result.model_id = "wrong-model".into(),
                 _ => (),
             },
             _ => (),
@@ -52,7 +52,8 @@ impl History {
             assert_eq!(row["index"], HISTORY - i);
             let e = &row["evaluation"];
             assert_eq!(e[format!("{stage}_failure")], reason);
-            assert_eq!(e[format!("{stage}_quality")], quality);
+            let code = e.get(format!("{stage}_quality"));
+            assert_eq!(code, (!quality.is_null()).then_some(&quality));
             let (status, rejected) = if self == Self::EmptySecond {
                 (&row["check"], row.get("alternative"))
             } else {
@@ -81,6 +82,7 @@ impl History {
 async fn rw103_malformed_or_wrong_model_keeps_the_reservation() -> Result<(), BrainError> {
     for history in [History::MalformedThird, History::WrongModel] {
         assert_eq!(observe_history(history, 14_000, false).await?, [2, 0, 0]);
+        assert_eq!(observe_history(history, 18_000, true).await?, [2, 0, 0]);
     }
     Ok(())
 }
