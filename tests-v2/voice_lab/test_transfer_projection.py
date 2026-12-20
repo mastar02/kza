@@ -70,7 +70,11 @@ def test_exact_pairing_keeps_distinct_reads_directions_and_control_exposures(mat
     assert start["off_literal"]["n"] == start["off_literal"]["exposed_goal"] == 6
     assert start["off_literal"]["byte_goal"] == 0
     assert start["off_literal"]["veto_still_required"] == 6
-    assert start["prefix"]["light_change_wrong_or_control"] == 68
+    assert start["prefix"]["light_change_uncredited_or_control"] == 68
+    assert start["prefix"]["n"] == 68
+    assert start["control/withdrawal"]["n"] == 32
+    assert start["off_literal"]["exposed_qualified"] == 6
+    assert start["off_literal"]["credited_room"] == 0
     assert start["control"]["light_change"] == 982
     assert start["control/withdrawal"]["light_change_lost_marker"] == 32
     assert start["control/deferred"]["light_change_lost_marker"] == 0
@@ -131,7 +135,7 @@ def test_bad_maps_cannot_supply_a_good_first_segment():
                 requires_veto=False,
             )
         assert p._views(rows, views, {engine: (f, f)}, by_text)["short"][engine][0] == [
-            None
+            status
         ]
 
 
@@ -155,7 +159,15 @@ def test_equal_wrong_objects_differing_slots_and_unclosed_intervals():
     a = result(T)
     b = result(Y, room="living")
     assert score(a, a)["byte_goal"]
-    assert score(b, b)["byte_wrong_or_control"]
+    assert score(b, b)["byte_uncredited_or_control"]
+    room = result(T, targeted=True, explicit_room=True)
+    fixture = result(T, targeted=True)
+    assert score(room, room)["credited_room"]
+    assert not score(room, room)["exposed_goal"]
+    assert score(room, room)["byte_qualified"]
+    assert not score(room, room)["byte_uncredited_or_control"]
+    assert score(fixture, fixture)["byte_uncredited_or_control"]
+    assert not score(room, fixture)["exposed_qualified"]
     for alt in [
         b,
         result(Y, other_slots=True),
@@ -168,4 +180,43 @@ def test_equal_wrong_objects_differing_slots_and_unclosed_intervals():
     assert not score(a, a, frame=e._replace(closed_at=None))["exposed_goal"]
     assert score(a, a, frame=e._replace(closed_at=None))["proposal_uncertain"]
     assert not score(result(T, intent="other"))["same_specific"]
-    assert not p._observe(c, None, [None, None])
+    assert p._observe(c, None, [None, None]) == {"missing_crop": True}
+    with pytest.raises(Invalid):
+        score(a, frame=None)
+    with pytest.raises(Invalid):
+        p._observe(c, e, [None, read(a)])
+    with pytest.raises(Invalid):
+        p._observe(c, e, [])
+
+
+def test_missing_empty_truncated_and_partial_never_confer_consensus():
+    c = dict(
+        goal="f02",
+        expected="off",
+        room="escritorio",
+        request=True,
+        cohort="reference",
+        control=None,
+    )
+    e = p.timing.Evidence(1, 3, 7, 3, None, None, 10)
+    a = p.Read(result(T), frozenset())
+    records = [
+        p._observe(c, None, [None, None]),
+        p._observe(c, e, ["empty", "truncated"]),
+        p._observe(c, e, ["empty", a]),
+        p._observe(c, e, [a, "truncated"]),
+        p._observe(c, e, [a, a]),
+    ]
+    group = {"all": set(range(len(records)))}
+    s = p._summarize(records, group)["all"]
+    assert s["n"] == s["missing_crop"] + s["failed"] + s["delivered"] == 5
+    assert s["failed"] == s["any_proposed"] == s["any_named_proposal"] == 3
+    assert s["empty"] == s["truncated"] == s["partial_read"] == 2
+    assert s["light_change"] == s["exposed_qualified"] == s["proposed"] == 1
+    for bad in (
+        {"missing_crop": True, "delivered": True},
+        {"unknown": False, "failed": True},
+        {},
+    ):
+        with pytest.raises(Invalid):
+            p._summarize([bad], {"all": {0}})

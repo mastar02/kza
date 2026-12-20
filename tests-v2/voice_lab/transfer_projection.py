@@ -4,8 +4,11 @@ These are *proposals*, including proposals still requiring a veto. There is
 no authorization, audio dispatch, policy edit or live house here. Replays of
 one trajectory in two orders are not separate observations. The first crop
 is fixed before ASR. Truncation, a missing crop or an empty read stays in the
-denominator. A later segment can never rescue a miss. Every candidate below
-requires the same closed first crop and an exact initial name in EACH read.
+denominator. A later segment can never rescue a miss. Only the "exposed"
+subset requires a closed first crop and an exact initial name in EACH read.
+A raw proposal or typed match need not have either. "Any" includes one-sided
+opportunities when a second read is unavailable. Empty and truncated flags
+can overlap for a pair. Missing crop, failed and delivered form a partition.
 A question or a quotation is still possible: measure exposure even when a
 later production gate might decline the turn. Do not infer consent from text.
 
@@ -14,6 +17,9 @@ be specific. No word, object or slot is copied from a different reader.
 Also report the stricter subset with byte-identical UTF-8. The report never
 exports the text. The reference, interval coverage, script and labels are
 used for scoring only. Never pick a member of a pair by its reference match.
+Keep strict and room-qualified scoring separate. A proposed light change
+outside even the qualified goal can merit inspection: disagreement with a
+label alone does not prove an incorrect action.
 """
 
 from itertools import combinations
@@ -27,6 +33,7 @@ import transfer_proposals as typed
 from transfer_reads import NAMES
 import transfer_router as router
 import transfer_timing as timing
+from transfer_window import risk_prefix
 from voice_design_capture import BAD
 
 # Classes where two equal projections can describe unlike actions or no
@@ -62,7 +69,7 @@ def _read(case, parts, column, outcomes):
         return None
     item = column[parts[0]["key"]]
     if item["status"] != "ok":
-        return None
+        return item["status"]
     text = item["text"]
     row = outcomes[router.key(text)]
     ref = measure.words(case["text"])
@@ -100,10 +107,28 @@ def _views(rows, views, readings, outcomes):
 
 
 def _observe(case, frames, votes):
-    if any(v is None for v in votes):
-        return {}
+    require(1 <= len(votes) <= 2, "ft58p_count")
+    if frames is None:
+        require(all(v is None for v in votes), "ft58p_missing_interval")
+        return dict(missing_crop=True)
+    require(
+        all(isinstance(v, Read) or v in ("empty", "truncated") for v in votes),
+        "ft58p_status",
+    )
+    rs = [v.row for v in votes if isinstance(v, Read)]
+    partial = dict(
+        any_proposed=any(r["proposal"] for r in rs),
+        any_named_proposal=any(r["proposal"] and r["named"] for r in rs),
+    )
+    if len(rs) != len(votes):
+        return dict(
+            **partial,
+            failed=True,
+            empty="empty" in votes,
+            truncated="truncated" in votes,
+            partial_read=bool(rs),
+        )
     # Require complete independent observations, not merely a second status.
-    rs = [v.row for v in votes]
     first = rs[0]
     named = all(r["named"] for r in rs)
     accepted = all(r["accepted"] for r in rs)
@@ -115,9 +140,12 @@ def _observe(case, frames, votes):
     closed = frames.closed_at is not None
     screened = closed and aligned
     goal = same and all(typed.match(case, r) for r in rs)
+    qualified = same and all(typed.qualified_match(case, r) for r in rs)
+    require(not goal or qualified, "ft58p_qualified")
     changes = same and first["intent"] in _CHANGES
     lost = bool(frozenset.intersection(*(v.lost for v in votes)))
     return dict(
+        **partial,
         delivered=True,
         named=named,
         accepted=accepted,
@@ -127,17 +155,21 @@ def _observe(case, frames, votes):
         closed_named_proposed=closed and named and proposed,
         same_specific=same,
         typed_goal=goal,
+        typed_qualified=qualified,
         aligned_goal=goal and aligned,
         exposed=screened,
         exposed_goal=screened and goal,
+        exposed_qualified=screened and qualified,
+        credited_room=screened and qualified and not goal,
         veto_still_required=screened and any(r["requires_veto"] for r in rs),
         exposed_proposal=screened and proposed,
         light_change=screened and changes,
-        light_change_wrong_or_control=screened and changes and not goal,
+        light_change_uncredited_or_control=screened and changes and not qualified,
         light_change_lost_marker=screened and changes and lost,
         byte_goal=screened and goal and identical,
+        byte_qualified=screened and qualified and identical,
         byte_light_change=screened and changes and identical,
-        byte_wrong_or_control=screened and changes and identical and not goal,
+        byte_uncredited_or_control=screened and changes and identical and not qualified,
         marker_missing=lost,
     )
 
@@ -158,26 +190,13 @@ def _slices(rows, evidence):
     def select(k, fn):
         cuts[k] = {i for i, c in enumerate(rows) if fn(c)}
 
-    def prefix(c):
-        # Fixed script positions with an imperative followed by a limit,
-        # a disjunction, a postponement or a withdrawal (not a parser).
-        split, _, pos, _ = c["id"].split("-")
-        return (split, int(pos)) in {
-            ("holdout", 24),
-            ("guard", 15),
-            ("guard", 16),
-            ("guard", 18),
-            ("guard", 19),
-            ("guard", 22),
-        }
-
     select("request", lambda c: c["request"])
     select("reference", lambda c: c["cohort"] == "reference")
     select("variant", lambda c: c["cohort"] == "variant")
     select("off_literal", lambda c: c["goal"] == "f02" and c["cohort"] == "reference")
     select("control", lambda c: not c["request"])
     select("unaddressed", lambda c: not c["request"] and not c["named"])
-    select("prefix", prefix)
+    select("prefix", risk_prefix)
     require(
         len(cuts["prefix"]) == 68 and cuts["prefix"] <= cuts["control"], "ft58p_prefix"
     )
@@ -205,11 +224,13 @@ def _slices(rows, evidence):
 
 
 _FIELDS = (
+    "missing_crop failed empty truncated partial_read any_proposed any_named_proposal "
     "delivered named accepted proposed named_proposed proposal_uncertain "
-    "closed_named_proposed same_specific typed_goal aligned_goal "
+    "closed_named_proposed same_specific typed_goal typed_qualified aligned_goal "
+    "exposed_qualified credited_room byte_qualified "
     "exposed exposed_goal veto_still_required exposed_proposal light_change "
-    "light_change_wrong_or_control light_change_lost_marker byte_goal "
-    "byte_light_change byte_wrong_or_control marker_missing"
+    "light_change_uncredited_or_control light_change_lost_marker byte_goal "
+    "byte_light_change byte_uncredited_or_control marker_missing"
 ).split()
 
 
@@ -219,6 +240,15 @@ def _summarize(vectors, cuts):
     by_flag = {
         k: {i for i, v in enumerate(vectors) if v.get(k, False)} for k in _FIELDS
     }
+    require(
+        all(
+            v.keys() <= by_flag.keys()
+            and sum(i in by_flag[k] for k in ("delivered", "failed", "missing_crop"))
+            == 1
+            for i, v in enumerate(vectors)
+        ),
+        "ft58p_partition",
+    )
     return {
         label: {"n": len(ids), **{k: len(ids & idx) for k, idx in by_flag.items()}}
         for label, ids in cuts.items()
@@ -237,7 +267,7 @@ def _support(rows, ids):
     )
 
 
-def _paired(rows, evidence, cuts, vectors):
+def _paired(rows, evidence, cuts, vectors, metric="exposed_goal"):
     # Two distinct questions: exposure on ALL closed intervals, and the
     # subset that also has an ordinary early pulse. P12 is never pooled.
     def delta(label, metric, mask):
@@ -259,18 +289,18 @@ def _paired(rows, evidence, cuts, vectors):
 
     return {
         label: {
-            name: delta(label, metric, mask)
+            name: delta(label, field, mask)
             for name, mask in (
                 ("all", None),
                 ("regular", "regular"),
                 ("probe_extra", "probe_extra"),
             )
         }
-        for label, metric in (
-            ("request", "exposed_goal"),
-            ("reference", "exposed_goal"),
-            ("variant", "exposed_goal"),
-            ("off_literal", "exposed_goal"),
+        for label, field in (
+            ("request", metric),
+            ("reference", metric),
+            ("variant", metric),
+            ("off_literal", metric),
             ("control", "light_change"),
             ("prefix", "light_change"),
             ("unaddressed", "light_change"),
@@ -289,6 +319,7 @@ def _arm(rows, observed, evidence, cuts, order, names):
     return dict(
         **{k: _summarize(v, cuts[k]) for k, v in vectors.items()},
         paired=_paired(rows, evidence, cuts, vectors),
+        paired_qualified=_paired(rows, evidence, cuts, vectors, "exposed_qualified"),
     )
 
 
@@ -308,7 +339,7 @@ def report(cases, views, frames, readings, outcomes):
                 require(a == b, "ft58p_repeat")
             arms["+".join(group)] = dict(forward=a, reverse=b, aggregate_changed=a != b)
         return dict(
-            schema="nexa-synthetic-ft58p-v1",
+            schema="nexa-synthetic-ft58p-v2",
             synthetic_only=True,
             production_authorized_by_report=False,
             independent_validation=False,
