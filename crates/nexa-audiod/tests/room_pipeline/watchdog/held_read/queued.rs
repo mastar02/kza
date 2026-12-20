@@ -154,3 +154,6 @@ async fn ready_reply_still_recovers_after_consuming_queued_identical_pcm() {
 
 #[path = "queued/pressure.rs"]
 mod pressure;
+
+#[path = "queued/phase.rs"]
+mod phase;
