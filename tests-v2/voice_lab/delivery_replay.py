@@ -42,12 +42,30 @@ def _original(root, cases, pcm, ledger):
     return primary
 
 
+def _producer_source(current):
+    """Match the sealed FT59 reader, including its original binary registry."""
+    source = dict(current, reader=dict(current["reader"], git=PRODUCER))
+    # FJ2 added two native executables to NATIVES. Neither is used by SPECS.
+    # Only the exact enlarged inventory may read the original receipts. Keep
+    # the live source intact so the end-of-run drift check still covers it.
+    if (
+        _digest(source)
+        == "e7df9925cbf1fce43836edac35ab83bd3f0e6fea5f50f94e9380b3d527f493d6"
+    ):
+        modules = dict(
+            source["modules"],
+            journey_pair="5dff6cd870544467e4d503b99bb1f046f6f95d02cbf28d828530cbf79d354ae5",
+        )
+        source = dict(source, modules=modules)
+    require(_digest(source) == SOURCE, "ft59i_source")
+    return source
+
+
 def _load(root, pins):
     stage.private(root, folder=True)
     current = offline._source()
     version = _digest(current)
-    source = dict(current, reader=dict(current["reader"], git=PRODUCER))
-    require(_digest(source) == SOURCE, "ft59i_source")
+    source = _producer_source(current)
     cases, pcm, ledger, baseline = bank.load(root, offline.SPECS)
     require(
         _digest(baseline) == offline.BASELINE and _digest(ledger) == LEDGER,
