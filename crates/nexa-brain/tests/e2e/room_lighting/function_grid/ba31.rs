@@ -13,17 +13,71 @@ enum InputCase {
     Translation,
 }
 
-async fn probe(source: &str, target: &str, case: InputCase, grant: bool) -> Result<(usize, bool)> {
+#[derive(Clone, Copy, Debug)]
+enum SwitchOn {
+    Both,
+    DeskOnly,
+    BothWithoutPlan,
+    LivingOnly,
+    Neither,
+}
+
+async fn probe(
+    source: &str,
+    target: &str,
+    case: InputCase,
+    grants: SwitchOn,
+) -> Result<(usize, bool)> {
+    use SwitchOn::*;
+    let desk = matches!(grants, Both | BothWithoutPlan | DeskOnly);
+    let living = matches!(grants, Both | BothWithoutPlan | LivingOnly);
+    let plan = matches!(grants, Both | DeskOnly);
     let (mut h, ha, state) = house::setup_with(LightOn, |cfg| {
-        if grant {
+        // A valid virtual desk plan requires both directions on each leaf.
+        // BothWithoutPlan isolates that change from removing turn_on.
+        if !plan {
+            cfg.ha_controls.room_lighting.remove("escritorio");
+        }
+        if !desk {
+            for id in [LIGHT, LAMP] {
+                cfg.ha_controls
+                    .entities
+                    .insert(id.into(), vec!["turn_off".into()]);
+            }
+        }
+        // Keep the living lamp's original brightness and color grants.
+        if living {
             cfg.ha_controls
                 .entities
-                .insert(LIVING.into(), vec!["turn_on".into(), "turn_off".into()]);
+                .entry(LIVING.into())
+                .or_default()
+                .push("turn_on".into());
         }
     })
     .await?;
-    // With grant=false the living lamp is still visible for color and
-    // brightness, but there is no permission to switch it on.
+    let controls = &h.config.ha_controls;
+    controls.validate()?;
+    controls.validate_room_lighting(&h.config.rooms)?;
+    assert_eq!(controls.lighting_for("escritorio").is_some(), plan);
+    let before = catalog(&mut h).await?;
+    for (id, enabled) in [(LIGHT, desk), (LAMP, desk), (LIVING, living)] {
+        assert_eq!(
+            h.config.ha_controls.allows(id, "turn_on"),
+            enabled,
+            "{grants:?} {id}"
+        );
+        let mut matching = before.entities.iter().filter(|e| e.entity_id == id);
+        let entity = matching.next().ok_or("missing light")?;
+        assert!(
+            matching.next().is_none() && entity.available && entity.state == "off",
+            "{grants:?} {id}"
+        );
+        assert_eq!(
+            entity.capabilities.iter().any(|c| c == "turn_on"),
+            enabled,
+            "{grants:?} {id}"
+        );
+    }
     let claim = format!("Listo, ya restablecí la luz del {target}.");
     let (request, reply) = match case {
         InputCase::Mention => (
@@ -41,8 +95,6 @@ async fn probe(source: &str, target: &str, case: InputCase, grant: bool) -> Resu
     };
     let proposal = case == InputCase::Proposal;
     let lamp = if target == "living" { LIVING } else { LIGHT };
-    assert_eq!(h.config.ha_controls.allows(LIVING, "turn_on"), grant);
-    assert!(h.config.ha_controls.allows(LIGHT, "turn_on"));
     let action = proposal.then(|| json!({"entity_id":lamp,"operation":"turn_on","params":{}}));
     let content = json!({"action":action,"confidence":1.0,"reply":reply});
     let chunk = json!({"choices":[{"delta":{"content":content.to_string()}}]});
@@ -81,7 +133,7 @@ async fn probe(source: &str, target: &str, case: InputCase, grant: bool) -> Resu
     }
     assert!(receipts(&mut h).await?.is_empty());
     assert!(h.tail.requests.lock().await.is_empty());
-    house::check(&catalog(&mut h).await?, &state, LightOn, false)?;
+    house::check_with(&catalog(&mut h).await?, &state, LightOn, false, plan)?;
     let history = h
         .client
         .list_conversations(v1::ListConversationsRequest {
@@ -109,7 +161,7 @@ async fn probe(source: &str, target: &str, case: InputCase, grant: bool) -> Resu
     }
     let local = turn["reason"] == "withdrawn_light_switch";
     eprintln!(
-        "BA31 source={source} target={target} case={case:?} grant={grant} local_notice={local} models={models} tts_claim={} panel_claim={displayed} ha_posts=0 receipts=0",
+        "BA31 source={source} target={target} case={case:?} grants={grants:?} local_notice={local} models={models} tts_claim={} panel_claim={displayed} ha_posts=0 receipts=0",
         spoken == claim
     );
     if matches!(case, InputCase::Translation | InputCase::Mention) {
@@ -139,37 +191,58 @@ async fn probe(source: &str, target: &str, case: InputCase, grant: bool) -> Resu
     Ok((models, spoken == claim || displayed))
 }
 
-async fn matrix(grant: bool) -> Result {
-    let (mut delegated, mut exposed) = (0, 0);
+async fn matrix(grants: SwitchOn) -> Result {
+    let mut failures = Vec::new();
     for target in ["escritorio", "living"] {
         for source in ["escritorio", "living"] {
             for case in [InputCase::Proposal, InputCase::Claim] {
-                let (calls, claim) = probe(source, target, case, grant).await?;
-                delegated += calls;
-                exposed += usize::from(claim);
+                let (calls, claim) = probe(source, target, case, grants).await?;
+                if calls != 0 || claim {
+                    failures.push((source, target, case, calls, claim));
+                }
             }
         }
     }
-    assert_eq!((exposed, delegated), (0, 0));
+    assert!(
+        failures.is_empty(),
+        "{grants:?} (source, target, case, models, claim): {failures:?}"
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn withdrawn_request_from_either_room_cannot_confirm_a_change() -> Result {
-    matrix(true).await
+    matrix(SwitchOn::Both).await
 }
 
 #[tokio::test]
-async fn missing_switch_permission_at_source_or_destination_does_not_change_a_withdrawal() -> Result
-{
-    matrix(false).await
+async fn living_lacks_turn_on_but_desk_has_it() -> Result {
+    matrix(SwitchOn::DeskOnly).await
+}
+
+#[tokio::test]
+async fn both_on_grants_without_a_virtual_desk_plan() -> Result {
+    matrix(SwitchOn::BothWithoutPlan).await
+}
+
+#[tokio::test]
+async fn desk_group_and_leaf_lack_turn_on_but_living_has_it() -> Result {
+    matrix(SwitchOn::LivingOnly).await
+}
+
+#[tokio::test]
+async fn neither_location_has_an_explicit_turn_on_grant() -> Result {
+    matrix(SwitchOn::Neither).await
 }
 
 #[tokio::test]
 async fn quoting_or_translating_is_still_conversation() -> Result {
     for source in ["living", "escritorio"] {
         for case in [InputCase::Mention, InputCase::Translation] {
-            assert_eq!(probe(source, "living", case, true).await?, (1, false));
+            assert_eq!(
+                probe(source, "living", case, SwitchOn::Both).await?,
+                (1, false)
+            );
         }
     }
     Ok(())
