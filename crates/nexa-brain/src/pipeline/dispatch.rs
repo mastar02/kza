@@ -322,6 +322,38 @@ fn named_ring_stop(text: &str) -> bool {
     )
 }
 
+// Matching device plans are not independent evidence of a missing noun.
+// Check each typed part before preflight or deduplication. Literal intercom
+// and reminder contents do not authorize a device operation.
+fn missing_switch_object(route: &Route, text: &str) -> bool {
+    use nexa_nlu::grammar::{Domain, unbound_switch_pronoun};
+    let missing = |command: &HomeCommand, body: &str| {
+        command.domain == Domain::Light && unbound_switch_pronoun(body)
+    };
+    match route {
+        Route::Domotics(command) => missing(command, text),
+        Route::Compound(plan) => plan.parts.iter().any(|part| {
+            part.command
+                .as_ref()
+                .is_some_and(|command| missing(command, &part.segment))
+        }),
+        _ => false,
+    }
+}
+
+// The same cut may leave the article separate and fall through to chat.
+// Only a literal imperative followed by a dangling article can match.
+fn dangling_article(plain: &str) -> bool {
+    let body = plain.strip_prefix("nexa ").unwrap_or(plain);
+    matches!(
+        body.split_once(' '),
+        Some((
+            "apaga" | "apagame" | "prende" | "prendeme" | "encende" | "encendeme" | "enciende",
+            "la" | "el" | "las" | "los"
+        ))
+    )
+}
+
 fn is_bare_clitic_command(text: &str) -> bool {
     let normalized = words(text);
     let mut tokens = normalized.split_whitespace();
@@ -472,7 +504,11 @@ fn weak_named_fragment(route: &Route, stt: &TranscribeResponse) -> bool {
 fn permits_weak_repeat(utterance: &AudioUtterance, text: &str) -> bool {
     !utterance.continues_segment
         && utterance.parakeet_shadow_text.is_empty()
-        && !text.contains(['¿', '?', '«', '»', '“', '”', '‘', '’', '"', '\'', '`'])
+        && plain_fragment(text)
+}
+
+fn plain_fragment(text: &str) -> bool {
+    !text.contains(['¿', '?', '«', '»', '“', '”', '‘', '’', '"', '\'', '`'])
 }
 
 fn should_drop_low_confidence_llm(route: &Route, avg_logprob: f32, stt_text: &str) -> bool {
@@ -697,6 +733,9 @@ impl Brain {
         // not assign it the primary engine's transcription confidence.
         context.gate.confidence = SttConfidence::default();
         let mut other = self.router.route(shadow, context);
+        if missing_switch_object(&other.route, shadow) {
+            return true;
+        }
         if utterance.kind() == UtteranceKind::RecoveredCommand
             && !self.router.restrict_recovered_home(&mut other)
         {
@@ -1116,18 +1155,43 @@ impl Brain {
                 && direct_command
                 && trusted
                 && utterance.wake_score >= 0.50);
-        let fragment = !multi_rate
-            && !recovered
-            && admitted
-            && !corroborated
-            && ((room_denied && independent && addressed)
-                || weak_named_fragment(&routed.route, &stt)
-                || (independent && addressed && super::reread::unclear_light(&routed, &stt)));
-        let repeat = fragment
-            && shadow_veto_ok
-            && !ring_open
-            && (!matches!(routed.route, Route::SlowLlm)
-                || permits_weak_repeat(utterance, &stt.text));
+        // A clipped article and a bare pronoun can agree across all
+        // readings. Neither grants a default light. Keep the original
+        // route for all admission, secondary and quiet-tail vetoes.
+        let incomplete_switch =
+            matches!(routed.route, Route::SlowLlm) && dangling_article(&primary);
+        let missing_object = incomplete_switch
+            || missing_switch_object(&routed.route, &stt.text)
+            || (matches!(routed.route, Route::SlowLlm)
+                && nexa_nlu::grammar::unbound_switch_pronoun(&stt.text)
+                && self.may_propose_effect(&routed.decision.normalized_text, room));
+        let fragment = missing_object
+            || (!multi_rate
+                && !recovered
+                && admitted
+                && !corroborated
+                && ((room_denied && independent && addressed)
+                    || weak_named_fragment(&routed.route, &stt)
+                    || (independent && addressed && super::reread::unclear_light(&routed, &stt))));
+        let repeat = if missing_object {
+            !multi_rate
+                && !recovered
+                && direct_command
+                && trusted
+                && addressed
+                && !ambiguous_source
+                && !utterance.continues_segment
+                && (incomplete_switch || matches!(routed.route, Route::Domotics(_)))
+                && plain_fragment(&stt.text)
+                && (utterance.parakeet_shadow_text.is_empty()
+                    || utterance.parakeet_shadow_text == stt.text)
+        } else {
+            fragment
+                && shadow_veto_ok
+                && !ring_open
+                && (!matches!(routed.route, Route::SlowLlm)
+                    || permits_weak_repeat(utterance, &stt.text))
+        };
         // Never let a model confirm a switch on the strength of an
         // unresolved phrase. Keep all existing weak-fragment decisions.
         let unresolved = if !fragment
@@ -1417,6 +1481,9 @@ impl Brain {
         // paths, explicit state questions and refusals need no quiet period.
         let mut model_window = (admitted_route
             && matches!(routed.route, Route::SlowLlm)
+            && !nexa_nlu::grammar::unbound_switch_pronoun(&stt.text)
+            && !nexa_nlu::grammar::unbound_switch_pronoun(secondary)
+            && !dangling_article(&shadow)
             && !indirect_read
             && !multi_rate
             && !private_unnamed

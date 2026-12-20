@@ -164,6 +164,31 @@ pub fn canonical_room(alias: &str) -> Option<&'static str> {
         .find_map(|&(key, room)| (key == alias).then_some(room))
 }
 
+/// A switch can sound identical to the beginning of an order cut after
+/// the article ("apagá la ..."). A pronoun alone is not evidence of an
+/// object. This check can veto a voice action, never infer one. Preserve
+/// explicit device nouns even when ASR fused the article into the verb.
+pub fn unbound_switch_pronoun(text: &str) -> bool {
+    use lexicon::Verb;
+    let plain = words(text);
+    let mut tokens = plain.split_whitespace();
+    while let Some(word) = tokens.next() {
+        if (word.ends_with("la") || word.ends_with("lo"))
+            && matches!(action(word), Some(Verb::On | Verb::Off))
+        {
+            let mut rest = tokens.clone();
+            let noun = match rest.next() {
+                Some("el" | "la" | "los" | "las") => rest.next(),
+                other => other,
+            };
+            if noun.and_then(entity_at).is_none() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// A short unclaimed fragment may be the start of a quotation. This is
 /// only a reason to delay a reply. Never repair a verb or infer an action.
 pub fn short_home_fragment(text: &str) -> bool {
@@ -229,6 +254,34 @@ pub(crate) fn prepare_patterns() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_room_or_an_earlier_clause_cannot_supply_a_missing_object() {
+        for text in [
+            "¡Nexa, apagala!",
+            "¿Nexa, podés por favor apagarla?",
+            "Nexa apagalo, Nexa, apagalo.",
+            "Nexa, prendela en la cocina.",
+            "Nexa, encendélo ahora",
+            "Nexa, la luz del hall y apagarlo.",
+            "Nexa, apagá la luz de la cocina y apagala",
+            "Encenderla, por favor.",
+        ] {
+            assert!(unbound_switch_pronoun(text), "{text}");
+        }
+        for text in [
+            "¡Nexa, apagá la luz!",
+            "Nexa, apagá el escritorio",
+            "Nexa, apagala luz",
+            "Nexa, apagalo el aire",
+            "Nexa, prendela la lámpara",
+            "Encendelo el ventilador",
+            "Nexa, ponela al 40 por ciento",
+            "Nexa, hola",
+        ] {
+            assert!(!unbound_switch_pronoun(text), "{text}");
+        }
+    }
 
     #[test]
     fn only_short_nominal_fragments_delay_chat_without_correcting_the_verb() {
