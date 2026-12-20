@@ -1500,6 +1500,10 @@ impl InterruptedSpeech {
         {
             self.join_pause(self.consecutive + 1);
         }
+        // An admitted wake seals this run. Only frames consumed by
+        // prepend on this iteration can reach the new command.
+        self.paused.clear();
+        self.consecutive = 0;
     }
 
     fn join_pause(&mut self, voiced_after_gap: usize) {
@@ -2902,10 +2906,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 }
             }
             interrupted.track(Some(&view.identity), stopped, now);
-            if wake {
-                interrupted.on_wake(stopped, rms, evidence);
-            } else if current.is_none() {
-                interrupted.observe(frame, origin, rms, evidence);
+            if current.is_none() {
+                if wake {
+                    interrupted.on_wake(stopped, rms, evidence);
+                } else {
+                    interrupted.observe(frame, origin, rms, evidence);
+                }
             }
         } else {
             interrupted.track(None, false, now);
@@ -4703,6 +4709,8 @@ mod onset_tests {
             assert!(held.permits_wake(Some(observed), 0.85, 0.));
             held.track(Some(observed), stopped, now);
             held.on_wake(stopped, rms, proof);
+            assert!(held.paused.is_empty());
+            assert_eq!(held.consecutive, 0);
             assert_eq!(held.frames.len(), expected);
             let mut rec = Recording::new(UtteranceKind::Command, 0.85);
             assert_eq!(held.prepend(&mut rec, 0), expected);
@@ -4721,6 +4729,65 @@ mod onset_tests {
     }
 
     #[test]
+    fn coincident_wake_with_one_voice_after_the_gap_cannot_reuse_a_failed_bridge() {
+        let start = Instant::now();
+        let stream = Arc::new(());
+        let other = Arc::new(());
+        let voice = Evidence {
+            speech: 0.86,
+            floor: 0.002,
+            ..Default::default()
+        };
+        let wake = Evidence {
+            wake: true,
+            ..voice
+        };
+        for (observed, stopped, proof, rms, held_frames, appended) in [
+            (&stream, true, wake, 0.004, 3, 3),
+            (
+                &stream,
+                true,
+                Evidence {
+                    speech: 0.85_f32.next_down(),
+                    ..wake
+                },
+                0.004,
+                1,
+                1,
+            ),
+            (&stream, true, Evidence { speech: 0., ..wake }, 0.004, 1, 1),
+            (&stream, true, Evidence { echo: true, ..wake }, 0.004, 1, 1),
+            (&stream, true, wake, 0.004_f32.next_down(), 1, 1),
+            (&stream, false, wake, 0.004, 1, 0),
+            (&other, true, wake, 0.004, 0, 0),
+        ] {
+            let mut held = InterruptedSpeech::default();
+            held.track(Some(&stream), false, start);
+            held.observe(&[0.018; FRAME_SAMPLES], None, 0.018, voice);
+            held.observe(&[-0.03; FRAME_SAMPLES], None, 0.03, Evidence::default());
+            held.observe(&[0.015; FRAME_SAMPLES], None, 0.015, voice);
+            assert_eq!(
+                (held.paused.len(), held.frames.len(), held.consecutive),
+                (2, 1, 1)
+            );
+            held.track(Some(observed), stopped, start);
+            held.on_wake(stopped, rms, proof);
+            assert!(held.paused.is_empty());
+            assert_eq!((held.frames.len(), held.consecutive), (held_frames, 0));
+            let mut rec = Recording::new(UtteranceKind::Command, 0.9);
+            assert_eq!(held.prepend(&mut rec, 0), appended);
+            if appended == 1 {
+                assert!(rec.samples.iter().all(|&x| x == 0.015));
+            }
+            // A new run cannot borrow the masked syllable of the first.
+            held.track(Some(&stream), false, start);
+            held.observe(&[0.019; FRAME_SAMPLES], None, 0.019, voice);
+            assert!(held.paused.is_empty());
+            assert_eq!(held.frames.len(), 1);
+        }
+    }
+
+    #[test]
     fn coincident_wake_keeps_the_actual_start_and_cannot_repair_a_missing_stamp() {
         let start = AmbientStamp::now();
         let stream = Arc::new(());
@@ -4734,12 +4801,12 @@ mod onset_tests {
                 (missing != Some(index)).then_some(FrameOrigin {
                     index,
                     bound: later(start, index * 80),
-                    channels: None,
+                    channels: Some(channel_comparison::Frame::default()),
                 })
             };
             let mut held = InterruptedSpeech::default();
             held.track(Some(&stream), false, start.at);
-            held.observe(&[0.015; FRAME_SAMPLES], origin(0), 0.015, voice);
+            held.observe(&[0.051; FRAME_SAMPLES], origin(0), 0.051, voice);
             held.observe(
                 &[-0.008; FRAME_SAMPLES],
                 origin(1),
@@ -4760,6 +4827,13 @@ mod onset_tests {
             let mut rec = Recording::new(UtteranceKind::Command, 0.75);
             rec.time = wake.unix_ms;
             assert_eq!(held.prepend(&mut rec, 0), 3);
+            assert!(rec.samples[..FRAME_SAMPLES].iter().all(|&x| x == 0.051));
+            assert!(
+                rec.samples[FRAME_SAMPLES..2 * FRAME_SAMPLES]
+                    .iter()
+                    .all(|&x| x == 0.)
+            );
+            assert!(rec.samples[2 * FRAME_SAMPLES..].iter().all(|&x| x == 0.016));
             rec.onset_samples = 3 * FRAME_SAMPLES;
             rec.append_stamped(&[0.017; FRAME_SAMPLES], origin(3));
             assert_eq!(

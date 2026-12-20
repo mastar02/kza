@@ -8,12 +8,26 @@ const SEED: usize = 89;
 const THIRD: f32 = 0.018;
 const NEXT: f32 = 0.019;
 
-struct Pulse(f32);
+struct Pulse {
+    level: f32,
+    // Inference runs on the blocking pool. Hold only the tagged fourth
+    // block until the test has checked the first three playback decisions.
+    fence: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+}
 
 impl WakeEngine for Pulse {
     fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        if samples[0] == THIRD
+            && let Some((ready, resume)) = self.fence.take()
+        {
+            ready.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
         // A leaked reflection would also fire this detector.
-        Ok(if samples[0] == self.0 || samples[0] > 0.5 {
+        Ok(if samples[0] == self.level || samples[0] > 0.5 {
             0.75
         } else {
             0.
@@ -53,7 +67,13 @@ async fn counters(lab: &Lab) -> (u64, u64, u64, u64) {
 async fn capture(mode: Mode, context: bool, gap: usize, pulse: f32) -> (usize, bool) {
     let mut lab = Lab::new().await;
     let (mic, rx) = mpsc::channel(4);
-    let worker = RoomPipeline::new(&room("living"), Source(rx), OffsetVad, Pulse(pulse), 0.4)
+    let (ready, before_fourth) = tokio::sync::oneshot::channel();
+    let (proceed, resume) = std::sync::mpsc::channel();
+    let detector = Pulse {
+        level: pulse,
+        fence: (mode != Mode::Ordinary).then_some((ready, resume)),
+    };
+    let worker = RoomPipeline::new(&room("living"), Source(rx), OffsetVad, detector, 0.4)
         .with_arbiter(lab.arbiter.clone());
     let worker = if context {
         worker.with_quiet_context()
@@ -92,6 +112,12 @@ async fn capture(mode: Mode, context: bool, gap: usize, pulse: f32) -> (usize, b
             assert_eq!(counters(&lab).await, (0, 0, 0, 0));
         }
         mic.send(Some(lead.clone())).await.unwrap();
+        before_fourth.await.unwrap();
+        lab.assert_playing("living", if mode == Mode::Reflection { 9 } else { 4 })
+            .await;
+        assert!(!receipt.is_finished());
+        assert_eq!(counters(&lab).await, (0, 0, 0, 0));
+        proceed.send(()).unwrap();
         interrupted(receipt).await;
         // Even when recovered, the pause must be masked, never replayed.
         lead[pause].fill(0.);
