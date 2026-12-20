@@ -555,16 +555,39 @@ def _view(monkeypatch, overlay):
             pins.setdefault(root / _key(HANDOFF), BEFORE_HF135[HANDOFF])
             absent.update(root / _key(name) for name in (HANDOFF_DIR, HF128))
 
-    # Every overlay supports later changes to absent. Keep real links
-    # visible so simulated absence cannot bypass a source check.
+    # Initial omissions belong only to exact layouts. Later edits to absent
+    # apply to every overlay. Model only the module trees the binders inspect.
+    folders = {root / _key(name) for name in (HANDOFF_DIR, *QUIET_DIRS)}
+    children, is_dir = Path.iterdir, Path.is_dir
+
+    def linked(path):
+        # Leave a route to a real link even inside an omitted directory.
+        # Check links first so a directory link is never traversed here.
+        return path.is_symlink() or (
+            path in folders and is_dir(path) and any(linked(p) for p in children(path))
+        )
+
     def visible(path):
-        return path not in absent or path.is_symlink()
+        if not absent:
+            return True
+        if path in absent:
+            return linked(path)
+        parent = path.parent
+        while parent in folders:
+            if parent in absent:
+                return linked(path)
+            parent = parent.parent
+        return True
 
     def present(check):
         return lambda path, **kwargs: visible(path) and check(path, **kwargs)
 
-    children = Path.iterdir
-    monkeypatch.setattr(Path, "iterdir", lambda p: filter(visible, children(p)))
+    def listing(path):
+        if not visible(path):
+            raise FileNotFoundError(path)
+        return filter(visible, children(path))
+
+    monkeypatch.setattr(Path, "iterdir", listing)
     for name in ("is_dir", "exists", "is_file"):
         monkeypatch.setattr(Path, name, present(getattr(Path, name)))
     return pins, absent
@@ -981,12 +1004,71 @@ def test_noncanonical_view_tracks_late_absences_and_restores_source(monkeypatch)
         study._source()
     assert not child.exists() and not child.is_file()
     assert child not in folder.iterdir()
+    absent.remove(child)
+    assert child.is_file() and child in folder.iterdir()
+
     absent.add(folder)
     assert not folder.exists() and not folder.is_dir()
     assert folder not in folder.parent.iterdir()
-
+    with pytest.raises(FileNotFoundError):
+        list(folder.iterdir())
+    assert not child.exists() and not child.is_file()
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
     absent.clear()
     assert study._source()["hf6"] == source
+
+
+def test_hidden_quiet_context_also_hides_nested_tickets(monkeypatch):
+    monkeypatch.setattr(hf, "_source", dict)
+    _, absent = _view(monkeypatch, {})
+    folder, tests = (study.exp.ROOT / _key(n) for n in QUIET_DIRS)
+    ticket = study.exp.ROOT / _key(QUIET_MODULES[-1])
+    absent.add(folder)
+    assert not tests.is_dir() and not ticket.is_file()
+    with pytest.raises(FileNotFoundError):
+        list(tests.iterdir())
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+    absent.clear()
+    assert ticket in tests.iterdir() and ticket.is_file()
+
+
+@pytest.mark.parametrize(
+    "name",
+    (HANDOFF_DIR, HF128, HANDOFF_DIR + "/extra.rs"),
+    ids=("folder", "module", "extra"),
+)
+@pytest.mark.parametrize("dangling", (False, True), ids=("linked", "dangling"))
+def test_pre_hf128_absence_does_not_conceal_real_links(
+    monkeypatch, tmp_path, name, dangling
+):
+    monkeypatch.setattr(study.exp, "ROOT", tmp_path)
+    base = tmp_path / NATIVE
+    folder, child = base / HANDOFF_DIR, base / HF128
+    folder.mkdir(parents=True)
+    child.write_bytes(b"child")
+    _, absent = _view(monkeypatch, BEFORE_HF135)
+    assert {folder, child} <= absent
+    runtime = {_key("runtime.rs"): VF107_RUNTIME}
+    bound = runtime.copy()
+    study._bind_handoff(base, bound)
+    assert bound == runtime  # An ordinary pre-HF128 omission is allowed.
+    assert not folder.exists() and not child.exists()
+
+    path = base / name
+    if path not in absent:
+        path.write_bytes(b"extra")
+    original = path.rename(tmp_path / "original")
+    path.symlink_to(
+        tmp_path / "missing" if dangling else original,
+        target_is_directory=path == folder,
+    )
+    assert path.is_symlink() and path in path.parent.iterdir()
+    assert path.exists() is not dangling
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._bind_handoff(base, bound)
+    assert bound == runtime
 
 
 @pytest.mark.parametrize(
