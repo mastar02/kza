@@ -1,5 +1,6 @@
-//! The observer never purges. Vary wall time independently of Tokio and
+//! The state counters never purge. Vary wall time independently of Tokio and
 //! inject a notice inside the returning RPC, after the outer biased poll.
+mod observer;
 use super::*;
 use std::sync::atomic::{AtomicI64, Ordering};
 
