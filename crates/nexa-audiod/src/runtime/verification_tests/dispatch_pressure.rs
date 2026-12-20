@@ -50,6 +50,7 @@ fn selected(arbiter: &WakeArbiter, epoch: u64) -> Recording {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Delay {
     Dispatch,
+    ModelLock,
     Service,
 }
 
@@ -130,16 +131,28 @@ async fn simulate(ms: u64, delay: Delay, poll: Poll, rival: Rival, expected: Out
     let (busy, entered) = sync::channel();
     let (release, wait) = sync::channel();
     let hold = Hold(busy, wait);
-    let hold = match delay {
+    let (hold, lock) = match delay {
         Delay::Dispatch => {
             drop(tokio::task::spawn_blocking(move || hold.wait()));
-            None
+            (None, None)
         }
-        Delay::Service => Some(hold),
+        Delay::ModelLock => (None, Some(hold)),
+        Delay::Service => (Some(hold), None),
     };
     let shadow = SharedShadow::new(Verifier {
         calls: calls.clone(),
         hold,
+    });
+    let held = lock.map(|hold| {
+        let model = Arc::clone(&shadow.model);
+        let thread = std::thread::spawn(move || {
+            let _guard = model.lock().unwrap();
+            hold.wait();
+        });
+        // Occupy the model before dispatch without consuming the blocking lane.
+        entered.recv_timeout(HANG).unwrap();
+        assert!(shadow.model.try_lock().is_err());
+        thread
     });
     let delivered = SecondaryDelivery::default();
     let (send, pending) = mpsc::channel(1);
@@ -148,7 +161,9 @@ async fn simulate(ms: u64, delay: Delay, poll: Poll, rival: Rival, expected: Out
     let publisher = publish_utterances(&service, &shadow, pending, &delivered, gate, epoch, ROOM);
     tokio::pin!(publisher);
     poll_pending(publisher.as_mut()).await;
-    entered.recv_timeout(HANG).unwrap();
+    if held.is_none() {
+        entered.recv_timeout(HANG).unwrap();
+    }
     assert_eq!(shadow.permit.available_permits(), 0);
     let before = calls.load(Ordering::SeqCst);
     assert_eq!(before, usize::from(delay == Delay::Service));
@@ -175,7 +190,8 @@ async fn simulate(ms: u64, delay: Delay, poll: Poll, rival: Rival, expected: Out
     let cancelled = early.0 == 1;
     assert_eq!(
         cancelled,
-        matches!(expected, Outcome::WorkerTimeout | Outcome::NextTurn)
+        !matches!(poll, Poll::AfterCompletion(_))
+            && matches!(expected, Outcome::WorkerTimeout | Outcome::NextTurn)
     );
     if cancelled {
         assert_eq!(early, (1, u64::from(expected == Outcome::NextTurn)));
@@ -189,10 +205,13 @@ async fn simulate(ms: u64, delay: Delay, poll: Poll, rival: Rival, expected: Out
         assert_eq!(early, (0, 0));
     }
     drain(release);
+    if let Some(thread) = held {
+        thread.join().unwrap();
+    }
     assert_eq!(now() - start, Duration::from_millis(ms));
     assert_eq!(shadow.permit.available_permits(), 1);
     let after = calls.load(Ordering::SeqCst);
-    let skipped = cancelled && delay == Delay::Dispatch && poll == Poll::BeforeRelease;
+    let skipped = delay != Delay::Service && (cancelled || ms >= 1800);
     assert_eq!(after, usize::from(!skipped));
     if let Poll::AfterCompletion(when) = poll {
         time::advance(Duration::from_millis(when - ms)).await;
@@ -282,7 +301,7 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-use Delay::{Dispatch, Service as InModel};
+use Delay::{Dispatch, ModelLock, Service as InModel};
 use Outcome::{InvalidProof, NextTurn, Secondary, WorkerTimeout};
 use Poll::{AfterCompletion, BeforeRelease};
 use Rival::{QueuedPrimary, Withdrawn};
@@ -291,7 +310,7 @@ use Rival::{QueuedPrimary, Withdrawn};
 fn submitted_but_not_started_can_time_out_before_any_model_call() {
     runtime().block_on(async {
         // Quiet arbitration is a lower bound. Waiting alone never invalidates it.
-        for delay in [Dispatch, InModel] {
+        for delay in [Dispatch, ModelLock, InModel] {
             for ms in [100, 1799] {
                 simulate(ms, delay, BeforeRelease, Rival::None, Secondary).await;
             }
@@ -314,29 +333,147 @@ fn a_withdrawn_claim_and_a_queued_primary_have_distinct_loss_paths() {
 #[test]
 fn a_timely_completion_can_be_observed_after_the_deadline() {
     runtime().block_on(async {
-        for delay in [Dispatch, InModel] {
+        for delay in [Dispatch, ModelLock, InModel] {
             simulate(1799, delay, AfterCompletion(1802), Rival::None, Secondary).await;
         }
     });
 }
 
-// Characterizations of the current implementation, not desired guarantees.
 #[test]
-fn a_queued_job_can_enter_the_model_after_its_timeout_while_the_gate_is_open() {
-    // Same queue and deadline as the closed-gate control above.
+fn a_queued_job_cannot_enter_the_model_after_timeout_with_the_gate_still_open() {
     runtime().block_on(async {
-        let poll = Poll::BeforeReleaseKeepOpen;
-        simulate(1801, Dispatch, poll, Rival::None, WorkerTimeout).await;
+        for delay in [Dispatch, ModelLock, InModel] {
+            for ms in [1801, 1800] {
+                simulate(
+                    ms,
+                    delay,
+                    Poll::BeforeReleaseKeepOpen,
+                    Rival::None,
+                    WorkerTimeout,
+                )
+                .await;
+            }
+        }
     });
 }
 
 #[test]
-fn a_late_poll_currently_publishes_even_an_overdue_worker_result() {
-    // As in the timely completion control, both futures are ready when polled
-    // at 1802 ms. Only the completion time changes, from 1799 to 1801 ms.
+fn a_late_poll_cannot_publish_an_overdue_worker_result() {
+    // Both futures are ready at 1802 ms, just as in the timely control.
     runtime().block_on(async {
-        for delay in [Dispatch, InModel] {
-            simulate(1801, delay, AfterCompletion(1802), Rival::None, Secondary).await;
+        for delay in [InModel, Dispatch, ModelLock] {
+            for ms in [1801, 1800] {
+                simulate(ms, delay, AfterCompletion(1802), Rival::None, WorkerTimeout).await;
+            }
         }
+    });
+}
+
+#[test]
+fn next_turn_abandons_queued_work_even_before_timeout_without_closing_capture() {
+    runtime().block_on(async {
+        for delay in [Dispatch, ModelLock, InModel] {
+            simulate(
+                1799,
+                delay,
+                Poll::BeforeReleaseKeepOpen,
+                QueuedPrimary,
+                NextTurn,
+            )
+            .await;
+        }
+    });
+}
+
+#[test]
+fn a_late_permit_is_not_a_dispatch_or_a_fresh_budget() {
+    runtime().block_on(async {
+        for (granted, finished) in [(1799, 1799), (1799, 1800), (1800, 1800), (1801, 1801)] {
+            let (_service, gate, _stop) = setup();
+            let epoch = gate.epoch().unwrap();
+            let (busy, entered) = sync::channel();
+            let (release, wait) = sync::channel();
+            let shadow = SharedShadow::new(Reply::Block(busy, wait));
+            let permit = shadow.permit.try_acquire().unwrap();
+            let arbiter = WakeArbiter::default();
+            let job = shadow.resolve(gate, epoch, selected(&arbiter, epoch));
+            tokio::pin!(job);
+            assert!(job.as_mut().now_or_never().is_none());
+            time::advance(Duration::from_millis(granted)).await;
+            drop(permit);
+            if granted >= 1800 {
+                assert!(matches!(
+                    job.as_mut().now_or_never(),
+                    Some(Err(ShadowFailure::PermitTimeout))
+                ));
+                assert!(entered.try_recv().is_err());
+            } else {
+                assert!(job.as_mut().now_or_never().is_none());
+                entered.recv_timeout(HANG).unwrap();
+                time::advance(Duration::from_millis(finished - granted)).await;
+                drain(release);
+                time::advance(Duration::from_millis(1802 - finished)).await;
+                if finished < 1800 {
+                    assert!(matches!(job.await, Ok(Some(_))));
+                } else {
+                    assert!(matches!(job.await, Err(ShadowFailure::WorkerTimeout)));
+                }
+            }
+            assert_eq!(shadow.permit.available_permits(), 1);
+        }
+    });
+}
+
+#[test]
+fn closing_capture_before_dispatch_skips_even_an_in_budget_job() {
+    runtime().block_on(async {
+        let (_service, gate, stop) = setup();
+        let epoch = gate.epoch().unwrap();
+        let (busy, entered) = sync::channel();
+        let (release, wait) = sync::channel();
+        drop(tokio::task::spawn_blocking(move || Hold(busy, wait).wait()));
+        entered.recv_timeout(HANG).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let shadow = SharedShadow::new(Verifier {
+            calls: calls.clone(),
+            hold: None,
+        });
+        let job = shadow.resolve(gate, epoch, selected(&WakeArbiter::default(), epoch));
+        tokio::pin!(job);
+        assert!(job.as_mut().now_or_never().is_none());
+        stop.send_replace(true);
+        drain(release);
+        assert!(matches!(job.await, Ok(None)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(shadow.permit.available_permits(), 1);
+    });
+}
+
+#[test]
+fn ordinary_commands_keep_their_unpadded_shadow_without_a_verifier_deadline() {
+    struct Ordinary;
+    impl ShadowStt for Ordinary {
+        fn transcribe(&mut self, samples: &[f32]) -> Result<String, AudioError> {
+            assert_eq!(samples, &[0.1; FRAME_SAMPLES]);
+            Ok(MARKER.into())
+        }
+    }
+
+    runtime().block_on(async {
+        let (_service, gate, _stop) = setup();
+        let epoch = gate.epoch().unwrap();
+        let shadow = SharedShadow::new(Ordinary);
+        let permit = shadow.permit.try_acquire().unwrap();
+        let mut command = recording();
+        command.kind = UtteranceKind::Command;
+        let job = shadow.resolve(gate, epoch, command);
+        tokio::pin!(job);
+        assert!(job.as_mut().now_or_never().is_none());
+        time::advance(Duration::from_millis(1801)).await;
+        assert!(job.as_mut().now_or_never().is_none());
+        drop(permit);
+        assert!(
+            matches!(job.await, Ok(Some(ShadowResult { text: Ok(text), .. })) if text == MARKER)
+        );
     });
 }
