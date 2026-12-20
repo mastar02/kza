@@ -21,6 +21,16 @@ def test_one_schedule_for_both_replicas():
     assert root["expected"] != different["expected"]
 
 
+def test_python_and_rust_share_the_decision_digest():
+    waves = ([None] * 4 + [[0.0, 0.5, 1.0] + [0.0] * 14] * 236) * 2
+    receipt = bridge.schedule("vd54", PIN, waves)
+    assert (
+        receipt["expected"]
+        == "267d0b4eef2a33941fce9213a6bdaa1d1694a6787bf994679faa217abfdfcfef"
+    )
+    assert receipt["scores"][4][:3] == [0, 1056964608, 1065353216]
+
+
 def test_decision_includes_unretained_quiet_frames():
     rows = bridge._trace([0.5, 0.5] + [0.0] * 14)
     assert rows[0] == [[0, 4, True, 8]]

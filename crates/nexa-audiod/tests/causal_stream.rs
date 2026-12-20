@@ -140,6 +140,17 @@ fn no_evidence_from_a_different_population_or_digest() {
     assert_eq!(receipt(&batch), Err("invalid population"));
     batch.scores[..4].fill(None);
     assert_eq!(receipt(&batch), Err("interval mismatch"));
+    // Same fixed vector as test_python_and_rust_share_the_decision_digest.
+    let mut votes = vec![0, 0.5_f32.to_bits(), 1.0_f32.to_bits()];
+    votes.extend([0; 14]);
+    batch.scores[4..].fill(Some(votes));
+    batch.expected = "267d0b4eef2a33941fce9213a6bdaa1d1694a6787bf994679faa217abfdfcfef".into();
+    assert_eq!(receipt(&batch), Ok((236, 1888)));
+    batch.scores.swap(0, 4);
+    assert_eq!(receipt(&batch), Err("interval mismatch"));
+    batch.scores.swap(0, 4);
+    batch.inventory = "b".repeat(64);
+    assert_eq!(receipt(&batch), Err("interval mismatch"));
     batch.scores[60] = Some(vec![2.0f32.to_bits()]);
     assert_eq!(receipt(&batch), Err("invalid score"));
     batch.bank = "unknown".into();
