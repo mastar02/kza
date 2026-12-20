@@ -8,6 +8,7 @@
 //! distribution counts observed successes, alongside pending/failed rows.
 mod controls;
 mod rw28;
+mod rw30;
 mod score;
 
 use super::*;
