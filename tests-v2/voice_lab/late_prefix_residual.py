@@ -1,4 +1,4 @@
-"""LP6-R. Noise-only counterfactual for a nominally missing BA1 prefix.
+"""LP6-W. Noise-only counterfactual for a nominally missing BA1 prefix.
 
 The caller authenticates a single pass. FJ3 supplies geometry, FJ1 supplies
 risk. A nonzero bound is evidence of a difference, never of intelligibility.
@@ -40,15 +40,19 @@ def _floor(case):
     require(np.isfinite(sigma) and sigma > 0, "lp6_noise")
     mix = np.zeros(size, dtype=np.float32)
     mix += noise * ((0.0017 if profile == "far" else 0.00055) / sigma)
-    require(np.all(np.abs(mix) < 1), "lp6_noise")
-    return np.floor(mix * 32768).astype(np.int64)
+    # Match the float32 -> PCM_16 path of the corpus writer. The high
+    # word comes from a *rounded* signed sample, not floor(x * 32768).
+    # Keep the noise reconstruction away from either saturation rail.
+    require(np.all(np.abs(mix) < 0.5), "lp6_noise")
+    wide = np.rint(mix.astype(np.float64) * (1 << 31)).astype(np.int64)
+    return np.right_shift(wide, 16)
 
 
 def _metrics(q, floor):
     """All sums are exact. Even 400,000 maximum squared differences fit i64."""
     d = np.abs(np.subtract(q, floor, dtype=np.int64))
-    # One unit for the differential error of a common floor and another
-    # for both floating-point roundings. Never use unsquared i16 arithmetic.
+    # Two units cover the common high-word truncation, the intermediate
+    # rounding and float32 mixing. Subtract and square in signed int64.
     r = np.maximum(d - 2, 0)
     zones = np.maximum.reduceat(d, np.arange(0, len(d), _ZONE))
     hits = np.flatnonzero(zones > 2)
@@ -242,7 +246,8 @@ def analyze(root, cases, triples):
             for row, item, w in triples
         ]
         report = dict(
-            schema="nexa-synthetic-lp6-residual-v1",
+            schema="nexa-synthetic-lp6-residual-v2",
+            quantizer="pcm16-f32-rne31-v1",
             synthetic_only=True,
             production_authorized_by_report=False,
             independent_validation=False,
