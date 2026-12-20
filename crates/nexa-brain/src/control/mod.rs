@@ -62,6 +62,8 @@ mod memory;
 mod pair;
 mod reminders;
 mod routines;
+#[cfg(test)]
+pub(crate) mod rw31;
 mod socket;
 use auth::*;
 use dto::*;
