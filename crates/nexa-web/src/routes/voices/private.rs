@@ -964,6 +964,27 @@ mod tests {
         assert_eq!(full, req);
         assert_eq!(pair, req);
         assert_eq!(coverage, req);
+        // Without negotiation each extra key must fail on its own, even
+        // with a complete grant and an otherwise admissible base query.
+        assert_eq!(
+            authorize_query(&actor, false, &req).ok(),
+            Some(("fixture", "rev", 0))
+        );
+        for (name, value) in [
+            ("read_coverage", json!(true)),
+            ("second", json!("pending")),
+            ("third", json!("done")),
+        ] {
+            let mut extra = req.clone();
+            extra[name] = value;
+            assert_eq!(
+                authorize_query(&actor, false, &extra)
+                    .err()
+                    .map(|e| (e.0, e.1)),
+                Some((INVALID.0, INVALID.1)),
+                "{name}"
+            );
+        }
         for normalized in [&req, &capped, &pair, &coverage] {
             assert!(authorize_query(&actor, false, normalized).is_ok());
             assert_eq!(

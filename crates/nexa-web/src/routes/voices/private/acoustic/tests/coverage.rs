@@ -2,6 +2,8 @@
 use super::*;
 use crate::routes::{contracts::parse_object, voices::private::take_panel};
 
+const STATES: [&str; 3] = ["pending", "done", "unavailable"];
+
 fn page(doc: Value) -> Result<Value> {
     page_for_panel(doc, "fixture", 0, 80, Panel::ReadCoverage)
 }
@@ -46,13 +48,12 @@ fn flags_are_dependencies_not_wire_order_and_duplicates_never_normalize() {
 
 #[test]
 fn coverage_reports_the_two_closed_states_without_text_or_identity() {
-    let states = ["pending", "done", "unavailable"];
     let mut old = row();
     old["command_origin"] = json!("direct");
     let original = origin_page(json!({"rows":[old]})).unwrap();
     assert_eq!(page(json!({"rows":[]})).unwrap(), json!({"rows":[]}));
-    for second in states {
-        for third in states {
+    for second in STATES {
+        for third in STATES {
             let mut r = old.clone();
             r["read_coverage"] = json!({"second":second,"third":third});
             let mut expected = original.clone();
@@ -74,9 +75,16 @@ fn coverage_reports_the_two_closed_states_without_text_or_identity() {
         }
     }
     // Explicit null is not absence on either older acoustic wire.
-    old["read_coverage"] = Value::Null;
-    assert!(origin_page(json!({"rows":[old]})).is_err());
-    reject(json!({"rows":[unpaired_without_label(&old)]}));
+    for (panel, mut old) in [
+        (Panel::AcousticOnly, unpaired_without_label(&old)),
+        (Panel::CommandOrigin, old),
+    ] {
+        let read = |r: &Value| page_for_panel(json!({"rows":[r]}), "fixture", 0, 80, panel);
+        assert!(old.get("read_coverage").is_none());
+        assert!(read(&old).is_ok());
+        old["read_coverage"] = Value::Null;
+        assert_bad_upstream(read(&old));
+    }
 }
 
 #[test]
@@ -84,8 +92,8 @@ fn coverage_requires_the_whole_original_contract_even_on_the_last_row() {
     let first = covered();
     let mut last = first.clone();
     last["index"] = json!(40);
-    let valid = |row: &Value| page(json!({"rows":[first,row]})).is_ok();
-    assert!(valid(&last));
+    let project_last = |row: &Value| page(json!({"rows":[first,row]}));
+    assert!(project_last(&last).is_ok());
     for key in [
         "read_coverage",
         "command_origin",
@@ -94,7 +102,7 @@ fn coverage_requires_the_whole_original_contract_even_on_the_last_row() {
     ] {
         let mut bad = last.clone();
         bad.as_object_mut().unwrap().remove(key).unwrap();
-        assert!(!valid(&bad));
+        assert_bad_upstream(project_last(&bad));
     }
     for (field, value) in [
         ("room_id", json!("other")),
@@ -117,7 +125,7 @@ fn coverage_requires_the_whole_original_contract_even_on_the_last_row() {
     ] {
         let mut bad = last.clone();
         bad[field] = value;
-        assert!(!valid(&bad), "{field}");
+        assert_bad_upstream(project_last(&bad));
     }
     for key in ["second", "third"] {
         let mut bad = last.clone();
@@ -126,7 +134,7 @@ fn coverage_requires_the_whole_original_contract_even_on_the_last_row() {
             .unwrap()
             .remove(key)
             .unwrap();
-        assert!(!valid(&bad));
+        assert_bad_upstream(project_last(&bad));
         for value in [
             Value::Null,
             json!(true),
@@ -138,10 +146,10 @@ fn coverage_requires_the_whole_original_contract_even_on_the_last_row() {
             json!({"done":null}),
         ] {
             bad["read_coverage"][key] = value;
-            assert!(!valid(&bad));
+            assert_bad_upstream(project_last(&bad));
         }
     }
-    assert!(page(json!({"rows":[first],"extra":null})).is_err());
+    assert_bad_upstream(page(json!({"rows":[first],"extra":null})));
 }
 
 #[test]
@@ -150,14 +158,23 @@ fn two_failed_reads_neither_require_nor_create_an_acoustic_pair() {
     r["read_coverage"] = json!({"second":"unavailable", "third":"unavailable"});
     for origin in ["direct", "ambiguous", "cut", "secondary"] {
         r["command_origin"] = json!(origin);
-        assert_eq!(
-            page(json!({"rows":[r]})).is_ok(),
-            matches!(origin, "direct" | "ambiguous")
-        );
+        let result = page(json!({"rows":[r]}));
+        if matches!(origin, "direct" | "ambiguous") {
+            assert_eq!(result.unwrap()["rows"][0]["pair_available"], json!(true));
+        } else {
+            assert_bad_upstream(result);
+        }
     }
+}
+
+#[test]
+fn read_states_are_independent_of_an_absent_acoustic_pair() {
+    let mut r = covered();
     r["pair_available"] = json!(false);
     r["trial_coverage"][1] = trial("absent", "none", "unknown");
     for (kind, origin) in [
+        ("command", "direct"),
+        ("command", "ambiguous"),
         ("command", "cut"),
         ("command", "secondary"),
         ("conversation", "not_command"),
@@ -172,10 +189,26 @@ fn two_failed_reads_neither_require_nor_create_an_acoustic_pair() {
             unpaired["channel_contrast"] = json!("missing");
             unpaired["rounding_contrast"] = json!("missing");
         }
-        let result = page(json!({"rows":[unpaired]})).unwrap();
-        assert_eq!(result["rows"][0]["read_coverage"], r["read_coverage"]);
-        assert_eq!(result["rows"][0]["pair_available"], json!(false));
-        unpaired["trial_coverage"][1] = trial("pending", "none", "unknown");
-        assert!(page(json!({"rows":[unpaired]})).is_err());
+        for second in STATES {
+            for third in STATES {
+                unpaired["read_coverage"] = json!({"second":second,"third":third});
+                let result = page(json!({"rows":[unpaired]})).unwrap();
+                assert_eq!(
+                    result["rows"][0]["read_coverage"],
+                    unpaired["read_coverage"]
+                );
+                assert_eq!(result["rows"][0]["pair_available"], json!(false));
+                // A pending trial on the other channel is possible only
+                // for an uncut primary, regardless of the reading states.
+                let mut pending = unpaired.clone();
+                pending["trial_coverage"][1] = trial("pending", "none", "unknown");
+                let result = page(json!({"rows":[pending]}));
+                if matches!(origin, "direct" | "ambiguous") {
+                    assert_eq!(result.unwrap()["rows"][0]["pair_available"], json!(false));
+                } else {
+                    assert_bad_upstream(result);
+                }
+            }
+        }
     }
 }

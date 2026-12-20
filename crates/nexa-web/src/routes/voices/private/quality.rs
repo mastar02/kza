@@ -209,6 +209,8 @@ fn ordinary_filters_reject_private_keys_even_in_otherwise_ignored_metadata() {
         "acoustic_only",
         "command_origin",
         "read_coverage",
+        "second",
+        "third",
         "bands",
     ] {
         let mut nested = plain.clone();

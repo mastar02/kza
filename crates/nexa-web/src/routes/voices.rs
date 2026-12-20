@@ -549,6 +549,25 @@ fn signal_windows_never_enters_an_ordinary_capture_query() {
 }
 
 #[test]
+fn public_capture_metadata_rejects_read_keys_but_leaves_ordinary_values_alone() {
+    for key in ["read_coverage", "second", "third"] {
+        let mut doc = json!({"rows":[{"label":key, "metadata":[{"diagnostic":"done"}]}]});
+        assert_eq!(
+            non_private_voice_projection(doc.to_string()).ok(),
+            Some(doc.clone())
+        );
+        doc["rows"][0]["metadata"][0] = json!({(key):"done"});
+        assert_eq!(
+            non_private_voice_projection(doc.to_string())
+                .err()
+                .map(|e| (e.0, e.1)),
+            Some((BAD_UPSTREAM.0, BAD_UPSTREAM.1)),
+            "{key}"
+        );
+    }
+}
+
+#[test]
 fn only_private_capture_pages_can_project_signal_levels() {
     for row in [
         json!({"label":"literal_probe","band":"fixture"}),
