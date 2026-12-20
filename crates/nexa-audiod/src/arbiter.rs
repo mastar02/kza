@@ -264,6 +264,19 @@ impl RejectedVoice {
     }
 }
 
+/// The two open frames can enter the ordinary rank. Complete triples
+/// before the trigger may only contradict an otherwise clear attribution.
+pub(crate) struct VoiceLead {
+    pub(crate) open: [f32; 2],
+    pub(crate) earlier: f32,
+}
+
+impl From<[f32; 2]> for VoiceLead {
+    fn from(open: [f32; 2]) -> Self {
+        Self { open, earlier: 0. }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Claim {
     #[cfg(feature = "voice-lab")]
@@ -284,6 +297,11 @@ struct Claim {
     peak_rms: f32,
     last_voice: [f32; 2],
     sustained_voice: f32,
+    earlier_voice: f32,
+    yielded_earlier: f32,
+    // A delayed reader can reach an earlier peer's prefix after it yields.
+    // None means the bound was exceeded. Never transfer these to a new claim.
+    pending_earlier: Option<Vec<(Instant, f32)>>,
     source_scale: f32,
     wake_score: f32,
     won: bool,
@@ -307,6 +325,11 @@ pub(crate) struct SourceEvidence {
     pub ambiguous: bool,
 }
 
+enum PrefixVeto {
+    Voiced,
+    Overflow,
+}
+
 // Only counts and voice/tie flags leave the election for diagnostics.
 // No microphone identifiers, acoustic scores or raw levels in this trace.
 struct SourceTrace {
@@ -319,6 +342,7 @@ struct SourceTrace {
     winner_voiced: bool,
     tied: bool,
     unfinished_lead: bool,
+    prefix_veto: Option<PrefixVeto>,
     replaced_voice: bool,
     unstable_floor: bool,
 }
@@ -345,6 +369,11 @@ impl SourceTrace {
             "peer_unvoiced"
         } else if self.unfinished_lead {
             "unfinished_lead"
+        } else if let Some(cause) = self.prefix_veto {
+            match cause {
+                PrefixVeto::Voiced => "voiced_prefix",
+                PrefixVeto::Overflow => "prefix_overflow",
+            }
         } else if self.tied {
             "voice_tie"
         } else {
@@ -381,6 +410,50 @@ impl SourceTrace {
 }
 
 impl Claim {
+    fn note_earlier(&mut self, other: &Self) {
+        let level = other.earlier_voice;
+        if other.epoch != self.epoch || level <= self.yielded_earlier {
+            return;
+        }
+        if self.capture.overlaps(other.capture) {
+            self.yielded_earlier = level;
+            return;
+        }
+        // Both prefixes and the peer's final span are fixed. Only our
+        // trigger-to-last interval can still grow. A prefix wholly before
+        // our trigger cannot bridge the gap to the peer's trigger.
+        if other.capture.trigger > self.capture.last
+            && let Some(pending) = &mut self.pending_earlier
+        {
+            let first = other
+                .capture
+                .prefix
+                .map(|(start, _)| start)
+                .filter(|&start| start > self.capture.last)
+                .unwrap_or(other.capture.trigger);
+            // Same ceiling as replaced voices, independent storage. Keep
+            // each date and level together even if microphones retire out
+            // of order. Overflow only removes confidence in this claim.
+            if pending.len() == REPLACEMENT_LIMIT {
+                self.pending_earlier = None;
+            } else {
+                pending.push((first, level));
+            }
+        }
+    }
+
+    // Release the deferred dates before we clone a closed claim, make a
+    // reserve or keep a winner for deduplication.
+    fn close_earlier(&mut self) {
+        if let Some(pending) = &mut self.pending_earlier {
+            for (first, level) in std::mem::take(pending) {
+                if first <= self.capture.last {
+                    self.yielded_earlier = self.yielded_earlier.max(level);
+                }
+            }
+        }
+    }
+
     fn source_voice(&self) -> f32 {
         self.sustained_voice * self.source_scale
     }
@@ -434,6 +507,7 @@ impl Claim {
             winner_voiced: self.sustained_voice > 0.,
             tied: self.sustained_voice == strongest,
             unfinished_lead: false,
+            prefix_veto: None,
             replaced_voice: false,
             unstable_floor: !alone
                 && !ambiguous
@@ -449,16 +523,17 @@ impl Claim {
     /// then the pair cannot rank audio, win a reserve or grant a room.
     fn publication_source<'a>(
         &self,
-        mut active: impl Iterator<Item = &'a Self> + Clone,
+        active: impl Iterator<Item = &'a Self> + Clone,
     ) -> (SourceEvidence, SourceTrace) {
         let (mut source, mut trace) = self.source(active.clone());
         // Keep the ordinary election and the earlier disjoint-silence veto
         // independent of the recent floor. Only a publication can lose its
         // localization here. Never attenuate a peer to manufacture a lead.
         source.ambiguous |= trace.unstable_floor;
-        if !source.alone
+        let contested = !source.alone;
+        if contested
             && !source.ambiguous
-            && active.any(|other| {
+            && active.clone().any(|other| {
                 let [first, last] = other.last_voice;
                 let pending = first.min(last);
                 other.completed_at.is_none()
@@ -491,6 +566,27 @@ impl Claim {
                     source.ambiguous = true;
                     break;
                 }
+            }
+        }
+        // Check this last so it cannot mask a pre-existing reason.
+        // A peer may fire just after the strongest syllable. Require the
+        // same advantage when both include complete pre-trigger triples.
+        // Only direct contenders count. Never use these levels for ranking,
+        // for a reserve or to undo any existing veto.
+        if contested && !source.ambiguous {
+            let earlier = active
+                .filter(|other| other.epoch == self.epoch && self.capture.overlaps(other.capture))
+                .map(|other| other.earlier_voice)
+                .fold(self.yielded_earlier, f32::max);
+            let own = self.sustained_voice.max(self.earlier_voice) * self.source_scale;
+            let contradicted = earlier > 0. && !Group::clear_lead(own, earlier);
+            source.ambiguous = self.pending_earlier.is_none() || contradicted;
+            if source.ambiguous {
+                trace.prefix_veto = Some(if contradicted {
+                    PrefixVeto::Voiced
+                } else {
+                    PrefixVeto::Overflow
+                });
             }
         }
         (source, trace)
@@ -1000,9 +1096,10 @@ impl WakeArbiter {
         time: impl Into<FrameTime>,
         wake_score: f32,
         initial_rms: f32,
-        lead: [f32; 2],
+        lead: impl Into<VoiceLead>,
         source_scale: f32,
     ) -> WakeClaim {
+        let lead = lead.into();
         let FrameTime {
             epoch,
             decided: now,
@@ -1063,7 +1160,7 @@ impl WakeArbiter {
                 arrived,
                 frames: 0,
                 quiet: true,
-                no_lead: prefix.is_none() && lead == [0.; 2],
+                no_lead: prefix.is_none() && lead.open == [0.; 2],
             }),
             id,
             epoch,
@@ -1076,8 +1173,11 @@ impl WakeArbiter {
             blocker_until: None,
             transfers,
             peak_rms: sanitize(initial_rms),
-            last_voice: lead.map(sanitize),
+            last_voice: lead.open.map(sanitize),
             sustained_voice: 0.,
+            earlier_voice: sanitize(lead.earlier),
+            yielded_earlier: 0.,
+            pending_earlier: Some(Vec::new()),
             source_scale: sanitize(source_scale).min(1.),
             wake_score: sanitize(wake_score),
             won: false,
@@ -1221,6 +1321,7 @@ impl WakeArbiter {
         state.note_activity(now);
         state.claims[index].completed_at = Some(now);
         state.claims[index].capture.last = arrived.max(state.claims[index].capture.trigger);
+        state.claims[index].close_earlier();
         let current = state.claims[index].clone();
 
         if state
@@ -1362,6 +1463,7 @@ impl WakeArbiter {
             if current.sustained_voice > 0. {
                 #[cfg(feature = "voice-lab")]
                 peer.note_tie(&current);
+                peer.note_earlier(&current);
                 peer.voiced_yields = peer.voiced_yields.saturating_add(1);
                 peer.yielded_voices
                     .record(&current.room_id, current.sustained_voice);
@@ -1613,6 +1715,7 @@ mod tests {
     mod retrigger;
     #[cfg(feature = "voice-lab")]
     mod stable_rank;
+    mod trigger_phase;
 
     #[test]
     fn secondary_proof_never_blocks_or_outlives_a_primary_or_its_reserve() {
