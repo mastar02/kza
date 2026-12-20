@@ -83,6 +83,20 @@ fn named_light_status(input: &str, room: &str) -> bool {
     )
 }
 
+// The original named singular has its own lower score threshold. Plurals
+// always require the unambiguous, stronger wake in both routing paths.
+fn named_plural_status(input: &str, room: &str) -> bool {
+    matches!(
+        input.strip_suffix(room),
+        Some(
+            "como estan las luces del "
+                | "como estan las luces de la "
+                | "como estan las luces en el "
+                | "como estan las luces en la "
+        )
+    )
+}
+
 fn direct_light_status(input: &str) -> bool {
     let status = ["decime ", "dime ", "me decis "]
         .into_iter()
@@ -163,7 +177,9 @@ impl Brain {
                 && target == room
                 && (named
                     || (unique
-                        && (direct_light_status(&core) || marked_state_question(primary, query))))
+                        && (direct_light_status(&core)
+                            || (named_plural_status(&core, room) && words(verified) == core)
+                            || marked_state_question(primary, query))))
             {
                 turn.route = Route::HomeState(query.clone());
                 turn.decision.path = PathType::FastDomotics;
