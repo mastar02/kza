@@ -13,6 +13,7 @@ from nexa_ml.embed_slot import EMBED_SLOT_ID, EmbedSlot, sentence_transformer_lo
 from nexa_ml.offline import enforce_offline_env
 from nexa_ml.review import ReviewWhisper, review_loader
 from nexa_ml.review_literal import ReviewLiteralProbe
+from nexa_ml.review_spanish import SpanishReader
 from nexa_ml.slot import ExecutorKind, InvalidInputError, ModelSlot, SlotSnapshot, SlotState
 from nexa_ml.speaker_slot import SPEAKER_SLOT_ID, SpeakerSlot, ecapa_loader
 from nexa_ml.trial_voice import TrialVoice
@@ -116,7 +117,10 @@ class MlRuntime:
         literal = (
             ReviewLiteralProbe("/var/lib/nexa/.cache/nexa/private-literal-v1") if wake is not None else None
         )
-        self.review = ReviewWhisper(loaders.review_stt, wake, voice, literal=literal)
+        spanish = (
+            SpanishReader("/var/lib/nexa/.cache/nexa/private-es-rnnt-160-v1") if wake is not None else None
+        )
+        self.review = ReviewWhisper(loaders.review_stt, wake, voice, literal=literal, spanish=spanish)
         self._clock = clock
         self._started = clock()
         mp = config.max_pending

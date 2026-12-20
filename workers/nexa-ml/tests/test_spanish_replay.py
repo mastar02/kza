@@ -201,6 +201,8 @@ async def test_pair_cannot_outlive_valid_peaks_rates_and_consent(harness, lane, 
     out = await harness.stub.Transcribe(request(), timeout=3)
     assert out.text == "private-marker"
     assert not out.wake_replay.HasField("spanish_pair")
+    if key == "revoked":
+        assert not out.HasField("wake_replay")
 
 
 async def test_revocation_before_publication_also_covers_construction(harness, lane, monkeypatch):
@@ -218,8 +220,7 @@ async def test_revocation_before_publication_also_covers_construction(harness, l
 
     monkeypatch.setattr(pb, "SpanishPair", revoke)
     late = await harness.stub.Transcribe(request(), timeout=3)
-    assert len(events) == 1 and late.wake_replay.HasField("literal_probe")
-    assert not late.wake_replay.HasField("spanish_pair")
+    assert len(events) == 1 and not late.HasField("wake_replay")
 
 
 async def test_unsolicited_results_and_unknown_fields_do_not_grant_or_break_legacy(harness, lane):

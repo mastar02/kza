@@ -79,7 +79,7 @@ class ReplayRequest:
         )
 
     def _spanish_requested(self, samples: int) -> bool:
-        # Limit this private review to four seconds even though the wire format accepts longer clips.
+        # The negotiated RPC budget is shorter than the offline reader's physical limit.
         return (
             self._private_probes(samples)
             and type(self.spanish_pair_recipe) is int

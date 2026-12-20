@@ -195,10 +195,10 @@ def _write_literal(wake: ml_pb2.WakeReplay, replay: ReplayRequest, samples: int)
 
 
 def _write_spanish_pair(wake: ml_pb2.WakeReplay, replay: ReplayRequest, samples: int) -> None:
-    pair = getattr(replay, "spanish_pair", None)
+    pair = replay.spanish_pair
     if pair is None:
         return
-    recipe = getattr(replay, "spanish_pair_recipe", 0)
+    recipe = replay.spanish_pair_recipe
     if not (
         type(recipe) is int
         and recipe == _SPANISH_RECIPE
@@ -444,9 +444,8 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                         include_rates=True,
                         revoked=revoked,
                         include_literal=request.include_literal_probe,
+                        spanish_pair_recipe=recipe,
                     )
-                    if recipe:
-                        replay.spanish_pair_recipe = recipe
                 else:
                     replay = ReplayRequest(remaining)
                 try:
@@ -504,6 +503,11 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                 except _REPLAY_ERRORS:
                     # Keep the text even during a mixed-version rollout.
                     obs.replay_status = "invalid_output"
+                # A cancelled or replaced grant also revokes fields already
+                # written while the two independent probes were serialized.
+                if revoked is not None and (replay.revoked is not revoked or revoked.is_set()):
+                    response.ClearField("wake_replay")
+                    obs.replay_status = "cancelled"
             return response
 
     async def SynthesizeStream(
