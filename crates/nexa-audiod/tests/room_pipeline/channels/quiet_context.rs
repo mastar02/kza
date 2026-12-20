@@ -17,6 +17,9 @@ enum Case {
     Original,
     Quiet,
     Adjacent,
+    Rise,
+    HighFloor,
+    Detached,
     Renew,
     Isolated,
     Zero,
@@ -83,6 +86,9 @@ async fn kept(active: usize, case: Case, first: usize, body: usize) -> usize {
         .map(|i| {
             let live = match i {
                 W0 => 24576,
+                8 if matches!(case, Case::Rise | Case::HighFloor) => 256,
+                0..=6 if case == Case::HighFloor => 110,
+                7 if case == Case::Detached => 256,
                 8 if case == Case::Adjacent => 180, // 0.00549, just before voice
                 7 if case == Case::Isolated => 180,
                 8 if case == Case::Zero => 0,
@@ -199,6 +205,27 @@ async fn kept(active: usize, case: Case, first: usize, body: usize) -> usize {
         check_totals(stats.unwrap(), active, &pairs[start..end]);
     }
     W0 - start
+}
+
+#[tokio::test]
+async fn lp138_only_the_joined_rise_can_preserve_a_longer_stereo_command() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for active in [0, 1] {
+            let actual = [
+                kept(active, Case::Rise, BASE, 23).await,
+                kept(active, Case::Rise, BASE, 24).await,
+                kept(active, Case::Rise, BASE, 26).await,
+                kept(active, Case::Rise, BASE, 27).await,
+                kept(active, Case::HighFloor, BASE, 23).await,
+                kept(active, Case::Detached, BASE, 23).await,
+                kept(active, Case::Quiet, BASE, 27).await,
+                kept(active, Case::Rise, BASE + 1, 23).await,
+            ];
+            assert_eq!(actual, [18, 15, 15, 18, 15, 15, 15, 15]);
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
