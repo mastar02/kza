@@ -33,9 +33,13 @@ def test_reconcile_each_reader_pair_order_and_view_without_pooling(matrix):
             for view in ("short", "pause"):
                 a = run[view]["screened"]
                 b = original["arms"][name][order][view]
-                assert a["strict_uncredited"] == sum(
-                    b[g]["light_change_wrong_or_control"]
+                assert a["qualified_uncredited"] == sum(
+                    b[g]["light_change_uncredited_or_control"]
                     for g in ("request", "control")
+                )
+                assert (
+                    b["request"]["credited_room"]
+                    == a["by_reason"]["qualified_room"]["n"]
                 )
                 assert (
                     sum(v["n"] for v in a["by_reason"].values())
