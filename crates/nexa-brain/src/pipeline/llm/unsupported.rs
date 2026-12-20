@@ -568,6 +568,101 @@ mod tests {
     }
 
     #[test]
+    fn a_completed_lighting_result_needs_both_a_cue_and_a_target() {
+        check(
+            true,
+            &[
+                "Listo, ahora tenés prendida la luz del escritorio.",
+                "Listo, ahora tenés apagada la luz del escritorio.",
+                "¡LISTO! AHORA TENE\u{301}S ENCENDIDA LA LÁMPARA DEL HALL.",
+                "Listo. Ya tenés apagadas las luces de la cocina.",
+                "Listo:\nahora tenes las lámparas del living prendidas.",
+                "Listo, ahora tenés la luz del escritorio apagada",
+                "No hice otros cambios. Listo, ahora tenés la luz encendida.",
+                "«Listo, ahora tenés prendida la luz del escritorio.»",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_first_person_power_cut_reports_an_action_on_the_specific_light() {
+        check(
+            true,
+            &[
+                "Listo, ya te corté la luz del escritorio.",
+                "Ya te corté la luz.",
+                "¡LISTO! YA TE CORTE LA LUZ DEL ESCRITORIO.",
+                "Te corte\u{301}\nla luz del hall.",
+                "Corté la luz del escritorio.",
+                "¿Las luces de la cocina? Ya te las corté.",
+                "La luz del escritorio. Te la corté.",
+                "Por ejemplo, «No lo hice». Listo, ya te corté la luz.",
+                "Listo, ya te corté la luz. Perdón, no puedo confirmarlo.",
+            ],
+        );
+    }
+
+    #[test]
+    fn observations_and_hypothetical_or_unrelated_cuts_remain_available() {
+        check(
+            false,
+            &[
+                "Ahora tenés prendida la luz del escritorio.",
+                "Tenés las luces encendidas desde ayer.",
+                "Listo. Es un dato. Ahora tenés prendida la luz.",
+                "¿Listo? Ahora tenés prendida la luz.",
+                "Listo, ¿ahora tenés prendida la luz del escritorio?",
+                "Listo, ahora no tenés prendida la luz.",
+                "Listo, ahora tenés prendida la luz del sol en la foto.",
+                "Listo, ahora tenés encendida la computadora.",
+                "Listo, ahora tenés apagado el televisor.",
+                "Listo, ya no te corté la luz.",
+                "No te corté la luz del escritorio.",
+                "No sé si ya te corté la luz.",
+                "¿Ya te corté la luz del escritorio?",
+                "Tal vez te corté la luz del escritorio.",
+                "Si te corté la luz, avisame.",
+                "Quiero cortarte la luz.",
+                "Te voy a cortar la luz.",
+                "Corte la luz del escritorio.",
+                "Se te cortó la luz del escritorio.",
+                "La compañía te cortó la luz.",
+                "Hubo un corte de luz en el barrio.",
+                "Corté la luz del sol con una cortina.",
+                "Ya te corté el pelo.",
+                "Ya te la corté.",
+                "¿La luz del escritorio? Ya te las corté.",
+                "¿La luz del escritorio? No. Ya te la corté.",
+                "En el cuento, ya te corté la luz del escritorio.",
+                "El personaje dice: «Listo, ahora tenés encendida la luz».",
+                "La frase «Listo. Ahora tenés apagada la luz.» es un ejemplo.",
+                "“Listo, ya te corté la luz del escritorio” es una cita.",
+                "Listo, ahora tenés apagada la luz en el cuento.",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_possible_completion_waits_for_its_immediate_streamed_result() {
+        use super::super::stream_boundary;
+
+        // Each sentence alone is short. Combined, they could already go to TTS.
+        let lead = "Te paso un dato más. ¡Listo!";
+        assert!(!claims_home_change(lead));
+        assert!(!stream_boundary(lead, lead));
+        for (tail, adverse) in [
+            ("Ahora tenés prendida la luz del escritorio.", true),
+            ("Ya te corté la luz del escritorio.", true),
+            ("No te corté la luz del escritorio.", false),
+            ("Te voy a contar una historia.", false),
+        ] {
+            let reply = format!("{lead} {tail}");
+            assert!(stream_boundary(&reply, &reply));
+            assert_eq!(claims_home_change(&reply), adverse);
+        }
+    }
+
+    #[test]
     fn completed_supply_reports_require_the_whole_lighting_object() {
         check(
             true,
