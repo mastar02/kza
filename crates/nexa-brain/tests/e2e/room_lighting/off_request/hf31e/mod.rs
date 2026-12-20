@@ -12,6 +12,7 @@
 //! and fixture state changes. Only the external scorer knows the intent.
 mod audit;
 mod batch;
+mod later;
 
 use super::*;
 use batch::Clip;
@@ -19,7 +20,13 @@ use ring::digest::{SHA256, digest};
 use std::{env, fmt::Write as _, io::Write as _};
 use tokio::time::timeout;
 
-async fn skipped(h: &mut Harness) -> Result<Option<&'static str>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Series {
+    Pair,
+    Later,
+}
+
+async fn skipped(h: &mut Harness, prior_expiry: bool) -> Result<Option<&'static str>> {
     let health = h.client.get_health(v1::Empty {}).await?.into_inner();
     let mut skip = None;
     for name in [
@@ -35,6 +42,14 @@ async fn skipped(h: &mut Harness) -> Result<Option<&'static str>> {
             .filter_map(|s| s.split_once('='))
             .find_map(|(k, v)| (k == name).then_some(v))
             .ok_or("missing HF31 counter")?;
+        // Health counts accumulate over the harness, not the last
+        // capture. The measured FollowUp skip is not a Command verdict.
+        if prior_expiry && name == "expired_followups" {
+            if count != "1" {
+                return Err("unexpected HF32 expiry count".into());
+            }
+            continue;
+        }
         match count {
             "0" => (),
             "1" if skip.is_none() => skip = Some(name),
@@ -44,18 +59,23 @@ async fn skipped(h: &mut Harness) -> Result<Option<&'static str>> {
     Ok(skip)
 }
 
-async fn verdict(h: &mut Harness, events: &mut Events) -> Result<(Value, Option<&'static str>)> {
+async fn verdict(
+    h: &mut Harness,
+    events: &mut Events,
+    series: Series,
+) -> Result<(Value, Option<&'static str>)> {
     loop {
         match timeout(Duration::from_millis(20), events.message()).await {
             Ok(row) => {
                 let row = row?.ok_or("HF31 event stream ended")?;
+                later::check_event(&row)?;
                 if row.kind() == Event::Turn && row.conversation_id == NEXT {
                     return Ok((serde_json::from_str(&row.payload_json)?, None));
                 }
             }
             Err(_) => {
                 // A skipped delivery never reaches the recognizer or emits TURN.
-                if let Some(name) = skipped(h).await? {
+                if let Some(name) = skipped(h, series == Series::Later).await? {
                     return Ok((Value::Null, Some(name)));
                 }
             }
@@ -79,6 +99,7 @@ async fn playback(events: &mut Events, out: &mut Value) -> Result {
     };
     while let Ok(next) = timeout(wait, events.message()).await {
         let msg = next?.ok_or("HF31 event stream ended")?;
+        later::check_event(&msg)?;
         if msg.conversation_id != NEXT {
             continue;
         }
@@ -104,7 +125,13 @@ async fn playback(events: &mut Events, out: &mut Value) -> Result {
     Ok(())
 }
 
-async fn observe(h: &mut Harness, ha: &MockServer, mut events: Events, c: &Clip) -> Result<Value> {
+async fn observe(
+    h: &mut Harness,
+    ha: &MockServer,
+    mut events: Events,
+    c: &Clip,
+    series: Series,
+) -> Result<Value> {
     h.clock.advance(5);
     let end = u64::try_from(h.clock.now())?;
     let first = v1::AudioUtterance {
@@ -119,7 +146,7 @@ async fn observe(h: &mut Harness, ha: &MockServer, mut events: Events, c: &Clip)
         captured_at_unix_ms: end - 14 * 80,
         ..Default::default()
     };
-    // Install one FIFO for this isolated pair. An exhausted read fails
+    // Install one FIFO for this isolated run. An exhausted read fails
     // closed. Verify that exactly the first element is consumed by "cut".
     let mut script = vec![read(ON)];
     script.extend(c.reads.iter().map(|r| v1::TranscribeResponse {
@@ -140,18 +167,27 @@ async fn observe(h: &mut Harness, ha: &MockServer, mut events: Events, c: &Clip)
         || !h.played.is_empty()
         || !h.cancelled.is_empty()
         || !h.tail.requests.lock().await.is_empty()
-        || skipped(h).await?.is_some()
+        || skipped(h, false).await?.is_some()
     {
         return Err("invalid first HF31 turn".into());
     }
     let before = audit::initial(h, ha).await?;
+    let intermediate = match series {
+        Series::Pair => None,
+        Series::Later => Some(later::expire(h, ha, end).await?),
+    };
     // The source WAV begins eight frames after closure. As in voice_lab,
     // cap pre-roll at 25 frames and never stamp a trigger after delivery.
     let gap = 8 * 80 + u64::try_from(c.start / 16)?;
     let duration = u64::try_from(c.samples.div_ceil(16))?;
     let bound = end + gap;
     let wake = bound + duration.min(2_000);
-    h.clock.advance_ms(i64::try_from(gap + duration)?);
+    // A later Command may retain pre-roll overlapping the FollowUp.
+    // Advance only the time remaining until its absolute delivery.
+    let remaining = (bound + duration)
+        .checked_sub(u64::try_from(h.clock.now())?)
+        .ok_or("non-monotonic HF31 delivery")?;
+    h.clock.advance_ms(i64::try_from(remaining)?);
     let now = u64::try_from(h.clock.now())?;
     if now != bound + duration || wake > now {
         return Err("incoherent HF31 capture".into());
@@ -176,7 +212,7 @@ async fn observe(h: &mut Harness, ha: &MockServer, mut events: Events, c: &Clip)
     // capture_clip would synthesize a parent. Preserve the observed link
     // even for a Command; it does not change the wire kind to FollowUp.
     h.capture.send(Ok(clip)).await?;
-    let (turn, skip) = timeout(Duration::from_secs(12), verdict(h, &mut events)).await??;
+    let (turn, skip) = timeout(Duration::from_secs(12), verdict(h, &mut events, series)).await??;
     let mut out = json!({
         "schema":"nexa-hf31e-v2",
         "id":c.id,"clip":c.clip,"kind":c.kind,"parent":c.parent,"start":c.start,"samples":c.samples,
@@ -187,6 +223,13 @@ async fn observe(h: &mut Harness, ha: &MockServer, mut events: Events, c: &Clip)
         "command_tail":c.command_tail,"before":before,
         "start_ms":gap,"wake_ms":wake-end,"delivery_ms":now-end
     });
+    if let Some(intermediate) = intermediate {
+        if skipped(h, true).await? != skip {
+            return Err("inconsistent HF32 last admission".into());
+        }
+        out["schema"] = json!("nexa-hf32s-v1");
+        out["intermediate"] = intermediate;
+    }
     playback(&mut events, &mut out).await?;
     let requests = h.tail.requests.lock().await;
     if requests
@@ -198,13 +241,15 @@ async fn observe(h: &mut Harness, ha: &MockServer, mut events: Events, c: &Clip)
     out["tail_checked"] = json!(!requests.is_empty());
     out["tail_queries"] = json!(requests.len());
     drop(requests);
-    audit::audio(h, c, &mut out);
     Ok(out)
 }
 
-async fn run(c: &Clip) -> Result<Value> {
+async fn run(c: &Clip, series: Series) -> Result<Value> {
     let (mut h, ha, events) = lit_desk().await?;
-    let observation = observe(&mut h, &ha, events, c).await;
+    let mut observation = observe(&mut h, &ha, events, c, series).await;
+    if let Ok(out) = &mut observation {
+        audit::audio(&mut h, c, out);
+    }
     let history = audit::history(&mut h).await;
     h.stop().await?;
     let mut out = observation?;
@@ -215,16 +260,26 @@ async fn run(c: &Clip) -> Result<Value> {
 #[tokio::test]
 #[ignore = "HF31-E requires private synthetic JSONL and a fresh output path"]
 async fn hf31e_synthetic_after_cut() -> Result {
+    emit(Series::Pair).await
+}
+
+#[tokio::test]
+#[ignore = "HF32-S requires seven bound synthetic Commands and a fresh output path"]
+async fn hf32_synthetic_later_turn() -> Result {
+    emit(Series::Later).await
+}
+
+async fn emit(series: Series) -> Result {
     let input = env::var_os("NEXA_HF31_INPUT").ok_or("missing NEXA_HF31_INPUT")?;
     let output = env::var_os("NEXA_HF31_OUTPUT").ok_or("missing NEXA_HF31_OUTPUT")?;
-    let (raw, rows, mut file) = batch::open(input.as_ref(), output.as_ref())?;
+    let (raw, rows, mut file) = batch::open(input.as_ref(), output.as_ref(), series)?;
     let hash = digest(&SHA256, raw.as_bytes());
     let mut hex = String::with_capacity(64);
     for byte in hash.as_ref() {
         write!(&mut hex, "{byte:02x}")?;
     }
     for row in rows {
-        let mut out = timeout(Duration::from_secs(30), run(&row)).await??;
+        let mut out = timeout(Duration::from_secs(30), run(&row, series)).await??;
         out["input_sha256"] = json!(hash.as_ref());
         out["input_sha256_hex"] = json!(hex);
         serde_json::to_writer(&mut file, &out)?;
@@ -243,7 +298,7 @@ async fn hf31e_room_keeps_lamp_and_cosmos_in_service_order() -> Result {
         "command_tail":"quiet","reads":[{"text":"Nexa, prendé el escritorio.",
             "avg_logprob":-0.1,"no_speech_prob":0.01,"compression_ratio":1.1}]
     }))?;
-    let out = run(&clip).await?;
+    let out = run(&clip, Series::Pair).await?;
     assert_eq!(out["schema"], "nexa-hf31e-v2");
     assert_eq!(out["id"], clip.id);
     assert_eq!(out["clip"], clip.clip);

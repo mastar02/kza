@@ -102,7 +102,11 @@ fn private(file: &File) -> Result {
     Ok(())
 }
 
-pub(super) fn open(input: &Path, output: &Path) -> Result<(String, Vec<Clip>, File)> {
+pub(super) fn open(
+    input: &Path,
+    output: &Path,
+    series: Series,
+) -> Result<(String, Vec<Clip>, File)> {
     external(input)?;
     external(output)?;
     let mut file = OpenOptions::new()
@@ -123,6 +127,17 @@ pub(super) fn open(input: &Path, output: &Path) -> Result<(String, Vec<Clip>, Fi
         return Err("HF31 input changed while reading".into());
     }
     private(&file)?;
+    let clips = decode(&raw, series)?;
+    let out = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(output)?;
+    private(&out)?;
+    Ok((raw, clips, out))
+}
+
+pub(super) fn decode(raw: &str, series: Series) -> Result<Vec<Clip>> {
     let mut keys = HashSet::new();
     let mut clips = Vec::new();
     for (i, line) in raw.lines().enumerate() {
@@ -149,11 +164,8 @@ pub(super) fn open(input: &Path, output: &Path) -> Result<(String, Vec<Clip>, Fi
         }
         clips.push(c);
     }
-    let out = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(output)?;
-    private(&out)?;
-    Ok((raw, clips, out))
+    if series == Series::Later {
+        later::validate(raw, &clips)?;
+    }
+    Ok(clips)
 }
