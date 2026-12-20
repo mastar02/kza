@@ -1,0 +1,184 @@
+"""LP154-I. Replay complete synthetic FT97 frames without inference or text.
+
+Only verified() authenticates provenance. Pass its first three results directly
+to blocks(). The stream carries neither a wake decision nor an authorization.
+"""
+
+from collections.abc import Iterator
+import os
+from pathlib import Path
+import struct
+
+import numpy as np
+
+from experiment import Invalid, require
+from hybrid_run import encode
+import onset_evidence as ft97
+import sherpa_score
+import voice_design_matrix
+import voice_design_mix as mix
+
+_HEADER = struct.Struct("<8sII")
+_CASE = struct.Struct("<II")
+_FRAME = struct.Struct("<4f")
+_LIMIT = {"ba1": 400_000 // 1280, "vd54": mix.LIMIT, "vd86": mix.LIMIT}
+_BAD = (*ft97.prefix.capture.BAD, struct.error, OSError)
+
+
+def verified(root: Path, suite: str, pin: str):
+    """Authenticate the external FT97 pin before reading any nested seals."""
+    require(
+        type(suite) is str and suite in _LIMIT and isinstance(root, Path), "lp154_suite"
+    )
+    try:
+        ft97.bank._pin(pin)
+        state = ft97.store.private(root, folder=True)
+        folder = root / ("ft97-" + suite)
+        prior = ft97._sealed(folder, pin)
+        summary = ft97.store.record(prior[1], "lp154_summary")
+        names = [stem + ".jsonl" for stem in ft97.SUITES[suite][1]]
+        require(
+            type(summary) is dict
+            and summary["schema"] == "nexa-synthetic-ft97-v1"
+            and summary["suite"] == suite
+            and summary["synthetic_only"] is True
+            and summary["production_authorized_by_report"] is False
+            and type(summary["activity"]) is dict
+            and summary["activity"].keys() == set(names),
+            "lp154_summary",
+        )
+        # Canonical JSON sorts keys. Rust's BA1 schedule starts with tune.
+        activity = [ft97.bank._pin(summary["activity"][k]) for k in names]
+        seal = ft97.bank._pin(summary["seal"])
+        result = ft97.verified(root, suite, seal, activity, verify=pin)
+        require(
+            encode(result[3]) == prior[1]
+            and prior == ft97._sealed(folder, pin)
+            and os.path.samestat(state, ft97.store.private(root, folder=True)),
+            "lp154_changed",
+        )
+        return result
+    except _BAD:
+        raise Invalid("lp154_input") from None
+
+
+def _aliases(suite, slots):
+    """Bind position independently of the labels supplied in the two traces."""
+    if suite == "vd86":
+        ft97.fresh.detection._grid([(c, m, x) for c, x, m in slots])
+        return [ft97.fresh.audio.label(i) for i in range(len(slots))]
+    aliases = []
+    if suite == "ba1":
+        grid = (
+            (split, key, spec)
+            for split in ft97.prefix.SPLITS
+            for key, spec in sherpa_score._grid(split)
+        )
+        for (case, pcm, marks), (split, key, spec) in zip(slots, grid, strict=True):
+            require(
+                pcm is not None
+                and type(marks) is dict
+                and (marks is case or encode(marks) == encode(case))
+                and case["split"] == split
+                and case["id"] == key
+                and (case["voice"], case["text"], case["expected"], case["profile"])
+                == spec,
+                "lp154_ba1",
+            )
+            ft97.prefix.measure.check_case(key, case)
+            annotation = ft97.prefix.inputs.fj._annotation(case)
+            require(all(case[k] == v for k, v in annotation.items()), "lp154_labels")
+            aliases.append(key)
+    else:
+        matrix = voice_design_matrix.cases()
+        for i, (case, pcm, m) in enumerate(slots):
+            profile = mix.PROFILES[i % 2]
+            require(encode(case) == encode(matrix[i // 2]), "lp154_vd54")
+            if pcm is None:
+                require(m is None, "lp154_hole")
+            else:
+                require(type(m) is dict, "lp154_vd54")
+                ft97.bank._pin(m["pcm_sha256"])
+                require(
+                    m["status"] == "ok"
+                    and m["profile"] == profile
+                    and m["wav"] == f"forward-{case['id']}-{profile}.wav"
+                    and type(m["active_onset"]) is type(m["active_end"]) is int
+                    and m["onset"] <= m["active_onset"] < m["active_end"] <= m["end"],
+                    "lp154_vd54",
+                )
+            aliases.append(ft97.adapter.label(i))
+        require(sum(x is not None for _, x, _ in slots) == 236, "lp154_twins")
+    return aliases
+
+
+def _block(i, key, pcm, marks, event, activity):
+    require(
+        type(event) is type(activity) is dict
+        and activity.keys() == {"id", "sha256", "activity"}
+        and activity["id"] == event["id"] == key
+        and all(type(marks[k]) is int for k in ("onset", "end", "samples"))
+        and 0 <= marks["onset"] < marks["end"] <= marks["samples"],
+        "lp154_binding",
+    )
+    capture = ft97.prefix.capture
+    capture.native._capture({key: marks}, [event])
+    require(event["max_wake_ms"] <= float(np.finfo(np.float32).max), "lp154_clock")
+    # A read-only view can still have a writable owner. Bind RMS and WAV
+    # fingerprints to the same private snapshot used for the emitted codes.
+    x = np.frombuffer(pcm.tobytes(), dtype="<f4")
+    ft97._levels(x, marks, event, activity)
+    for clip in event["clips"]:
+        capture._clip_pcm(x, clip)
+    rows = bytearray(_CASE.pack(i, event["frames"]))
+    for (vad, rms), (primary, secondary, _) in zip(
+        activity["activity"], event["trace"], strict=True
+    ):
+        # The third trace field is elapsed time. The historical producer
+        # already mapped an absent additional score to zero. Reject nulls.
+        require(type(primary) is type(secondary) is float, "lp154_score")
+        rows.extend(_FRAME.pack(vad, rms, primary, secondary))
+    rows.extend((x * 32768).astype("<i2").tobytes())
+    return bytes(rows)
+
+
+def blocks(suite: str, slots, events, activities) -> Iterator[bytes]:
+    """Freeze the entire stream before exposing its header, including holes."""
+    require(type(suite) is str and suite in _LIMIT, "lp154_suite")
+    try:
+        require(
+            all(
+                type(xs) is list and len(xs) == ft97.COUNTS[suite]
+                for xs in (slots, events, activities)
+            )
+            and all(
+                type(slot) is tuple and len(slot) == 3 and type(slot[0]) is dict
+                for slot in slots
+            ),
+            "lp154_population",
+        )
+        for _, pcm, _ in slots:
+            if pcm is not None:
+                require(
+                    type(pcm) is np.ndarray
+                    and pcm.dtype == np.dtype("<f4")
+                    and pcm.ndim == 1
+                    and pcm.flags.c_contiguous
+                    and not pcm.flags.writeable
+                    and 0 < pcm.size <= _LIMIT[suite] * 1280
+                    and pcm.size % 1280 == 0,
+                    "lp154_pcm",
+                )
+        aliases = _aliases(suite, slots)
+        parts = [b""]
+        for i, (key, (_, pcm, marks), event, activity) in enumerate(
+            zip(aliases, slots, events, activities, strict=True)
+        ):
+            if pcm is None:
+                require(event is None and activity is None, "lp154_hole")
+                continue
+            parts.append(_block(i, key, pcm, marks, event, activity))
+        parts[0] = _HEADER.pack(b"LP154v1\0", len(slots), len(parts) - 1)
+        return iter(parts)
+    except _BAD:
+        raise Invalid("lp154_frames") from None
