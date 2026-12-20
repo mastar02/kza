@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import os
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from nexa_ml._spanish_marks import Marks, marks
 from nexa_ml._spanish_net import Network
 from nexa_ml.literal_probe import _verified
 from nexa_ml.offline import reject_remote_source
 from nexa_ml.trial_voice import _canonical, _check, _Stop
 
-_MIN = 5120
-_MAX = 112000
-_LEAD = 2560  # A measured 160 ms of digital silence, not missing speech.
+MIN_SAMPLES = 5120
+_LEAD = 2560  # 160 ms of digital silence. Never borrow neighbouring room PCM.
+MAX_SAMPLES = 112000 - _LEAD  # The longer view also fits in seven seconds.
+RECIPE = "es-rnnt-160-v1"
 _TOKENS = (10871, "6191b4853e3654f053c42f6fd184ca53b402987aefdd6ff6baa68034d803ee85")
 _MODELS = {
     "encoder": (131113475, "17bde3c5005f7a9d0614336ea13db7d2c3c1c4efcacfa380e962b36d768b907e"),
@@ -110,6 +113,35 @@ def _open(root: Path, stop: _Stop) -> Network:
     return Network(words=words, **sessions)
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class Pair:
+    """Only these closed codes and the original count can leave the CPU thread."""
+
+    samples: int
+    plain: Marks
+    lead160: Marks
+
+    def valid(self) -> bool:
+        def checked(m: Marks) -> bool:
+            return (
+                type(m) is Marks
+                and all(type(k) is int for k in m)
+                and 0 <= m.address <= 2
+                and 0 <= m.caution <= 4
+                and 0 <= m.target <= 3
+                and 0 <= m.action <= 4
+                and (m.address != 0 or m == (0, 0, 0, 0))
+                and (m.action == 0 or (m.address == 2 and m.caution == 0 and m.target != 0))
+            )
+
+        return (
+            type(self.samples) is int
+            and MIN_SAMPLES <= self.samples <= MAX_SAMPLES
+            and checked(self.plain)
+            and checked(self.lead160)
+        )
+
+
 class SpanishReader:
     """Owned by one serial review thread. Keep only the verified immutable model."""
 
@@ -134,18 +166,17 @@ class SpanishReader:
         except Exception:
             return False
 
-    def _read(self, pcm: np.ndarray, *, padded: bool, stop: _Stop) -> str | None:
-        """Transient text for a local comparison only. Never print, cache or route it."""
+    def compare(self, pcm: np.ndarray, *, stop: _Stop) -> Pair | None:
+        """All or nothing. Project each read immediately and discard partial pairs."""
         try:
             _check(stop)
             net = self._net
             if (
                 net is None
-                or type(padded) is not bool
                 or type(pcm) is not np.ndarray
                 or pcm.dtype != np.float32
                 or pcm.ndim != 1
-                or not _MIN <= pcm.size <= _MAX
+                or not MIN_SAMPLES <= pcm.size <= MAX_SAMPLES
             ):
                 return None
             x = pcm.copy(order="C")
@@ -153,12 +184,20 @@ class SpanishReader:
                 if not _canonical(x):
                     return None
                 _check(stop)
-                # In particular, do not manufacture an onset by padding a stuck DC input.
-                result = "" if x.min() == x.max() else net.decode(x, _LEAD if padded else 0, stop)
+                # An effectively stuck ADC can produce an artificial edge only
+                # because of the inserted zeros. There is no read to compare.
+                if x.max() - x.min() <= np.float32(1 / 32768):
+                    return None
+                x.flags.writeable = False
+                plain = marks(net.decode(x, 0, stop))
+                _check(stop)
+                lead = marks(net.decode(x, _LEAD, stop))
+                pair = Pair(x.size, plain, lead)
             finally:
+                x.flags.writeable = True
                 x.fill(0)
             _check(stop)
-            return result
+            return pair if pair.valid() else None
         except Exception:
-            # Optional failures and cancellation never carry native details into logs.
+            # No native diagnostics, text or partial result on the wire or in logs.
             return None

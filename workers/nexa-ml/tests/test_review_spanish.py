@@ -108,7 +108,7 @@ def export(tmp_path, monkeypatch):
 def test_explicit_prepare_never_load_on_replay_and_no_cached_audio(export):
     reader = r.SpanishReader(export.folder)
     assert not reader.ready
-    assert reader._read(np.zeros(9000, "f"), padded=False, stop=live) is None
+    assert reader.compare(np.zeros(9000, "f"), stop=live) is None
     assert not export.loaded
     assert reader.prepare(stop=live) and reader.ready
     assert reader.prepare(stop=live)

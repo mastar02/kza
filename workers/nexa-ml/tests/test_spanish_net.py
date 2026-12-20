@@ -134,20 +134,22 @@ def test_joint_path_repeated_token_frame_advancement_and_state_ownership():
     engines = Engines()
     r = engines.reader()
     pcm = signal()
-    for flag in [False, True, False]:
-        assert r._read(pcm, padded=flag, stop=live) == "uno uno dos"
+    for _ in range(2):
+        pair = r.compare(pcm, stop=live)
+        assert pair is not None and pair.valid() and pair.samples == 5120
+        assert pair.plain == pair.lead160 == (1, 0, 0, 0)
         assert engines.cleared()
-    assert engines.frames == [32, 48, 32]
-    assert engines.starts == [(False, False)] * 3
-    assert engines.states == [(1024, 0, 0), (1, 1, 2), (1, 2, 4), (2, 3, 6)] * 3
-    assert engines.steps.count("join") == 4 + 6 + 4 + 9
+    assert engines.frames == [32, 48, 32, 48]
+    assert engines.starts == [(False, False)] * 4
+    assert engines.states == [(1024, 0, 0), (1, 1, 2), (1, 2, 4), (2, 3, 6)] * 4
+    assert engines.steps.count("join") == 4 + 6 + 4 + 6 + 12
     np.testing.assert_array_equal(pcm, signal())
 
 
 def test_never_publish_a_saturated_or_partial_frame():
     e = Engines()
     e.answer = [2] * 10
-    assert e.reader()._read(signal(), padded=False, stop=live) is None
+    assert e.reader().compare(signal(), stop=live) is None
     assert e.steps.count("join") == 10
     assert e.cleared()
 
@@ -155,8 +157,8 @@ def test_never_publish_a_saturated_or_partial_frame():
 @pytest.mark.parametrize("value", [0.0, 1 / 32768, -1.0, 32767 / 32768])
 def test_constant_audio_has_no_synthetic_edge(value):
     e = Engines()
-    x = np.full(112000, value, "f")
-    assert e.reader()._read(x, padded=True, stop=live) == ""
+    x = np.full(109440, value, "f")
+    assert e.reader().compare(x, stop=live) is None
     assert not e.steps
 
 
@@ -166,6 +168,7 @@ def test_constant_audio_has_no_synthetic_edge(value):
         None,
         b"1",
         signal(5119),
+        signal(109441),
         signal(112001),
         signal().astype("d"),
         signal()[:, None],
@@ -175,7 +178,7 @@ def test_constant_audio_has_no_synthetic_edge(value):
 )
 def test_invalid_input_before_inference(x):
     e = Engines()
-    assert e.reader()._read(x, padded=False, stop=live) is None
+    assert e.reader().compare(x, stop=live) is None
     assert e.steps == []
 
 
@@ -184,15 +187,14 @@ def test_reject_invalid_partial_tail(tail):
     e = Engines()
     x = signal(5199)
     x[-1] = tail
-    assert e.reader()._read(x, padded=True, stop=live) is None
+    assert e.reader().compare(x, stop=live) is None
     assert e.steps == []
 
 
 @pytest.mark.parametrize("flag", [0, 1, np.bool_(False), None, "false"])
-def test_never_coerce_options_or_implicit_permission(flag):
+def test_never_coerce_implicit_permission(flag):
     e = Engines()
-    assert e.reader()._read(signal(), padded=flag, stop=live) is None
-    assert e.reader()._read(signal(), padded=False, stop=lambda: flag) is None
+    assert e.reader().compare(signal(), stop=lambda: flag) is None
     assert not e.steps
 
 
@@ -215,7 +217,7 @@ def test_malformed_native_output_refused_and_cleared(phase, index, mode, capsys,
             result.append(np.ones(1))
 
     e = Engines(damage)
-    assert e.reader()._read(signal(), padded=True, stop=live) is None
+    assert e.reader().compare(signal(), stop=live) is None
     assert e.cleared()
     assert capsys.readouterr() == ("", "") and not caplog.records
 
@@ -231,13 +233,13 @@ def test_cancel_at_every_gate_on_both_sides_of_each_native_call():
         return last is not None and calls >= last
 
     calls = 0
-    assert e.reader()._read(x, padded=True, stop=cancel)
+    assert e.reader().compare(x, stop=cancel)
     assert calls > 25
     for limit in range(1, calls + 1):
         last = limit
         calls = 0
         e = Engines()
-        assert e.reader()._read(x, padded=True, stop=cancel) is None
+        assert e.reader().compare(x, stop=cancel) is None
         assert e.cleared()
         np.testing.assert_array_equal(x, signal())
 
@@ -253,8 +255,15 @@ def test_inference_error_is_private_and_interrupt_is_not_swallowed(capsys, caplo
         r = e.reader()
         if failure is KeyboardInterrupt:
             with pytest.raises(KeyboardInterrupt):
-                r._read(signal(), padded=False, stop=live)
+                r.compare(signal(), stop=live)
         else:
-            assert r._read(signal(), padded=False, stop=live) is None
+            assert r.compare(signal(), stop=live) is None
         assert e.cleared()
     assert capsys.readouterr() == ("", "") and not caplog.records
+
+
+def test_unknown_piece_rejects_entire_comparison():
+    e = Engines()
+    e.answer = [0, 2, 1024]
+    assert e.reader().compare(signal(), stop=live) is None
+    assert e.steps.count("join") == 1 and e.cleared()

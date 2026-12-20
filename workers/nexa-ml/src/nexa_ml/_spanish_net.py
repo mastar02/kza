@@ -138,7 +138,8 @@ def _predict(session, token, state, stop, stack):
 
 def _next(session, frame, pred, stop):
     with ExitStack() as call:
-        feed = {"encoder_outputs": frame, "decoder_outputs": pred}
+        # Give ORT an owned contiguous slice, not a strided view into the whole utterance.
+        feed = {"encoder_outputs": _own(call, frame.copy(order="C")), "decoder_outputs": pred}
         (logits,) = _outputs(session, feed, (((1, 1, 1, _BLANK + 1), np.float32),), call, stop)
         return int(np.argmax(logits))
 
@@ -168,6 +169,8 @@ class Network:
                         token = _next(self.joiner, encoded[:, :, t : t + 1], pred, stop)
                         if token == _BLANK:
                             break
+                        if token == 0:  # <unk> must not disappear into an otherwise literal formula.
+                            raise ValueError
                         labels[total] = token
                         total += 1
                         step.close()
