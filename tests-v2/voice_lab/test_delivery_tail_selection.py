@@ -68,7 +68,7 @@ def history(tmp_path, monkeypatch):
         monkeypatch.setattr(select, "SELECTION", sha(blob))
 
     publish()
-    h = Obj(keys=keys, cases=cases, publish=publish, doc=doc, fault=None)
+    h = Obj(keys=keys, cases=cases, publish=publish, doc=doc, folder=folder, fault=None)
 
     def verified(parent, batch, pin, c):
         assert parent == batch.parent == root and c is cases
@@ -93,7 +93,12 @@ def history(tmp_path, monkeypatch):
                 published=int(not lost),
             )
             pubs = [] if lost else [dict(event="publication", body=dict(kind=5))]
-            rows.append(dict(case=dict(id=k), audio=dict(rooms=[meter]), events=pubs))
+            others = [
+                dict(id=room, published=0, dropped=0) for room in select.ROOMS[1:]
+            ]
+            rows.append(
+                dict(case=dict(id=k), audio=dict(rooms=[meter, *others]), events=pubs)
+            )
         if s == 260 and i == 0 and h.fault:
             if h.fault == "lost":
                 rows[0]["audio"]["rooms"][0]["dropped"] = 0
@@ -101,6 +106,18 @@ def history(tmp_path, monkeypatch):
                 rows.pop()
             elif h.fault == "room":
                 rows[0]["audio"]["rooms"][0]["id"] = "hall"
+            elif h.fault == "other":
+                rows[0]["audio"]["rooms"][1]["published"] = 1
+            elif h.fault == "empty":
+                rows[0]["audio"]["rooms"].clear()
+            elif h.fault == "duplicate":
+                rows[3]["case"] = rows[1]["case"]
+            elif h.fault == "test":
+                idx["binary"]["test"] = "journey::first_context_ba1"
+            elif isinstance(h.fault, tuple):
+                rows[0]["events"].extend(
+                    dict(event="publication", body=dict(kind=k)) for k in h.fault
+                )
             else:
                 idx["options"]["batch"] = 12
         return c, rows, None, idx
@@ -125,7 +142,20 @@ def test_pairs_recovered_from_26_anchored_batches_and_closed_rules(
 
 @pytest.mark.parametrize(
     "fault,code",
-    [("lost", "lost"), ("count", "all"), ("room", "room"), ("side", "side")],
+    [
+        ("lost", "lost"),
+        ("count", "all"),
+        ("room", "room"),
+        ("side", "side"),
+        ("duplicate", "control"),
+        ("test", "side"),
+        ("other", "room"),
+        ("empty", "room"),
+        ((4,), "packet"),
+        ((0,), "packet"),
+        ((True,), "packet"),
+        ((1,), "publications"),
+    ],
 )
 def test_no_substitution_for_a_damaged_native_batch(history, fault, code):
     history.fault = fault
@@ -147,8 +177,74 @@ def test_even_a_resealed_mismatch_fails(history, fault):
     else:
         h.doc["before"]["options"]["order"] = "reverse"
     h.publish()
-    with pytest.raises(Invalid):
+    code = {"routes": "route", "denial": "route", "mixed": "inputs"}.get(
+        fault, "provenance"
+    )
+    with pytest.raises(Invalid, match="ft122_" + code):
         h.run()
+
+
+def test_ambient_and_followup_are_not_an_order(history):
+    history.fault = (2, 2, 3)
+    assert len(history.run()) == 5
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("production_authorized_by_report", 0),
+        ("production_authorized_by_report", True),
+        ("synthetic_only", 1),
+        ("synthetic_only", False),
+        ("matrix", "wrong"),
+        ("schema", "other"),
+    ],
+)
+def test_wrong_scope_stops_before_opening_any_batch(history, monkeypatch, field, value):
+    history.doc[field] = value
+    history.publish()
+    monkeypatch.setattr(
+        select.journey, "verified", lambda *_: pytest.fail("unexpected batch")
+    )
+    with pytest.raises(Invalid, match="ft122_provenance"):
+        history.run()
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "permissions",
+        "open_folder",
+        "noncanonical",
+        "missing_batch",
+        "digest",
+        "request",
+    ],
+)
+def test_reject_altered_source_and_scope(history, monkeypatch, issue):
+    path = history.folder / "comparison.json"
+    code = "ac7_private"
+    if issue == "permissions":
+        path.chmod(0o644)
+    elif issue == "open_folder":
+        history.folder.chmod(0o755)
+    elif issue == "noncanonical":
+        path.write_bytes(path.read_bytes() + b" ")
+        monkeypatch.setattr(select, "SELECTION", sha(path.read_bytes()))
+        code = "ft122_provenance"
+    elif issue == "missing_batch":
+        history.doc["before"]["acquisitions"].pop()
+        history.publish()
+        code = "ft122_inputs"
+    elif issue == "request":
+        history.cases[history.keys[-1]]["request"] = True
+        code = "ft122_control"
+    else:
+        history.doc["after"]["sha256"] = "0" * 64
+        history.publish()
+        code = "ft122_provenance"
+    with pytest.raises(Invalid, match=code):
+        history.run()
 
 
 def test_repeated_source_is_excluded_even_with_a_different_profile():
@@ -159,6 +255,15 @@ def test_repeated_source_is_excluded_even_with_a_different_profile():
         k: dict(split="tune", profile="near", control="other", samples=100)
         for k in keys
     }
+    # The sibling of the first loss matches its control class and would
+    # win despite the profile mismatch. The other sibling would win only
+    # for the second loss, after the first near reference has been used.
+    cases["lost0-1"]["profile"] = "far"
+    cases["keep0-1"].update(profile="far", control="different")
+    cases["lost1-0"].update(profile="far", control="different")
+    for key in keys:
+        if key.startswith("keep") and key.endswith("-0"):
+            cases[key]["control"] = "different"
     a = dict.fromkeys(keys, delivered)
     b = {**a, **{k: (1, 1, 0, 2, 1, 0, ()) for k, _ in pairs}}
     assert select._choose(cases, keys, a, b) == pairs

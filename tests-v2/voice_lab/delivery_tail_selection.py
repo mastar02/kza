@@ -4,6 +4,7 @@ from experiment import require
 from hybrid_run import encode
 import journey_inputs as inputs
 import journey_run as journey
+from journey_signal import ROOMS
 import profile_stage as stage
 
 SELECTION = "e550f7bfd166aeddfb46e6363bf35b85e3ed446fa597b164ddcb560c3f382bd3"
@@ -36,13 +37,25 @@ def _load(root, cases, side, series):
         for r in rows:
             k = r["case"]["id"]
             require(k not in out and cases[k]["request"] is False, "ft122_control")
-            m = r["audio"]["rooms"][0]
-            require(m["id"] == "escritorio", "ft122_room")
-            kinds = tuple(
-                e["body"]["kind"]
-                for e in r["events"]
-                if e["event"] == "publication" and e["body"]["kind"] in (1, 5)
+            rooms = r["audio"]["rooms"]
+            require(
+                type(rooms) is list
+                and tuple(x["id"] for x in rooms) == ROOMS
+                and all(x["published"] == x["dropped"] == 0 for x in rooms[1:]),
+                "ft122_room",
             )
+            m = rooms[0]
+            # The subscriber also receives ambient and follow-up packets.
+            # A recovered command (4) would be outside this control design.
+            stream = tuple(
+                e["body"]["kind"] for e in r["events"] if e["event"] == "publication"
+            )
+            require(
+                all(type(k) is int and k in (1, 2, 3, 5) for k in stream),
+                "ft122_packet",
+            )
+            kinds = tuple(kind for kind in stream if kind in (1, 5))
+            require(m["published"] == len(kinds), "ft122_publications")
             out[k] = (
                 m["selected"],
                 m["detected"],
