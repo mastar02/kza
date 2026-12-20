@@ -80,8 +80,43 @@ fn pilot(i: usize) -> bool {
     i % 4 == (voice + category) % 4 && i / 4 % 12 == (3 * voice + category) % 12
 }
 
+// As in Lab::replay, endpoint requests cover the initial command and
+// subsequent wakes only. Ambient and FollowUp do not consume a tail.
+fn bind_tails(clips: &mut [Value], results: &Value) {
+    let mut tails = results.as_array().unwrap().iter();
+    for clip in clips {
+        let kind = UtteranceKind::try_from(clip["kind"].as_i64().unwrap() as i32).unwrap();
+        match kind {
+            UtteranceKind::Ambient | UtteranceKind::FollowUp => {
+                assert!(clip.get("shadow").is_none() && clip.get("rms").is_none());
+            }
+            UtteranceKind::Command | UtteranceKind::MultiRateWake => {
+                assert_eq!(clip["after_snapshot"], false);
+                assert!(
+                    clip["rms"]
+                        .as_f64()
+                        .is_some_and(|x| (0.0..=1.0).contains(&x))
+                );
+                let shadow = clip["shadow"].as_str().unwrap();
+                assert_eq!(clip["shadow_nonempty"], !shadow.trim().is_empty());
+                let tail = &tails.next().unwrap()["command_tail"];
+                assert!(matches!(
+                    tail.as_str(),
+                    Some("quiet" | "continued" | "unknown")
+                ));
+                clip["command_tail"] = tail.clone();
+            }
+            _ => panic!("unsupported synthetic publication"),
+        }
+    }
+    assert!(tails.next().is_none(), "unbound synthetic tail");
+}
+
 fn observation(mut log: Capture, result: &Value, row: &Value, cut: bool) -> Value {
     assert_eq!(log.published, Some(log.clips.len()));
+    if log.synthetic_proof {
+        bind_tails(&mut log.clips, &result["clips"]);
+    }
     let mut first = log.clips.remove(0);
     assert_eq!(first["kind"], UtteranceKind::Command as i32);
     assert_eq!(first["leading_speech_cut"], cut);
@@ -148,8 +183,14 @@ async fn run(
 ) -> (Cursor, Value) {
     let frames = pcm.len() / FRAME_SAMPLES;
     let cut = mode.starts_with("cut");
+    let synthetic_proof = matches!(mode, "cut-proof" | "cut-proof-pilot");
+    let schema = if synthetic_proof {
+        "nexa-hf32c-v1"
+    } else {
+        "nexa-hf31c-v1"
+    };
     let mut record = json!({
-        "schema":"nexa-hf31c-v1","id":row["id"],"sha256":row["sha256"],"frames":frames,
+        "schema":schema,"id":row["id"],"sha256":row["sha256"],"frames":frames,
         "index":index,"mode":mode,"category":row["category"],"profile":row["profile"],
         "request":row["request"],"onset":row["onset"],"end":row["end"],"observation":null,
     });
@@ -168,6 +209,7 @@ async fn run(
     };
     let mut log = Capture {
         after_cut: true,
+        synthetic_proof,
         ..Capture::default()
     };
     let replay = lab.replay(
@@ -210,7 +252,7 @@ async fn synthetic_after_cut() {
     let mode = env::var("NEXA_LAB_AFTER_CUT").unwrap();
     assert!(matches!(
         mode.as_str(),
-        "cut" | "intact" | "cut-pilot" | "intact-pilot"
+        "cut" | "intact" | "cut-pilot" | "intact-pilot" | "cut-proof" | "cut-proof-pilot"
     ));
     let root = path("NEXA_LAB_BANK");
     let models = path("NEXA_LAB_MODELS");
@@ -267,6 +309,32 @@ async fn synthetic_after_cut() {
         .open(out)
         .unwrap();
     cache.finish(output, lab.threshold, 0, 0, None, false);
+}
+
+#[test]
+fn proof_preserves_tail_order_through_intermediate_publications() {
+    let wake = json!({"kind":UtteranceKind::Command as i32, "rms":0.125, "shadow":"",
+        "shadow_nonempty":false,"after_snapshot":false});
+    let secondary = json!({"kind":UtteranceKind::MultiRateWake as i32, "rms":0.09, "shadow":"no",
+        "shadow_nonempty":true,"after_snapshot":false});
+    let mut clips = vec![
+        wake,
+        json!({"kind":UtteranceKind::Ambient as i32}),
+        json!({"kind":UtteranceKind::FollowUp as i32}),
+        secondary,
+    ];
+    let tails = json!([{"command_tail":"continued"},{"command_tail":"quiet"}]);
+    bind_tails(&mut clips, &tails);
+    assert_eq!(clips[0]["command_tail"], "continued");
+    assert!(clips[1..3].iter().all(|c| c.get("command_tail").is_none()));
+    assert_eq!(clips[3]["command_tail"], "quiet");
+    for other in [
+        json!([{"command_tail":"unknown"}]),
+        json!([{"command_tail":"quiet"},{"command_tail":"unknown"},{"command_tail":"continued"}]),
+        json!([{"command_tail":"quiet"},{"command_tail":"made_up"}]),
+    ] {
+        assert!(std::panic::catch_unwind(|| bind_tails(&mut clips.clone(), &other)).is_err());
+    }
 }
 
 #[test]
