@@ -173,14 +173,21 @@ FLOOR = "paired/incomplete/coverage/floor.rs"
 PEER = "paired/incomplete/coverage/peer.rs"
 WATCHDOG = "signal_watchdog.rs"
 RING = "ring.rs"
+# Git 27786c1b through 59af7a2c, before both halves of HF76 landed.
+BEFORE_HF76 = {
+    "runtime.rs": "0d483882dc8d60bf301e229420dac59169a52ae56bb8a29f94bff93c2879707e",
+    "runtime/onset_debt.rs": "c9c3efe4a2857d98291692ff88393b1167fd94cc3dff5dd964696787f99ae7b8",
+}
 # Git 1553dd2a through 13bec681. The historical fixtures must no longer
 # inherit these files from the working tree.
 BEFORE_HF65 = {
+    **BEFORE_HF76,
     WATCHDOG: "73288793f7481263ce6b7c89272a327d9e910531b75e95bc4d2389cd1767d84c",
     RING: "c44b23cb5e3cb35f270cf4d661905e4e3c8696cdb6be55d551705fcd3c1d9d0b",
 }
 # Git 2817ca02 and d0350dba. These are independent of peer_phase's constants.
 HF65 = {
+    **BEFORE_HF76,
     WATCHDOG: "aabeb245eb93c09060118186cef85e554928894e36f525e1094fd0d5ee0698b0",
     RING: "915f9587e26cb884897ede8f4b7820a6a87297a689e09cc020a684af048eb5f9",
 }
@@ -430,7 +437,8 @@ def _references():
             after_cut = (*cap, *TURN_CONTRACTS, *TURN_WIRE, *NEW_MODULES)
             yield "27786c1b", HF31, after_cut
             yield "c58e75da", BEFORE_HF65, (*after_cut, *ML_INPUTS)
-            yield "2817ca02", {}, (*after_cut, *ML_INPUTS)
+            yield "2817ca02", BEFORE_HF76, (*after_cut, *ML_INPUTS)
+            yield "185c6e60", {}, (*after_cut, *ML_INPUTS)
 
 
 def _key(name):
@@ -523,7 +531,7 @@ def test_new_floor_requires_all_the_paired_s16_sources(
     [
         pytest.param(overlay, name, id=f"{ref}-{name}")
         for ref, overlay, extra in _references()
-        if ref in ("090db91b", "27786c1b", "c58e75da", "2817ca02")
+        if ref in ("090db91b", "27786c1b", "c58e75da", "2817ca02", "185c6e60")
         for name in (
             *CORE,
             *HF5_DOCUMENTS,
@@ -568,8 +576,8 @@ def test_original_cap_cannot_take_just_one_new_dependency(monkeypatch, name):
 
 @pytest.mark.parametrize(
     "overlay",
-    [HF25, HF31, HF65 | LEGACY_PROTO],
-    ids=["090db91b", "27786c1b", "2817ca02"],
+    [HF25, HF31, HF65 | LEGACY_PROTO, LEGACY_PROTO],
+    ids=["090db91b", "27786c1b", "2817ca02", "185c6e60"],
 )
 @pytest.mark.parametrize(
     "choices",
@@ -600,8 +608,8 @@ def test_only_matching_proto_trees_belong_to_each_runtime(
 
 @pytest.mark.parametrize(
     "overlay",
-    [HF25, HF31, BEFORE_HF65, {}],
-    ids=["090db91b", "27786c1b", "c58e75da", "2817ca02"],
+    [HF25, HF31, BEFORE_HF65, BEFORE_HF76, {}],
+    ids=["090db91b", "27786c1b", "c58e75da", "2817ca02", "185c6e60"],
 )
 @pytest.mark.parametrize(
     "partial", [DRAFT_RECIPE, REDACTION_ONLY], ids=["e4448884", "1ca9b047"]
@@ -629,7 +637,28 @@ def test_shifted_recovery_is_bound_to_the_ring_and_full_rt55_tree(
     if not (watchdog or ring) or (watchdog and ring and overlay == BEFORE_HF65):
         info = study._source()["hf6"]
         expected = HF65 if watchdog else BEFORE_HF65
-        assert {name: info[_key(name)] for name in expected} == expected
+        for name in (WATCHDOG, RING):
+            assert info[_key(name)] == expected[name]
+        if overlay != HF25:
+            for name, pin in BEFORE_HF76.items():
+                assert info[_key(name)] == pin
+    else:
+        with pytest.raises(Invalid, match="hf6_raw"):
+            study._source()
+
+
+@pytest.mark.parametrize("overlay", [BEFORE_HF65, BEFORE_HF76])
+@pytest.mark.parametrize("runtime,debt", tuple(product((False, True), repeat=2)))
+def test_listener_handoff_and_cut_evidence_are_an_atomic_pair(
+    monkeypatch, overlay, runtime, debt
+):
+    monkeypatch.setattr(hf, "_source", dict)
+    pins, _ = _view(monkeypatch, overlay)
+    for name, new in zip(BEFORE_HF76, (runtime, debt), strict=True):
+        if new:
+            del pins[study.exp.ROOT / _key(name)]
+    if not (runtime or debt) or (runtime and debt and overlay == BEFORE_HF76):
+        assert study._source()["hf6"]
     else:
         with pytest.raises(Invalid, match="hf6_raw"):
             study._source()
@@ -657,6 +686,10 @@ def test_cap_and_margin_match_independent_git_inventories(monkeypatch):
         (
             "2817ca02",
             "e3e8c3303df47703a556bb766b6477a6c95ab76317049052a964ffdef225023d",
+        ),
+        (
+            "185c6e60",
+            "4b1e7719a6bb9c1060df0be28ebf9d542f8d683fae3786d7ea17eb83c052621e",
         ),
     ):
         overlay, extra = next(
@@ -716,8 +749,8 @@ def test_cli_with_doubles_reuse_and_verified_without_engine(
     monkeypatch.setattr(hf, "peaks", lambda *_: pytest.fail("unexpected inference"))
     assert study.main([*args, "--verify", seal]) == 0
     # Even identical inputs, peaks and Git labels cannot transfer a report
-    # from HF65 to any prior inventory, even with the same Spanish wire.
-    for overlay in (HF25, HF31, BEFORE_HF65):
+    # from HF76 to any prior inventory, even with the same Spanish wire.
+    for overlay in (HF25, HF31, BEFORE_HF65, BEFORE_HF76):
         with monkeypatch.context() as prior:
             _view(prior, overlay)
             with pytest.raises(Invalid, match="hf6_replay"):
