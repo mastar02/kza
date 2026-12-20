@@ -56,18 +56,21 @@ def test_sealed_replay(tmp_path, monkeypatch, suite, total, available):
 
     # The result is authenticated by reconstruction, even if an altered
     # report is supplied with a matching new hash.
-    if suite == "ba1":
-        report = root / "ft97-ba1" / "summary.json"
-        bad = encode(dict(summary, eligible_positions=[0]))
-        report.write_bytes(bad)
-        with pytest.raises(Invalid):
-            lab.verified(root, suite, sha(bad))
-    else:
+    report = root / f"ft97-{suite}" / "summary.json"
+    bad = encode(dict(summary, eligible_positions=[0]))
+    report.write_bytes(bad)
+    with pytest.raises(Invalid, match="ft97_report"):
+        lab.verified(root, suite, sha(bad))
+
+    if suite != "ba1":
         hole = next(i for i, s in enumerate(slots) if s[1] is None)
-        events[hole] = events[0]
-        with pytest.raises(Invalid):
-            lab.blocks(suite, slots, events, activities)
-        events[hole] = None
+        present = next(i for i, s in enumerate(slots) if s[1] is not None)
+        for observations in (events, activities):
+            assert observations[present] is not None
+            observations[hole] = observations[present]
+            with pytest.raises(Invalid, match="lp154_hole"):
+                lab.blocks(suite, slots, events, activities)
+            observations[hole] = None
         if suite == "vd54":
             _vd54_bounds(slots.copy(), events.copy(), activities.copy())
             events[0]["id"] = activities[0]["id"] = ft97.adapter.label(240)
@@ -75,6 +78,72 @@ def test_sealed_replay(tmp_path, monkeypatch, suite, total, available):
             slots[hole][2]["slot"] += 1
         with pytest.raises(Invalid):
             lab.blocks(suite, slots, events, activities)
+
+
+@pytest.fixture(scope="module")
+def design(tmp_path_factory):
+    root = tmp_path_factory.mktemp("lp156-synthetic").resolve()
+    with pytest.MonkeyPatch.context() as mp:
+        seal, pins = fixtures._vd54(root, mp)
+        return ft97.verified(root, "vd54", seal, pins)[:3]
+
+
+def test_vd54_identity_and_raw_pcm_digest(design):
+    slots, events, activities = map(list, design)
+    case, x, m = slots[0]
+    # Independently check the original S16LE payload, not the WAV, its F32
+    # expansion, or a later command clip.
+    codes = (x * 32768).astype("<i2").tobytes()
+    assert sha(codes) == m["pcm_sha256"] != m["sha256"]
+    assert sha(ft97.to_wave(codes)) == m["sha256"]
+    slots[0] = case, x, dict(m, pcm_sha256=m["sha256"])
+    with pytest.raises(Invalid, match="ft97_pcm"):
+        lab.blocks("vd54", slots, events, activities)
+
+    for change in (
+        dict(status="missing"),
+        dict(profile="far"),
+        dict(wav="other.wav"),
+        dict(active_onset=m["onset"] - 1),
+        dict(active_end=m["end"] + 1),
+        dict(active_end=m["active_onset"]),
+    ):
+        slots[0] = case, x, dict(m, **change)
+        with pytest.raises(Invalid, match="lp154_vd54"):
+            lab.blocks("vd54", slots, events, activities)
+    slots[0] = dict(case, seed=case["seed"] + 1), x, m
+    with pytest.raises(Invalid, match="lp154_vd54"):
+        lab.blocks("vd54", slots, events, activities)
+    slots[0] = case, x, m
+    absent = slots[90][0]
+    slots[90] = absent, None, m
+    with pytest.raises(Invalid, match="lp154_hole"):
+        lab.blocks("vd54", slots, events, activities)
+
+
+def test_vd54_unknown_mark(design):
+    slots, events, activities = map(list, design)
+    case, x, m = slots[0]
+    slots[0] = case, x, dict(m, unregistered=True)
+    with pytest.raises(Invalid, match="lp154_vd54"):
+        lab.blocks("vd54", slots, events, activities)
+
+
+@pytest.mark.parametrize("move", [True, False])
+def test_vd54_hole_identity_even_with_correct_count(design, move):
+    slots, events, activities = map(list, design)
+    case, x, m = slots[0]
+    # Either shift a hole, keeping exactly 236 readable slots, or add one.
+    # Bind the replacement to its new alias on both input channels.
+    if move:
+        absent = slots[90][0]
+        slots[90] = absent, x, dict(m, wav=f"forward-{absent['id']}-near.wav")
+        for rows in events, activities:
+            rows[90] = dict(rows[0], id=ft97.adapter.label(90))
+    slots[0] = case, None, None
+    events[0] = activities[0] = None
+    with pytest.raises(Invalid, match="lp154_twins"):
+        lab.blocks("vd54", slots, events, activities)
 
 
 def _vd54_bounds(slots, events, activities):
@@ -223,8 +292,6 @@ def test_no_header_for_incomplete_or_misbound_inputs(inputs, which):
         "too_long",
         "partial",
         "nan",
-        "fraction",
-        "negative_zero",
         "same_rms",
     ],
 )
@@ -243,13 +310,8 @@ def test_invalid_pcm(inputs, which):
             "empty": x[:0],
             "partial": x[:-1],
         }.get(which, x.copy())
-        if which in ("nan", "fraction", "negative_zero", "same_rms"):
-            bad[-1] = {
-                "nan": float("nan"),
-                "fraction": 0.5 / 32768,
-                "negative_zero": -0.0,
-                "same_rms": -x[-1],
-            }[which]
+        if which in ("nan", "same_rms"):
+            bad[-1] = float("nan") if which == "nan" else -x[-1]
         if which != "writable":
             bad.setflags(write=False)
         slots[0] = (case, bad, case)
@@ -258,31 +320,82 @@ def test_invalid_pcm(inputs, which):
 
 
 @pytest.mark.parametrize(
-    "column,value",
+    "value,reason",
+    [(-0.0, "ft97_pcm"), (0.5 / 32768, "not_pcm16"), (-0.5 / 32768, "not_pcm16")],
+)
+def test_pcm_zero_and_half_unit_keep_truncated_codes_and_rms(inputs, value, reason):
+    slots, events, acts = inputs
+    (case, zero, _), events[0], acts[0] = _entry(slots[0][0], np.zeros(F, "<i2"))
+    x = zero.copy()
+    x[-1] = value
+    x.setflags(write=False)
+    assert not np.array_equal(x.view("<u4"), zero.view("<u4"))
+    # Even a truncating reader would get identical S16 codes, hash and RMS.
+    codes = (x * 32768).astype("<i2")
+    assert not codes.any() and sha(ft97.to_wave(codes.tobytes())) == case["sha256"]
+    assert acts[0]["activity"] == [[0.0, 0.0]]
+    slots[0] = case, x, case
+    with pytest.raises(Invalid, match=reason):
+        lab.blocks("ba1", *inputs)
+
+
+@pytest.mark.parametrize(
+    "column,value,reason",
     [
-        (0, False),
-        (0, 1.125),
-        (0, 0.3),
-        (0, float("nan")),
-        (1, -0.0),
-        (1, 0.5),
-        (2, -0.1),
-        (2, True),
-        (3, None),
-        (3, float("inf")),
-        (3, 1.5),
-        (4, -1.0),
-        (4, 1e100),
+        (0, False, "ft97_level"),
+        (0, 1.125, "ft97_level"),
+        (0, 0.3, "ft97_level"),
+        (0, float("nan"), "ft97_level"),
+        (0, -0.0, "lp154_score"),
+        (1, -0.0, "ft97_level"),
+        (1, 0.5, "ft97_level"),
+        (2, -0.1, "bad_capture"),
+        (2, True, "bad_capture"),
+        (3, None, "bad_capture"),
+        (2, float("nan"), "bad_capture"),
+        (3, float("nan"), "bad_capture"),
+        (3, float("inf"), "bad_capture"),
+        (3, 1.5, "bad_capture"),
+        (2, 0, "lp154_score"),
+        (3, 1, "lp154_score"),
+        (2, 0.1, "lp154_score"),
+        (3, 0.1, "lp154_score"),
+        (2, -0.0, "lp154_score"),
+        (3, -0.0, "lp154_score"),
+        (4, -1.0, "invalid_trace"),
+        (4, 1e100, "lp154_clock"),
     ],
 )
-def test_malformed_frame_or_invalid_clock(inputs, column, value):
-    _, events, acts = inputs
+def test_malformed_frame_or_invalid_clock(inputs, column, value, reason):
+    slots, events, acts = inputs
+    slots[0], events[0], acts[0] = _entry(slots[0][0], np.zeros(F, "<i2"))
     if column < 2:
         acts[0]["activity"][0][column] = value
     else:
         events[0]["trace"][0][column - 2] = value
         events[0][("peak", "secondary", "max_wake_ms")[column - 2]] = value
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match=reason):
+        lab.blocks("ba1", *inputs)
+
+
+@pytest.mark.parametrize(
+    "field,value,reason",
+    [
+        ("trace", [], "bad_capture"),
+        ("trace", [[0.0, 0.0]], "bad_capture"),
+        ("trace", [[0.0, 0.0, 1.0, 0.0]], "bad_capture"),
+        ("frames", True, "bad_capture"),
+        ("peak", 0.5, "invalid_trace"),
+        ("activity", [], "ft97_pcm"),
+        ("activity", [[0.0]], "ft97_level"),
+        ("activity", [[0.0, 1 / 32768, 0.0]], "ft97_level"),
+    ],
+)
+def test_frame_shape_and_maxima(inputs, field, value, reason):
+    _, events, acts = inputs
+    target = acts if field == "activity" else events
+    target[0][field] = value
+    with pytest.raises(Invalid, match=reason):
         lab.blocks("ba1", *inputs)
 
 
