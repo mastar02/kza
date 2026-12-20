@@ -87,7 +87,9 @@ def _contrast(left, right):
     return dict(
         content_changed=changed,
         detector_changed=comparison._scores(a) != comparison._scores(b),
-        receipt_changed=different_reasons if ar is not None else None,
+        receipt_changed=different_reasons
+        if ar is not None and br is not None
+        else None,
         left=x,
         right=y,
     )
@@ -186,7 +188,8 @@ def run(root: Path, baseline, attempt, seals, verify=None):
             baseline=baseline,
             streams=pins,
             executable_declared_by_launcher=dict(revision=TARGET, sha256=BINARY),
-            ignored_for_content=list(comparison.capture.TIMER_FIELDS),
+            ignored_for_content=["id", *comparison.capture.TIMER_FIELDS],
+            content_alias="left",
             source=sources,
             result=panel,
         )

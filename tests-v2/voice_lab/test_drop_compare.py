@@ -102,8 +102,8 @@ def test_bound_wave_positions_both_orders_and_private_store(
     old = (path / "br.log").read_bytes()
     (path / "br.log").write_bytes((path / "af.log").read_bytes())
     moved = seals.copy()
-    moved[5] = seals[1]
-    with pytest.raises(Invalid):
+    moved[lab.NAMES.index("br.log")] = seals[lab.NAMES.index("af.log")]
+    with pytest.raises(Invalid, match="^ft104_counter$"):
         lab.run(root, baseline, 1, moved, pin)
     (path / "br.log").write_bytes(old)
     (path / "af.jsonl").chmod(0o644)
@@ -137,6 +137,7 @@ def test_side_effects_are_closed_and_lost_receipts_are_not_invented():
     assert not delta["detector_changed"]
     assert b"synthetic-sentinel" not in encode(delta)
     assert lab._contrast((second, None), (second, [PAIR])) is None
+    assert lab._contrast((second, [PAIR]), (e, None))["receipt_changed"] is None
     delta = lab._contrast((second, [("capture", "discontinuity")]), (second, [PAIR]))
     assert delta["receipt_changed"] and not delta["content_changed"]
     third = deepcopy(e)
@@ -145,7 +146,9 @@ def test_side_effects_are_closed_and_lost_receipts_are_not_invented():
     third["max_wake_ms"] = 20.0
     assert lab._contrast((e, []), (third, [])) is None
     third["clips"][0]["leading_speech_cut"] = True
-    assert lab._contrast((e, []), (third, []))["content_changed"]
+    cut = lab._contrast((e, []), (third, []))
+    assert cut["content_changed"] and not cut["detector_changed"]
+    third = deepcopy(e)
     third["trace"][0][0] = 0.1
     assert lab._contrast((e, []), (third, []))["detector_changed"]
     with pytest.raises(Invalid):
@@ -168,3 +171,28 @@ def test_mid_read_replacement_aborts_publication(tmp_path, monkeypatch):
     with pytest.raises(Invalid, match="ft104_binding"):
         lab.run(root, baseline, 1, seals)
     assert not (root / "ft104x-vd54").exists()
+
+
+def test_alternate_attempt_excludes_crossed_build_and_event_bytes(
+    tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    baseline, seals = _build(root, monkeypatch)
+    folder = root / "ft104d-vd54-2"
+    (root / "ft104d-vd54").rename(folder)
+    build = folder / "build"
+    original = build.read_bytes()
+    build.write_bytes(b"other\n")
+    with pytest.raises(Invalid, match="^ft104_build$"):
+        lab.run(root, baseline, 2, seals)
+    build.write_bytes(original)
+    wrong = seals.copy()
+    wrong[lab.NAMES.index("af.jsonl")] = sha(b"wrong")
+    with pytest.raises(Invalid, match="^ft104_stream$"):
+        lab.run(root, baseline, 2, wrong)
+    assert not (root / "ft104x-vd54-2").exists()
+    pin = lab.run(root, baseline, 2, seals)
+    assert lab.run(root, baseline, 2, seals, pin) == pin
+    data = lab.onset._sealed(root / "ft104x-vd54-2", pin)[1]
+    assert json.loads(data)["attempt"] == 2
+    assert "id" in json.loads(data)["ignored_for_content"]
