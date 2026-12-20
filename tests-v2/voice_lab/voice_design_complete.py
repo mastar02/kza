@@ -69,10 +69,11 @@ def _snapshot(root, folders):
     )
 
 
-def _build(root, prefix, pins):
+def _build(root, prefixes, pins, targets, header):
     batches = [(arm, block) for arm in ARMS for block in BLOCKS]
     folders = [
-        root / f"{prefix}-{arm}-{block.replace('_','-')}" for arm, block in batches
+        root / f"{prefixes[arm[0]]}-{arm}-{block.replace('_','-')}"
+        for arm, block in batches
     ]
     before = _snapshot(root, folders)
     slots = adapter.load(root, *runner.PINS)
@@ -88,7 +89,7 @@ def _build(root, prefix, pins):
         require(
             _origin(index["source"], index["driver"]) == PRODUCER
             and sha(encode(asr["identity"])) == ASR
-            and TARGETS[revision].items() <= target.items()
+            and targets[revision].items() <= target.items()
             and native.setdefault(revision, target) == target
             and index["options"] == dict(PROFILE, block=block, order=order),
             "vd54u_identity",
@@ -97,11 +98,11 @@ def _build(root, prefix, pins):
         records.append(dict(arm=arm, block=block, sha256=pin))
     data = encode(
         dict(
-            schema="nexa-synthetic-vd54-complete-v1",
+            **header,
             **journey_score._SCOPES,
             source=before[0],
             producer=PRODUCER,
-            targets=TARGETS,
+            targets=targets,
             profile=PROFILE,
             plan=runner.PLAN,
             bank=list(runner.PINS),
@@ -118,15 +119,17 @@ def _build(root, prefix, pins):
     return data
 
 
-def complete(
-    root: Path, prefix: str, pins: list[str], verify: str | None = None
-) -> str:
-    """Create once or authenticate and reconstruct without writing anything."""
+def _sealed(root, prefixes, pins, verify, *, targets, schema, comparison=None):
+    """Use the same batch bindings for both fixed two-build comparisons."""
     with runner.fj._evidence():
         require(
             isinstance(root, Path)
-            and type(prefix) is str
-            and re.fullmatch(r"vd54r-[a-z0-9](?:[a-z0-9-]{0,40}[a-z0-9])?", prefix)
+            and prefixes.keys() == targets.keys() == {"a", "b"}
+            and all(
+                type(p) is str
+                and re.fullmatch(r"vd54r-[a-z0-9](?:[a-z0-9-]{0,40}[a-z0-9])?", p)
+                for p in prefixes.values()
+            )
             and type(pins) is list
             and len(pins) == 20
             and all(map(identity.digest, pins))
@@ -135,14 +138,17 @@ def complete(
             "vd54u_arguments",
         )
         storage.private(root, folder=True)
-        out = root / (prefix + "-complete.json")
+        out = root / (prefixes["b"] + "-complete.json")
         if verify is None:
             require(not os.path.lexists(out), "vd54u_exists")
         else:
             storage.private(out)
             stamp = exp.stamps({"report": out})
             storage.locked(out, verify)
-        data = _build(root, prefix, pins)
+        header = dict(schema=schema)
+        if comparison is not None:
+            header["comparison"] = dict(comparison, prefixes=prefixes)
+        data = _build(root, prefixes, tuple(pins), targets, header)
         if verify is None:
             storage.publish(out, data)
             verify = sha(data)
@@ -150,6 +156,20 @@ def complete(
             require(stamp == exp.stamps({"report": out}), "vd54u_changed")
         require(storage.locked(out, verify) == data, "vd54u_report")
         return verify
+
+
+def complete(
+    root: Path, prefix: str, pins: list[str], verify: str | None = None
+) -> str:
+    """Create once or authenticate and reconstruct without writing anything."""
+    return _sealed(
+        root,
+        dict(a=prefix, b=prefix),
+        pins,
+        verify,
+        targets=TARGETS,
+        schema="nexa-synthetic-vd54-complete-v1",
+    )
 
 
 def main(argv=None):
