@@ -27,6 +27,7 @@ corroboration potential only, without inferring action, permission or safety.
 from collections import defaultdict
 
 from experiment import Invalid, require
+from hybrid_run import encode, sha
 import prefix_consensus as base
 from voice_design_capture import BAD
 
@@ -37,6 +38,62 @@ RULES = {
     if members == base._FAMILY
 }
 _MODES = ("literal", "semantic")
+_FLAGS = dict(
+    synthetic_only=True,
+    production_authorized_by_report=False,
+    physical_actions_measured=False,
+    functional_success_measured=False,
+    independent_validation=False,
+)
+_TOTALS = frozenset(
+    """scheduled unavailable unpublished ineligible eligible cut quiet continued unknown open
+    open_complete_a open_complete_b complete_a complete_b""".split()
+)
+_STATUSES = {"ok", "empty", "truncated", "imperative", "vd54_literal"}
+
+
+def _metadata(group, size):
+    """Only scheduled counters and per-reader status counts can cross from FT93."""
+
+    def counters(data, labels):
+        return (
+            type(data) is dict
+            and data.keys() == labels
+            and all(type(n) is int and 0 <= n <= size for n in data.values())
+        )
+
+    readers = group["readers"]
+    fixed = {k: v for k, v in group.items() if k not in {"readers", "rules"}}
+    require(
+        counters(fixed, _TOTALS)
+        and fixed["scheduled"] == size
+        and type(readers) is dict
+        and readers.keys() == set(NAMES)
+        and all(
+            type(pair) is dict
+            and pair.keys() == {"a", "b"}
+            and all(counters(row, _STATUSES) for row in pair.values())
+            for pair in readers.values()
+        ),
+        "ft113v_report",
+    )
+    return dict(fixed, readers=readers)
+
+
+def _guarded(rule, size):
+    labels = rule["guarded"]
+    require(
+        type(labels) is dict
+        and labels.keys() == set(base._OUTCOMES)
+        and all(
+            type(ids) is list
+            and all(type(i) is int and 0 <= i < size for i in ids)
+            and sorted(set(ids)) == ids
+            for ids in labels.values()
+        ),
+        "ft113v_report",
+    )
+    return {k: set(ids) for k, ids in labels.items()}
 
 
 def _vote(reads):
@@ -44,6 +101,14 @@ def _vote(reads):
     families = defaultdict(set)
     objections = set()
     for name, read in reads.items():
+        require(
+            read.objections.issubset(base._VETO)
+            and (
+                bool(read.objections) == (read.status != "empty" and read.order is None)
+            )
+            and (read.order is None or read.status == "ok"),
+            "ft113v_objection",
+        )
         if read.status == "empty":
             continue
         objections.update(read.objections)
@@ -72,7 +137,7 @@ def _observe(slots, runs, views, columns, arm, index):
             if objections:
                 flags["vetoed"].add(i)
                 for flag in objections:
-                    flags[flag].add(i)
+                    flags["objection", flag].add(i)
                 continue
             cut = clip["leading_speech_cut"]
             tail = clip["command_tail"] != "quiet"
@@ -104,12 +169,20 @@ def _rule(ids, positions, evidence, original):
         panel = positions[side]
         flags = evidence[side]
         typed = len(ids & flags["typed"])
-        require(typed == original[side]["typed"], "ft113v_support")
+        source = original[side]
+        require(
+            all(
+                type(source[k]) is int and 0 <= source[k] <= len(ids)
+                for k in ("typed", "multiple")
+            ),
+            "ft113v_report",
+        )
+        require(typed == source["typed"], "ft113v_support")
         return dict(
             typed=typed,
-            multiple_literal=original[side]["multiple"],
+            multiple_literal=source["multiple"],
             vetoed=len(ids & flags["vetoed"]),
-            objections={k: len(ids & flags[k]) for k in base._VETO},
+            objections={k: len(ids & flags["objection", k]) for k in base._VETO},
             blocked_cut=len(ids & flags["blocked_cut"]),
             blocked_tail=len(ids & flags["blocked_tail"]),
             **{
@@ -129,12 +202,25 @@ def _rule(ids, positions, evidence, original):
     )
 
 
-def _report(slots, runs, readings):
-    require(type(readings) is dict and readings.keys() == set(NAMES), "ft113v_names")
-    # Use the actual guarded positions and all validations of FT93. Recreate
-    # the view map by PCM hash even when a decoder pass arrived in reverse.
-    old = base.report(slots, runs, readings)
+def _report(slots, runs, readings, old):
+    # Use the actual guarded positions of FT93. Recreate the view map by PCM
+    # hash even when a decoder pass arrived in reverse.
     views, proof = base.prefix._views(slots, runs)
+    keys = list(dict.fromkeys(k for pair in views.values() for k in pair))
+    header = dict(
+        schema="nexa-synthetic-ft93-consensus-v1",
+        **_FLAGS,
+        slots=len(slots),
+        distinct_pcm=len(keys),
+        order_sha256=sha(encode(keys)),
+        families=dict(base._FAMILY),
+    )
+    require(
+        type(old) is dict
+        and old.keys() == header.keys() | {"groups", "positions"}
+        and encode({k: old[k] for k in header}) == encode(header),
+        "ft113v_report",
+    )
     columns = {
         name: {k: base._read(v) for k, v in readings[name].items()} for name in NAMES
     }
@@ -143,9 +229,7 @@ def _report(slots, runs, readings):
         typed, evidence[side] = _observe(slots, runs, views, columns, arm, index)
         positions[side] = {
             key: dict(
-                literal={
-                    f: set(v) for f, v in old["positions"][side][key]["guarded"].items()
-                },
+                literal=_guarded(old["positions"][side][key], len(slots)),
                 semantic=typed[key],
             )
             for key in RULES
@@ -162,11 +246,11 @@ def _report(slots, runs, readings):
             )
             for key in RULES
         }
-        return dict(group, rules=rules)
+        return dict(_metadata(group, len(ids)), rules=rules)
 
     groups = base._groups(slots, runs, set(views), proof)
     return dict(
-        old,
+        header,
         schema="nexa-synthetic-ft113-semantics-v1",
         groups={name: cohort(name, ids) for name, ids in groups.items()},
         positions={
@@ -184,7 +268,14 @@ def _report(slots, runs, readings):
 
 def report(slots, runs, readings_by_name):
     """Return deterministic per-position and paired aggregates for one pass."""
+    require(
+        type(readings_by_name) is dict and readings_by_name.keys() == set(NAMES),
+        "ft113v_names",
+    )
+    # The original validator keeps its own closed input errors. A broken
+    # internal contract after that point is not an invalid reading.
+    old = base.report(slots, runs, readings_by_name)
     try:
-        return _report(slots, runs, readings_by_name)
+        return _report(slots, runs, readings_by_name, old)
     except BAD:
-        raise Invalid("ft113v_input") from None
+        raise Invalid("ft113v_report") from None

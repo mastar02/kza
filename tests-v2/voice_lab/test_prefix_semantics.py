@@ -149,10 +149,16 @@ def test_conflicting_quorums_never_use_the_goal_or_family_count_to_choose():
         q17=[ON, OFF],
     )
     rules = lab.report(*bank, cols)["groups"]["all"]["rules"]
-    for q in (2, 3):
-        cell = rules[f"families_{q}"]["a"]
-        assert cell["objections"]["contradiction"] == cell["vetoed"] == 2
-        assert cell["semantic"]["exposed"] == 0
+    for side in ("a", "b"):
+        for q, votes in ((2, 2), (3, 2), (4, 0)):
+            cell = rules[f"families_{q}"][side]
+            assert (
+                cell["typed"]
+                == cell["objections"]["contradiction"]
+                == cell["vetoed"]
+                == votes
+            )
+            assert cell["semantic"]["exposed"] == 0
 
 
 def test_correct_object_complete_and_reference_only_affect_scoring():
@@ -286,7 +292,7 @@ def test_equal_totals_do_not_hide_swaps_or_borrow_votes_from_another_pcm():
     )
 
 
-def test_duplicate_audio_does_not_collapse_positions_or_transfer_a_veto():
+def test_duplicate_audio_does_not_collapse_positions_or_transfer_a_cut():
     slots, runs = _bank({}, dict(cut=True), dict(request=False))
     for i in (1, 2):
         slots[i] = (slots[i][0], *slots[0][1:])
@@ -337,7 +343,7 @@ def test_absent_and_empty_are_not_missing_votes_on_a_different_slot(ba1, n, rese
         ("schedule", "ft85m_grid"),
     ],
 )
-def test_no_comparison_with_unverified_columns_or_runs(damage, code):
+def test_no_comparison_with_structurally_invalid_columns_or_runs(damage, code):
     slots, runs = _bank(dict(extra=1))
     cols = _columns((slots, runs), nano=[OFF, OFF], q17=[VAR, VAR])
     key = next(iter(cols["q17"]))
@@ -368,3 +374,85 @@ def test_no_comparison_with_unverified_columns_or_runs(damage, code):
             runs = dict(reversed(runs.items()))
     with pytest.raises(Invalid, match=f"^{code}$"):
         lab.report(slots, runs, cols)
+
+
+def test_reader_veto_precedes_acoustic_conditions_and_truncation_never_votes():
+    bank = _bank(dict(cut=True, tail="unknown"), dict(cut=True, tail="continued"), {})
+    cols = _columns(
+        bank,
+        nano=[OFF, OFF, OFF],
+        rnnte=[VAR, VAR, ""],
+        q17=["Nexa, no apagues la luz", "", (OFF,)],
+    )
+    report = lab.report(*bank, cols)
+    for side in ("a", "b"):
+        cell = report["groups"]["all"]["rules"][Q2][side]
+        assert cell["typed"] == 2
+        assert cell["vetoed"] == cell["objections"]["negative"] == 1
+        assert cell["objections"]["unfinished"] == 0
+        assert cell["blocked_cut"] == cell["blocked_tail"] == 1
+        assert not cell["semantic"]["exposed"]
+
+
+def test_non_dictionary_and_subclass_do_not_count_as_aligned_columns():
+    class Columns(dict):
+        pass
+
+    bank = _bank({})
+    for cols in (list(lab.NAMES), Columns(_columns(bank))):
+        with pytest.raises(Invalid, match="^ft113v_names$"):
+            lab.report(*bank, cols)
+
+
+@pytest.mark.parametrize(
+    ("fault", "code"),
+    [
+        ("flag", "ft113v_report"),
+        ("missing", "ft113v_report"),
+        ("extra", "ft113v_report"),
+        ("reader", "ft113v_report"),
+        ("position", "ft113v_report"),
+        ("shape", "ft113v_report"),
+        ("support", "ft113v_support"),
+    ],
+)
+def test_schema_drift_after_validation_is_not_a_column_error(monkeypatch, fault, code):
+    bank = _bank({})
+    cols = _columns(bank, nano=[OFF], q17=[VAR])
+    old = literal.report(*bank, cols)
+    group = old["groups"]["all"]
+    match fault:
+        case "flag":
+            old["production_authorized_by_report"] = 0
+        case "missing":
+            del old["synthetic_only"]
+        case "extra":
+            group["fictional"] = OFF
+        case "reader":
+            group["readers"]["ctces"]["a"]["empty"] = OFF
+        case "position":
+            old["positions"]["a"][Q2]["guarded"]["exposed"] = [OFF]
+        case "shape":
+            del group["rules"][Q2]["a"]["multiple"]
+        case "support":
+            group["rules"][Q2]["a"]["typed"] = 0
+    monkeypatch.setattr(literal, "report", lambda *_: old)
+    with pytest.raises(Invalid, match=f"^{code}$"):
+        lab.report(*bank, cols)
+
+
+@pytest.mark.parametrize("objection", ["typed", "unknown"])
+def test_objections_must_stay_in_the_pinned_vocabulary(monkeypatch, objection):
+    bank = _bank({})
+    cols = _columns(bank, nano=[OFF], q17=[VAR], ctces=["cancelá"])
+    parse = literal._read
+
+    def changed(row):
+        read = parse(row)
+        if read.objections:
+            return read._replace(objections=frozenset([objection]))
+        return read
+
+    monkeypatch.setattr(literal, "_read", changed)
+    with pytest.raises(Invalid, match="^ft113v_objection$"):
+        lab.report(*bank, cols)

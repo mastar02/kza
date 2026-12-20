@@ -1,11 +1,12 @@
 """FT113-I. Compare two semantic reports on an authenticated FT93-R replay.
 
 Only synthetic BA1 and VD54. Keep the actual reader passes separate, including
-disagreements invisible in aggregate counts. Never run a model or rewrite FT93.
+disagreements invisible in aggregate counts. This driver calls the local metric
+and checks input consistency. It neither launches inference nor rewrites FT93.
+Source checks assume a trusted Python environment, without sandboxing imports.
 """
 
 from pathlib import Path
-import subprocess
 import sys
 
 import experiment as exp
@@ -31,8 +32,10 @@ FLAGS = dict(
 def _metric():
     import prefix_semantics
 
+    filename = getattr(prefix_semantics, "__file__", None)
     require(
-        Path(prefix_semantics.__file__).resolve() == exp.LAB / "prefix_semantics.py",
+        isinstance(filename, (str, Path))
+        and Path(filename).resolve() == exp.LAB.resolve() / "prefix_semantics.py",
         "ft113_metric",
     )
     return prefix_semantics
@@ -52,82 +55,236 @@ def _source(metric):
     )
 
 
-# Use the fixed FT93 labels and the few additional FT113 counters. A raw
-# single word or an identifier could also look like a valid technical key.
-_FIELDS = {
-    *replay.consensus._FAMILY,
-    *replay.consensus._OUTCOMES,
-    *replay.consensus._VETO,
-    *"""a b all blocked_cut blocked_tail both changed complete_a complete_b
-    continued control/changed cut eligible empty f02 families_2 families_3
-    families_4 gained imperative ineligible literal lost multiple_literal
-    objections off_literal ok open open_complete_a open_complete_b paired
-    quiet readers recupera_inicio_sin_marca reference request request/changed
-    rules scheduled semantic truncated typed unavailable unchanged uncut
-    unknown unpublished variant vd54_literal vetoed""".split(),
-}
-for _splits in replay.consensus.prefix._SPLITS.values():
-    for _split in _splits:
-        _FIELDS.add("split/" + _split)
-        _FIELDS.update(f"{_split}/{k}" for k in ("request", "control", "off_literal"))
+# Bind classes and keys, not just a union of possible technical words.
+_FAMILIES = dict(replay.consensus._FAMILY)
+_QUORUMS = ("families_2", "families_3", "families_4")
+_SIDES = ("a", "b")
+_MODES = ("literal", "semantic")
+_LABELS = replay.consensus._OUTCOMES
 
 
-def _counts(value, slots):
-    if type(value) is dict:
-        return all(
-            type(k) is str and k in _FIELDS and _counts(v, slots)
-            for k, v in value.items()
-        )
-    if type(value) is list:
-        return all(type(i) is int and 0 <= i < slots for i in value)
-    return type(value) is bool or (type(value) is int and value >= 0)
-
-
-def _reports(metric, inputs, columns, parent, ft93, source):
+def _stamp(inputs):
+    """Transient content check. Keep neither references nor arrays in reports."""
     slots, runs, pcm = inputs
+
+    def signature(x):
+        return None if x is None else (x.shape, x.dtype.str, x.flags.writeable, sha(x))
+
+    return (
+        sha(encode([(case, signature(wave), marks) for case, wave, marks in slots])),
+        tuple((arm, sha(encode(rows))) for arm, rows in runs.items()),
+        tuple(pcm),
+    )
+
+
+def _keys(body, names):
+    require(
+        type(body) is dict
+        and body.keys() == set(names)
+        and all(type(k) is str for k in body),
+        "ft113_report",
+    )
+
+
+def _positions(observed, original, n):
+    """Only these leaves are ordered global positions. No text or slot IDs."""
+    _keys(observed, _SIDES)
+    result = {}
+    for side, rules in observed.items():
+        _keys(rules, _QUORUMS)
+        result[side] = {}
+        for key, panel in rules.items():
+            _keys(panel, _MODES)
+            require(panel["literal"] == original[side][key]["guarded"], "ft113_report")
+            result[side][key] = {}
+            for mode, labels in panel.items():
+                _keys(labels, _LABELS)
+                for ids in labels.values():
+                    require(
+                        type(ids) is list
+                        and len(ids) <= n
+                        and all(type(i) is int and 0 <= i < n for i in ids)
+                        and ids == sorted(set(ids)),
+                        "ft113_report",
+                    )
+                sets = {f: set(v) for f, v in labels.items()}
+                require(
+                    all(v <= sets["exposed"] for v in sets.values()), "ft113_report"
+                )
+                result[side][key][mode] = sets
+    return result
+
+
+def _paired(ids, left, right):
+    def change(k):
+        x, y = left[k] & ids, right[k] & ids
+        return dict(gained=len(y - x), lost=len(x - y), both=len(x & y))
+
+    return {k: change(k) for k in _LABELS}
+
+
+def _rule(row, prior, ids, positions, key):
+    # Reconcile every count and paired delta that is backed by positions.
+    # The remaining objection reasons can overlap, so bind their budgets.
+    _keys(row, (*_SIDES, "paired"))
+    a, b = (positions[s][key] for s in _SIDES)
+    require(
+        encode(row["paired"]) == encode({m: _paired(ids, a[m], b[m]) for m in _MODES}),
+        "ft113_report",
+    )
+    for side, panel in zip(_SIDES, (a, b), strict=True):
+        cell = row[side]
+        typed = prior[side]["typed"]
+        objections = cell["objections"]
+        _keys(objections, replay.consensus._VETO)
+        veto, cut, tail = (cell[k] for k in ("vetoed", "blocked_cut", "blocked_tail"))
+        require(
+            all(type(c) is int and 0 <= c <= typed for c in (veto, cut, tail))
+            and all(type(c) is int and 0 <= c <= veto for c in objections.values())
+            and veto <= sum(objections.values()),
+            "ft113_report",
+        )
+        counts = {
+            m: {k: len(ids & v) for k, v in labels.items()}
+            for m, labels in panel.items()
+        }
+        blocked = typed - veto - counts["semantic"]["exposed"]
+        expected = dict(
+            typed=typed,
+            multiple_literal=prior[side]["multiple"],
+            vetoed=veto,
+            objections=objections,
+            blocked_cut=cut,
+            blocked_tail=tail,
+            **counts,
+            paired=_paired(ids, panel["literal"], panel["semantic"]),
+        )
+        require(
+            type(cell) is dict
+            and max(cut, tail) <= blocked <= cut + tail
+            and encode(cell) == encode(expected),
+            "ft113_report",
+        )
+
+
+def _checked(result, header, prior, cohorts):
+    _keys(result, (*header, "groups", "positions"))
+    require(encode({k: result[k] for k in header}) == encode(header), "ft113_report")
+    positions = _positions(result["positions"], prior["positions"], header["slots"])
+    _keys(result["groups"], cohorts)
+    for name, ids in cohorts.items():
+        group = result["groups"][name]
+        previous = prior["groups"][name]
+        _keys(group, previous)
+        _keys(group["rules"], _QUORUMS)
+        require(
+            encode({k: v for k, v in group.items() if k != "rules"})
+            == encode({k: v for k, v in previous.items() if k != "rules"}),
+            "ft113_report",
+        )
+        for key, row in group["rules"].items():
+            _rule(row, previous["rules"][key], ids, positions, key)
+
+
+def _reports(metric, inputs, columns, prior, ft93, source, original):
+    slots, runs, pcm = inputs
+    parent = store.record(prior["index.json"], "ft113_index")
     header = dict(
         schema="nexa-synthetic-ft113-semantics-v1",
         **FLAGS,
         slots=len(slots),
         distinct_pcm=len(pcm),
         order_sha256=sha(encode(list(pcm))),
-        families=replay.consensus._FAMILY,
+        families=dict(_FAMILIES),
     )
-    files = {}
-    for i, order in enumerate(replay.ORDERS):
-        reads = {k: c[i] for k, c in columns.items()}
-        report = metric.report(slots, runs, reads)
-        require(
-            type(report) is dict
-            and report.keys() == header.keys() | {"groups", "positions"}
-            and encode({k: report[k] for k in header}) == encode(header)
-            and all(
-                type(report[k]) is dict and report[k] and _counts(report[k], len(slots))
-                for k in ("groups", "positions")
-            ),
-            "ft113_report",
+    require(
+        type(parent) is dict
+        and parent.keys()
+        == set(FLAGS)
+        | {
+            "schema",
+            "source",
+            "bank",
+            "geometry",
+            "slots",
+            "distinct_pcm",
+            "order_sha256",
+            "readers",
+            "divergent",
+            "reports_differ",
+            "files",
+        }
+        and encode(parent) == prior["index.json"]
+        and parent["schema"] == "nexa-synthetic-ft93r-v1"
+        and all(parent[k] is v for k, v in FLAGS.items())
+        and all(type(parent[k]) is bool for k in ("divergent", "reports_differ"))
+        and parent["order_sha256"] == header["order_sha256"]
+        and all(
+            type(parent[k]) is int and parent[k] == header[k]
+            for k in ("slots", "distinct_pcm")
         )
-        for name, pair in columns.items():
-            observed = pair[i]
-            require(
-                observed.keys() == pcm.keys()
+        and type(parent["readers"]) is dict
+        and parent["readers"].keys() == columns.keys() == _FAMILIES.keys()
+        and replay.ORDERS == ("forward", "reverse"),
+        "ft113_parent",
+    )
+    eligible, proof = replay.base.words._views(slots, runs)
+    cohorts = replay.consensus._groups(slots, runs, set(eligible), proof)
+
+    def score(i, expected=None):
+        order = replay.ORDERS[i]
+        reads = {k: pair[i] for k, pair in columns.items()}
+        try:
+            result = metric.report(slots, runs, reads)
+        except Invalid:
+            raise
+        except Exception:
+            raise Invalid("ft113_metric_error") from None
+        require(
+            replay.consensus._FAMILY == _FAMILIES and _stamp(inputs) == original,
+            "ft113_mutation",
+        )
+        require(
+            reads.keys() == _FAMILIES.keys()
+            and all(
+                type(observed) is dict
+                and observed.keys() == pcm.keys()
                 and sha(encode([(k, observed[k]) for k in pcm]))
-                == parent["readers"][name][order + "_sha256"],
-                "ft113_reads",
+                == parent["readers"][name][order + "_sha256"]
+                for name, observed in reads.items()
+            ),
+            "ft113_reads",
+        )
+        try:
+            raw = encode(result)
+            require(len(raw) <= store.LIMIT, "ft113_size")
+            require(expected is None or raw == expected, "ft113_repeat")
+            _checked(
+                result,
+                header,
+                store.record(prior[order + ".json"], "ft113_prior"),
+                cohorts,
             )
-        files[order + ".json"] = encode(report)
-    different = files["forward.json"] != files["reverse.json"]
-    require(parent["divergent"] or not different, "ft113_repeat")
-    # The verified parent already carries the bank, geometry, order, reader
-    # seals, divergent counts and the full set of restrictions.
+        except BAD:
+            raise Invalid("ft113_report") from None
+        return raw
+
+    forward = score(0)
+    reverse = score(1, None if parent["divergent"] else forward)
+    if parent["divergent"]:
+        # An actual reader difference cannot prove or excuse unstable scoring.
+        score(1, reverse)
+        score(0, forward)
+    files = {"forward.json": forward, "reverse.json": reverse}
     files["index.json"] = encode(
         dict(
             parent,
+            **FLAGS,
             schema="nexa-synthetic-ft113-v1",
             source=source,
             ft93_sha256=ft93,
             ft93_reports_differ=parent["reports_differ"],
-            reports_differ=different,
+            reports_differ=forward != reverse,
             files={k: sha(v) for k, v in files.items()},
         )
     )
@@ -167,7 +324,7 @@ def _run(root, suite, geometry, ft93, readers, verify):
     metric = _metric()
     source = _source(metric)
     inputs = replay.base._inventory(root, suite, geometry)
-    keys = list(inputs[-1])
+    original = _stamp(inputs)
     require(len(inputs[0]) == SLOTS[suite], "ft113_slots")
     columns, readers_info = {}, {}
     for name, folder in folders.items():
@@ -178,13 +335,11 @@ def _run(root, suite, geometry, ft93, readers, verify):
         inputs, columns, readers_info, suite, geometry, source["ft93"]
     )
     replay.vd._verify(history, ft93, prior)
-    parent = store.record(prior["index.json"], "ft113_index")
-    del prior
     require(stamps() == before, "ft113_history")
-    files = _reports(metric, inputs, columns, parent, ft93, source)
-    del inputs, columns
+    files = _reports(metric, inputs, columns, prior, ft93, source, original)
+    del inputs, columns, prior
     require(
-        list(replay.base._inventory(root, suite, geometry)[-1]) == keys
+        _stamp(replay.base._inventory(root, suite, geometry)) == original
         and _source(metric) == source
         and stamps() == before,
         "ft113_drift",
@@ -203,8 +358,10 @@ def run(
 ):
     try:
         return _run(root, suite, geometry, ft93, readers, verify)
-    except (*BAD, RuntimeError, ImportError):
+    except BAD:
         raise Invalid("ft113_input") from None
+    except (RuntimeError, ImportError):
+        raise Invalid("ft113_runtime") from None
 
 
 def main(argv=None):
@@ -219,7 +376,9 @@ def main(argv=None):
     try:
         require(len(a.verify) <= 1, "ft113_args")
         print(run(a.root, a.suite, a.geometry, a.ft93, a.readers, *a.verify))
-    except (Invalid, OSError, subprocess.SubprocessError):
+    except Exception:
+        # Paths and diagnostic details, including unexpected exceptions, must
+        # stay off the CLI. Library callers retain the distinct reason codes.
         print("FT113-I invalid", file=sys.stderr)
         return 2
     return 0
