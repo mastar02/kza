@@ -123,6 +123,7 @@ def test_nine_combinations_survive_paging_and_preserve_existing_views():
     assert c["clips"] == 27
     assert all(c["reads_" + a + "_" + b] == 3 for a, b in pairs)
     assert c["without_reads"] == 3
+    assert c["without_reads_multiple_done"] == 3
     assert c["without_reads_other_neutral_sustained"] == 3
     assert c["without_reads_neutral_done"] == 3
     assert c["without_reads_only_other_neutral"] == 0
@@ -142,25 +143,50 @@ def test_pending_or_unobserved_signals_are_never_completed_or_named_as_only_opti
     assert c["without_reads_other_neutral_absent"] == 1
     assert c["without_reads_other_neutral_pending"] == 1
     assert c["without_reads_peak_done"] == 1
+    assert c["without_reads_peak_sustained"] == 0
+    assert c["without_reads_only_peak"] == 0
+    assert c["without_reads_absent"] == 1
     assert c["without_reads_pending"] == 2
     assert c["without_reads_none_done"] == 0
 
 
-def test_room_origin_and_noncommands_never_mix():
+def test_unobserved_trials_do_not_compete_even_when_another_result_exists():
+    rows = [
+        trial(3, neutral="absent", peer="absent"),
+        trial(2, neutral="done", peer="absent"),
+        trial(1, neutral="pending", peer="absent"),
+    ]
+    for r in rows:
+        r.update(channel_contrast="missing", rounding_contrast="missing")
+    for r in rows[1:]:
+        r.update(channel_contrast="zero", rounding_contrast="zero")
+    c = summary(inventory(*rows))["living"]["command_direct"]
+    assert c["without_reads"] == 3
+    assert c["without_reads_neutral_done"] == 1
+    assert c["without_reads_other_neutral_absent"] == 3
+    assert c["without_reads_absent"] == 2
+    assert c["without_reads_pending"] == 1
+    assert c["without_reads_multiple_done"] == c["without_reads_none_done"] == 0
+
+
+@pytest.mark.parametrize("state", ["done", "unavailable"])
+def test_room_origin_and_noncommands_never_mix(state):
     direct = trial(5)
     ambiguous = trial(4) | dict(command_origin="ambiguous")
     cut = trial(3, peer="absent") | dict(command_origin="cut")
     other = row() | dict(
         index=2,
         command_origin="not_command",
-        read_coverage=dict(second="done", third="done"),
+        read_coverage=dict(second=state, third=state),
     )
     local = inventory(direct, ambiguous, cut, other)
     local.by_room = {"living": [direct, cut, other], "hall": [ambiguous]}
     got = summary(local)
     assert got["living"]["command_direct"]["without_reads_other_neutral_done"] == 1
     assert got["living"]["command_cut"]["without_reads_other_neutral_absent"] == 1
-    assert got["living"][other["kind"]]["without_reads"] == 0
+    assert got["living"]["command_direct"]["without_reads"] == 1
+    assert got["living"][other["kind"]]["without_reads"] == int(state == "unavailable")
+    assert got["living"][other["kind"]][f"reads_{state}_{state}"] == 1
     assert got["hall"]["command_ambiguous"]["without_reads"] == 1
     assert not got["escritorio"] and not got["cocina"]
 
@@ -225,15 +251,48 @@ def test_missing_changed_or_unexpected_field_never_falls_back(fault, when, capsy
     with pytest.raises(ac.Changed) as refusal:
         summary(local)
     assert not str(refusal.value)
-    assert len([v for v in local.ws.sent if v["type"] == "live_ack"]) == when - 1
+    assert local.requests == [(r, 0) for r in ac.ROOMS] * (when - 1) + [
+        ("escritorio", 0),
+        ("living", 0),
+    ]
+    assert [v["type"] for v in local.ws.sent] == ["live_hello", "live_reset_ack"] + [
+        "live_ack"
+    ] * (when - 1)
     assert capsys.readouterr() == ("", "")
 
 
-def test_old_origin_request_never_accepts_new_fields():
-    local = inventory(trial(1))
-    local.flags = local.flags[:-1]
+@pytest.mark.parametrize("origin", [False, True])
+def test_old_request_never_accepts_new_fields(origin):
+    item = trial(1)
+    if not origin:
+        del item["command_origin"]
+    local = inventory(item)
+    local.flags = (*ac.FLAGS, "command_origin") if origin else ac.FLAGS
     with pytest.raises(ac.Changed):
-        local.read(command_origin=True)
+        local.read(command_origin=origin)
+    assert len(local.requests) == len(local.ws.sent) == 2
+
+
+def test_server_without_projection_is_never_retried_with_weaker_options():
+    local = inventory(trial(1))
+    expected = (*ac.FLAGS, "command_origin", "read_coverage")
+    local.flags = expected[:-1]
+    asks = []
+    base = local.api
+
+    def old_api(query=None, connection=None):
+        if query is not None:
+            asks.append(tuple(k for k, v in query.items() if v is True))
+            if "read_coverage" in query:
+                raise ValueError(CANARY)
+        return base(query, connection)
+
+    local.api = old_api
+    with pytest.raises(ac.Changed) as refusal:
+        summary(local)
+    assert not str(refusal.value)
+    assert asks == [expected] and not local.requests and local.counter == 1
+    assert [v["type"] for v in local.ws.sent] == ["live_hello", "live_reset_ack"]
 
 
 def test_cross_row_reassignment_with_equal_counts_discards_both_passes():
