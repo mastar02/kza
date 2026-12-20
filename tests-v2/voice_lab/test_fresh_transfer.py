@@ -282,12 +282,13 @@ def test_parent_claims_checked_after_resealing(scoring, monkeypatch, field, code
 
 @pytest.mark.parametrize("field", ["anchor", "binding"])
 def test_invalid_initial_anchor_never_published(scoring, monkeypatch, tables, field):
-    args, _, sample, _ = scoring
+    args, calls, sample, _ = scoring
     setattr(sample, field, None)
     monkeypatch.setattr(lab.words, "report", lambda *_: tables[0])
     monkeypatch.setattr(lab.typed, "report", lambda *_: tables[1])
     with pytest.raises(Invalid, match="^vn99_changed$"):
         lab.run(*args)
+    assert calls == ["reads"]
     assert not (args[0] / lab.OUT).exists()
 
 
