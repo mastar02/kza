@@ -89,3 +89,44 @@ fn command_origin_forbids_even_pending_other_audio_for_a_cut_or_secondary() {
         assert!(projected(&a).is_none());
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn read_coverage_takes_stored_states_even_without_an_openable_transcript() {
+    let mut a = Archive::new().unwrap();
+    assert!(a.insert_incomplete(0, 1_000, &dropped::meta(1), &dropped::bytes(), NOW));
+    assert!(a.insert(0, 1_000, &paired(2, K::Ambient), NOW, Some(speech(&[]))));
+    let project = |a: &Archive| a.read_coverage_page(0, "living", 0, NOW);
+    let expected = |a: &Archive, value: &str| {
+        let mut page = projected(a).unwrap();
+        assert_eq!(page["rows"].as_array().unwrap().len(), 2);
+        for row in page["rows"].as_array_mut().unwrap() {
+            row["read_coverage"] = json!({"second": value, "third": value});
+        }
+        page
+    };
+    assert_eq!(project(&a).unwrap(), expected(&a, "pending"));
+    let mut reply = response("Control sintético");
+    for _ in 0..2 {
+        let (id, _) = a.next("es").unwrap();
+        a.finish(id, Ok(&reply));
+    }
+    reply.model_id = comparison::MODEL.into();
+    for _ in 0..2 {
+        let (id, _) = a.comparison(20_000).unwrap();
+        a.finish_comparison(id, Ok(&reply));
+    }
+    assert!(
+        a.rows
+            .iter()
+            .all(|r| r.alternative.is_some() && r.comparison.result.is_some())
+    );
+    let done = expected(&a, "done");
+    let stats = (a.unreadable, a.used, a.rows.len());
+    a.cipher = Cipher::new().unwrap();
+    assert_eq!(project(&a).unwrap(), done);
+    assert_eq!((a.unreadable, a.used, a.rows.len()), stats);
+
+    // An inconsistent origin invalidates the whole page, even at the last row.
+    a.rows[0].origin = "ambient";
+    assert!(project(&a).is_none());
+}
