@@ -23,9 +23,11 @@ fn after_paused_name(text: &str) -> Option<&str> {
 /// particular a quoted request, "¿mejor no?" or a bare trailing "no"
 /// is not a withdrawal.
 pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
+    // An opening before the name does not invalidate a clear withdrawal.
+    // Save the actual final sign before removing e.g. ", por favor!".
+    let closed = text.ends_with('!');
     let text = text.strip_prefix('¡').unwrap_or(text);
     let body = without_terminal_courtesy(text);
-    let closed = body.ends_with('!');
     let body = body.strip_suffix(['.', '!']).unwrap_or(body);
     let Some(head) = body
         .strip_suffix("mejor no")
@@ -55,6 +57,8 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
 // suppress a generated answer, never pass the clause to the action parser.
 fn withdrawn_percentage(head: &str, closed: bool) -> bool {
     let trimmed = head.trim_end();
+    // A mixed boundary such as "., cancelá" can still veto generation.
+    // Never erase punctuation within the level or a question mark.
     let clause = if let Some(before) = trimmed.strip_suffix("...") {
         if before.ends_with('.') {
             return false;
@@ -70,8 +74,8 @@ fn withdrawn_percentage(head: &str, closed: bool) -> bool {
     let Some(request) = after_name(clause) else {
         return false;
     };
-    // The closing sign can belong to the level or to the entire sentence,
-    // e.g. "¡Poné la luz al 40%, cancelá!". An opening alone is insufficient.
+    // An exclamation opened *inside* the request can close either before
+    // the marker or after the withdrawal, including its final courtesy.
     let body = if let Some(inner) = request.strip_prefix('¡') {
         let Some(inner) = inner.strip_suffix('!').or_else(|| closed.then_some(inner)) else {
             return false;
@@ -80,7 +84,7 @@ fn withdrawn_percentage(head: &str, closed: bool) -> bool {
     } else {
         request.strip_suffix(['.', '!']).unwrap_or(request)
     };
-    grammar::has_light_percentage(body)
+    grammar::has_light_percentage(without_one_courtesy(body))
 }
 
 /// The speaker started a repair without supplying a replacement. Unlike a
@@ -108,6 +112,13 @@ fn after_name(named: &str) -> Option<&str> {
         .map(str::trim_start)
 }
 
+fn without_one_courtesy(request: &str) -> &str {
+    ["por favor, ", "porfa, ", "por favor ", "porfa "]
+        .into_iter()
+        .find_map(|lead| request.strip_prefix(lead))
+        .unwrap_or_else(|| without_terminal_courtesy(request))
+}
+
 fn named_light_request(head: &str) -> bool {
     let trimmed = head.trim_end();
     let named = match trimmed.strip_suffix([',', '.', '!', ';', '…']) {
@@ -122,10 +133,7 @@ fn named_light_request(head: &str) -> bool {
     if Brain::names_medial_switch(request) || local_beneficiary(request).is_some() {
         return true;
     }
-    let body = ["por favor, ", "porfa, ", "por favor ", "porfa "]
-        .into_iter()
-        .find_map(|lead| request.strip_prefix(lead))
-        .unwrap_or_else(|| without_terminal_courtesy(request));
+    let body = without_one_courtesy(request);
     if grammar::has_explicit_light_setting(body) || grammar::has_preposed_light_color(&fold(body)) {
         return true;
     }
@@ -264,6 +272,7 @@ mod tests {
             "¡Nexa! ¡Poné la luz al 40%, cancelá, por favor!",
             "¡Nexa! Poné la luz al 40% por favor, cancelá.",
             "¡Nexa! Poné la luz al 40%, por favor. Cancelá.",
+            "¡Nexa! Por favor, poné la luz al 40%. Cancelá.",
         ] {
             assert!(withdrawn_switch(&normalize_utterance(text)), "{text}");
         }
@@ -272,6 +281,8 @@ mod tests {
             "¡Nexa! «Poné la luz al 40%, por favor». Cancelá.",
             "¡Nexa! ¿Está la luz al 40% por favor? Cancelá.",
             "¡Nexa! Poné la luz al 40% por favor y apagá el aire, cancelá.",
+            "¡Nexa! Por favor, ¿está la luz al 40%? Cancelá.",
+            "¡Nexa! Por favor, dijo que apagara la luz. Cancelá.",
         ] {
             assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
         }
