@@ -225,8 +225,32 @@ fn ensure_membership(rows: &[Case], bank: &Bank) -> Result {
     Ok(())
 }
 
+// The audio-only observer has no socket, assistant or house. Reject even a
+// stale fixture or a dangling link before opening the schedule.
+fn tails_directory(runtime: &Path) -> Result {
+    let mut entries = std::fs::read_dir(runtime)?;
+    let input = entries.next().transpose()?.ok_or("missing FT68 schedule")?;
+    if input.file_name() != "input.json"
+        || !input.file_type()?.is_file()
+        || entries.next().transpose()?.is_some()
+    {
+        return Err("unexpected FT68 runtime contents".into());
+    }
+    Ok(())
+}
+
+fn tails_conditions(rows: &[Case]) -> Result {
+    if rows
+        .iter()
+        .any(|c| !matches!(c.scene, Scene::Solo) || c.model != "silent" || c.fault != "none")
+    {
+        return Err("invalid FT68 condition".into());
+    }
+    Ok(())
+}
+
 impl Source {
-    pub(super) fn open(trial: Trial) -> Result<Self> {
+    fn directories(trial: Trial) -> Result<(PathBuf, PathBuf)> {
         let root = PathBuf::from(std::env::var("NEXA_FJ_ROOT")?);
         let runtime = PathBuf::from(std::env::var("NEXA_FJ_RUN")?);
         private(&root, trial)?;
@@ -244,6 +268,11 @@ impl Source {
         {
             return Err("expected an isolated FJ1 runtime".into());
         }
+        Ok((root, runtime))
+    }
+
+    pub(super) fn open(trial: Trial) -> Result<Self> {
+        let (root, runtime) = Self::directories(trial)?;
         let socket = runtime.join("asr.sock").symlink_metadata()?;
         if !socket.file_type().is_socket()
             || socket.uid() != uid()
@@ -251,6 +280,19 @@ impl Source {
         {
             return Err("missing private ASR fixture".into());
         }
+        Self::read(trial, root, runtime)
+    }
+
+    pub(super) fn open_tails() -> Result<Self> {
+        let trial = Trial::Ba1(Prefix::Original);
+        let (root, runtime) = Self::directories(trial)?;
+        tails_directory(&runtime)?;
+        let source = Self::read(trial, root, runtime)?;
+        tails_conditions(&source.rows)?;
+        Ok(source)
+    }
+
+    fn read(trial: Trial, root: PathBuf, runtime: PathBuf) -> Result<Self> {
         let raw = trial.file(&runtime.join("input.json"), &std::env::var("NEXA_FJ_PIN")?)?;
         let (rows, bank) = match trial {
             Trial::Ba1(_) => (schedule(&raw)?, ba1(&root)?),
@@ -303,3 +345,50 @@ impl Source {
 #[cfg(test)]
 #[path = "input/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod tail_input_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_links_and_any_extra_runtime_entry() -> Result {
+        let dir = tempfile::tempdir()?;
+        let runtime = dir.path();
+        assert!(tails_directory(runtime).is_err());
+        let input = runtime.join("input.json");
+        std::os::unix::fs::symlink("missing", &input)?;
+        assert!(tails_directory(runtime).is_err());
+        std::fs::remove_file(&input)?;
+        std::fs::write(&input, b"[]")?;
+        tails_directory(runtime)?;
+        for extra in ["asr.sock", "other.sock", "receipts.jsonl"] {
+            let path = runtime.join(extra);
+            std::fs::write(&path, b"")?;
+            assert!(tails_directory(runtime).is_err());
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn observer_only_takes_the_solo_silent_fault_free_schedule() -> Result {
+        let base = serde_json::json!({
+            "id":"tune-0-000-0", "scene":"solo", "initial":"on_off",
+            "model":"silent", "fault":"none",
+        });
+        tails_conditions(&schedule(&serde_json::to_vec(&[&base])?)?)?;
+        for (field, value) in [
+            ("scene", "delayed"),
+            ("scene", "tie"),
+            ("model", "turn_off"),
+            ("fault", "ignore_first"),
+        ] {
+            let mut other = base.clone();
+            other["id"] = "tune-0-001-0".into();
+            other[field] = value.into();
+            let rows = schedule(&serde_json::to_vec(&[&base, &other])?)?;
+            assert!(tails_conditions(&rows).is_err());
+        }
+        Ok(())
+    }
+}
