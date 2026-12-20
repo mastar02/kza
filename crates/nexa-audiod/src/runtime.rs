@@ -404,6 +404,8 @@ pub struct SharedShadow<S> {
     permit: Arc<Semaphore>,
     enabled: bool,
     additional_only: bool,
+    #[cfg(test)]
+    before_model_lock: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
 struct ShadowResult {
@@ -421,6 +423,8 @@ impl<S: ShadowStt + 'static> SharedShadow<S> {
             permit: Arc::new(Semaphore::new(1)),
             enabled,
             additional_only,
+            #[cfg(test)]
+            before_model_lock: None,
         }
     }
 
@@ -461,6 +465,8 @@ impl<S: ShadowStt + 'static> SharedShadow<S> {
         let request = ticket.as_ref().map(Arc::downgrade);
         *submitted = true;
         let model = Arc::clone(&self.model);
+        #[cfg(test)]
+        let before_model_lock = self.before_model_lock.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let pending = || {
@@ -473,6 +479,10 @@ impl<S: ShadowStt + 'static> SharedShadow<S> {
             };
             if !pending()? {
                 return Ok(None);
+            }
+            #[cfg(test)]
+            if let Some(reached) = before_model_lock {
+                let _ = reached.send(());
             }
             let mut model = model.lock().map_err(|_| ShadowFailure::ModelLock)?;
             if gate.epoch() != Some(epoch) || !pending()? {

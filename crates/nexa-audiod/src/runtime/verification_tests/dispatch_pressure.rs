@@ -139,11 +139,13 @@ async fn simulate(ms: u64, delay: Delay, poll: Poll, rival: Rival, expected: Out
         Delay::ModelLock => (None, Some(hold)),
         Delay::Service => (Some(hold), None),
     };
-    let shadow = SharedShadow::new(Verifier {
+    let mut shadow = SharedShadow::new(Verifier {
         calls: calls.clone(),
         hold,
     });
+    let (reached, at_lock) = sync::sync_channel(0);
     let held = lock.map(|hold| {
+        shadow.before_model_lock = Some(reached);
         let model = Arc::clone(&shadow.model);
         let thread = std::thread::spawn(move || {
             let _guard = model.lock().unwrap();
@@ -161,7 +163,12 @@ async fn simulate(ms: u64, delay: Delay, poll: Poll, rival: Rival, expected: Out
     let publisher = publish_utterances(&service, &shadow, pending, &delivered, gate, epoch, ROOM);
     tokio::pin!(publisher);
     poll_pending(publisher.as_mut()).await;
-    if held.is_none() {
+    if held.is_some() {
+        // Rendezvous after dispatch, immediately before the occupied lock.
+        // No further deadline or cancellation check until after lock().
+        at_lock.recv_timeout(HANG).unwrap();
+        assert!(shadow.model.try_lock().is_err());
+    } else {
         entered.recv_timeout(HANG).unwrap();
     }
     assert_eq!(shadow.permit.available_permits(), 0);
@@ -196,14 +203,10 @@ async fn simulate(ms: u64, delay: Delay, poll: Poll, rival: Rival, expected: Out
     if cancelled {
         assert_eq!(early, (1, u64::from(expected == Outcome::NextTurn)));
         assert_eq!(calls.load(Ordering::SeqCst), before);
-        // The lock holder is external. An expired worker may already have
-        // exited before attempting that lock. In the other two cases the
-        // caller cannot release a permit held by an outstanding job.
         if delay == Delay::ModelLock {
             assert!(shadow.model.try_lock().is_err());
-        } else {
-            assert_eq!(shadow.permit.available_permits(), 0);
         }
+        assert_eq!(shadow.permit.available_permits(), 0);
         // Lab::replay can finish the room before the blocked job starts.
         if poll != Poll::BeforeReleaseKeepOpen {
             stop.send_replace(true);
@@ -279,10 +282,12 @@ async fn simulate(ms: u64, delay: Delay, poll: Poll, rival: Rival, expected: Out
             38
         };
         assert_eq!(item.pcm_f32le.len(), expected_frames * FRAME_SAMPLES * 4);
-        assert_eq!(
-            item.parakeet_shadow_text.is_empty(),
-            kind == UtteranceKind::Command
-        );
+        let expected_text = if kind == UtteranceKind::Command {
+            ""
+        } else {
+            MARKER
+        };
+        assert!(item.parakeet_shadow_text == expected_text);
     }
     assert!(stream.next().now_or_never().is_none());
     assert_eq!(
@@ -453,6 +458,74 @@ fn closing_capture_before_dispatch_skips_even_an_in_budget_job() {
         assert!(matches!(job.await, Ok(None)));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(shadow.permit.available_permits(), 1);
+    });
+}
+
+#[test]
+fn a_revoked_worker_skips_the_occupied_lock_before_dispatch() {
+    runtime().block_on(async {
+        let (_service, gate, stop) = setup();
+        let epoch = gate.epoch().unwrap();
+        let (busy, entered) = sync::channel();
+        let (release, wait) = sync::channel();
+        drop(tokio::task::spawn_blocking(move || Hold(busy, wait).wait()));
+        entered.recv_timeout(HANG).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut shadow = SharedShadow::new(Verifier {
+            calls: calls.clone(),
+            hold: None,
+        });
+        let (reached, event) = sync::sync_channel(0);
+        shadow.before_model_lock = Some(reached.clone());
+        let job = shadow.resolve(gate, epoch, selected(&WakeArbiter::default(), epoch));
+        tokio::pin!(job);
+        assert!(job.as_mut().now_or_never().is_none());
+        assert_eq!(shadow.permit.available_permits(), 0);
+        stop.send_replace(true);
+        {
+            let _held = shadow.model.try_lock().unwrap();
+            // The only blocking lane signals either before the lock (permit
+            // still held) or from this sentinel after the worker has exited.
+            drop(tokio::task::spawn_blocking(move || {
+                let _ = reached.send(());
+            }));
+            release.send(()).unwrap();
+            event.recv_timeout(HANG).unwrap();
+            assert_eq!(shadow.permit.available_permits(), 1);
+        }
+        assert!(matches!(job.await, Ok(None)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
+fn a_seal_during_inference_invalidates_the_reply_but_keeps_the_permit() {
+    runtime().block_on(async {
+        let (service, gate, _stop) = setup();
+        let epoch = gate.epoch().unwrap();
+        let (busy, entered) = sync::channel();
+        let (release, wait) = sync::channel();
+        let shadow = SharedShadow::new(Reply::Block(busy, wait));
+        let job = shadow.resolve(
+            gate.clone(),
+            epoch,
+            selected(&WakeArbiter::default(), epoch),
+        );
+        tokio::pin!(job);
+        assert!(job.as_mut().now_or_never().is_none());
+        entered.recv_timeout(HANG).unwrap();
+        service
+            .capture_controller()
+            .lock()
+            .unwrap()
+            .set_muted(true, epoch)
+            .unwrap();
+        assert_eq!(gate.epoch(), None);
+        time::advance(Duration::from_millis(1799)).await;
+        assert_eq!(shadow.permit.available_permits(), 0);
+        drain(release);
+        assert_eq!(shadow.permit.available_permits(), 1);
+        assert!(matches!(job.await, Ok(None)));
     });
 }
 
