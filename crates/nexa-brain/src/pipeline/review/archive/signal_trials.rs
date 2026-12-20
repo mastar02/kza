@@ -25,6 +25,7 @@ const MAX_TEXT: usize = 512;
 const MAX_ATTEMPTS: u8 = 3;
 const MODEL: &str = "whisper-v3-turbo";
 const OTHER: usize = 1;
+const VARIANT_INTERVAL: u8 = 8;
 const RESPONSE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 // Text bytes, three AEAD tags and room for allocator bookkeeping.
 pub(super) const RESERVATION: usize = 3 * (MAX_TEXT + 16) + size_of::<Series>() + 128;
@@ -414,10 +415,18 @@ pub(super) fn acoustic_coverage(row: &Segment) -> Option<([Coverage; 4], bool)> 
     Some((coverage, series.pair_measurement(row).is_some()))
 }
 
+/// Valid only during one scheduling decision with the archive locked.
+pub(super) struct SignalSlot {
+    row: usize,
+    slot: usize,
+    waiting_ambient: bool,
+    pub(super) first_retry: bool,
+}
+
 impl Archive {
     /// Only a row that finished its own two earlier passes may enter here.
     /// Let other clips proceed when the ML queue or live audio interrupts us.
-    pub(super) fn next_signal(&mut self, now: u64, expiry: Instant) -> Option<Work> {
+    pub(super) fn signal_slot(&self, now: u64, expiry: Instant) -> Option<SignalSlot> {
         let clock = Instant::now();
         if expiry <= clock + ACTIVE_RPC {
             return None;
@@ -436,10 +445,11 @@ impl Archive {
         let prefer_original = self.order.original_signals < 3;
         let prefer_ambient_original = self.order.ambient_originals < 3;
         let mut waiting_ambient = false;
-        let (row, slot) = self
+        let (row, slot, first_retry) = self
             .rows
-            .iter_mut()
-            .filter_map(|r| {
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
                 if r.until <= until
                     || r.deadline <= deadline
                     || !matches!(r.check, Check::Done | Check::Failed(_))
@@ -462,15 +472,48 @@ impl Archive {
                 } else {
                     prefer_original
                 };
+                // Keep the room class and neutral/variant rotations intact.
+                // One in eight foreground variant slots may advance a
+                // comparison where the two tempo passes disagreed with
+                // the ordinary detector. A preempted first try may compete
+                // at the next reserved slot, never a second retry.
+                let advance = self.order.variant_position == VARIANT_INTERVAL - 1
+                    && slot != 0
+                    && r.request()
+                    && view.attempts <= 1
+                    && views[0].as_ref().is_some_and(|v| v.check == Check::Done)
+                    && r.comparison.tempo_disagreement(r.duration_ms);
                 let key = (
                     ambient != prefer_ambient,
                     (slot == 0) != original,
+                    !advance,
                     r.idle_position(view.attempts),
                 );
-                Some((key, r, slot))
+                Some((key, i, slot, r.request() && view.attempts == 1))
             })
             .min_by_key(|x| x.0)
-            .map(|(_, r, i)| (r, i))?;
+            .map(|(_, r, i, retry)| (r, i, retry))?;
+        Some(SignalSlot {
+            row,
+            slot,
+            waiting_ambient,
+            first_retry,
+        })
+    }
+
+    pub(super) fn next_signal(&mut self, now: u64, expiry: Instant) -> Option<Work> {
+        let pick = self.signal_slot(now, expiry)?;
+        self.take_signal(pick)
+    }
+
+    pub(super) fn take_signal(&mut self, pick: SignalSlot) -> Option<Work> {
+        let SignalSlot {
+            row: i,
+            slot,
+            waiting_ambient,
+            ..
+        } = pick;
+        let row = &mut self.rows[i];
         // Charge a contested slot even if opening its single ciphertext
         // fails. No debt accumulates while only one class is ready.
         let ambient = row.session.is_some();
@@ -478,6 +521,9 @@ impl Archive {
             super::streak(self.order.foreground_signals, waiting_ambient && !ambient);
         if ambient {
             self.order.ambient_originals = super::streak(self.order.ambient_originals, slot == 0);
+        } else if slot != 0 {
+            // Charge failed opens and interruptions too. Unused turns expire.
+            self.order.variant_position = (self.order.variant_position + 1) % VARIANT_INTERVAL;
         }
         row.resume_after = 0;
         let series = row.signals.as_mut()?;

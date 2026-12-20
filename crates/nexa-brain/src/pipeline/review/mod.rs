@@ -36,7 +36,7 @@ const IDLE: Duration = Duration::from_secs(5);
 const MIN_GAP: Duration = Duration::from_secs(1);
 const MAX_PCM_BYTES: usize = 16_000 * 4 * 7;
 const ACTIVE_RPC: Duration = crate::clients::ACTIVE_REVIEW_RPC;
-// Includes a lazy, local CPU model load. Only used when every pending
+// Includes a lazy, local CPU model load. Only used when every audio
 // retention deadline is farther away than this budget.
 const COMPARISON_RPC: Duration = crate::clients::PRIVATE_COMPARISON_RPC;
 
@@ -867,20 +867,20 @@ impl Review {
         // No RPC is in flight while the single consumer is choosing work.
         // Notifying here would interrupt the job we are about to select.
         let _ = window.purge(now);
-        let Some(expiry) = window.next_expiry(now) else {
-            return (Duration::from_secs(86_400), None);
-        };
+        let expiry = window.next_expiry(now);
         // Recheck the wall-clock ceiling after suspend as well as monotonic time.
-        let wait = expiry
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_secs(15));
-        // The civil label cutoff can retire the earliest scheduling
-        // constraint. Re-evaluate the whole queue at that instant, even
-        // if no new audio arrives. Keep the reservation deadline intact.
+        let wait = expiry.map_or(Duration::from_secs(86_400), |at| {
+            at.saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(15))
+        });
+        // Labels can outlive the last row after eviction.
         let idle = window
             .archive
             .as_ref()
             .map_or(wait, |a| a.idle_wait(now, wait));
+        let Some(expiry) = expiry else {
+            return (idle, None);
+        };
         if occupied {
             return (idle.min(MIN_GAP), None);
         }
@@ -998,6 +998,42 @@ impl Review {
 }
 
 impl Brain {
+    // Keep the exact same RPC and timeout armed while retiring anonymous
+    // speaker centers. They are not inputs to transcription. A new command,
+    // pause, shutdown or removal still preempts this entire future.
+    async fn with_label_expiry<F: Future>(&self, generation: &str, rpc: F) -> Option<F::Output> {
+        tokio::pin!(rpc);
+        loop {
+            let due = {
+                let mut state = self.review.lock();
+                // A revocation between polling the outer waiter and entering
+                // here is not the same as an empty set of speaker labels.
+                if state.generation != generation || !state.stable() || self.shutdown.is_cancelled()
+                {
+                    return None;
+                }
+                let window = state.window.as_mut()?;
+                if window.closed.is_cancelled() {
+                    return None;
+                }
+                window
+                    .archive
+                    .as_mut()
+                    .and_then(|a| a.retire_labels(self.now()))
+            };
+            // Storing a new conversation wakes the outer change waiter.
+            // Without any existing center there is no timer to arm.
+            let Some(at) = due else {
+                return Some(rpc.await);
+            };
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(at) => {}
+                response = &mut rpc => return Some(response),
+            }
+        }
+    }
+
     /// Single low-priority consumer, woken by real commands and consent changes.
     /// There is no public method for fetching audio or starting playback.
     pub(crate) async fn run_command_review(&self) {
@@ -1059,24 +1095,42 @@ impl Brain {
             } else {
                 ACTIVE_RPC
             };
-            let mut result = tokio::select! {
+            let response = tokio::select! {
                 biased;
                 _ = self.shutdown.cancelled()=>break,
-                _ = changed => {
-                    let mut state=self.review.lock();
-                    if state.generation==generation && let Some(w)=state.window.as_mut() {
-                        match purpose {
-                            Purpose::Padding{profile,..}=>w.interrupted(id,profile),
-                            Purpose::Transcript=>if let Some(archive)=w.archive.as_mut(){archive.interrupted(id)},
-                            Purpose::Comparison=>if let Some(archive)=w.archive.as_mut(){archive.defer_comparison(id,false)},
-                            Purpose::Signal(ticket)=>if let Some(archive)=w.archive.as_mut(){
-                                archive.finish_signal(id,ticket,Err(archive::Failure::Interrupted))
-                            },
+                _ = changed => None,
+                result = self.with_label_expiry(&generation,
+                    tokio::time::timeout(timeout,self.ml.transcribe(input)))=>result,
+            };
+            let Some(mut result) = response else {
+                let mut state = self.review.lock();
+                if state.generation == generation
+                    && let Some(w) = state.window.as_mut()
+                {
+                    match purpose {
+                        Purpose::Padding { profile, .. } => w.interrupted(id, profile),
+                        Purpose::Transcript => {
+                            if let Some(archive) = w.archive.as_mut() {
+                                archive.interrupted(id)
+                            }
+                        }
+                        Purpose::Comparison => {
+                            if let Some(archive) = w.archive.as_mut() {
+                                archive.defer_comparison(id, false)
+                            }
+                        }
+                        Purpose::Signal(ticket) => {
+                            if let Some(archive) = w.archive.as_mut() {
+                                archive.finish_signal(
+                                    id,
+                                    ticket,
+                                    Err(archive::Failure::Interrupted),
+                                )
+                            }
                         }
                     }
-                    continue;
                 }
-                result = tokio::time::timeout(timeout,self.ml.transcribe(input))=>result,
+                continue;
             };
             let response = archive::classify(&result);
             match purpose {

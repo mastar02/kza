@@ -165,7 +165,7 @@ impl Vault {
             && self.clips.iter().all(|c| !c.trials.contains(&None))
     }
 
-    // A wall-clock step can move a different clip to the front, even when
+    // Audio only. A wall-clock step can move a different clip to the front, even when
     // admission happened in monotonic order. Never start a decode that
     // would delay either kind of expiry in this single-consumer worker.
     pub fn next_expiry(&self, now: u64) -> Option<Instant> {

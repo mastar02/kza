@@ -1,6 +1,9 @@
 //! One optional, unprompted comparison on the very same PCM. No new audio
 //! store. A canceled native decoder can finish but its output loses authority
 //! even to update this archive on pause, expiry, erasure or replacement.
+#[cfg(test)]
+mod rw19;
+
 use super::{
     Archive, Check, Cipher, LIFETIME, Part, Sealed, Segment, SttMode, TranscribeRequest,
     TranscribeResponse, Value, preview, readable,
@@ -247,6 +250,23 @@ pub(super) struct Comparison {
 }
 
 impl Comparison {
+    /// A diagnostic ordering hint only. The two extra clocks count their
+    /// own 80 ms frames. Peaks in appended silence do not qualify.
+    pub(super) fn tempo_disagreement(&self, duration_ms: u32) -> bool {
+        let (Some(primary), Some(rates)) = (&self.replay, &self.rate_replay) else {
+            return false;
+        };
+        // RateReplay::checked accepts at most 12 s. Floor the scaled
+        // duration so the final block must lie entirely in the crop.
+        (1..=12_000).contains(&duration_ms)
+            && self.check == Check::Done
+            && primary.primary_peak < 0.40
+            && rates.peak_11 >= 0.55
+            && rates.peak_12 >= 0.55
+            && rates.frame_11 <= duration_ms * 11 / 800
+            && rates.frame_12 <= duration_ms * 12 / 800
+    }
+
     pub(super) fn new() -> Self {
         Self {
             result: None,
@@ -356,6 +376,20 @@ impl Archive {
             } else if row.request() && eligible(row) {
                 ready = true;
             }
+        }
+        // A brief idle interval may fit a slow comparison followed by a
+        // transcript but not the reverse, because every short dispatch
+        // reserves MIN_GAP. Swap only a single waiting background read
+        // with the first preemption retry selected by the rotation.
+        // A backlog, fresh request or busy retry keeps its normal order.
+        if wait == MIN_GAP
+            && self.order.transcripts_since_comparison == 0
+            && self
+                .comparison_candidate(finish_by, deadline)
+                .and_then(|i| self.rows.get(i))
+                .is_some_and(|r| r.comparison.interruptions == 1 && r.comparison.busy == 0)
+        {
+            return true;
         }
         // A fresh command may be waiting behind a deferred read or a
         // background rotation. Reserve early dispatch for the actual winner.
