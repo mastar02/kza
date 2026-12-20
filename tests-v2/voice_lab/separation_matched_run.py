@@ -88,7 +88,8 @@ def _joint(cases, clips, passes, scores, inventory):
         require(
             result["pairs"].keys() == groups.keys()
             and all(
-                pair["n"] == groups[k]["n"]
+                pair["scheduled"] == groups[k]["scheduled"]
+                and pair["n"] == groups[k]["n"]
                 and pair["conservative"]["n"] == groups[k]["conservative"]["n"]
                 for k, pair in result["pairs"].items()
             ),
@@ -130,7 +131,9 @@ def house(root, arm, anchor, pin, *, wt=None, verify=None):
         raw, inputs, scores[side] = rescue.simulate.evaluate(
             cases, clips, passes[side], execute, stored
         )
-        # Identical receipts are possible. Bind the side as well as its positions.
+        # _bind verifies only the common slot selection from inventory.
+        # The ASR seal binds both distinct waveform schedules and the side
+        # selects that schedule even for identical responses.
         arm_pin = sha(encode([pin, side]))
         slots[side] = rescue._bind(
             arm, anchor, arm_pin, (cases, clips, passes[side], inventory), raw, inputs

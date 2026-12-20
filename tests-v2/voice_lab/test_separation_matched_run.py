@@ -50,7 +50,8 @@ def paired(session, monkeypatch):
     return h
 
 
-def test_exact_grid_and_repeat(paired, matrix, monkeypatch, capfd):
+@pytest.mark.parametrize("drift", [False, True])
+def test_exact_grid_and_repeat(paired, matrix, monkeypatch, capfd, drift):
     h = paired
     plan, empty = launch(h)
     assert empty is None and h.loads == h.stop
@@ -58,10 +59,30 @@ def test_exact_grid_and_repeat(paired, matrix, monkeypatch, capfd):
     assert capfd.readouterr().out.strip() == plan
     with pytest.raises(Invalid):
         launch(h, acquire=h.pin)
-    pin, grid = launch(h, acquire=plan)
+    if drift:
+        # Same mock server and verified inputs, but a changed transcription
+        # on the separated signal. The mixture still matches the old run.
+        import test_journey_asr as backend
+
+        original = backend.SECRET
+        source = words._series
+
+        async def varied(root, data, manifest, cache):
+            changed = cache is None and data[2] is h.samples[2]
+            with monkeypatch.context() as patch:
+                patch.setattr(backend, "SECRET", "Nexa, mirá" if changed else original)
+                return await source(root, data, manifest, cache)
+
+        monkeypatch.setattr(words, "_series", varied)
+    assert runner.main(h.args_cli + ["--acquire", plan]) == 0
+    pin = capfd.readouterr().out.strip()
+    assert runner.main(h.args_cli + ["--verify-asr", pin]) == 0
+    assert capfd.readouterr().out.strip() == pin
+    _, grid = launch(h, verify=pin)
     assert h.loads == h.stop + 8 == h.unloads
     c, clips, passes, inventory, reference = grid
-    assert reference == passes["separated"] == h.grid[2]
+    assert reference == h.grid[2] == passes["mixture"]
+    assert (reference != passes["separated"]) is drift
     assert list(passes) == list(matched.SIDES)
     assert all(
         list(side[o]) == list(clips) for side in passes.values() for o in words.ORDERS
@@ -96,8 +117,10 @@ def test_exact_grid_and_repeat(paired, matrix, monkeypatch, capfd):
     report = h.root / "ss140-noisy-house"
     header = words.runs._load_pass(words.store.locked(report / "index.json", result))
     assert header["production_authorized_by_report"] is False
+    differences = len(clips) if drift else 0
     assert header["replication"] == dict(
-        same_report=True, reads_changed=dict(forward=0, reverse=0)
+        same_report=not drift,
+        reads_changed=dict(forward=differences, reverse=differences),
     )
     assert header["slots"]["separated"] != header["slots"]["mixture"]
     for field in (
@@ -108,7 +131,22 @@ def test_exact_grid_and_repeat(paired, matrix, monkeypatch, capfd):
         "initial_trial_eligible",
     ):
         assert header[field] is False
+    with pytest.raises(Invalid, match="ss140_new"):
+        runner.house(*h.args, pin, wt=h.wt)
+    with pytest.raises(Invalid, match="ss140_mode"):
+        runner.house(*h.args, pin, wt=h.wt, verify=result)
     path = report / "mixture-forward.jsonl"
+    if drift:
+        raw = (report / "separated-forward.jsonl").read_bytes()
+        assert raw != path.read_bytes()
+        idx = report / words.INDEX
+        previous = idx.read_bytes()
+        header["outputs"][path.name] = sha(raw)
+        path.write_bytes(raw)
+        idx.write_bytes(encode(header))
+        with pytest.raises(Invalid):
+            runner.house(*h.args, pin, verify=sha(idx.read_bytes()))
+        idx.write_bytes(previous)
     path.write_bytes(b"{}\n")
     with pytest.raises(Invalid):
         runner.house(*h.args, pin, verify=result)

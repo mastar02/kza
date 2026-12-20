@@ -288,3 +288,23 @@ def test_cross_check_independent_ss132_margins(grid, monkeypatch, alter, code):
     monkeypatch.setattr(rescue, "report", drift)
     with pytest.raises(Invalid, match=f"^{code}$"):
         metric.report(*args)
+
+
+@pytest.mark.parametrize("change", ["group", "scheduled"])
+def test_paired_reports_require_same_population(grid, monkeypatch, change):
+    args = _arms(grid)
+    real = rescue.report
+
+    def drift(cases, clips, reads, scores, inventory):
+        out = real(cases, clips, reads, scores, inventory)
+        if reads is args[2]["separated"]:
+            groups = out["groups"]
+            if change == "group":
+                groups["another"] = groups["all"]
+            else:
+                groups["overlap/requests"]["scheduled"] += 1
+        return out
+
+    monkeypatch.setattr(rescue, "report", drift)
+    with pytest.raises(Invalid, match="^ss140m_population$"):
+        metric.report(*args)

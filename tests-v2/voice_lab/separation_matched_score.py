@@ -137,6 +137,18 @@ def _report(cases, clips, passes, scores, inventory):
         arm: rescue.report(cases, clips, passes[arm], scores[arm], inventory)
         for arm in _ARMS
     }
+    reference = reports["mixture"]["groups"]
+    candidate = reports["separated"]["groups"]
+    require(
+        reference.keys() == candidate.keys()
+        and all(
+            type(group["scheduled"]) is int
+            and type(candidate[label]["scheduled"]) is int
+            and group["scheduled"] == candidate[label]["scheduled"]
+            for label, group in reference.items()
+        ),
+        "ss140m_population",
+    )
     rows = {
         o: {
             k: _pair(
@@ -168,8 +180,8 @@ def _report(cases, clips, passes, scores, inventory):
     tags = {k: _tags(cases[k]) for k in clips}
     conservative = set(inventory["no_crossing_unmarked"]) - set(inventory["multiple"])
     pairs = {}
-    for label, left in reports["mixture"]["groups"].items():
-        right = reports["separated"]["groups"][label]
+    for label, left in reference.items():
+        right = candidate[label]
         scope = set(label.split("/"))
         keys = [k for k in clips if scope <= tags[k]]
         pairs[label] = dict(
