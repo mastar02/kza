@@ -175,11 +175,14 @@ HF135_INVENTORY = "2ca12ef68a6ce083fe59118b5ba0208594197602e732d9a8b7536d35b1e7b
 # the interim tree before LP134, is not an accepted standalone inventory.
 LP131_RUNTIME = "02af3f1237ffdc7d43b63ef97681efc829869e43299a4935ce9c4a20a33c1560"
 HF135_LP_INVENTORY = "ea49f06d51bd59a2d109e6cb1ae439a0a86cf75c3661c567f1225e85e148f632"
+# 40a718e1. LP138 changes quiet_context, its test parent and the new
+# rise tests together. HF6 binds their bytes without exercising the opt-in.
+LP138_INVENTORY = "d7b148431eb4173da1dcaa34b9fb143eb35dd572fe407ceda325e04ee84a900a"
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
     HF81_RUNTIME: (HF81_INVENTORY, HF84_INVENTORY),
     VF107_RUNTIME: (VF107_INVENTORY, HF135_INVENTORY),
-    LP131_RUNTIME: (HF135_LP_INVENTORY,),
+    LP131_RUNTIME: (HF135_LP_INVENTORY, LP138_INVENTORY),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -268,14 +271,20 @@ def _bind_quiet(base, baseline):
     # Close each level before descending. Do not follow directory links.
     require(not module.parent.is_symlink(), "hf6_raw")
     tests = folder / "tests"
-    for path, names in ((folder, {"tests.rs", "tests"}), (tests, {"tickets.rs"})):
-        require(
-            not path.is_symlink()
-            and path.is_dir()
-            and {p.name for p in path.iterdir()} == names,
-            "hf6_raw",
-        )
-    for path in (module, folder / "tests.rs", tests / "tickets.rs"):
+    parent = folder / "tests.rs"
+    require(
+        not folder.is_symlink()
+        and folder.is_dir()
+        and set(folder.iterdir()) == {parent, tests}
+        and not tests.is_symlink()
+        and tests.is_dir(),
+        "hf6_raw",
+    )
+    tickets = tests / "tickets.rs"
+    children = set(tests.iterdir())
+    require(children in ({tickets}, {tickets, tests / "rise.rs"}), "hf6_raw")
+    # _bind_capped requires a complete matching inventory for either layout.
+    for path in (module, parent, *sorted(children)):
         baseline[path.relative_to(exp.ROOT).as_posix()] = _raw_pin(path)
 
 
