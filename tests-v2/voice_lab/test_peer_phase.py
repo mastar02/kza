@@ -173,6 +173,18 @@ FLOOR = "paired/incomplete/coverage/floor.rs"
 PEER = "paired/incomplete/coverage/peer.rs"
 WATCHDOG = "signal_watchdog.rs"
 RING = "ring.rs"
+# SHA-256 of the 63 path-to-digest entries from each Git tree, independent
+# of the reader's allowlist. These certify provenance, not verifier timing.
+GIT_INVENTORIES = {
+    "c58e75da": "c3aaf42c8d3841ac36ee00632b66bf584a4d49a989a7ca0b105bbbb1f3cd93f4",
+    "2817ca02": "e3e8c3303df47703a556bb766b6477a6c95ab76317049052a964ffdef225023d",
+    "185c6e60": "4b1e7719a6bb9c1060df0be28ebf9d542f8d683fae3786d7ea17eb83c052621e",
+    "48f28265": "9caf9ca9ff4cb5b2dadd054e51eac6d634679f53b0d3897ec92017f71cdadcef",
+    "55ce9ca6": "4f71c0d8bcef4e5ada4556ed1cae9ccae6b42b740dea8b97a3b8a14a71fe14ad",
+    "63c5fcc7": "290ebdf3d41d10677a807300051dcf64b1fe2f2544c32bd13be4ae534c99b412",
+}
+HF84_ARBITER = "2d16295d2b0407c67b6d8f061abbad05d08fb71fa0972745cc730e2eea41def6"
+VF107_RUNTIME = "846e46fc3ae6ebaa2c873e19cecde8b1cf00da200c0da4af734951a28399217d"
 # Git 55ce9ca6 through 349cb422 share all 63 inputs before VF107.
 BEFORE_VF107 = {
     "runtime.rs": "994c665295fe3c69825a4237741ede872fc488651cfac12c610280f414bc3321",
@@ -181,6 +193,13 @@ BEFORE_VF107 = {
 BEFORE_HF84 = {
     **BEFORE_VF107,
     "arbiter.rs": "74ac53aedc5a001c68943dbeea9d057de257322fa0a2a0672fd3201de8254677",
+}
+# The four legal one-file transitions. Every other substitution must fail.
+NEIGHBOURS = {
+    ("48f28265", "arbiter.rs"): (HF84_ARBITER, "55ce9ca6"),
+    ("55ce9ca6", "arbiter.rs"): (BEFORE_HF84["arbiter.rs"], "48f28265"),
+    ("55ce9ca6", "runtime.rs"): (VF107_RUNTIME, "63c5fcc7"),
+    ("63c5fcc7", "runtime.rs"): (BEFORE_VF107["runtime.rs"], "55ce9ca6"),
 }
 # Git 185c6e60 after paired LP3 fixes, before HF81 binds voice to the prefix.
 BEFORE_HF81 = {
@@ -484,16 +503,24 @@ def _view(monkeypatch, overlay):
     return pins, absent
 
 
+def _full_signature(info):
+    inventory = {
+        k: v for k, v in info.items() if k.startswith("crates/") or k in HF5_DOCUMENTS
+    }
+    assert len(inventory) == 63
+    return sha(encode(inventory))
+
+
 @pytest.mark.parametrize(
-    "overlay,extra,target",
+    "ref,overlay,extra,target",
     [
-        pytest.param(overlay, extra, target, id=f"{ref}-{target}")
+        pytest.param(ref, overlay, extra, target, id=f"{ref}-{target}")
         for ref, overlay, extra in _references()
         for target in (*CORE, *HF5_DOCUMENTS, *extra)
     ],
 )
 def test_new_floor_requires_all_the_paired_s16_sources(
-    monkeypatch, overlay, extra, target
+    monkeypatch, ref, overlay, extra, target
 ):
     monkeypatch.setattr(hf, "_source", dict)
     root = study.exp.ROOT
@@ -529,25 +556,17 @@ def test_new_floor_requires_all_the_paired_s16_sources(
         wrong.update(old[target] for _, old, _ in _references() if target in old)
     elif target == COVERAGE and "runtime/reset.rs" in extra:
         wrong.add(CAP_COVERAGE)
-    for replacement in sorted(wrong - {info[key]}):
+    wrong.discard(info[key])
+    if (ref, target) in NEIGHBOURS:
+        replacement, neighbour = NEIGHBOURS[ref, target]
+        assert replacement in wrong
+        wrong.remove(replacement)
         pins[root / key] = replacement
-        # HF81 -> HF84 changes only the arbiter, HF84 -> VF107 only the
-        # runtime. A one-file swap may yield its exact neighbour, never
-        # the new verifier with the old arbiter or an intermediate runtime.
-        if target in ("arbiter.rs", "runtime.rs") and overlay in (
-            BEFORE_HF84,
-            BEFORE_VF107,
-            {},
-        ):
-            swapped = info | {key: replacement}
-            signature = sha(encode({k: swapped[k] for k in expected}))
-            if signature in (
-                study.HF81_INVENTORY,
-                study.HF84_INVENTORY,
-                study.VF107_INVENTORY,
-            ):
-                assert study._source()["hf6"] == swapped
-                continue
+        swapped = study._source()["hf6"]
+        assert swapped == info | {key: replacement}
+        assert _full_signature(swapped) == GIT_INVENTORIES[neighbour]
+    for replacement in sorted(wrong):
+        pins[root / key] = replacement
         # A registered core still has to fail the downstream inventory.
         # Older coverage versions never shipped with the HF65 watchdog.
         known_core = (
@@ -738,19 +757,23 @@ def test_listener_handoff_and_cut_evidence_are_an_atomic_pair(
             study._source()
 
 
-@pytest.mark.parametrize("overlay", [BEFORE_HF65, BEFORE_HF76, BEFORE_HF81])
+@pytest.mark.parametrize(
+    "ref,overlay",
+    [
+        ("c58e75da", BEFORE_HF65),
+        ("2817ca02", BEFORE_HF76),
+        ("185c6e60", BEFORE_HF81),
+        ("48f28265", BEFORE_HF84),
+    ],
+)
 @pytest.mark.parametrize(
     "runtime",
-    (
-        None,
-        BEFORE_VF107["runtime.rs"],
-        "846e46fc3ae6ebaa2c873e19cecde8b1cf00da200c0da4af734951a28399217d",
-    ),
-    ids=["unchanged", "55ce9ca6", "63c5fcc7"],
+    (None, BEFORE_VF107["runtime.rs"], VF107_RUNTIME, *INTERMEDIATE["runtime.rs"][-2:]),
+    ids=["unchanged", "55ce9ca6", "63c5fcc7", "5d961008", "d33938a5"],
 )
 @pytest.mark.parametrize("arbiter", [False, True])
 def test_prefix_acknowledgement_requires_the_matching_arbiter(
-    monkeypatch, overlay, runtime, arbiter
+    monkeypatch, ref, overlay, runtime, arbiter
 ):
     monkeypatch.setattr(hf, "_source", dict)
     pins, _ = _view(monkeypatch, overlay)
@@ -758,11 +781,47 @@ def test_prefix_acknowledgement_requires_the_matching_arbiter(
         pins[study.exp.ROOT / _key("runtime.rs")] = runtime
     if arbiter:
         del pins[study.exp.ROOT / _key("arbiter.rs")]
-    if not (runtime or arbiter) or (runtime and arbiter and overlay == BEFORE_HF81):
-        assert study._source()["hf6"]
+    expected = None
+    revision = runtime or overlay["runtime.rs"]
+    if not arbiter and revision == overlay["runtime.rs"]:
+        expected = ref
+    elif arbiter and ref in ("185c6e60", "48f28265"):
+        expected = {
+            BEFORE_VF107["runtime.rs"]: "55ce9ca6",
+            VF107_RUNTIME: "63c5fcc7",
+        }.get(revision)
+    if expected is not None:
+        assert _full_signature(study._source()["hf6"]) == GIT_INVENTORIES[expected]
     else:
         with pytest.raises(Invalid, match="hf6_raw"):
             study._source()
+
+
+@pytest.mark.parametrize(
+    "runtime,signature",
+    [
+        pytest.param(
+            INTERMEDIATE["runtime.rs"][-2],
+            "1648ea484b3aaee2248da283d12516d53f4752bb71fe315225478f0288754b2d",
+            id="5d961008",
+        ),
+        pytest.param(
+            INTERMEDIATE["runtime.rs"][-1],
+            "f40ad3dbde36bd723c2bee9652bf0438e7fe5991946fc0fff9858a6e061337e8",
+            id="d33938a5",
+        ),
+    ],
+)
+def test_rejected_verifier_revisions_match_their_git_trees(
+    monkeypatch, runtime, signature
+):
+    monkeypatch.setattr(hf, "_source", dict)
+    # Both unapproved Git trees differ from 63c5fcc7 only in this file.
+    info = study._source()["hf6"]
+    assert _full_signature(info | {_key("runtime.rs"): runtime}) == signature
+    _view(monkeypatch, {"runtime.rs": runtime})
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
 
 
 def test_cap_and_margin_match_independent_git_inventories(monkeypatch):
@@ -780,30 +839,7 @@ def test_cap_and_margin_match_independent_git_inventories(monkeypatch):
             "27786c1b",
             "fa162b3ed5d7f40e80449641cc183d286e5f2755c6911e4ed06ac8f6474537f0",
         ),
-        (
-            "c58e75da",
-            "c3aaf42c8d3841ac36ee00632b66bf584a4d49a989a7ca0b105bbbb1f3cd93f4",
-        ),
-        (
-            "2817ca02",
-            "e3e8c3303df47703a556bb766b6477a6c95ab76317049052a964ffdef225023d",
-        ),
-        (
-            "185c6e60",
-            "4b1e7719a6bb9c1060df0be28ebf9d542f8d683fae3786d7ea17eb83c052621e",
-        ),
-        (
-            "48f28265",
-            "9caf9ca9ff4cb5b2dadd054e51eac6d634679f53b0d3897ec92017f71cdadcef",
-        ),
-        (
-            "55ce9ca6",
-            "4f71c0d8bcef4e5ada4556ed1cae9ccae6b42b740dea8b97a3b8a14a71fe14ad",
-        ),
-        (
-            "63c5fcc7",
-            "290ebdf3d41d10677a807300051dcf64b1fe2f2544c32bd13be4ae534c99b412",
-        ),
+        *GIT_INVENTORIES.items(),
     ):
         overlay, extra = next(
             (pins, paths) for name, pins, paths in _references() if name == ref
@@ -858,9 +894,36 @@ def test_cli_with_doubles_reuse_and_verified_without_engine(
             n // 25 + int(n >= 25 and n % 25 != 0)
         )
         assert summary["lost"] == 0
+    # Produce a second receipt with the same synthetic input and peaks.
+    # Only the runtime digest in its HF6 inventory is allowed to differ.
+    previous = root / "hf6-phase-previous"
+    prior_args = [str(root), str(previous)]
+    with monkeypatch.context() as prior:
+        _view(prior, BEFORE_VF107)
+        assert study.main(prior_args) == 0
+        prior_seal = capsys.readouterr().out.strip()
+    prior_body = (previous / "report.json").read_bytes()
+    assert seal != prior_seal == sha(prior_body)
+    assert (previous / "peaks.f32le").read_bytes() == (out / "peaks.f32le").read_bytes()
+    assert _full_signature(report["source"]["hf6"]) == GIT_INVENTORIES["63c5fcc7"]
+    report["source"]["hf6"][_key("runtime.rs")] = BEFORE_VF107["runtime.rs"]
+    assert _full_signature(report["source"]["hf6"]) == GIT_INVENTORIES["55ce9ca6"]
+    assert prior_body == encode(report)
+
     monkeypatch.setattr(hf, "_engine", lambda *_: pytest.fail("unexpected model load"))
     monkeypatch.setattr(hf, "peaks", lambda *_: pytest.fail("unexpected inference"))
-    assert study.main([*args, "--verify", seal]) == 0
+    verify = [*args, "--verify", seal]
+    prior_verify = [*prior_args, "--verify", prior_seal]
+    assert study.main(verify) == 0
+    assert capsys.readouterr().out == seal + "\n"
+    assert study.main(prior_verify) == 2
+    assert capsys.readouterr().out == "HF6-S rejected hf6_replay\n"
+    with monkeypatch.context() as prior:
+        _view(prior, BEFORE_VF107)
+        assert study.main(prior_verify) == 0
+        assert capsys.readouterr().out == prior_seal + "\n"
+        assert study.main(verify) == 2
+        assert capsys.readouterr().out == "HF6-S rejected hf6_replay\n"
     # Even identical inputs, peaks and Git labels cannot transfer a report
     # from VF107 to any prior inventory, even with the same Spanish wire.
     for overlay in (
