@@ -164,6 +164,29 @@ impl Segment {
         }
     }
 
+    fn add_acoustic(&self, kind: &str, item: &mut Value, command_origin: bool) -> Option<()> {
+        if self.signals.is_some() && !self.show_trials(kind, Detail::SignalBands) {
+            return None;
+        }
+        let (coverage, pair) = signal_trials::acoustic_coverage(self)?;
+        item["channel_contrast"] = json!(
+            self.channels
+                .as_ref()
+                .map_or("missing", channels::Paired::contrast)
+        );
+        item["rounding_contrast"] = json!(
+            self.channels
+                .as_ref()
+                .map_or("missing", channels::Paired::rounding_contrast)
+        );
+        item["trial_coverage"] = json!(coverage);
+        item["pair_available"] = json!(pair);
+        if command_origin {
+            item["command_origin"] = json!(self.command_origin(pair)?);
+        }
+        Some(())
+    }
+
     fn show_trials(&self, kind: &str, detail: Detail) -> bool {
         let turn = matches!(
             self.kind,
@@ -1258,25 +1281,26 @@ impl Archive {
         command_origin: bool,
     ) -> Option<Value> {
         self.measurements(room, room_id, before, now, |row, kind, item| {
-            if row.signals.is_some() && !row.show_trials(kind, Detail::SignalBands) {
-                return None;
-            }
-            let (coverage, pair) = signal_trials::acoustic_coverage(row)?;
-            item["channel_contrast"] = json!(
-                row.channels
-                    .as_ref()
-                    .map_or("missing", channels::Paired::contrast)
-            );
-            item["rounding_contrast"] = json!(
-                row.channels
-                    .as_ref()
-                    .map_or("missing", channels::Paired::rounding_contrast)
-            );
-            item["trial_coverage"] = json!(coverage);
-            item["pair_available"] = json!(pair);
-            if command_origin {
-                item["command_origin"] = json!(row.command_origin(pair)?);
-            }
+            row.add_acoustic(kind, item, command_origin)
+        })
+    }
+
+    /// Both labels come from stored job states alone. Done means stored,
+    /// and unavailable conveys no cause. Neither reading is reopened.
+    /// The page still requires consistent acoustic trials and origins.
+    pub(super) fn read_coverage_page(
+        &self,
+        room: usize,
+        room_id: &str,
+        before: u64,
+        now: u64,
+    ) -> Option<Value> {
+        self.measurements(room, room_id, before, now, |row, kind, item| {
+            row.add_acoustic(kind, item, true)?;
+            item["read_coverage"] = json!({
+                "second": row.check.label(),
+                "third": row.comparison.check.label(),
+            });
             Some(())
         })
     }

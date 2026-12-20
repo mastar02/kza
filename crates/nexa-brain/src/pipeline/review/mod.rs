@@ -545,6 +545,8 @@ struct PageRequest {
     #[serde(default, deserialize_with = "explicit_detail")]
     command_origin: bool,
     #[serde(default, deserialize_with = "explicit_detail")]
+    read_coverage: bool,
+    #[serde(default, deserialize_with = "explicit_detail")]
     literal_probe: bool,
     #[serde(default, deserialize_with = "explicit_detail")]
     cap_levels: bool,
@@ -754,6 +756,7 @@ impl Review {
             || (q.signal_bands && !q.voice_bounds)
             || (q.acoustic_only && !q.signal_bands)
             || (q.command_origin && !q.acoustic_only)
+            || (q.read_coverage && !q.command_origin)
             || (q.literal_probe && (!q.signal_bands || q.acoustic_only || q.command_origin))
             || (q.cap_levels && !q.literal_probe)
             || (q.spanish_pair && (!q.signal_bands || q.acoustic_only || q.literal_probe))
@@ -799,7 +802,11 @@ impl Review {
         let mut page = if q.spanish_pair {
             archive.spanish_page(room, &q.room_id, q.before, now)
         } else if q.acoustic_only {
-            archive.acoustic_page(room, &q.room_id, q.before, now, q.command_origin)
+            if q.read_coverage {
+                archive.read_coverage_page(room, &q.room_id, q.before, now)
+            } else {
+                archive.acoustic_page(room, &q.room_id, q.before, now, q.command_origin)
+            }
         } else {
             archive.private_page(room, &q.room_id, q.before, now, detail)
         }
