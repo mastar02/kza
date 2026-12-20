@@ -6,6 +6,8 @@ use super::super::{PAGE, Panel, SAFE_INTEGER, page_for_panel, quality::PANELS};
 use super::{BAD_UPSTREAM, Result, Value, json};
 use crate::routes::voices::projection;
 
+mod coverage;
+
 fn origin_page(doc: Value) -> Result<Value> {
     page_for_panel(doc, "fixture", 0, 80, Panel::CommandOrigin)
 }
@@ -200,10 +202,17 @@ fn acoustic_is_disjoint_from_every_text_page_and_omits_room_and_time() {
     {
         assert!(page_for_panel(doc.clone(), "fixture", 0, 80, reader).is_err());
     }
-    for panel in [Panel::AcousticOnly, Panel::CommandOrigin] {
+    for panel in [
+        Panel::AcousticOnly,
+        Panel::CommandOrigin,
+        Panel::ReadCoverage,
+    ] {
         let mut valid = doc.clone();
-        if panel == Panel::CommandOrigin {
+        if panel != Panel::AcousticOnly {
             valid["rows"][0]["command_origin"] = json!("direct");
+        }
+        if panel == Panel::ReadCoverage {
+            valid["rows"][0]["read_coverage"] = json!({"second":"done","third":"pending"});
         }
         assert!(page_for_panel(valid.clone(), "fixture", 0, 80, panel).is_ok());
         for path in ["/rows/0", "/rows/0/trial_coverage/0"] {
@@ -556,9 +565,14 @@ fn no_acoustic_metadata_even_nested_in_an_older_panel_envelope() {
             let mut bad = text_row.clone();
             bad.pointer_mut(path).unwrap()["rounding_contrast"] = json!("live");
             assert!(!read(json!({"rows":[bad]})));
+            let mut bad = text_row.clone();
+            bad.pointer_mut(path).unwrap()["read_coverage"] =
+                json!({"second":"done","third":"done"});
+            assert!(!read(json!({"rows":[bad]})));
         }
         assert!(read(json!({"rows":[], "info":[{"diagnostic":1}]})));
         for name in [
+            "read_coverage",
             "command_origin",
             "acoustic_only",
             "channel_contrast",
