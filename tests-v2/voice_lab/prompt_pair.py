@@ -1,7 +1,9 @@
-"""PJ87-C. Compare a sealed FJ2 acquisition to an HF84-N candidate or repeat.
+"""PJ87-C. Compare a sealed FJ2 acquisition to a pinned candidate or repeat.
 
-Only the native build selects the oracle. Keep the pre-.61 registry and its
-reader intact, including its rejection of unknown builds.
+The right side must be a candidate. The left may be historical or another
+candidate. Distinct candidates can be compared in either direction in the
+same acquisition order. Only repetitions of one build may change order.
+These comparisons of synthetic receipts do not authorize a deployment.
 """
 
 import os
@@ -26,9 +28,11 @@ import journey_times
 import profile_stage as storage
 import prompt_reference as prompt
 
-# Native Git revision -> executable SHA-256, populated only after verification.
+# These pins bind receipts to builds verified outside this reader.
 CANDIDATES = {
     "96b0f0c69990ec072072ddc8bed7b7758a06dc02": "b3a81ae61537f0e5ba9a066c6505c0e88bf275177e554e86c6fe6a1a8c684aa7",
+    # LP134 is evaluated against the same PJ87 replies.
+    "609683445f465518d669a9d0d10b3ac6b3207590": "b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd",
 }
 
 

@@ -69,7 +69,7 @@ def _snapshot(root, folders):
     )
 
 
-def _build(root, prefixes, pins, targets, header):
+def _build(root, prefixes, pins, targets, header, *, analyze_b=None):
     batches = [(arm, block) for arm in ARMS for block in BLOCKS]
     folders = [
         root / f"{prefixes[arm[0]]}-{arm}-{block.replace('_','-')}"
@@ -94,7 +94,12 @@ def _build(root, prefixes, pins, targets, header):
             and index["options"] == dict(PROFILE, block=block, order=order),
             "vd54u_identity",
         )
-        arms[arm].extend(outcomes.analyze(root, cases, rows, asr))
+        # Only after binding the full batch to the pinned side. Historical
+        # campaigns and both A orders always keep the original VD54-L oracle.
+        analyze = (
+            analyze_b if revision == "b" and analyze_b is not None else outcomes.analyze
+        )
+        arms[arm].extend(analyze(root, cases, rows, asr))
         records.append(dict(arm=arm, block=block, sha256=pin))
     data = encode(
         dict(
@@ -119,8 +124,10 @@ def _build(root, prefixes, pins, targets, header):
     return data
 
 
-def _sealed(root, prefixes, pins, verify, *, targets, schema, comparison=None):
-    """Use the same batch bindings for both fixed two-build comparisons."""
+def _sealed(
+    root, prefixes, pins, verify, *, targets, schema, comparison=None, analyze_b=None
+):
+    """Use the same batch bindings for all fixed two-build comparisons."""
     with runner.fj._evidence():
         require(
             isinstance(root, Path)
@@ -148,7 +155,7 @@ def _sealed(root, prefixes, pins, verify, *, targets, schema, comparison=None):
         header = dict(schema=schema)
         if comparison is not None:
             header["comparison"] = dict(comparison, prefixes=prefixes)
-        data = _build(root, prefixes, tuple(pins), targets, header)
+        data = _build(root, prefixes, tuple(pins), targets, header, analyze_b=analyze_b)
         if verify is None:
             storage.publish(out, data)
             verify = sha(data)

@@ -268,12 +268,12 @@ def _oracle(case, initial):
     return fj.oracle(_policy(case), initial)
 
 
-def _score(folder, case, row, joins):
+def _score(folder, case, row, joins, *, oracle=_oracle):
     # The adapter's wire split is blind. Preserve design/evaluation separately
     # in the scoring item, never presenting either as a BA1 split.
     wire = dict(case, split="blind")
-    w = journey_effects._check(wire, row, _oracle)
-    t = journey_clock._check(wire, row, _oracle)
+    w = journey_effects._check(wire, row, oracle)
+    t = journey_clock._check(wire, row, oracle)
     path = folder / (case["id"] + ".wav")
     storage.private(path)
     raw = _Files().read(path, case["sha256"])
@@ -286,11 +286,11 @@ def _score(folder, case, row, joins):
         lambda: journey_crops._intervals(case, row, tracks),
         lambda: tracks,
     )
-    kind = _oracle(case, row["case"]["initial"])["kind"]
+    kind = oracle(case, row["case"]["initial"])["kind"]
     return journey_score._item(case, row, a, w, t, kind)
 
 
-def analyze(root, cases, rows, asr):
+def analyze(root, cases, rows, asr, *, oracle=_oracle):
     """Check one authenticated VD54-K batch, in receipt order, without regrouping."""
     try:
         require(type(rows) is list and 1 <= len(rows) <= 80, "vd54l_batch")
@@ -315,7 +315,7 @@ def analyze(root, cases, rows, asr):
         adapted = [dict(r, schema=journey_inputs.SCHEMA) for r in rows]
         joined = journey_join.join(adapted, asr)
         return [
-            _score(folder, cases[r["case"]["id"]], r, js)
+            _score(folder, cases[r["case"]["id"]], r, js, oracle=oracle)
             for r, js in zip(adapted, joined, strict=True)
         ]
     except (*_BAD, OSError, RuntimeError):
