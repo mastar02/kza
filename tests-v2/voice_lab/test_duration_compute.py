@@ -114,7 +114,8 @@ def test_sparse_schedule_two_cold_readers_clocks_and_no_inference_on_validate(
     assert data["schema"] == "rt101-compute-v1"
     assert data["catalog_sha256"] == sha(encode(keys))
     assert data["recipe"] == "es-rnnt-160-v1"
-    assert data["n"] == 4 and data["synthetic_only"]
+    assert data["n"] == 4 and data["requires_synthetic_source"]
+    assert "synthetic_only" not in data
     assert data["prepare_budget_ns"] == 1_000_000_000 and data["budget_ns"] == LIMIT
     assert not any(
         data[k]
@@ -150,7 +151,7 @@ def test_sparse_schedule_two_cold_readers_clocks_and_no_inference_on_validate(
         b"fixture-private-error",
         b"Nexa",
         b"luz",
-        b"synthetic/",
+        str(trial.directory).encode(),
         b'"text"',
         b'"pcm"',
     ):
@@ -340,13 +341,14 @@ def test_bad_observed_clocks_abort(trial, method, duration):
         lab.compute(trial.directory, trial.rows)
 
 
+@pytest.mark.parametrize("stage", ["__init__", "prepare", "compare"])
 def test_no_diagnostics_or_partial_result_from_raised_native_exception(
-    trial, monkeypatch, capsys
+    trial, monkeypatch, capsys, stage
 ):
-    def error(self, pcm, *, stop):
+    def error(*args, **kwargs):
         raise RuntimeError("fixture-private-error")
 
-    monkeypatch.setattr(spanish.SpanishReader, "compare", error)
+    monkeypatch.setattr(spanish.SpanishReader, stage, error)
     with pytest.raises(Invalid, match="^rt101b_native$"):
         lab.compute(trial.directory, trial.rows)
     assert capsys.readouterr() == ("", "")
@@ -360,6 +362,7 @@ def test_no_diagnostics_or_partial_result_from_raised_native_exception(
         lambda data: data.update(recipe="another"),
         lambda data: data.update(catalog_sha256="0" * 64),
         lambda data: data.update(synthetic_only=1),
+        lambda data: data.update(requires_synthetic_source=1),
         lambda data: data.update(production_authorized_by_report=True),
         lambda data: data.update(rpc_limits_applied=True),
         lambda data: data.update(budget_ns=LIMIT + 1),
@@ -409,6 +412,9 @@ def test_validate_rebuilds_population_clocks_and_limits(trial, edit):
         ("codes", [0] * 7),
         ("codes", [0] * 9),
         ("codes", [2, 0, 1, 2, 2, True, 1, 0]),
+        ("codes", [2.0, 0, 1, 2, 2, 0, 1, 0]),
+        ("codes", ["2", 0, 1, 2, 2, 0, 1, 0]),
+        ("codes", [None, 0, 1, 2, 2, 0, 1, 0]),
         ("codes", [2, 0, 1, 2, 0, 1, 0, 0]),
         ("codes", [2, 1, 1, 2, 0, 0, 0, 0]),
         ("codes", [2, 0, 1, 2, 1, 0, 1, 1]),
@@ -426,14 +432,14 @@ def test_validate_each_observation_and_both_marks(trial, field, value):
 def test_failure_cannot_carry_empty_marks_and_changed_pcm_cannot_rebind(trial):
     data = lab.compute(trial.directory, trial.rows)
     altered = trial.rows.copy()
-    altered[0] = (0, -altered[0][1])
+    altered[0] = (0, altered[0][1].copy())
     y = altered[0][1]
     y[0] = 0.25
     y.setflags(write=False)
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match="^rt101b_receipt$"):
         lab.validate(data, altered)
     data["passes"]["forward"]["rows"][2]["codes"] = [0] * 8
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match="^rt101b_unavailable$"):
         lab.validate(data, trial.rows)
 
 

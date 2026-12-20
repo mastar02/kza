@@ -7,6 +7,8 @@ metrics, so the high-water mark includes earlier work in this process.
 Offline only. Keep pairs even past 210 ms and distinguish equality, where
 the live deadline check already expires. Neither RPC eligibility (including
 the 64000-sample cap), scheduling, consent nor actions are simulated here.
+The caller must authenticate FT97 inputs before measuring. PCM format and
+the inventory digest alone cannot establish the source of a waveform.
 """
 
 from pathlib import Path
@@ -67,7 +69,7 @@ def _catalog(rows):
 def _receipt(catalog, passes):
     return dict(
         schema="rt101-compute-v1",
-        synthetic_only=True,
+        requires_synthetic_source=True,
         independent_validation=False,
         physical_actions_measured=False,
         production_authorized_by_report=False,
@@ -189,10 +191,15 @@ def _timed(operation, *args):
 
 
 def _pass(directory, rows, catalog, order):
-    reader = spanish.SpanishReader(directory)
-    require(reader.ready is False, "rt101b_cold")
-    ready, load = _timed(reader.prepare)
-    require(ready is True and reader.ready is True, "rt101b_prepare")
+    try:
+        reader = spanish.SpanishReader(directory)
+        require(reader.ready is False, "rt101b_cold")
+        ready, load = _timed(reader.prepare)
+        require(ready is True and reader.ready is True, "rt101b_prepare")
+    except Invalid:
+        raise
+    except Exception:
+        raise Invalid("rt101b_native") from None
     load["peak_rss_kib"] = _peak()
     records = []
     schedule = range(len(catalog))
