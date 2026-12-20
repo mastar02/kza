@@ -156,14 +156,14 @@ impl Tracker {
     }
 }
 
-/// Only a direct winner reaches this check. Mark the final prefix before
-/// deciding whether it can start a continuation. Never promote a fallback.
+/// Only a direct winner reaches this check. Another room cannot restore
+/// samples lost from the winner's microphone. Even an ambiguous source
+/// can name a destination. Keep the veto independent of room attribution
+/// and check it before opening a continuation. Never promote a fallback.
 pub(super) fn mark(recording: &mut Recording, cut: bool) {
     if cut
         && recording.kind == UtteranceKind::Command
         && recording.follow_up_of.is_none()
-        && recording.uncontested_wake
-        && !recording.ambiguous_source
         && !recording.clipped_prefix()
     {
         recording.leading_speech_cut = true;

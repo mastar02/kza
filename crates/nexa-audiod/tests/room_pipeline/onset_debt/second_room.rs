@@ -85,7 +85,9 @@ async fn compare(missing: usize, peer: Peer, peer_first: bool) {
     let ambiguous = peer == Peer::NearTie;
     // LP3 intentionally requires an uncontested winner. A yielded peer
     // removes that condition even when it cannot make the source ambiguous.
-    let cut = missing != 0 && solo;
+    // A competing microphone changes attribution, never which prefix
+    // was discarded on the channel that actually won the election.
+    let cut = missing != 0;
     assert_eq!(command.uncontested_wake, solo);
     assert_eq!(command.ambiguous_source, ambiguous);
     assert_eq!(command.leading_speech_cut, cut);

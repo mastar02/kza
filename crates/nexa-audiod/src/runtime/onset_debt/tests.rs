@@ -179,7 +179,7 @@ fn one_chance_only_and_no_release_on_rejection_or_incomplete_endpoint() {
 }
 
 #[test]
-fn only_add_a_publication_veto_on_an_uncontested_direct_winner() {
+fn lost_onset_veto_on_direct_winners_is_independent_of_room_attribution() {
     use UtteranceKind::{Ambient, Command, FollowUp, MultiRateWake, RecoveredCommand};
     for kind in [Ambient, Command, FollowUp, MultiRateWake, RecoveredCommand] {
         for bits in 0_u8..64 {
@@ -190,11 +190,30 @@ fn only_add_a_publication_veto_on_an_uncontested_direct_winner() {
             r.leading_speech_cut = bits & 8 != 0;
             r.disputed_tail_cut = bits & 16 != 0;
             let old = r.clipped_prefix();
-            let prior = (r.id, r.time, r.score, r.follow_up_of);
+            let prior = (
+                r.id,
+                r.time,
+                r.score,
+                r.follow_up_of,
+                r.uncontested_wake,
+                r.ambiguous_source,
+            );
             mark(&mut r, bits & 32 != 0);
-            assert_eq!(r.clipped_prefix(), old || (kind == Command && bits == 33));
+            let add = kind == Command && prior.3.is_none() && bits & 32 != 0 && !old;
+            assert_eq!(r.clipped_prefix(), old || add);
+            assert_eq!(r.leading_speech_cut, bits & 8 != 0 || add);
             assert_eq!(r.disputed_tail_cut, bits & 16 != 0);
-            assert_eq!((r.id, r.time, r.score, r.follow_up_of), prior);
+            assert_eq!(
+                (
+                    r.id,
+                    r.time,
+                    r.score,
+                    r.follow_up_of,
+                    r.uncontested_wake,
+                    r.ambiguous_source
+                ),
+                prior
+            );
         }
     }
 }
