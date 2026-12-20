@@ -2,6 +2,7 @@
 //! and its attached channel, even after live traffic has stopped?
 //! Drive both clocks together. No expiry overrides, real speech or services.
 mod controls;
+mod rw130;
 mod terminal;
 use super::*;
 use terminal::History;
