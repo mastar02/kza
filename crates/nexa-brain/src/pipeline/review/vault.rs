@@ -14,6 +14,8 @@ use ring::{
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
+use super::Purge;
+
 pub(super) const LIMIT: usize = 64;
 pub(super) const MAX_HOURS: u32 = 24;
 // Leave a minute for pre-roll, recognition, expiry checks and clock granularity.
@@ -96,18 +98,17 @@ impl Vault {
 
     #[must_use = "interrupt a concurrent read if any audio expired"]
     pub fn purge(&mut self, unix_ms: u64) -> bool {
-        self.purge_for(unix_ms, None)
+        self.purge_for(unix_ms, Purge::Strict)
     }
 
-    // Purge all expired material. Only the worker may continue its own
-    // comparison past a completed conversation, never past a padding clip.
+    // Retiring a padding clip always interrupts, including on status reads.
     #[must_use]
-    pub(super) fn purge_for(&mut self, unix_ms: u64, comparison: Option<u64>) -> bool {
+    pub(super) fn purge_for(&mut self, unix_ms: u64, scope: Purge) -> bool {
         let interrupt = self
             .archive
             .as_mut()
-            .map_or(comparison.is_some(), |archive| {
-                archive.purge_for(unix_ms, comparison)
+            .map_or(matches!(scope, Purge::Comparison(_)), |archive| {
+                archive.purge_for(unix_ms, scope)
             });
         let before = self.clips.len();
         let now = Instant::now();

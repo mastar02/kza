@@ -8,6 +8,8 @@ enum Reader {
     None,
     Snapshot,
     Page,
+    PauseThenSnapshot,
+    PageThenErase,
 }
 
 #[derive(Debug, PartialEq)]
@@ -84,11 +86,19 @@ async fn race(reader: Reader, padding: bool) -> Result<Cpu, BrainError> {
             let used = bytes();
             match reader {
                 Reader::None => {}
-                Reader::Snapshot => {
+                Reader::Snapshot | Reader::PauseThenSnapshot => {
+                    if reader == Reader::PauseThenSnapshot {
+                        // Return to stable before reading. The waiter must
+                        // remember the pending transition under the lock.
+                        drop(review.register_change().unwrap());
+                    }
                     review.snapshot(brain.now());
                 }
-                Reader::Page => {
+                Reader::Page | Reader::PageThenErase => {
                     assert_eq!(page(&brain, REQUEST.room).as_array().unwrap().len(), 1);
+                    if reader == Reader::PageThenErase {
+                        review.forget(&utterance_id(100 + i as usize));
+                    }
                 }
             }
             if reader != Reader::None {
@@ -150,5 +160,25 @@ async fn rw80_readers_at_four_exact_boundaries_cannot_spend_comparison_retries()
     assert_eq!(control.attempts[0].1, "done");
     assert_eq!(snapshot, control);
     assert_eq!(page, control);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw80_observers_preserve_privacy_notices_and_the_interruption_limit()
+-> Result<(), BrainError> {
+    // The owner survives. Only the original waiter can see the pause
+    // (notify_waiters) or unrelated erasure (notify_one) on this poll.
+    for reader in [Reader::PauseThenSnapshot, Reader::PageThenErase] {
+        assert_eq!(
+            race(reader, false).await?,
+            Cpu {
+                attempts: [6000, 10_000, 14_000, 18_000]
+                    .map(|ms| (ms, "dropped"))
+                    .into(),
+                failed: 1,
+            },
+            "{reader:?}"
+        );
+    }
     Ok(())
 }

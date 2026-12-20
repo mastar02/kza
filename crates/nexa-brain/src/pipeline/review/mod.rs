@@ -40,6 +40,15 @@ const ACTIVE_RPC: Duration = crate::clients::ACTIVE_REVIEW_RPC;
 // can expire during this reservation, under the consumer's own timer.
 const COMPARISON_RPC: Duration = crate::clients::PRIVATE_COMPARISON_RPC;
 
+// Status and transcript pages can win the expiry timer race. A reader
+// never decides which row is running or bypasses a mutation notice.
+#[derive(Clone, Copy)]
+enum Purge {
+    Strict,
+    Observer,
+    Comparison(u64),
+}
+
 struct State {
     generation: String,
     // An explicitly private household never falls back to durable profiles
@@ -209,11 +218,11 @@ impl Review {
     }
 
     // The consumer checks both clocks before issuing a read and creates
-    // its notification before taking the state lock. Interrupt that read
-    // if *another* operation observes expiry, even one that then fails.
-    // Do not leave a permit that would cancel a future, unrelated read.
-    fn interrupt_expired(&self, removed_audio: bool) {
-        if removed_audio {
+    // its notification before taking the state lock. Report interruptions
+    // even when the operation itself fails. Never leave a permit that
+    // would cancel a future, unrelated read.
+    fn interrupt_expired(&self, interrupt: bool) {
+        if interrupt {
             self.change.notify_waiters();
         }
     }
@@ -231,8 +240,13 @@ impl Review {
             persistence_failed: state.persistence_failed,
             ..Default::default()
         };
+        let scope = if state.private_ready() {
+            Purge::Observer
+        } else {
+            Purge::Strict
+        };
         if let Some(window) = state.window.as_mut() {
-            self.interrupt_expired(window.purge(now));
+            self.interrupt_expired(window.purge_for(now, scope));
             window.summarize(&mut result);
         }
         result
@@ -779,7 +793,7 @@ impl Review {
             .as_mut()
             .and_then(|w| w.archive.as_mut())
             .ok_or_else(|| Status::failed_precondition("private review paused"))?;
-        self.interrupt_expired(archive.purge(now));
+        self.interrupt_expired(archive.purge_for(now, Purge::Observer));
         // Select the projection before opening any text. Never construct
         // a transcript page and strip fields afterwards.
         let mut page = if q.spanish_pair {
@@ -806,7 +820,8 @@ impl Review {
             .and_then(|w| w.archive.as_mut())
             .ok_or_else(|| Status::failed_precondition("private review paused"))?;
         let elapsed = started.elapsed();
-        self.interrupt_expired(archive.purge(now.saturating_add(elapsed.as_millis() as u64)));
+        let end = now.saturating_add(elapsed.as_millis() as u64);
+        self.interrupt_expired(archive.purge_for(end, Purge::Observer));
         if elapsed >= Duration::from_secs(4) || !archive.visible(&page) {
             return Err(Status::failed_precondition("private review changed"));
         }
@@ -1012,7 +1027,7 @@ impl Brain {
 
     // Keep the same RPC and timeout while retiring speaker centers or
     // completed conversations. Neither is an input to this comparison.
-    // An external removal still interrupts through the outer waiter.
+    // Mutations still interrupt through the original outer waiter.
     async fn with_review_expiry<F: Future>(
         &self,
         generation: &str,
@@ -1038,8 +1053,8 @@ impl Brain {
                 }
                 let clock = Instant::now();
                 let now = self.now();
-                if comparison.is_some() {
-                    if window.purge_for(now, comparison) {
+                if let Some(id) = comparison {
+                    if window.purge_for(now, Purge::Comparison(id)) {
                         return None;
                     }
                     let (audio, wake) = window.next_wake(now, clock);
@@ -1198,7 +1213,8 @@ impl Brain {
                     if state.generation == generation
                         && let Some(window) = state.window.as_mut()
                     {
-                        let interrupted = window.purge_for(self.now(), comparison);
+                        let scope = comparison.map_or(Purge::Strict, Purge::Comparison);
+                        let interrupted = window.purge_for(self.now(), scope);
                         if let Some(archive) = window.archive.as_mut() {
                             if matches!(purpose, Purpose::Transcript) {
                                 archive.finish(id, response);

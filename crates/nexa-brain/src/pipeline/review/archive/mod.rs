@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
-use super::{pair::Delivery, speakers::Speakers, vault::MAX_HOURS};
+use super::{Purge, pair::Delivery, speakers::Speakers, vault::MAX_HOURS};
 pub(super) use comparison::{Failure, classify};
 use seal::{Cipher, Part, Sealed};
 pub(super) use signal_dsp::expand_s16;
@@ -414,14 +414,16 @@ impl Archive {
     /// read if a wall-clock jump removed audio during this operation.
     #[must_use = "interrupt a concurrent read if any audio expired"]
     pub(super) fn purge(&mut self, now: u64) -> bool {
-        self.purge_for(now, None)
+        self.purge_for(now, Purge::Strict)
     }
 
-    // Only the single consumer can identify its own open comparison.
-    // All other callers interrupt on any removal, as before.
+    // Return whether to interrupt. The single consumer identifies its own
+    // comparison. A reader needs exactly one surviving comparison under
+    // this same lock and must still interrupt on an early wall-clock expiry.
     #[must_use]
-    pub(super) fn purge_for(&mut self, now: u64, comparison: Option<u64>) -> bool {
-        let mut running = comparison.is_none();
+    pub(super) fn purge_for(&mut self, now: u64, scope: Purge) -> bool {
+        let mut running = None;
+        let mut removed = false;
         let mut interrupt = false;
         #[cfg(test)]
         let before = self.rows.len();
@@ -431,9 +433,13 @@ impl Archive {
         self.rows.retain(|row| {
             let keep = row.deadline > clock && row.until > now;
             if keep {
-                running |= comparison == Some(row.index) && row.comparison.check == Check::Running;
+                if row.comparison.check == Check::Running {
+                    interrupt |= running.replace(row.index).is_some();
+                }
             } else {
-                interrupt |= comparison.is_none() || !row.completed_conversation();
+                removed = true;
+                interrupt |= (matches!(scope, Purge::Observer) && row.deadline > clock)
+                    || !row.completed_conversation();
                 work::record(&mut self.expired, row);
                 self.used = self.used.saturating_sub(row.bytes);
             }
@@ -446,7 +452,11 @@ impl Archive {
                 self.rw29_reconcile();
             }
         }
-        interrupt || !running
+        match scope {
+            Purge::Strict => removed,
+            Purge::Observer => removed && (interrupt || running.is_none()),
+            Purge::Comparison(id) => interrupt || running != Some(id),
+        }
     }
 
     pub(super) fn forget(&mut self, id: &str) {
