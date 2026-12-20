@@ -8,7 +8,8 @@ historical scores. *_full supplies the same CT2 text with the worker scores.
 The worker result does not establish EOS.
 
 Keep FT82's overlapping groups and per-delivery denominators. The offer of
-an initial Nexa absent from the normalized reference is a lexical observation,
+a first token Nexa absent from the first position of the normalized reference
+is a lexical observation, including shifts of a later Nexa to first position,
 even if skipped. Its admission counter additionally requires a consumed read
 and a control. Neither proves why a turn was admitted. Only credited_effect
 and success give credit, never on partial source audio. Compare each position
@@ -35,8 +36,8 @@ _EXTRA = (
     "risky_partial",
     "attempted_partial",
     "control_admitted",
-    "initial_nexa_without_address",
-    "control_admitted_with_added_name",
+    "new_initial_nexa",
+    "control_admitted_with_new_initial_nexa",
     "query_effect",
 )
 
@@ -156,8 +157,10 @@ def _column(data, joined, rows, order, view):
             risky_partial=bits["risky"] and not bits["coverage"],
             attempted_partial=bits["attempted"] and not bits["coverage"],
             control_admitted=admitted,
-            initial_nexa_without_address=added,
-            control_admitted_with_added_name=admitted and added and bits["asr_ok"],
+            new_initial_nexa=added,
+            control_admitted_with_new_initial_nexa=admitted
+            and added
+            and bits["asr_ok"],
             query_effect=r["query_effect"],
         )
     return col

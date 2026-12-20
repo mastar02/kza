@@ -24,12 +24,13 @@ VIEWS = (
 
 
 def _columns(pcm, tapes):
-    require(type(tapes) is dict and tapes.keys() == set(ORDERS), "wt127i_orders")
+    require(type(tapes) is dict and tuple(tapes) == ORDERS, "wt127i_orders")
     columns = {}
     for order in ORDERS:
         tape = tapes[order]
         # The reverse acquisition also reverses the arm schedule.
-        require(type(tape) is dict and tape.keys() == set(ARMS), "wt127i_arms")
+        arms = ARMS if order == "forward" else ARMS[::-1]
+        require(type(tape) is dict and tuple(tape) == arms, "wt127i_arms")
         columns[order] = {
             arm: {row["key"]: row for row in ct2_reads.validate(tape[arm], pcm, order)}
             for arm in ARMS
@@ -116,7 +117,7 @@ def join(data, slots, pcm, layout, tapes):
         positions = _positions(data, slots, layout)
         keys, grid, _, _, _, joined, _, _ = data
         _, _, _, items, passes = grid
-        # Recheck the FT82 seals and single-read constraint. WT102 independently
+        # Recheck the FJ2 inventory and single-read constraint. WT102 independently
         # hashes the real unpadded slices, then validates each complete PCM tape.
         require(effects._inventory(*grid[:4])[0] == keys, "wt127i_inventory")
         outcome._grid("ba1", slots, pcm, layout)

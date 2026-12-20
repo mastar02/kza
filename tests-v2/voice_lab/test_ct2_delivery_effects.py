@@ -139,7 +139,11 @@ def test_populations_directions_and_privacy(experiment, report, capsys):
     assert len(raw) < 16 << 20
     for private in (keys[0], ledger[keys[0]]["key"], cases[keys[0]]["text"], CANARY):
         assert private.encode() not in raw
+    assert replay.score(*experiment) == report
     assert capsys.readouterr() == ("", "")
+    assert report["schema"] == "nexa-synthetic-wt127s-v1"
+    assert tuple(report["text_only"]) == VIEWS[2:8]
+    assert tuple(report["ct2_scores"]) == VIEWS[8:]
 
 
 def test_compatible_ft82_counters_and_first_pairing(experiment, report):
@@ -170,6 +174,12 @@ def test_compatible_ft82_counters_and_first_pairing(experiment, report):
                         assert (
                             a[side][ref][change].items() <= b[side][ref][change].items()
                         )
+
+
+def test_shifts_to_first_position_are_lexical_not_an_admission():
+    assert replay._initial("¡Nexa! ¿Hora?")
+    assert not replay._initial("Dijo Nexa, ¿hora?")
+    assert not replay._initial("")
 
 
 def test_partial_contact_no_success_and_query_separation(report):
@@ -278,16 +288,32 @@ def test_offsetting_changes_missing_reads_and_one_order_risks(experiment):
     control = groups["control"]["views"][view]
     for o in ORDERS:
         raw = control[o]["score"]
-        assert raw["control_admitted"] == raw["control_admitted_with_added_name"] == 1
-        assert raw["initial_nexa_without_address"] == raw["exposure"] == 2
+        assert (
+            raw["control_admitted"]
+            == raw["control_admitted_with_new_initial_nexa"]
+            == 1
+        )
+        assert raw["new_initial_nexa"] == raw["exposure"] == 2
         assert raw["confirmed"] == raw["attempted"] == raw["control_effect"] == 1
         assert raw["success"] == raw["credited_effect"] == 0
     delta = control["reverse_vs_forward"]
     assert delta["gained"]["control_admitted"] == delta["lost"]["control_admitted"] == 1
     any_gain = control["across_orders"]["vs_base_full"]["gained"]
     assert any_gain["any_control_effect"] == any_gain["any_risky"] == 2
-    assert any_gain["any_exposure"] == any_gain["any_initial_nexa_without_address"] == 3
-    assert any_gain["any_control_admitted_with_added_name"] == 2
+    assert any_gain["any_exposure"] == any_gain["any_new_initial_nexa"] == 3
+    assert any_gain["any_control_admitted_with_new_initial_nexa"] == 2
+
+    # Same synthetic contact, but no change to the first token. Removing
+    # the lexical condition would count the admission in this cell as well.
+    key = controls[0]
+    for v in ("wla1_text", view):
+        joined["forward"][key][v]["text"] = "Dijo Nexa, probando."
+        replace("forward", v, key, contact if v == view else None)
+    raw = replay.score(data, joined, rows)["groups"]["control"]["views"][view][
+        "forward"
+    ]["score"]
+    assert raw["control_admitted"] == 1
+    assert raw["control_admitted_with_new_initial_nexa"] == 0
 
 
 @pytest.mark.parametrize(

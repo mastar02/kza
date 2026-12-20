@@ -266,6 +266,12 @@ def test_unused_intervals_are_still_validated(pair, field, value, reason, monkey
 def test_no_partial_or_excess_tape_sets(pair):
     _, _, pcm, _, tapes = pair
     with pytest.raises(Invalid, match="wt127i_orders"):
+        lab._columns(pcm, dict(reversed(tapes.items())))
+    for order in lab.ORDERS:
+        permuted = dict(reversed(tapes[order].items()))
+        with pytest.raises(Invalid, match="wt127i_arms"):
+            lab._columns(pcm, tapes | {order: permuted})
+    with pytest.raises(Invalid, match="wt127i_orders"):
         lab._columns(pcm, dict(forward=tapes["forward"]))
     for invalid in (dict(tapes["reverse"], late=[]), dict(base=[])):
         with pytest.raises(Invalid, match="wt127i_arms"):
