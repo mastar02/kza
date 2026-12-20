@@ -537,6 +537,8 @@ struct RoomProcessor<V, W> {
     #[cfg(feature = "voice-lab")]
     lab_late_prefix: bool,
     #[cfg(feature = "voice-lab")]
+    lab_voiced_prefix: bool,
+    #[cfg(feature = "voice-lab")]
     lab_guard_rejections: u8,
     #[cfg(feature = "voice-lab")]
     lab_rearm: Option<Arc<LabProbeRearm>>,
@@ -573,6 +575,8 @@ where
                 #[cfg(feature = "voice-lab")]
                 lab_late_prefix: false,
                 #[cfg(feature = "voice-lab")]
+                lab_voiced_prefix: false,
+                #[cfg(feature = "voice-lab")]
                 lab_guard_rejections: 0,
                 #[cfg(feature = "voice-lab")]
                 lab_rearm: None,
@@ -588,7 +592,20 @@ where
     #[cfg(feature = "voice-lab")]
     #[must_use]
     pub fn with_lab_late_prefix(mut self) -> Self {
+        assert!(
+            !self.processor.lab_voiced_prefix,
+            "LP5 conflicts with FT56-W"
+        );
         self.processor.lab_late_prefix = true;
+        self
+    }
+
+    /// FT56-W. Restore at most one voiced frame on the first synthetic claim.
+    #[cfg(feature = "voice-lab")]
+    #[must_use]
+    pub fn with_lab_voiced_prefix(mut self) -> Self {
+        assert!(!self.processor.lab_late_prefix, "FT56-W conflicts with LP5");
+        self.processor.lab_voiced_prefix = true;
         self
     }
 
@@ -647,6 +664,18 @@ where
         shadow: Arc<SharedShadow<S>>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(), CaptureError> {
+        #[cfg(feature = "voice-lab")]
+        if self.processor.lab_voiced_prefix {
+            let p = &self.processor;
+            assert!(
+                p.wake_threshold == 0.40
+                    && p.lab_settle_ms == 0
+                    && p.lab_guard_rejections == 0
+                    && p.lab_rearm.is_none()
+                    && p.lab_screen.is_none(),
+                "FT56-W requires the ordinary synthetic capture policy"
+            );
+        }
         let (_room_open, room_closed) = watch::channel(false);
         let mut gate = CaptureGate {
             control: service.capture_controller(),
@@ -2141,6 +2170,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         #[cfg(feature = "voice-lab")]
         lab_late_prefix,
         #[cfg(feature = "voice-lab")]
+        lab_voiced_prefix,
+        #[cfg(feature = "voice-lab")]
         lab_guard_rejections,
         #[cfg(feature = "voice-lab")]
         lab_rearm,
@@ -2186,7 +2217,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut incomplete = incomplete::Boundary::default();
     let mut onset = onset_debt::Tracker::default();
     #[cfg(feature = "voice-lab")]
-    let mut margin = lab_late_prefix.then(late_prefix::History::default);
+    // A restart cannot rearm FT56-W. Continue observing an opened capture
+    // through its last frame, even after spending the sole opportunity.
+    let mut first_voiced = std::mem::take(lab_voiced_prefix);
+    #[cfg(feature = "voice-lab")]
+    let mut margin = (*lab_late_prefix || first_voiced).then(late_prefix::History::default);
     let mut standby: Option<(PendingWake, Recording)> = None;
     let mut non_wake = None::<NonWakeSegment>;
     let mut ambient_cooldown: Option<AmbientCooldown> = None;
@@ -2213,6 +2248,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             Ok(()) = ambient_clock.demand.changed() => {
                 #[cfg(feature = "voice-lab")]
                 if let Some(history) = &mut margin {
+                    first_voiced = false;
                     *history = late_prefix::History::default();
                 }
                 let next = ambient_clock.demand.borrow_and_update().generation();
@@ -2560,9 +2596,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 origin,
                 speech,
                 rms,
-            ) && let Some((_, recording, _)) = &mut current
-            {
-                recording.lab_margin = None;
+            ) {
+                first_voiced = false;
+                if let Some((_, recording, _)) = &mut current {
+                    recording.lab_margin = None;
+                }
             }
         }
         // Passive LP3 evidence only. Sample exclusions before a new primary
@@ -2926,6 +2964,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // Only crop when taking the primary. Until then, retain the
             // original quiet evidence for another independent onset.
             // This runs after the last await before the primary claim.
+            #[cfg(feature = "voice-lab")]
+            let voiced = std::mem::take(&mut first_voiced)
+                && ambient_clock.span == 0
+                && secondary.submitted_through.is_none();
             let disputed =
                 delivered.consume_before(ambient_clock.frame, &mut preroll, &mut prefix_guard);
             service.record_wake(&room.room_id, WakeEvent::Detected);
@@ -2986,6 +3028,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 recording.disputed_tail_cut = disputed.clipped_tail(kept);
                 #[cfg(feature = "voice-lab")]
                 if let Some(history) = &margin
+                    && (*lab_late_prefix || voiced)
                     && !recording.clipped_prefix()
                     && secondary.submitted_through.is_none_or(|end| {
                         preroll
@@ -3000,6 +3043,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         prefix_guard,
                         disputed,
                         &ambient_clock.demand,
+                        voiced.then_some(floor),
                     );
                 }
             }

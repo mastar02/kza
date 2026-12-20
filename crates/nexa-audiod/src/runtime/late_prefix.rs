@@ -1,4 +1,4 @@
-//! LP5, opt-in for synthetic, guest-free streams only. The original recording
+//! LP5 and FT56-W, opt-in for synthetic, guest-free streams only. The original recording
 //! remains the sole input to arbitration, the endpoint, LP3 and the shadow.
 use super::*;
 use zeroize::Zeroizing;
@@ -21,6 +21,8 @@ pub(super) struct History {
     // One class for each of the 24 preceding frames plus W0.
     levels: [Level; WAKE_LOOKBACK_FRAMES + 1],
     last: Option<(u64, u64, Instant)>,
+    // FT56-W only. A prior voiced frame can be older than the PCM ring.
+    first_voice: Option<u64>,
 }
 
 impl History {
@@ -49,6 +51,9 @@ impl History {
             return false;
         };
         self.last = Some((span, frame.index, at));
+        if speech >= PREROLL_VAD_THRESHOLD {
+            self.first_voice.get_or_insert(frame.index);
+        }
         self.levels.rotate_left(1);
         self.levels[WAKE_LOOKBACK_FRAMES] = if speech < 0.20 && rms > 0. && rms <= 0.004 {
             Level::Quiet
@@ -69,30 +74,49 @@ impl History {
         guard: PrefixGuard,
         disputed: PrefixGuard,
         demand: &watch::Receiver<AmbientDemand>,
+        voiced_floor: Option<f32>,
     ) -> Option<Box<Margin>> {
         let kept = frames.len().checked_sub(start)?;
+        let extra = if voiced_floor.is_some() { 1 } else { EXTRA };
         if frames.len() != WAKE_LOOKBACK_FRAMES
             || !matches!(kept, WAKE_PREROLL_FRAMES | WAKE_HISTORY_FRAMES)
             || self.levels.contains(&Level::Unknown)
             || !continuous_prefix(frames, 0)
             || self.last?.1 != frames.back()?.2?.index.checked_add(1)?
-            || guard.clipped_speech(kept + EXTRA)
-            || disputed.clipped_tail(kept + EXTRA)
+            || guard.clipped_speech(kept + extra)
+            || disputed.clipped_tail(kept + extra)
         {
             return None;
         }
-        // Quiet leading frames already in the base crop count here too.
-        let begin = start.checked_sub(EXTRA)?;
+        let begin = start.checked_sub(extra)?;
         let first = frames.iter().position(|(_, voice, _)| *voice)?;
-        if !(start..start + EXTRA).contains(&first)
-            || self.levels[first..first + 3] != [Level::Strong; 3]
-            || !self.levels[..first - 1].iter().all(|s| *s == Level::Quiet)
-            || !matches!(self.levels[first - 1], Level::Quiet | Level::Weak)
-        {
-            return None;
+        if let Some(floor) = voiced_floor {
+            // W-16 must be the sole lost voiced frame of a clean attack.
+            // Keep the original guard AND require the shifted one above.
+            // Never feed this candidate back into primary_preroll_start.
+            if kept != WAKE_PREROLL_FRAMES
+                || first != begin
+                || self.first_voice != Some(frames[begin].2?.index)
+                || !self.levels[..begin].iter().all(|s| *s == Level::Quiet)
+                || self.levels[begin..start + BRIDGE_SPEECH_FRAMES]
+                    != [Level::Strong; 1 + BRIDGE_SPEECH_FRAMES]
+                || !(0.0..=1.0).contains(&floor)
+                || frame_rms(&frames[begin].0) < (floor * 3.).max(0.006)
+            {
+                return None;
+            }
+        } else {
+            // LP5. Quiet leading frames already in the base crop count here too.
+            if !(start..start + EXTRA).contains(&first)
+                || self.levels[first..first + 3] != [Level::Strong; 3]
+                || !self.levels[..first - 1].iter().all(|s| *s == Level::Quiet)
+                || !matches!(self.levels[first - 1], Level::Quiet | Level::Weak)
+            {
+                return None;
+            }
         }
         let mut margin = Box::new(Margin {
-            pcm: Zeroizing::new(Vec::with_capacity(EXTRA * FRAME_SAMPLES)),
+            pcm: Zeroizing::new(Vec::with_capacity(extra * FRAME_SAMPLES)),
             start: frames[begin].2?.bound,
             channels: Some(channel_comparison::Totals::default()),
             demand: demand.clone(),

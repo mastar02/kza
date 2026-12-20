@@ -64,6 +64,10 @@ mod dual_phase;
 #[path = "voice_lab/probe_input.rs"]
 mod probe_input;
 
+#[cfg(feature = "voice-lab")]
+#[path = "voice_lab/voiced_prefix.rs"]
+mod voiced_prefix;
+
 #[path = "voice_lab/cadence.rs"]
 mod cadence;
 
@@ -78,6 +82,12 @@ mod early_tail;
 #[cfg(feature = "voice-lab")]
 #[path = "voice_lab/quiet_trigger.rs"]
 mod quiet_trigger;
+
+#[cfg(feature = "voice-lab")]
+enum CaptureTrial {
+    Probe(live_screen::Trial),
+    VoicedPrefix,
+}
 
 #[cfg(feature = "voice-lab")]
 #[derive(Clone)]
@@ -385,7 +395,7 @@ impl<W: WakeEngine + 'static> Lab<W> {
         #[cfg(feature = "voice-lab")] mut readings: Option<&mut early_tail::Readings>,
         #[cfg(feature = "voice-lab")] cursor: Option<Observation>,
         #[cfg(feature = "voice-lab")] mut observer: Option<ambient::Observer<'_>>,
-        #[cfg(feature = "voice-lab")] trial: Option<live_screen::Trial>,
+        #[cfg(feature = "voice-lab")] trial: Option<CaptureTrial>,
     ) -> Value {
         let mut control = CaptureControl::restore(CaptureState::default(), true).unwrap();
         control.acknowledge_resumed(0).unwrap();
@@ -453,8 +463,13 @@ impl<W: WakeEngine + 'static> Lab<W> {
             .with_lab_guard_rejections(self.guard_rejections);
         #[cfg(feature = "voice-lab")]
         let pipe = match trial {
-            Some(live_screen::Trial::Rearm(report)) => pipe.with_lab_probe_rearm(report),
-            Some(live_screen::Trial::Screen(report)) => pipe.with_lab_probe_screen(report),
+            Some(CaptureTrial::VoicedPrefix) => pipe.with_lab_voiced_prefix(),
+            Some(CaptureTrial::Probe(live_screen::Trial::Rearm(report))) => {
+                pipe.with_lab_probe_rearm(report)
+            }
+            Some(CaptureTrial::Probe(live_screen::Trial::Screen(report))) => {
+                pipe.with_lab_probe_screen(report)
+            }
             None => pipe,
         };
         let worker = tokio::spawn(pipe.run(service.clone(), self.verifier.clone(), shutdown));
@@ -867,6 +882,13 @@ async fn synthetic_capture() {
         .parse()
         .unwrap();
     assert!((0.01..=1.0).contains(&threshold));
+    #[cfg(not(feature = "voice-lab"))]
+    assert!(
+        env::var_os("NEXA_LAB_FT56_W").is_none(),
+        "FT56-W requires voice-lab"
+    );
+    #[cfg(feature = "voice-lab")]
+    let voiced_prefix = voiced_prefix::enabled(threshold);
     let settle_ms = env::var_os("NEXA_LAB_SETTLE_MS")
         .map(|s| s.into_string().unwrap().parse::<u64>().unwrap())
         .unwrap_or_default();
@@ -929,6 +951,14 @@ async fn synthetic_capture() {
         probe_path.as_deref(),
         &out,
     );
+    #[cfg(feature = "voice-lab")]
+    if voiced_prefix && let Some(cache) = &cache {
+        assert_eq!(
+            cache.loaded_sha256(),
+            Some(inference_cache::ADDRESSED_CACHE),
+            "FT56-W requires the BA15 read cache"
+        );
+    }
     #[cfg(feature = "voice-lab")]
     if input.subordinate() {
         cache.as_ref().unwrap().require_subordinate_heads();
@@ -1050,7 +1080,12 @@ async fn synthetic_capture() {
                 .map(Observation::Cache)
                 .or_else(|| low.clone().map(Observation::Quiet)),
             follows.as_mut().map(ambient::Observer::Follows),
-            trial.clone(),
+            if voiced_prefix {
+                assert!(trial.is_none());
+                Some(CaptureTrial::VoicedPrefix)
+            } else {
+                trial.clone().map(CaptureTrial::Probe)
+            },
         );
         #[cfg(not(feature = "voice-lab"))]
         let replay = lab.replay(pcm, clock);

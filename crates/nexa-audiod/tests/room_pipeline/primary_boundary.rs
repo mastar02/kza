@@ -5,7 +5,6 @@
 use super::*;
 use futures_util::FutureExt;
 use nexa_audiod::dsp::frame_rms;
-use nexa_audiod::traits::DisabledShadow;
 
 const FIRST: usize = 30; // 2.4 s of background in the clean control
 const END: usize = FIRST + 25;
@@ -13,6 +12,15 @@ const CLOSE: usize = END + 8;
 const FRAMES: usize = CLOSE + 3;
 const QUIET: f32 = 32. / 32768.;
 const HALF: usize = FRAME_SAMPLES / 2;
+
+struct ShadowInput(Arc<AtomicUsize>);
+
+impl ShadowStt for ShadowInput {
+    fn transcribe(&mut self, samples: &[f32]) -> Result<String, AudioError> {
+        self.0.store(samples.len(), Ordering::Relaxed);
+        Ok(String::new())
+    }
+}
 
 struct Input(Arc<[f32]>);
 
@@ -91,6 +99,17 @@ async fn observe(
     score: f32,
     expected: Option<(usize, bool)>,
 ) {
+    capture(pcm, before, lag, score, expected, false).await;
+}
+
+async fn capture(
+    pcm: &Arc<[f32]>,
+    before: usize,
+    lag: bool,
+    score: f32,
+    expected: Option<(usize, bool)>,
+    candidate: bool,
+) {
     let (_, service) = services();
     let mut stream = service
         .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
@@ -111,9 +130,16 @@ async fn observe(
         },
         0.40,
     );
+    #[cfg(feature = "voice-lab")]
+    let worker = if candidate {
+        worker.with_lab_voiced_prefix()
+    } else {
+        worker
+    };
+    let shadow = Arc::new(AtomicUsize::new(0));
     let task = tokio::spawn(worker.run(
         service.clone(),
-        Arc::new(SharedShadow::new(DisabledShadow)),
+        Arc::new(SharedShadow::new(ShadowInput(shadow.clone()))),
         shutdown,
     ));
     wait_for_frames(&service, FRAMES as u64).await;
@@ -151,12 +177,18 @@ async fn observe(
                 .flat_map(f32::to_le_bytes)),
             "before={before} lag={lag} kept={kept}"
         );
+        let original = if candidate && kept == 16 { 15 } else { kept };
+        assert_eq!(
+            shadow.load(Ordering::Relaxed),
+            through - (at - original) * FRAME_SAMPLES
+        );
         let attack = FIRST * FRAME_SAMPLES;
         let offset = pcm[attack..].iter().position(|x| *x > QUIET).unwrap();
         let lost = from.saturating_sub(attack + offset);
         let prior = pcm[..attack].iter().any(|x| *x > QUIET);
+        let trial = if candidate { "FT56-W" } else { "FT56-H" };
         println!(
-            "FT56-H prior={prior} offset={offset} lag={lag} before={before} kept={kept} lost={lost} cut={cut}"
+            "{trial} prior={prior} offset={offset} lag={lag} before={before} kept={kept} lost={lost} cut={cut}"
         );
         let decision = &pcm[(at - 15) * FRAME_SAMPLES..through];
         assert_eq!(clip.rms.to_bits(), frame_rms(decision).to_bits());
@@ -204,6 +236,128 @@ async fn shifting_the_same_boundary_can_also_change_a_conversation_veto() {
             observe(&burst, 15, false, 0.55, Some((15, false))),
             observe(&burst, 16, false, 0.55, Some((15, true))),
         );
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "voice-lab")]
+#[tokio::test]
+async fn only_the_clean_first_omitted_strong_frame_reaches_the_synthetic_subscriber() {
+    let full = waveform(0, &[]);
+    let half = waveform(HALF, &[]);
+    let clause = waveform(HALF, &[12, 13, 14, 15]);
+    let burst = waveform(0, &[FIRST - 4, FIRST - 2, FIRST - 1]);
+    let earlier = waveform(HALF, &[1]); // Outside the PCM ring, below the clause veto.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            capture(&full, 16, false, 0.55, Some((16, false)), true),
+            capture(&half, 16, false, 0.55, Some((16, false)), true),
+            capture(&half, 15, false, 0.55, Some((15, false)), true),
+            capture(&half, 17, false, 0.55, Some((21, false)), true),
+            capture(&half, 16, true, 0.55, Some((15, false)), true),
+            capture(&clause, 16, false, 0.55, Some((15, true)), true),
+            capture(&burst, 16, false, 0.55, Some((15, true)), true),
+            capture(&earlier, 16, false, 0.55, Some((15, false)), true),
+            capture(&half, 16, false, 0.39, None, true),
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "voice-lab")]
+#[test]
+fn the_two_prefix_trials_are_mutually_exclusive_in_both_orders() {
+    let make = || {
+        RoomPipeline::new(
+            &room("escritorio"),
+            Input(waveform(0, &[])),
+            Detector,
+            Detector,
+            0.40,
+        )
+    };
+    assert!(
+        std::panic::catch_unwind(|| make().with_lab_late_prefix().with_lab_voiced_prefix())
+            .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| make().with_lab_voiced_prefix().with_lab_late_prefix())
+            .is_err()
+    );
+}
+
+#[cfg(feature = "voice-lab")]
+#[tokio::test]
+async fn a_rejected_first_claim_or_pending_secondary_forbids_restoration() {
+    struct Scores(bool);
+    impl WakeEngine for Scores {
+        fn wake_score(&mut self, frame: &[f32]) -> Result<f32, AudioError> {
+            self.0 = frame[0] == 0.0625;
+            Ok(if frame[0] == -QUIET || frame[0] == 0.125 {
+                0.55
+            } else {
+                0.
+            })
+        }
+
+        fn additional_score(&self) -> Option<f32> {
+            Some(if self.0 { 0.95 } else { 0. })
+        }
+    }
+
+    // Accelerated. The first silent claim ends by counted samples. Its
+    // release and the secondary countdown do not depend on elapsed wall time.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for (prior, bank, kept) in [(false, false, 16), (true, false, 15), (false, true, 15)] {
+            let (_, service) = services();
+            let mut stream = service
+                .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
+                .await
+                .unwrap()
+                .into_inner();
+            let (tx, rx) = mpsc::channel(16);
+            let (stop, shutdown) = watch::channel(false);
+            let pipeline = RoomPipeline::new(
+                &room("living"),
+                FrameSource(rx),
+                Detector,
+                Scores(false),
+                0.40,
+            )
+            .with_lab_voiced_prefix();
+            let worker = tokio::spawn(pipeline.run(
+                service.clone(),
+                Arc::new(SharedShadow::new(Shadow)),
+                shutdown,
+            ));
+            frames(&tx, 24, QUIET).await;
+            frames(&tx, 1, if prior { -QUIET } else { QUIET }).await;
+            frames(&tx, 64, QUIET).await;
+            frames(&tx, 15, 0.03125).await;
+            frames(&tx, 1, if bank { 0.0625 } else { 0.03125 }).await;
+            frames(&tx, 1, 0.125).await;
+            frames(&tx, 6, 0.03125).await;
+            frames(&tx, 12, QUIET).await;
+            wait_for_frames(&service, 124).await;
+            let clip = stream.next().await.unwrap().unwrap();
+            assert_eq!(clip.kind(), UtteranceKind::Command);
+            assert!(clip.follow_up_of.is_empty() && !clip.leading_speech_cut);
+            assert_eq!(clip.pcm_f32le.len(), (kept + 1 + 6 + 8) * FRAME_SAMPLES * 4);
+            let mics = service
+                .get_microphones(Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner();
+            let counts = mics.microphones[0].wake.as_ref().unwrap();
+            assert_eq!(counts.detected, 1 + u64::from(prior));
+            assert_eq!(counts.no_speech, u64::from(prior));
+            assert_eq!((counts.selected, counts.published), (1, 1));
+            stop.send_replace(true);
+            worker.await.unwrap().unwrap();
+            assert!(stream.next().now_or_never().is_none());
+        }
     })
     .await
     .unwrap();

@@ -74,12 +74,16 @@ struct Scene {
 
 impl Scene {
     fn new() -> Self {
+        Self::starting_at(10)
+    }
+
+    fn starting_at(first: u64) -> Self {
         let at = Instant::now();
         let (mut writer, mut reader) = channel_comparison::queue(2);
         let mut frames = VecDeque::new();
         let mut history = History::default();
         for index in 1..=25 {
-            let voice = index >= 10;
+            let voice = index >= first;
             let code = if voice { 1024_i16 } else { 32_i16 };
             let vad = if voice { 0.5 } else { 0.01 };
             let samples = [f32::from(code) / 32768.; FRAME_SAMPLES];
@@ -100,6 +104,10 @@ impl Scene {
     }
 
     fn clip(&self) -> Recording {
+        self.with_floor(None)
+    }
+
+    fn with_floor(&self, voiced_floor: Option<f32>) -> Recording {
         let mut frames = self.frames.clone();
         let trigger = frames.pop_back().unwrap_or_else(|| panic!("W0"));
         let mut rec = Recording::new(UtteranceKind::Command, 0.92);
@@ -111,6 +119,7 @@ impl Scene {
             PrefixGuard::default(),
             PrefixGuard::default(),
             &self.tx.subscribe(),
+            voiced_floor,
         );
         for (pcm, _, origin) in frames.iter().skip(9).chain([&trigger]) {
             rec.append_stamped(pcm, *origin);
@@ -176,24 +185,70 @@ fn no_revival_after_a_clock_break_channel_gap_or_demand_change() {
 
 #[test]
 fn only_an_unmarked_uncontested_primary_can_receive_the_margin() {
-    let scene = Scene::new();
-    for veto in [
-        |r: &mut Recording| r.uncontested_wake = false,
-        |r: &mut Recording| r.ambiguous_source = true,
-        |r: &mut Recording| r.follow_up_of = Some(r.id),
-        |r: &mut Recording| r.kind = UtteranceKind::RecoveredCommand,
-        |r: &mut Recording| r.kind = UtteranceKind::MultiRateWake,
-        |r: &mut Recording| r.kind = UtteranceKind::FollowUp,
-        |r: &mut Recording| r.disputed_tail_cut = true,
-        |r: &mut Recording| r.cut_owned_by = Some(4),
-        |r: &mut Recording| onset_debt::mark(r, true),
-    ] {
-        let mut clip = scene.clip();
-        assert!(clip.lab_margin.is_some());
-        veto(&mut clip);
-        let cut = clip.clipped_prefix();
-        let result = scene.publish(clip);
-        assert_eq!(result.samples.len(), 16 * FRAME_SAMPLES);
-        assert_eq!(result.clipped_prefix(), cut);
+    for (scene, floor) in [(Scene::new(), None), (Scene::starting_at(9), Some(0.002))] {
+        for veto in [
+            |r: &mut Recording| r.uncontested_wake = false,
+            |r: &mut Recording| r.ambiguous_source = true,
+            |r: &mut Recording| r.follow_up_of = Some(r.id),
+            |r: &mut Recording| r.kind = UtteranceKind::RecoveredCommand,
+            |r: &mut Recording| r.kind = UtteranceKind::MultiRateWake,
+            |r: &mut Recording| r.kind = UtteranceKind::FollowUp,
+            |r: &mut Recording| r.disputed_tail_cut = true,
+            |r: &mut Recording| r.cut_owned_by = Some(4),
+            |r: &mut Recording| onset_debt::mark(r, true),
+        ] {
+            let mut clip = scene.with_floor(floor);
+            assert!(clip.lab_margin.is_some());
+            veto(&mut clip);
+            let cut = clip.clipped_prefix();
+            let result = scene.publish(clip);
+            assert_eq!(result.samples.len(), 16 * FRAME_SAMPLES);
+            assert_eq!(result.clipped_prefix(), cut);
+        }
     }
+}
+
+#[test]
+fn restored_voice_has_its_own_bound_and_stereo_totals() {
+    let scene = Scene::starting_at(9);
+    let before = scene.with_floor(Some(0.002));
+    let rms = before.decision_rms().to_bits();
+    assert_eq!(before.audio_start_bound(scene.now), 9_900 + 10 * 80);
+    let result = scene.publish(before);
+    assert_eq!(result.audio_start_bound(scene.now), 9_900 + 9 * 80);
+    assert_eq!(result.samples.len(), 17 * FRAME_SAMPLES);
+    assert_eq!(result.onset_samples, FRAME_SAMPLES);
+    assert_eq!(result.decision_rms().to_bits(), rms);
+    let Some(totals) = result.channels.and_then(|t| t.report(result.samples.len())) else {
+        panic!("incomplete totals")
+    };
+    assert_eq!((totals.voice_frames, totals.background_frames), (17, 0));
+    assert_eq!(
+        totals.voice_energy,
+        [17 * 1280 * 1024 * 1024, 17 * 1280 * 256 * 256]
+    );
+
+    let stale = scene.with_floor(Some(0.002));
+    scene.tx.send_replace(AmbientDemand::default());
+    assert_eq!(scene.publish(stale).samples.len(), 16 * FRAME_SAMPLES);
+}
+
+#[test]
+fn voiced_margin_requires_one_strong_omission_after_verified_quiet() {
+    let eligible = |scene: &Scene| scene.with_floor(Some(0.002)).lab_margin.is_some();
+    let mut scene = Scene::starting_at(9);
+    assert!(eligible(&scene));
+    assert!(!eligible(&Scene::starting_at(8)));
+    assert!(!eligible(&Scene::starting_at(10)));
+    assert!(scene.clip().lab_margin.is_none());
+    assert!(scene.with_floor(Some(0.011)).lab_margin.is_none());
+    assert!(scene.with_floor(Some(f32::NAN)).lab_margin.is_none());
+    for i in 0..13 {
+        let old = scene.history.levels[i];
+        scene.history.levels[i] = Level::Weak;
+        assert!(!eligible(&scene));
+        scene.history.levels[i] = old;
+    }
+    scene.frames[8].2 = None;
+    assert!(!eligible(&scene));
 }
