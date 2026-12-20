@@ -1,0 +1,164 @@
+"""Optional offline review reader. Independent of live ASR, wake and action admission."""
+
+from __future__ import annotations
+
+import os
+from contextlib import ExitStack
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from nexa_ml._spanish_net import Network
+from nexa_ml.literal_probe import _verified
+from nexa_ml.offline import reject_remote_source
+from nexa_ml.trial_voice import _canonical, _check, _Stop
+
+_MIN = 5120
+_MAX = 112000
+_LEAD = 2560  # A measured 160 ms of digital silence, not missing speech.
+_TOKENS = (10871, "6191b4853e3654f053c42f6fd184ca53b402987aefdd6ff6baa68034d803ee85")
+_MODELS = {
+    "encoder": (131113475, "17bde3c5005f7a9d0614336ea13db7d2c3c1c4efcacfa380e962b36d768b907e"),
+    "decoder": (3955863, "e759e0c04faa31526c34a96927bd8c69574e9b5e83360559b4f924be98f89f0e"),
+    "joiner": (1408182, "78f941bcda8d7e3d43b89a8fd805a8e77e99d06bde4c6ceedc9ec423ee4d04bd"),
+}
+# Names include the two original export-specific output and state identifiers.
+_PORTS = {
+    "encoder": (
+        (("audio_signal", "float", 3), ("length", "int64", 1)),
+        (("outputs", "float", 3), ("encoded_lengths", "int64", 1)),
+    ),
+    "decoder": (
+        (
+            ("targets", "int32", 2),
+            ("target_length", "int32", 1),
+            ("states.1", "float", 3),
+            ("onnx::LSTM_3", "float", 3),
+        ),
+        (
+            ("outputs", "float", 3),
+            ("prednet_lengths", "int32", 1),
+            ("states", "float", 3),
+            ("74", "float", 3),
+        ),
+    ),
+    "joiner": (
+        (("encoder_outputs", "float", 3), ("decoder_outputs", "float", 3)),
+        (("outputs", "float", 4),),
+    ),
+}
+
+
+def _vocabulary(data: bytes) -> tuple[str, ...]:
+    rows = [row.split(" ") for row in data.decode("utf-8").splitlines()]
+    if (
+        len(rows) != 1025
+        or any(len(row) != 2 or not row[0] or row[1] != str(i) for i, row in enumerate(rows))
+        or rows[0][0] != "<unk>"
+        or rows[-1][0] != "<blk>"
+    ):
+        raise ValueError
+    return tuple(row[0] for row in rows[:-1])
+
+
+def _session(ort, name: str, data: bytes, stop: _Stop) -> Any:
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 2 if name == "encoder" else 1
+    opts.inter_op_num_threads = 1
+    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    opts.enable_profiling = opts.enable_cpu_mem_arena = opts.enable_mem_pattern = False
+    opts.log_severity_level = 4
+    for pool in ("intra", "inter"):
+        opts.add_session_config_entry(f"session.{pool}_op.allow_spinning", "0")
+    _check(stop)
+    session = ort.InferenceSession(data, sess_options=opts, providers=["CPUExecutionProvider"])
+    session.disable_fallback()
+    if session.get_providers() != ["CPUExecutionProvider"]:
+        raise ValueError
+    for ports, spec in zip((session.get_inputs(), session.get_outputs()), _PORTS[name], strict=True):
+        for node, (key, kind, rank) in zip(ports, spec, strict=True):
+            if node.name != key or node.type != f"tensor({kind})" or len(node.shape) != rank:
+                raise ValueError
+    return session
+
+
+def _open(root: Path, stop: _Stop) -> Network:
+    reject_remote_source(str(root))
+    if root.anchor != "/" or ".." in root.parts or len(root.parts) < 2:
+        raise ValueError
+    directory = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+    _check(stop)
+    with ExitStack() as files:
+        parent = os.open("/", directory)
+        files.callback(os.close, parent)
+        for part in root.parts[1:]:
+            _check(stop)
+            parent = os.open(part, directory, dir_fd=parent)
+            files.callback(os.close, parent)
+        words = _vocabulary(_verified(parent, "tokens.txt", _TOKENS, stop))
+        _check(stop)
+        import onnxruntime as ort
+
+        if ort.__version__ != "1.32.0":
+            raise ValueError
+        ort.disable_telemetry_events()
+        sessions = {
+            name: _session(ort, name, _verified(parent, f"{name}.int8.onnx", pin, stop), stop)
+            for name, pin in _MODELS.items()
+        }
+    return Network(words=words, **sessions)
+
+
+class SpanishReader:
+    """Owned by one serial review thread. Keep only the verified immutable model."""
+
+    __slots__ = ("_net", "_root")
+
+    def __init__(self, directory: str | Path) -> None:
+        self._root = directory if isinstance(directory, str | Path) else ""
+        self._net: Network | None = None
+
+    @property
+    def ready(self) -> bool:
+        return self._net is not None
+
+    def prepare(self, *, stop: _Stop) -> bool:
+        """No audio during model load. A late complete model can serve a future request."""
+        try:
+            _check(stop)
+            if self._net is None:
+                self._net = _open(Path(self._root), stop)
+            _check(stop)
+            return self.ready
+        except Exception:
+            return False
+
+    def _read(self, pcm: np.ndarray, *, padded: bool, stop: _Stop) -> str | None:
+        """Transient text for a local comparison only. Never print, cache or route it."""
+        try:
+            _check(stop)
+            net = self._net
+            if (
+                net is None
+                or type(padded) is not bool
+                or type(pcm) is not np.ndarray
+                or pcm.dtype != np.float32
+                or pcm.ndim != 1
+                or not _MIN <= pcm.size <= _MAX
+            ):
+                return None
+            x = pcm.copy(order="C")
+            try:
+                if not _canonical(x):
+                    return None
+                _check(stop)
+                # In particular, do not manufacture an onset by padding a stuck DC input.
+                result = "" if x.min() == x.max() else net.decode(x, _LEAD if padded else 0, stop)
+            finally:
+                x.fill(0)
+            _check(stop)
+            return result
+        except Exception:
+            # Optional failures and cancellation never carry native details into logs.
+            return None
