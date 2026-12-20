@@ -234,20 +234,28 @@ async def acquire(root, folder, wt, binary, engine, arm, order, batch, *, pin=No
     return sha(body)
 
 
-async def _interruptible(*args, pin):
-    # Deliver termination at a suspension point, including while an executor
-    # owns the model. Give the endpoint and the slot a chance to drain.
-    task = asyncio.current_task()
-    loop = asyncio.get_running_loop()
+class _Stop:
+    """Remember a stop through synchronous checks and the final rename."""
 
-    def interrupt(*_):
-        loop.call_soon_threadsafe(task.cancel)
+    def __init__(self):
+        self.requested = False
+        self.owner = None
 
-    previous = signal.signal(signal.SIGTERM, interrupt)
-    try:
-        return await acquire(*args, pin=pin)
-    finally:
-        signal.signal(signal.SIGTERM, previous)
+    def signal(self, *_):
+        self.requested = True
+        if self.owner is not None:
+            # The Python handler can run between bytecodes of a synchronous
+            # write. Only deliver cancellation at a coroutine boundary.
+            task = self.owner
+            task.get_loop().call_soon_threadsafe(task.cancel)
+
+    async def run(self, *args, pin):
+        self.owner = asyncio.current_task()
+        try:
+            require(not self.requested, "wt136_stopped")
+            return await acquire(*args, pin=pin)
+        finally:
+            self.owner = None
 
 
 def main(argv=None):
@@ -270,7 +278,10 @@ def main(argv=None):
     mode.add_argument("--acquire", action="append")
     mode.add_argument("--verify", action="append")
     mask = os.umask(0o077)
+    stop = _Stop()
+    previous = None
     try:
+        previous = signal.signal(signal.SIGTERM, stop.signal)
         a = parser.parse_args(argv)
         require(
             a.preflight in (None, 1) and re.fullmatch("[a-z0-9-]{1,55}", a.label),
@@ -280,18 +291,24 @@ def main(argv=None):
         require(all(len(v) == 1 for v in selected), "wt136_cli")
         args = tuple(v[0] for v in selected)
         folder = a.root / ("wt136-" + a.label)
+        require(not stop.requested, "wt136_stopped")
         if a.verify:
             [pin] = a.verify
             verified(a.root, folder, pin, *args)
         else:
             [plan] = a.acquire or [None]
-            pin = asyncio.run(_interruptible(a.root, folder, *args, pin=plan))
+            pin = asyncio.run(stop.run(a.root, folder, *args, pin=plan))
+        # A committed, complete folder is recoverable via --verify. A stop
+        # observed during commit must never report that acquisition as a pass.
+        require(not stop.requested, "wt136_stopped")
         print(pin)
     except (Exception, KeyboardInterrupt, asyncio.CancelledError):
         print("wt136_failure", file=sys.stderr)
         return 1
     finally:
         os.umask(mask)
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
     return 0
 
 

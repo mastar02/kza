@@ -474,6 +474,118 @@ def test_main_term_uses_task_cancellation_and_unwinds_before_return(
     assert not b.folder.exists()
 
 
+@pytest.mark.parametrize("where", ["verify", "staged", "installed"])
+def test_cli_term_at_synchronous_boundaries(bench, monkeypatch, capsys, where):
+    import asyncio
+    import signal
+    from contextlib import contextmanager
+
+    b = bench
+    initial = signal.getsignal(signal.SIGTERM)
+    calls = []
+
+    def interrupt():
+        calls.append(where)
+        handler = signal.getsignal(signal.SIGTERM)
+        if callable(handler) and handler is not initial:
+            handler(signal.SIGTERM, None)
+
+    original = driver.storage.pending
+
+    @contextmanager
+    def during_commit(root, out):
+        with original(root, out) as temp:
+            yield temp
+        interrupt()
+
+    if where == "verify":
+        pin, _ = asyncio.run(record(b))
+        check = driver.verified
+
+        def verify(*args):
+            items = check(*args)
+            interrupt()
+            return items
+
+        monkeypatch.setattr(driver, "verified", verify)
+        cli = ["--verify", pin]
+    else:
+        plan = asyncio.run(driver.acquire(b.root, b.folder, *b.args))
+        if where == "installed":
+            monkeypatch.setattr(driver.storage, "pending", during_commit)
+        else:
+            replay = driver._replay
+
+            def staged(*args):
+                items = replay(*args)
+                interrupt()
+                return items
+
+            monkeypatch.setattr(driver, "_replay", staged)
+        cli = ["--acquire", plan]
+    assert driver.main(b.cli + cli) == 1
+    captured = capsys.readouterr()
+    assert not captured.out and captured.err.strip() == "wt136_failure"
+    assert signal.getsignal(signal.SIGTERM) is initial
+    assert calls == [where]
+    if where == "staged":
+        assert not b.folder.exists()
+    else:
+        # An already installed, complete report must not be deleted.
+        seal = sha((b.folder / driver.INDEX).read_bytes())
+        assert driver.verified(b.root, b.folder, seal, *b.args)
+
+
+def test_cli_os_term_during_executor_work_is_confined_to_a_child(bench):
+    import sys
+    import subprocess
+    from pathlib import Path
+
+    script = """
+import asyncio,signal,sys,threading
+import adapted_journey as driver
+initial=signal.getsignal(signal.SIGTERM)
+events=[]
+async def work(*args, **kwargs):
+    gate=threading.Event()
+    active=threading.Event()
+    def load():
+        active.set()
+        if not gate.wait(3):
+            raise TimeoutError
+        events.append("done")
+    job=asyncio.create_task(asyncio.to_thread(load))
+    while not active.is_set():
+        await asyncio.sleep(0.001)
+    try:
+        signal.raise_signal(signal.SIGTERM)
+        await asyncio.sleep(0.1)
+    finally:
+        gate.set()
+        await driver.command._drain(job)
+        events.append("closed")
+    return "unexpected"
+driver.acquire=work
+assert driver.main()==1
+assert events==["done","closed"]
+assert signal.getsignal(signal.SIGTERM) is initial
+"""
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join(str(Path(p).absolute()) for p in sys.path if p),
+    )
+    result = subprocess.run(
+        [sys.executable, "-BsuP", "-c", script, *bench.cli, "--acquire", "a" * 64],
+        env=env,
+        capture_output=True,
+        timeout=25,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert not result.stdout and result.stderr.strip() == b"wt136_failure"
+    assert not bench.folder.exists()
+
+
 @pytest.mark.parametrize(
     "bad",
     [
