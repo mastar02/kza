@@ -25,6 +25,7 @@ use tokio_stream::StreamExt;
 use tonic::Request;
 
 mod common;
+mod drain;
 
 const ROOMS: [&str; 3] = ["escritorio", "living", "hall"];
 const END: usize = 59; // voice through 50, then 8 quiet frames
