@@ -6,12 +6,21 @@ mod other;
 mod reset;
 pub(crate) mod s16;
 use other::Span;
-pub(crate) use other::{OtherRing, SealedLive, Ticket};
+pub(crate) use other::{OtherRing, RingMark, SealedLive, Ticket};
 
 use nexa_proto::v1::ChannelComparison;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::dsp::FRAME_SAMPLES;
+
+#[derive(Clone, Copy)]
+struct HalfEnergy([u64; 2]);
+
+impl std::fmt::Debug for HalfEnergy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HalfEnergy")
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Frame {
@@ -25,6 +34,8 @@ pub(crate) struct Frame {
     pub(crate) private_activity: Option<bool>,
     other: Option<Span>,
     raw: Option<s16::Reading>,
+    // Only published for a completed, sealed stereo frame. Zero is evidence.
+    half: Option<HalfEnergy>,
 }
 
 /// A single coarsened comparison, never a level or a retained PCM buffer.
@@ -233,7 +244,10 @@ impl Writer {
             if offset + count == FRAME_SAMPLES
                 && let Some((mut frame, meter)) = self.partial.take()
             {
-                frame.raw = meter.finish();
+                if let Some((reading, half)) = meter.finish() {
+                    frame.raw = Some(reading);
+                    frame.half = frame.other.map(|_| half);
+                }
                 // Full queue: drop just this measurement. Its missing end index
                 // cannot shift the next measurement onto the wrong frame.
                 let _ = self.ready.push(Completed {
@@ -327,6 +341,40 @@ impl Totals {
             }
         }
         Some(self)
+    }
+
+    /// HF25. Compute energy for the exact rejected interval without making
+    /// a partial frame a regular comparison or opening any peer samples.
+    /// The opaque marks prove continuity at capture, not a current permit.
+    /// The caller must recheck source, grant, endpoint and generation.
+    pub(crate) fn capped_energy(
+        self,
+        tail: Frame,
+        previous_samples: usize,
+        length: usize,
+    ) -> Option<(u64, u8, [u64; 2])> {
+        // Five seconds after wake = 62 full blocks and one half. Including
+        // the 1..=25 initial blocks leaves exactly 63..=87 before the tail.
+        if !(63..=87).contains(&self.frames)
+            || previous_samples != self.frames as usize * FRAME_SAMPLES
+            || length != FRAME_SAMPLES / 2
+            || self.generation == 0
+            || self.generation != tail.generation
+            || self.live > 1
+            || self.live != tail.live
+        {
+            return None;
+        }
+        self.other?.then(tail.other?)?;
+        let mut sums = self.energy;
+        for (total, half) in sums.iter_mut().zip(tail.half?.0) {
+            if *total > u64::from(self.frames) * Frame::FULL || half > Frame::FULL / 2 {
+                return None;
+            }
+            // Up to 112000 signed S16 squares, including i16::MIN.
+            *total += half;
+        }
+        Some((self.generation, self.live, sums))
     }
 
     pub(crate) fn report(self, samples: usize) -> Option<ChannelComparison> {
@@ -636,3 +684,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod capped_tests;

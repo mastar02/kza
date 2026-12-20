@@ -25,6 +25,10 @@ fn evaluation(a: &mut Archive) -> Value {
     let mut full = a
         .private_page(0, "living", 0, 14_000, Detail::LiteralProbe)
         .unwrap();
+    let capped = a
+        .private_page(0, "living", 0, 14_000, Detail::CapLevels)
+        .unwrap();
+    assert_eq!(full, capped);
     for page in [&mut prior, &mut full] {
         Archive::preview(page, "living").unwrap();
     }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import stat
@@ -26,6 +27,9 @@ _PINS = {
     "nexa.onnx": "9d72210e285f2b6b940b7ebd686154552fa02d70d8084b72289674d5421fac11",
     "probe-12.onnx": "9085e274c6232e4c0467ff44ed3675bd0319f0cb3460a482388ab2048d2e2184",
 }
+# RW18-B qualifies one exact manifest independently of the active model pins.
+# Change only after repeating the parity and timing checks for the new exports.
+_WARMUP_MANIFEST_SHA256 = "799104e74316b7db2d5ca9e10c377593edce834ec257648c40cf2ef58a30c414"
 Stop = Callable[[], bool]
 
 
@@ -142,7 +146,12 @@ def _rate_frames(pcm: np.ndarray, rate: int, stop: Stop) -> Iterator[np.ndarray]
         frames.fill(0)
 
 
-def _verified(path: Path) -> bytes:
+def _warmup_qualified(pins: dict[str, str]) -> bool:
+    manifest = json.dumps(pins, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(manifest).hexdigest() == _WARMUP_MANIFEST_SHA256
+
+
+def _verified(path: Path, expected_sha256: str) -> bytes:
     """Reject links in every component. ORT receives the bytes that passed the pin."""
     reject_remote_source(str(path))
     if path.anchor != "/" or ".." in path.parts:
@@ -168,7 +177,7 @@ def _verified(path: Path) -> bytes:
             data = f.read(info.st_size + 1)
     finally:
         os.close(fd)
-    if len(data) != info.st_size or hashlib.sha256(data).hexdigest() != _PINS[path.name]:
+    if len(data) != info.st_size or hashlib.sha256(data).hexdigest() != expected_sha256:
         raise ValueError
     return data
 
@@ -213,14 +222,17 @@ class _Models:
     embedding: Any
     primary: _Head
     probe: _Head
+    _reuse_warmup: bool = False
 
     @classmethod
     def open(cls, root: Path, stop: Stop) -> _Models:
+        # Use one snapshot for both verification and the optional shortcut.
+        pins = _PINS.copy()
         blobs = {}
-        for name in _PINS:
+        for name, expected in pins.items():
             _check(stop)
             base = root.parent / "review-models" if name == "probe-12.onnx" else root / "wakeword"
-            blobs[name] = _verified(base / name)
+            blobs[name] = _verified(base / name, expected)
         _check(stop)
         import onnxruntime as ort  # noqa: PLC0415 - optional, private model lane only
 
@@ -242,6 +254,7 @@ class _Models:
             load("embedding_model.onnx"),
             _Head.open(load("nexa.onnx")),
             _Head.open(load("probe-12.onnx")),
+            _reuse_warmup=_warmup_qualified(pins),
         )
 
     @contextmanager
@@ -270,26 +283,37 @@ class _Models:
             signal *= 32767
             np.trunc(signal, out=signal)
             # A single spectrogram for the full clip changes low-level peaks.
-            # Match the native calls, including the initial all-ones history.
+            # Match the streaming windows, including the initial all-ones history.
             history = scratch(np.ones((76, 32), np.float32))
             vectors = scratch(np.empty((count, 96), np.float32))
+            lead = _LEAD * rate // 10 if self._reuse_warmup else 0
             for i in range(count):
                 _check(stop)
-                offset = i * _FRAME
-                frame = x[None, offset : offset + 480 + _FRAME]
-                (mel,) = self.mel.run(None, {"input": frame})
-                try:
-                    if mel.dtype != np.float32 or mel.shape[-1] != 32 or mel.size != 8 * 32:
-                        raise ValueError
-                    if not np.isfinite(mel).all():
-                        raise ValueError
+                if 0 < i < lead:
+                    # Only synthetic zero windows. Shifting leaves the previous
+                    # eight transformed mel rows in place to append again.
                     history[:-8] = history[8:]
-                    np.divide(mel.reshape(8, 32), 10, out=history[-8:])
-                    history[-8:] += 2
-                finally:
-                    if mel.flags.writeable:
-                        mel.fill(0)
+                else:
+                    offset = i * _FRAME
+                    frame = x[None, offset : offset + 480 + _FRAME]
+                    (mel,) = self.mel.run(None, {"input": frame})
+                    try:
+                        if mel.dtype != np.float32 or mel.shape[-1] != 32 or mel.size != 8 * 32:
+                            raise ValueError
+                        if not np.isfinite(mel).all():
+                            raise ValueError
+                        history[:-8] = history[8:]
+                        np.divide(mel.reshape(8, 32), 10, out=history[-8:])
+                        history[-8:] += 2
+                    finally:
+                        if mel.flags.writeable:
+                            mel.fill(0)
                 _check(stop)
+                if 10 <= i < lead:
+                    # The tenth shift has replaced all 76 initial rows. Each
+                    # subsequent zero window has the very same embedding input.
+                    vectors[i] = vectors[i - 1]
+                    continue
                 (vector,) = self.embedding.run(None, {"input_1": history[None, ..., None]})
                 try:
                     if vector.dtype != np.float32 or vector.size != 96 or not np.isfinite(vector).all():

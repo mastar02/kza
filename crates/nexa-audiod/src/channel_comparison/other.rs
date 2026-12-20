@@ -39,6 +39,15 @@ impl fmt::Debug for Span {
     }
 }
 
+/// An equality witness only. No position, key, PCM or right to read.
+pub(crate) struct RingMark(NonZeroU64);
+
+impl Totals {
+    pub(crate) fn ring_mark(&self) -> Option<RingMark> {
+        Some(RingMark(self.other?.incarnation))
+    }
+}
+
 impl Span {
     pub(super) fn then(self, next: Self) -> Option<Self> {
         (self.incarnation == next.incarnation && self.end.checked_add(STEP)? == next.end)
@@ -226,9 +235,11 @@ impl OtherRing {
     }
 
     pub(crate) fn still_current(&self, totals: &Totals) -> bool {
-        totals
-            .other
-            .is_some_and(|last| self.incarnation() == Some(last.incarnation))
+        totals.ring_mark().is_some_and(|mark| self.matches(&mark))
+    }
+
+    pub(crate) fn matches(&self, mark: &RingMark) -> bool {
+        self.incarnation() == Some(mark.0)
     }
 
     /// A changed frame boundary must be visible even if the lock is busy.

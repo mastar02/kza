@@ -1,4 +1,5 @@
 //! Synthetic audio only, through the authenticated review protocol.
+mod cap_levels;
 use super::*;
 use nexa_proto::{
     pair::incomplete::{enabled, seal},

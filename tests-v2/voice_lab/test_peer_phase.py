@@ -1,6 +1,7 @@
 """HF6-S synthetic test doubles. No model execution or external input."""
 
 from collections import Counter
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -175,11 +176,11 @@ CORE = (COVERAGE, FLOOR, PEER, WATCHDOG, "hw/onnx/peer.rs")
 HF5_DOCUMENTS = ("tests-v2/voice_lab/peer_voice.py", "tests-v2/voice_lab/PEER_VOICE.md")
 
 
-def _references():
+def _historical():
     """Hashes from git show at each revision, independent of the allowlist.
 
-    Overlay only files differing from the current producer. Reconstruct the
-    complete signed inventory before corrupting any single digest.
+    These overlays are relative to the pre-cap producer at a0f2d274.
+    _references restores its earlier inputs before mutating any digest.
     """
     first = {
         COVERAGE: "941978f2c3eae251f6252af685411da61b643af24111aeba392ee7ba59ceca96",
@@ -288,6 +289,49 @@ def _references():
     yield "a0f2d274", {}, (*reset, "runtime/late_prefix.rs")
 
 
+# The margins build (a0f2d274, still present at a63483a7) is no longer
+# identical to the working tree. Pin its old inputs independently. Some of
+# these paths were only added to the HF6 inventory for the capped build.
+WIRE = (
+    "crates/nexa-proto/proto/nexa/v1/review_ingress.proto",
+    "crates/nexa-proto/src/pair/incomplete.rs",
+    "crates/nexa-proto/src/review_wire.rs",
+)
+CAP_ONLY = (
+    "runtime/incomplete.rs",
+    "paired/incomplete/levels.rs",
+    "paired/transport.rs",
+    *WIRE,
+)
+PRE_CAP = {
+    COVERAGE: "a171a0479601a9cd5318b7423da5f0bafe21066e95d2a2b7fc666e218b0e4ddc",
+    CHANNEL: "2b9534ddfabc3f42f5e1591fbf8d621a0b5d73d88e2548d57192f90ef5cd70d2",
+    "channel_comparison/other.rs": "6b16a249e7605009a91fe929ec8b15c93b65c6cb516c2f4c953053ca4649d176",
+    "channel_comparison/s16.rs": "3b8e3251b541db51b5711a8fe834c30f4c4da435c58e469054ad35dbe682ae3a",
+    "paired.rs": "186ec6cde60d1840d556d7599e7c2f5d91209aa32f019d61c57e1517afc15133",
+    "paired/incomplete.rs": "f7169b8d09b563c348319a4a08c738ed61a5b506f58fe8bf1a416cfa2af3c924",
+    "runtime.rs": "d292a6e7151a282f4f4f141902dd55fc991d7b07b8cfedde75bbbf3a0a396de8",
+    "runtime/incomplete.rs": "15ace1d4e82873c43c71d5e25e31616da4aee1c050c5ce6a3d8518f19d5d4bbd",
+    "paired/transport.rs": "1a23ed37909e01fd35b58c79b5fd1882686fd6910961b1a81af527899732e352",
+    WIRE[0]: "1da875f67e17c6f067633a7d791744e26812eaf03e85cbf4d37d4865a4bdb0af",
+    WIRE[1]: "1f913d94a5c534ff5f4216cc6fa939340364cc3a2f6c5a2d8d03214d5076ff79",
+    WIRE[2]: "69bad4c34762b2076ada285b6d6d79861c4500abf1eee158a295b506ac9bbd54",
+}
+CAP_COVERAGE = "35caa7327afba234794c63a5e515212b62609602a176a0ce95d6930d4755c357"
+
+
+def _references():
+    for ref, overlay, extra in _historical():
+        prior = {k: PRE_CAP[k] for k in (*CORE, *extra) if k in PRE_CAP}
+        yield ref, prior | overlay, extra
+        if ref == "a0f2d274":
+            yield "090db91b", {}, (*extra, *CAP_ONLY)
+
+
+def _key(name):
+    return name if name in (*HF5_DOCUMENTS, *WIRE) else NATIVE + name
+
+
 @pytest.mark.parametrize(
     "overlay,extra,target",
     [
@@ -302,15 +346,15 @@ def test_new_floor_requires_all_the_paired_s16_sources(
     monkeypatch.setattr(hf, "_source", dict)
     root = study.exp.ROOT
     original = study.exp.digest
-    pins = {root / NATIVE / key: value for key, value in overlay.items()}
+    pins = {root / _key(key): value for key, value in overlay.items()}
     monkeypatch.setattr(study.exp, "digest", lambda p: pins.get(p) or original(p))
     info = study._source()["hf6"]
-    actual = {k for k in info if k.startswith(NATIVE) or k in HF5_DOCUMENTS}
-    expected = {NATIVE + path for path in (*CORE, *extra)} | set(HF5_DOCUMENTS)
+    actual = {k for k in info if k.startswith("crates/") or k in HF5_DOCUMENTS}
+    expected = {_key(path) for path in (*CORE, *extra, *HF5_DOCUMENTS)}
     assert actual == expected
     assert all(info[k] == study.exp.digest(root / k) for k in expected)
 
-    key = target if target in HF5_DOCUMENTS else NATIVE + target
+    key = _key(target)
     wrong = {sha(b"unregistered")}
     code = "hf6_hf5"
     if target in extra:
@@ -318,19 +362,75 @@ def test_new_floor_requires_all_the_paired_s16_sources(
         # Also try every other registered version of this component,
         # including the current file in the historical inventories.
         wrong.add(original(root / key))
+        if target in PRE_CAP:
+            wrong.add(PRE_CAP[target])
         wrong.update(old[target] for _, old, _ in _references() if target in old)
         if target == CHANNEL:
             wrong.add(
                 "6457b81d92a196e27ba6c5a955f607cb858fca58ec0024ed9fd02b5bffe6d875"
             )
-    elif not overlay:
-        # HF20 coverage requires the entire pre-margin runtime.
+    elif "runtime/late_prefix.rs" in extra:
+        # HF20 coverage requires the entire pre-margin runtime. HF21 and
+        # HF25 must likewise reject each other's paired producer.
+        wrong.add(original(root / key))
         wrong.update(old[target] for _, old, _ in _references() if target in old)
+    elif target == COVERAGE and "runtime/reset.rs" in extra:
+        wrong.add(CAP_COVERAGE)
     for replacement in sorted(wrong - {info[key]}):
         pins[root / key] = replacement
-        expected_code = "hf6_raw" if replacement == HF20_COVERAGE else code
+        known = {HF20_COVERAGE, PRE_CAP[COVERAGE], CAP_COVERAGE}
+        expected_code = "hf6_raw" if replacement in known else code
         with pytest.raises(Invalid, match=expected_code):
             study._source()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        name
+        for ref, _, extra in _references()
+        if ref == "090db91b"
+        for name in (*CORE, *HF5_DOCUMENTS, *extra)
+    ],
+)
+@pytest.mark.parametrize("file_check", ("is_file", "is_symlink"))
+def test_cap_inventory_requires_regular_files(monkeypatch, name, file_check):
+    monkeypatch.setattr(hf, "_source", dict)
+    target = study.exp.ROOT / _key(name)
+    original = getattr(Path, file_check)
+    monkeypatch.setattr(
+        Path,
+        file_check,
+        lambda p: file_check == "is_symlink" if p == target else original(p),
+    )
+    code = "hf6_hf5" if name in (*CORE, *HF5_DOCUMENTS) else "hf6_raw"
+    with pytest.raises(Invalid, match=code):
+        study._source()
+
+
+def test_cap_and_margin_match_independent_git_inventories(monkeypatch):
+    monkeypatch.setattr(hf, "_source", dict)
+    original = study.exp.digest
+    for ref, signature in (
+        (
+            "a0f2d274",
+            "dc5c25e1ac0c14f77d78f9e4a11f30a093953044cdc5a3eb5c1c49dce43ebacf",
+        ),
+        (
+            "090db91b",
+            "088e6b19db77b158441a41444d0d6645ed1053910374a5d7c74fcb32236b9e23",
+        ),
+    ):
+        overlay, extra = next(
+            (pins, paths) for name, pins, paths in _references() if name == ref
+        )
+        pins = {study.exp.ROOT / _key(k): value for k, value in overlay.items()}
+        monkeypatch.setattr(study.exp, "digest", lambda p: pins.get(p) or original(p))
+        info = study._source()["hf6"]
+        inventory = {
+            _key(name): info[_key(name)] for name in (*CORE, *extra, *HF5_DOCUMENTS)
+        }
+        assert sha(encode(inventory)) == signature
 
 
 def test_cli_with_doubles_reuse_and_verified_without_engine(

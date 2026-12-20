@@ -29,7 +29,7 @@ use crate::capture_seal::{
 };
 use crate::command_tail::CommandTails;
 use crate::dsp::{frame_duration, frame_rms};
-use crate::echo::EchoReference;
+use crate::echo::{EchoReference, EchoWriter};
 use crate::ma1260::{Command, CommandFrame, LAST_ZONE, percent_to_step, step_to_percent};
 use crate::output_watchdog::{OutputMonitor, OutputWatchdog};
 use crate::signal_watchdog::FrozenSignal;
@@ -111,14 +111,14 @@ enum StopReason {
 
 /// Captured before inference. The opaque identity cannot be reused by the
 /// next stream, even if a client reuses the zone, token or public playback ID.
-#[derive(Clone, Default)]
 pub(crate) struct PlaybackFrame {
     pub identity: Arc<()>,
     pub reference: Option<EchoReference>,
 }
 
 struct ActivePlayback {
-    frame: PlaybackFrame,
+    identity: Arc<()>,
+    echo: Option<EchoWriter>,
     log_id: String,
     token: String,
     stop: watch::Sender<Option<StopReason>>,
@@ -128,7 +128,30 @@ struct ActivePlayback {
 }
 
 impl ActivePlayback {
-    fn stop(&self, reason: StopReason) -> bool {
+    fn snapshot(&self) -> PlaybackFrame {
+        PlaybackFrame {
+            identity: Arc::clone(&self.identity),
+            reference: self.echo.as_ref().map(EchoWriter::snapshot),
+        }
+    }
+
+    fn begin_packet(&mut self, packet: &[f32]) -> bool {
+        // A ready write can finish without yielding to the stop branch.
+        if self.stop.borrow().is_some() {
+            return false;
+        }
+        self.speaking = true;
+        if let Some(writer) = self.echo.as_mut() {
+            writer.push(packet);
+        }
+        true
+    }
+
+    fn stop(&mut self, reason: StopReason) -> bool {
+        // Drop the writer before reporting silence, even if the output task
+        // has not retired. Normal drain or RPC cancellation drops it with
+        // the slot under the same registry lock.
+        self.echo = None;
         self.stop.send_if_modified(|state| {
             if state.is_some() {
                 return false;
@@ -706,7 +729,7 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
         Ok(lock(&self.playbacks)?
             .get(zone_id)
             .filter(|playback| playback.speaking && playback.stop.borrow().is_none())
-            .map(|playback| playback.frame.clone()))
+            .map(ActivePlayback::snapshot))
     }
 
     /// Speech on opposite sides of a capture gap is not continuous evidence
@@ -746,7 +769,7 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
                 .is_some_and(|zone| zone.room_id == room_id)
                 || playback.stop.borrow().is_some()
                 || observed
-                    .is_some_and(|(view, _)| !Arc::ptr_eq(&view.identity, &playback.frame.identity))
+                    .is_some_and(|(view, _)| !Arc::ptr_eq(&view.identity, &playback.identity))
             {
                 continue;
             }
@@ -798,10 +821,8 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
                 token: token.to_owned(),
                 stop,
                 speaking: false,
-                frame: PlaybackFrame {
-                    identity: Arc::new(()),
-                    reference: self.barge_in_enabled.then(EchoReference::default),
-                },
+                identity: Arc::new(()),
+                echo: self.barge_in_enabled.then(EchoWriter::default),
                 capture_epoch: None,
                 detector: BargeIn::default(),
             },
@@ -884,11 +905,10 @@ impl<A: AmpTransport, P: PlaybackOutput> AudioService<A, P> {
             // A TTS chunk can be several seconds long. Advance the echo
             // reference with the actual writes, at most 40 ms ahead of ALSA.
             for packet in pcm.chunks(PLAYBACK_SAMPLE_RATE as usize / 25) {
-                if let Some(playback) = lock(&self.playbacks)?.get_mut(&spec.zone_id) {
-                    playback.speaking = true;
-                    if let Some(reference) = playback.frame.reference.as_mut() {
-                        reference.push(packet);
-                    }
+                if let Some(playback) = lock(&self.playbacks)?.get_mut(&spec.zone_id)
+                    && !playback.begin_packet(packet)
+                {
+                    return Ok(());
                 }
                 session
                     .write(packet)
@@ -1268,7 +1288,7 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
                 "playback cancellation token required",
             ));
         }
-        if let Some(playback) = lock(&self.playbacks)?.get(&request.zone_id)
+        if let Some(playback) = lock(&self.playbacks)?.get_mut(&request.zone_id)
             && playback.token == request.barge_in_token
         {
             playback.stop(StopReason::Cancelled);
@@ -2164,6 +2184,55 @@ mod tests {
         let r = f.raw_pairs.as_mut().unwrap();
         r.both_floor -= 1;
         assert!(project_coverage(full, "hf12").is_none());
+    }
+
+    #[test]
+    fn late_echo_is_visible_only_after_stop_or_retirement_and_never_crosses_streams() {
+        use crate::{dsp::FRAME_SAMPLES, echo::EchoTail};
+
+        let start = || ActivePlayback {
+            identity: Arc::new(()),
+            echo: Some(EchoWriter::default()),
+            log_id: "same".into(),
+            token: "same".into(),
+            stop: watch::channel(None).0,
+            speaking: false,
+            capture_epoch: None,
+            detector: BargeIn::default(),
+        };
+        // Two 40 ms packets at 24 kHz, with a single late pulse at 62.5 ms.
+        let mut late = [0.; 960];
+        late[540..546].fill(0.2);
+        let mut mic = [0.; FRAME_SAMPLES];
+        mic[1000..1004].fill(-0.1);
+        for reason in [None, Some(StopReason::Cancelled), Some(StopReason::BargeIn)] {
+            let mut active = start();
+            assert!(active.begin_packet(&[0.; 960]));
+            let snapshot = active.snapshot();
+            assert!(active.begin_packet(&late));
+            // Either the RPC retires during inference or stop becomes
+            // observable before the output task has retired its slot.
+            let pending = if let Some(reason) = reason {
+                assert!(active.stop(reason));
+                assert!(!active.begin_packet(&late));
+                assert!(!active.stop(StopReason::Cancelled));
+                assert_eq!(*active.stop.borrow(), Some(reason));
+                Some(active)
+            } else {
+                drop(active);
+                None
+            };
+            let mut tail = EchoTail::default();
+            assert!(!tail.matches(snapshot.reference.as_ref(), &mic));
+            assert!(tail.matches(None, &mic));
+            drop(pending);
+
+            let mut successor = start();
+            assert!(successor.begin_packet(&[0.; 960]));
+            assert!(!tail.matches(successor.snapshot().reference.as_ref(), &mic));
+            drop(successor);
+            assert!(!tail.matches(None, &mic));
+        }
     }
 
     #[test]

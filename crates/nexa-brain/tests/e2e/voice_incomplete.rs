@@ -4,12 +4,21 @@ use super::*;
 
 #[tokio::test]
 async fn a_hard_endpoint_can_only_create_a_private_row_even_when_live_voice_is_enabled() -> Result {
+    hard_endpoint(false).await
+}
+
+#[tokio::test]
+async fn negotiated_cap_levels_include_the_last_half_frame_without_admitting_speech() -> Result {
+    hard_endpoint(true).await
+}
+
+async fn hard_endpoint(cap_levels: bool) -> Result {
     let (mut h, ha, llm, events) = setup_review(false, false).await?;
     assert!(!h.config.core.audio.voice_evaluation_only);
-    denied(&h, BOOT).await?;
+    denied_with_levels(&h, BOOT, cap_levels).await?;
     private_review::private_mode(&mut h, true).await?;
     let revision = status(&mut h).await?.revision;
-    let (mut link, first) = Link::open(&h).await?;
+    let (mut link, first) = Link::open_with_levels(&h, cap_levels).await?;
     assert!(pair::incomplete::enabled(&first));
 
     // Follow the normal one-second cadence of the actual control socket.
@@ -21,6 +30,7 @@ async fn a_hard_endpoint_can_only_create_a_private_row_even_when_live_voice_is_e
             return Err("missing renewal".into());
         };
         assert!(pair::incomplete::enabled(&next));
+        assert_eq!(next.cap_levels, cap_levels);
         assert!(next.session == grant.session);
         assert!(next.incomplete_keys != grant.incomplete_keys);
         assert_eq!(next.issued_at_unix_ms, grant.issued_at_unix_ms + 1000);
@@ -34,8 +44,23 @@ async fn a_hard_endpoint_can_only_create_a_private_row_even_when_live_voice_is_e
         vad_voice_ms: 5000,
         ..Default::default()
     };
-    let msg =
-        pair::incomplete::seal(&grant, meta, &vec![0.125; 112_000]).ok_or("cannot seal fixture")?;
+    let pcm = vec![0.125; 112_000];
+    let msg = if cap_levels {
+        // Only the active mono signal crosses the socket. Channel 0 is zero
+        // for 87 frames and full scale in the remaining 40 ms of the clip.
+        let mut other = vec![0_i16; pcm.len()];
+        other[87 * 1280..].fill(i16::MIN);
+        let sum = other
+            .iter()
+            .map(|s| u64::from(s.unsigned_abs()).pow(2))
+            .sum::<u64>();
+        assert_eq!(sum, 640 << 30);
+        let live = u64::try_from(pcm.len())? * 4096_u64.pow(2);
+        pair::incomplete::seal_with_levels(&grant, meta, &pcm, Some((1, [sum, live])))
+    } else {
+        pair::incomplete::seal(&grant, meta, &pcm)
+    }
+    .ok_or("cannot seal fixture")?;
     for _ in 0..2 {
         link.outgoing
             .send(ReviewFrame {
@@ -56,13 +81,30 @@ async fn a_hard_endpoint_can_only_create_a_private_row_even_when_live_voice_is_e
     .await??;
     assert_eq!(pending.as_array().map(Vec::len), Some(1));
     assert_eq!(pending[0]["kind"], "incomplete");
+    assert!(pending[0]["evaluation"].get("cap_levels").is_none());
     assert!(pending[0]["evaluation"].get("primary_status").is_none());
     assert!(pending[0].get("channels").is_none());
     assert!(pending[0]["text"].is_null());
     assert_eq!(pending[0]["admitted"], false);
     assert_eq!(pending[0]["duration_ms"], 7000);
     assert_eq!(pending[0]["evaluation"]["vad_voice_ms"], 5000);
-    drop(link);
+    if cap_levels {
+        // Drain the stream in order. Dropping the whole client after the first
+        // row could cancel the queued duplicate before it reaches ingress.
+        drop(link.outgoing);
+        timeout(WAIT, async {
+            while let Some(message) = link.incoming.message().await? {
+                let Some(Directive::Grant(next)) = message.body else {
+                    return Err("unexpected paired request for a discarded clip".into());
+                };
+                assert!(next.cap_levels);
+            }
+            Result::Ok(())
+        })
+        .await??;
+    } else {
+        drop(link);
+    }
     for mode in [
         SttMode::Ambient,
         SttMode::Review,
@@ -114,6 +156,10 @@ async fn a_hard_endpoint_can_only_create_a_private_row_even_when_live_voice_is_e
         );
     }
     assert!(!done.to_string().contains(&msg.utterance_id));
+    assert!(row["evaluation"].get("cap_levels").is_none());
+    if cap_levels {
+        check_levels(&mut h, &revision, &msg.utterance_id, row).await?;
+    }
     assert!(h.tail.requests.lock().await.is_empty());
     let status_before = status(&mut h).await?;
     assert_eq!(
@@ -128,4 +174,70 @@ async fn a_hard_endpoint_can_only_create_a_private_row_even_when_live_voice_is_e
     private_review::assert_closed(&mut h, &revision).await;
     assert_eq!(status(&mut h).await?.saved_requests, 0);
     quiet(h, ha, llm, events).await
+}
+
+async fn check_levels(h: &mut Harness, revision: &str, id: &str, row: &Value) -> Result {
+    let mut query = json!({
+        "view":"private_review", "revision":revision, "room_id":"living", "before":0,
+        "quality_reasons":true, "channel_timing":true, "trial_voice":true,
+        "turn_signals":true, "voice_bounds":true, "signal_bands":true, "literal_probe":true
+    });
+    let mut request = v1::VoiceCaptureQueryRequest {
+        actor: Some(reviewer()),
+        query_json: query.to_string(),
+    };
+    let previous = private_review::fetch(h, request.clone()).await?;
+    for field in ["cap_levels", "ch0_dbfs", "ch1_dbfs"] {
+        assert!(!previous.payload_json.contains(field));
+    }
+    let mut previous: Value = serde_json::from_str(&previous.payload_json)?;
+    assert!(row["index"].as_u64().is_some_and(|n| n > 0));
+    for key in ["index", "at_ms", "kind", "duration_ms", "admitted"] {
+        assert_eq!(previous["rows"][0][key], row[key]);
+    }
+
+    query["cap_levels"] = json!(true);
+    request.query_json = query.to_string();
+    for permission in [
+        P::AdminManage,
+        P::ConversationsRead,
+        P::VoicesRead,
+        P::VoicesReview,
+    ] {
+        let mut limited = request.clone();
+        limited
+            .actor
+            .as_mut()
+            .ok_or("missing fixture actor")?
+            .permissions
+            .retain(|p| *p != permission as i32);
+        assert_eq!(
+            private_review::fetch(h, limited)
+                .await
+                .err()
+                .map(|e| e.code()),
+            Some(Code::PermissionDenied)
+        );
+    }
+    let reply = private_review::fetch(h, request).await?;
+    assert!(!reply.payload_json.contains(id));
+    let page: Value = serde_json::from_str(&reply.payload_json)?;
+    assert_eq!(reply.payload_json, page.to_string());
+    assert_eq!(page["rows"].as_array().map(Vec::len), Some(1));
+    let measured = &page["rows"][0];
+    assert!(measured.get("channels").is_none());
+    assert!(measured["signal_trials"].get("other_neutral").is_none());
+    // Only the monotonic part of the expiry can advance between these reads.
+    let prior = &mut previous["rows"][0];
+    let before = prior["expires_at"]
+        .as_u64()
+        .ok_or("missing previous expiry")?;
+    let after = measured["expires_at"]
+        .as_u64()
+        .ok_or("missing current expiry")?;
+    assert!(after > u64::try_from(h.clock.now())? / 1000 && after <= before);
+    prior["expires_at"] = json!(after);
+    prior["evaluation"]["cap_levels"] = json!({"live":1, "ch0_dbfs":-22, "ch1_dbfs":-18});
+    assert_eq!(page, previous);
+    Ok(())
 }

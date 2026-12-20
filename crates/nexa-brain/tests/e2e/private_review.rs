@@ -53,7 +53,7 @@ fn query(revision: &str, room: &str) -> v1::VoiceCaptureQueryRequest {
 // Parallel UDS fixtures have independent Brain instances in one process.
 // Respect the two global workers in control/memory.rs. Coordinate the
 // readers, never retry a denial or alter the service's resource limit.
-async fn fetch(
+pub(super) async fn fetch(
     h: &mut Harness,
     request: v1::VoiceCaptureQueryRequest,
 ) -> std::result::Result<v1::VoiceCaptureQueryResponse, Box<tonic::Status>> {

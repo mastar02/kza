@@ -15,6 +15,9 @@ use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::{Channel, Endpoint, Server};
 use tower::service_fn;
 
+#[path = "playback/in_flight.rs"]
+mod in_flight;
+
 type ServerTask = JoinHandle<Result<(), tonic::transport::Error>>;
 type Mic = mpsc::Sender<Option<Vec<f32>>>;
 

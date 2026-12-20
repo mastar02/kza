@@ -1,7 +1,7 @@
 //! HF12. Independent of the float watchdog, on the very same verified
 //! stereo fragments. Only coarse counts for a complete pair cross the ring.
 
-use super::{FRAME_SAMPLES, Floor, Frame};
+use super::{FRAME_SAMPLES, Floor, Frame, HalfEnergy};
 use std::fmt;
 use zeroize::Zeroizing;
 
@@ -69,6 +69,7 @@ pub(super) struct Meter {
     samples: usize,
     sum: Zeroizing<[i32; 2]>,
     previous: [u64; 2],
+    half: [u64; 2],
     magnitude: [u16; 2],
     channels: [Channel; 2],
 }
@@ -95,6 +96,11 @@ impl Meter {
         if !self.samples.is_multiple_of(BLOCK) {
             return;
         }
+        // Frame::add always stops at every 320-sample boundary, even
+        // when the USB fragment crosses the midpoint. Reuse the raw sums.
+        if self.samples == FRAME_SAMPLES / 2 {
+            self.half = energy;
+        }
         for (i, channel) in self.channels.iter_mut().enumerate() {
             // N² times the variance. Cauchy bounds the subtrahend by
             // the first term, even for constant i16::MIN. No division,
@@ -109,7 +115,7 @@ impl Meter {
         self.previous = energy;
     }
 
-    pub(super) fn finish(mut self) -> Option<Reading> {
+    pub(super) fn finish(mut self) -> Option<(Reading, HalfEnergy)> {
         if self.samples != FRAME_SAMPLES {
             return None;
         }
@@ -120,7 +126,7 @@ impl Meter {
                 _ => S16Floor::Above,
             };
         }
-        Some(Reading(self.channels))
+        Some((Reading(self.channels), HalfEnergy(self.half)))
     }
 }
 

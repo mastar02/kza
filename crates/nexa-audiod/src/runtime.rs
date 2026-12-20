@@ -43,6 +43,7 @@ mod lab_verifier;
 mod late_prefix;
 mod onset_debt;
 mod prefix_time;
+mod primary_continuity;
 #[cfg(test)]
 mod probe_queue;
 pub(crate) mod reset;
@@ -345,8 +346,12 @@ impl CaptureGate {
         Box::new(move || gate.epoch() == Some(epoch))
     }
 
+    fn stopping(&self) -> bool {
+        *self.shutdown.borrow() || *self.room_closed.borrow()
+    }
+
     fn epoch(&self) -> Option<u64> {
-        if *self.shutdown.borrow() || *self.room_closed.borrow() {
+        if self.stopping() {
             return None;
         }
         running_epoch(&self.status.borrow())
@@ -1027,25 +1032,42 @@ fn quiet_level(occupied: bool, speech: f32, rms: f32) -> bool {
 }
 
 fn continuous_prefix(history: &VecDeque<PrerollFrame>, start: usize) -> bool {
-    let mut frames = history.range(start..).map(|(_, _, stamp)| *stamp);
+    consecutive(
+        history
+            .range(start..)
+            .map(|(_, _, stamp)| stamp.map(|s| (s.index, s.bound))),
+    )
+}
+
+fn consecutive(mut frames: impl Iterator<Item = Option<(u64, AmbientStamp)>>) -> bool {
     let Some(Some(first)) = frames.next() else {
         return false;
     };
     let mut last = first;
     frames.all(|origin| {
         let Some(next) = origin else { return false };
-        let valid = last.index.checked_add(1) == Some(next.index)
-            && next.bound.accepts(last.bound)
-            && next.bound.same_clock(first.bound);
+        let valid = last.0.checked_add(1) == Some(next.0)
+            && next.1.accepts(last.1)
+            && next.1.same_clock(first.1);
         last = next;
         valid
     })
 }
 
+#[cfg(test)]
+fn wake_preroll_start(history: &VecDeque<PrerollFrame>, speaking: bool, floor: f32) -> usize {
+    primary_preroll_start(history, speaking, floor, |_| false)
+}
+
 /// Keep a connected onset that crosses the usual 1.2 s boundary. Work
 /// backwards from the current word, never from the oldest available frame.
 /// Discard everything before the quiet gap, including previous speech.
-fn wake_preroll_start(history: &VecDeque<PrerollFrame>, speaking: bool, floor: f32) -> usize {
+fn primary_preroll_start(
+    history: &VecDeque<PrerollFrame>,
+    speaking: bool,
+    floor: f32,
+    confirmed_handoff: impl FnOnce(usize) -> bool,
+) -> usize {
     let boundary = history.len().saturating_sub(WAKE_PREROLL_FRAMES);
     if speaking
         || history.len() < WAKE_HISTORY_FRAMES
@@ -1102,7 +1124,7 @@ fn wake_preroll_start(history: &VecDeque<PrerollFrame>, speaking: bool, floor: f
         .count();
     if lead >= ONSET_GAP && first - lead < fallback {
         let extra = first - lead;
-        if continuous_prefix(history, extra) {
+        if continuous_prefix(history, extra) || confirmed_handoff(extra) {
             return extra;
         }
         // Never take away an existing live onset because review metadata
@@ -1733,6 +1755,7 @@ struct AmbientClock {
     generation: Option<u64>,
     frame: u64,
     bounds: VecDeque<(u64, AmbientStamp)>,
+    primary: primary_continuity::PrimaryContinuity,
 }
 
 impl AmbientClock {
@@ -1746,26 +1769,40 @@ impl AmbientClock {
             generation,
             frame: 0,
             bounds,
+            primary: primary_continuity::PrimaryContinuity::default(),
         }
     }
 
     fn reset(&mut self, consumer: &CaptureConsumer, filled: usize) {
-        self.span = self.span.wrapping_add(1);
-        self.bounds.clear();
-        let stamp = AmbientStamp::now();
-        self.mark(stamp, consumer, filled);
+        self.primary = primary_continuity::PrimaryContinuity::default();
+        self.restart(self.snapshot(AmbientStamp::now(), consumer, filled));
     }
 
-    fn mark(&mut self, mut stamp: AmbientStamp, consumer: &CaptureConsumer, filled: usize) {
+    fn renew(&mut self, consumer: &CaptureConsumer, filled: usize) {
+        let edge = self.snapshot(AmbientStamp::now(), consumer, filled);
+        self.primary
+            .remember(self.frame, edge.0, edge.1, &self.bounds);
+        self.restart(edge);
+    }
+
+    fn restart(&mut self, edge: (u64, AmbientStamp)) {
+        self.span = self.span.wrapping_add(1);
+        self.bounds.clear();
+        self.bounds.push_back(edge);
+    }
+
+    fn snapshot(
+        &self,
+        mut stamp: AmbientStamp,
+        consumer: &CaptureConsumer,
+        filled: usize,
+    ) -> (u64, AmbientStamp) {
         // Read the source bound *before* the ring tail. If a read completed
         // concurrently, either the stamp includes it or the tail covers it.
         stamp.source_bound_ms = stamp.source_bound_ms.min(consumer.source_bound());
         let pending = filled + consumer.pending_samples();
         let through = self.frame + pending.div_ceil(FRAME_SAMPLES) as u64;
-        if self.bounds.len() == CAPTURE_RING_FRAMES + 2 {
-            self.bounds.pop_front();
-        }
-        self.bounds.push_back((through, stamp));
+        (through, stamp)
     }
 
     fn probe(
@@ -1807,7 +1844,9 @@ impl AmbientClock {
             .is_some_and(|(_, last)| !now.accepts(*last))
         {
             self.bounds.clear();
+            self.primary = primary_continuity::PrimaryContinuity::default();
         }
+        self.primary.finish(self.frame, now);
         let start = self
             .bounds
             .iter()
@@ -1817,7 +1856,11 @@ impl AmbientClock {
             .filter(|stamp| now.accepts(*stamp));
         // Take the clock reading before checking occupancy. A concurrent push
         // can only make the boundary more conservative.
-        self.mark(now, consumer, 0);
+        let edge = self.snapshot(now, consumer, 0);
+        if self.bounds.len() == CAPTURE_RING_FRAMES + 2 {
+            self.bounds.pop_front();
+        }
+        self.bounds.push_back(edge);
         start
     }
 }
@@ -2194,7 +2237,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     }
                     ambient_history = AmbientHistory::default();
                     ambient_clock.generation = next;
-                    ambient_clock.reset(&consumer, filled);
+                    ambient_clock.renew(&consumer, filled);
                 }
                 continue;
             }
@@ -2731,6 +2774,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         if let Some((mut endpoint, mut recording, mut claim)) = current.take() {
             let remaining = endpoint.remaining().as_millis() as usize * SAMPLE_RATE as usize / 1000;
             let used = remaining.min(frame.len());
+            let cap = incomplete::Tail::capture(&recording, used, origin.as_ref(), &ambient_clock);
             recording.append_stamped(&frame[..used], origin);
             claim.observe_frame_at(rms, speech, endpoint.level_threshold(), Some(frame_time));
             // A second peak can keep a just-started word intact. It cannot
@@ -2833,9 +2877,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 // utterance, change its outcome or run the verifier here.
                 if decision == EndpointDecision::IncompleteAtMax
                     && let Some(source) = registration
-                    && gate.epoch() == Some(epoch)
-                    && ambient_clock.generation.is_some()
-                    && ambient_clock.demand.borrow().generation() == ambient_clock.generation
+                    && !gate.stopping()
+                    && let Some(audience) = crate::paired::Audience::observe(
+                        epoch,
+                        &gate.status,
+                        ambient_clock.generation,
+                        &ambient_clock.demand,
+                    )
                     && let Some(clip) = incomplete.rejected(
                         &recording,
                         &endpoint,
@@ -2845,6 +2893,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         AmbientStamp::now(),
                     )
                 {
+                    let mut clip = clip.with_cap(cap, &ambient_clock);
+                    clip.audience = Some(audience);
                     let _ = source.review_incomplete(clip);
                 }
             }
@@ -2869,7 +2919,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let (floor, source_scale) = noise.floor_and_source_scale();
             // Endpoint evidence always comes from the original 15-frame window.
             let boundary = preroll.len().saturating_sub(WAKE_PREROLL_FRAMES);
-            let start = wake_preroll_start(&preroll, speaking, floor);
+            let start = primary_preroll_start(&preroll, speaking, floor, |from| {
+                ambient_clock
+                    .primary
+                    .confirms(&preroll, from, ambient_clock.frame)
+            });
             // Only a proved late trigger, already past the loud syllable,
             // may bring earlier energy to a normal multi-room election.
             let voiced_level = late_voice_level(

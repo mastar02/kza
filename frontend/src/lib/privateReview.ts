@@ -67,8 +67,9 @@ const trialVoiceKeys = ['frames', 'voiced', 'strong', 'longest'] as const
 const boundKeys = ['first', 'last', 'first_strong', 'last_strong'] as const
 const bandFields = new Set(['signal_bands', 'bands'])
 const literalFields = new Set(['literal_probe', 'label', 'band'])
+const capFields = new Set(['cap_levels', 'ch0_dbfs', 'ch1_dbfs'])
 const privateTrialFields = new Set(['signal_trials', 'turn_signals', 'trial_voice', ...trialVoiceKeys,
-  'voice_bounds', 'bounds', ...boundKeys, ...bandFields, ...literalFields])
+  'voice_bounds', 'bounds', ...boundKeys, ...bandFields, ...literalFields, ...capFields])
 type TrialVoice = Record<typeof trialVoiceKeys[number], number> & {
   bounds?: Record<typeof boundKeys[number], number>
 }
@@ -106,6 +107,7 @@ export type SignalReading =
 type OtherReading = SignalReading & { paired_windows?: PairWindows; channel_timing?: ChannelTiming }
 type SignalTrials = Record<'neutral' | 'peak' | 'hp100', SignalReading> & { other_neutral?: OtherReading }
 export type SignalSlot = keyof SignalTrials
+type CapLevels = { live: 0 | 1; ch0_dbfs: number | null; ch1_dbfs: number | null }
 type DbPair = [number | null, number | null]
 type ChannelLevels = { voice: DbPair; background: DbPair }
 type ChannelCard = {
@@ -121,6 +123,7 @@ type Evaluation = {
   third_quality?: QualityCode
   origin?: Origin
   vad_voice_ms?: number
+  cap_levels?: CapLevels
   replay?: Replay
   rate_replay?: RateReplay
   literal_probe?: LiteralProbe
@@ -446,6 +449,19 @@ function literalProbe(value: unknown, duration: number): LiteralProbe {
   throw new Error('Invalid private phrase measurement')
 }
 
+// Both keys are required even in digital silence. The levels cover the
+// whole capped interval, independently of any later comparison or replay.
+function capLevels(value: unknown): CapLevels {
+  const r = record(value)
+  const db = (v: unknown): v is number | null => v === null ||
+    (typeof v === 'number' && Number.isInteger(v) && !Object.is(v, -0) && v >= -141 && v <= 0)
+  if (!r || !exact(r, ['live', 'ch0_dbfs', 'ch1_dbfs']) ||
+      (r.live !== 0 && r.live !== 1) || Object.is(r.live, -0) || !db(r.ch0_dbfs) || !db(r.ch1_dbfs)) {
+    throw new Error('Invalid private capture levels')
+  }
+  return { live: r.live, ch0_dbfs: r.ch0_dbfs, ch1_dbfs: r.ch1_dbfs }
+}
+
 function replay(value: unknown, duration: number): Replay {
   const r = record(value)
   const frame = (n: unknown): n is number => positive(n) && n % 80 === 0 && n / 80 <= Math.ceil(duration / 80) + 10
@@ -480,7 +496,7 @@ function evaluation(value: unknown, original: string | null, alternative: string
     }
   }
   if (e && Object.hasOwn(e, 'origin')) keys.push('origin')
-  const cap: Pick<Evaluation, 'vad_voice_ms'> = {}
+  const cap: Pick<Evaluation, 'vad_voice_ms' | 'cap_levels'> = {}
   if (kind === 'incomplete') {
     if (!keys.includes('origin') || e?.origin !== 'incomplete' || !positive(e.vad_voice_ms) ||
         e.vad_voice_ms < 240 || e.vad_voice_ms > 5000 || e.vad_voice_ms % 40 !== 0) {
@@ -488,6 +504,10 @@ function evaluation(value: unknown, original: string | null, alternative: string
     }
     keys.push('vad_voice_ms')
     cap.vad_voice_ms = e.vad_voice_ms
+    if (Object.hasOwn(e, 'cap_levels')) {
+      keys.push('cap_levels')
+      cap.cap_levels = capLevels(e.cap_levels)
+    }
   }
   if (e && Object.hasOwn(e, 'primary_status')) {
     if (!keys.includes('origin') || kind === 'conversation' || kind === 'incomplete' || admitted !== false ||
@@ -825,16 +845,20 @@ const signalBandDetails = Object.freeze({
   quality_reasons: true, channel_timing: true, trial_voice: true, turn_signals: true,
   voice_bounds: true, signal_bands: true,
 })
-export const privateReviewDetails = Object.freeze({ ...signalBandDetails, literal_probe: true })
+const literalDetails = Object.freeze({ ...signalBandDetails, literal_probe: true })
+export const privateReviewDetails = Object.freeze({ ...literalDetails, cap_levels: true })
 
 export function privatePage(items: readonly unknown[], room: string, revision: string, before: number,
-  details?: typeof signalBandDetails | typeof privateReviewDetails): PrivatePage {
+  details?: typeof signalBandDetails | typeof literalDetails | typeof privateReviewDetails): PrivatePage {
   if (!room || !revision || items.length > 24 || !Number.isSafeInteger(before) || before < 0) throw new Error('Invalid page')
   const withLiteral = details && Object.hasOwn(details, 'literal_probe')
+  const withCap = details && Object.hasOwn(details, 'cap_levels')
+  const expected = withCap ? privateReviewDetails : withLiteral ? literalDetails : signalBandDetails
   if (details === undefined) rejectTrialFields(items, bandFields)
-  else if (!record(details) || !exact(details, Object.keys(withLiteral ? privateReviewDetails : signalBandDetails)) ||
+  else if (!record(details) || !exact(details, Object.keys(expected)) ||
     !Object.values(details).every(flag => flag === true)) throw new Error('Invalid private capabilities')
   if (!withLiteral) rejectTrialFields(items, literalFields)
+  if (!withCap) rejectTrialFields(items, capFields)
   let cursor = before || Number.MAX_SAFE_INTEGER
   let older = 0
   const rows = items.map((item, i): PrivateRow => {

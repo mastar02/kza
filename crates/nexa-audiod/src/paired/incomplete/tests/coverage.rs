@@ -186,8 +186,9 @@ fn an_expiry_and_reconnect_on_the_same_subscription_cannot_restore_a_block() {
 #[test]
 fn renewal_preserves_a_block_and_reports_do_not_borrow_the_submission_locks() {
     let mut c = Case::new();
-    let (_state, capture) = watch::channel(running());
-    let (_tx, demand) = watch::channel(AmbientDemand::for_test(3));
+    // The submission below must observe the same watches as the session.
+    let capture = c.status.subscribe();
+    let demand = c.audience.subscribe();
     let listener = authorize(&mut c, capture);
     for n in 1..=782 {
         if n == 510 {

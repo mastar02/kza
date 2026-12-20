@@ -50,6 +50,11 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
         // against all subsets, including both incompatible acoustic options.
         let mut literal = body.clone();
         literal["literal_probe"] = json!(true);
+        let mut gap = body.clone();
+        gap["cap_levels"] = json!(true);
+        assert!(take_panel(&mut gap).is_err());
+        let mut capped = literal.clone();
+        capped["cap_levels"] = json!(true);
         if mask == (1 << 10) - 1 {
             for bad in [
                 Value::Null,
@@ -60,8 +65,13 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
                 json!([true]),
             ] {
                 let mut invalid = literal.clone();
-                invalid["literal_probe"] = bad;
+                invalid["literal_probe"] = bad.clone();
                 assert!(take_panel(&mut invalid).is_err());
+                for key in ["literal_probe", "cap_levels"] {
+                    let mut invalid = capped.clone();
+                    invalid[key] = bad.clone();
+                    assert!(take_panel(&mut invalid).is_err());
+                }
             }
             assert_eq!(take_panel(&mut literal).ok(), Some(Panel::LiteralProbe));
             assert_eq!(literal, bare);
@@ -72,8 +82,13 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
             }
             expected["literal_probe"] = json!(true);
             assert_eq!(Panel::LiteralProbe.rpc(&literal), expected.to_string());
+            assert_eq!(take_panel(&mut capped).ok(), Some(Panel::CapLevels));
+            assert_eq!(capped, bare);
+            expected["cap_levels"] = json!(true);
+            assert_eq!(Panel::CapLevels.rpc(&capped), expected.to_string());
         } else {
             assert!(take_panel(&mut literal).is_err());
+            assert!(take_panel(&mut capped).is_err());
         }
         let Ok(panel) = take_panel(&mut body) else {
             assert!(!(mask + 1).is_power_of_two());

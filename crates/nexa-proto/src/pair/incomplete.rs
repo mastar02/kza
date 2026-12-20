@@ -106,10 +106,47 @@ fn context(grant: &ReviewGrant, msg: &ReviewIncomplete) -> Option<Zeroizing<Vec<
 
 /// Encrypt exact hardware S16 samples without resampling, padding or
 /// trimming. The caller enforces a single use per renewal and room.
-pub fn seal(
+pub fn seal(grant: &ReviewGrant, meta: ReviewIncomplete, pcm: &[f32]) -> Option<ReviewIncomplete> {
+    seal_with_levels(grant, meta, pcm, None)
+}
+
+// Null energy has its own encoding. Otherwise 1 + rounded attenuation
+// in dBFS fits in 1..=142 for these exact S16 lengths, even at one LSB.
+fn level(sum: u64, samples: u32) -> Option<u8> {
+    let scale = u64::from(samples) << 30;
+    if scale == 0 || sum > scale {
+        return None;
+    }
+    Some(if sum == 0 {
+        0
+    } else {
+        1 + (10.0 * (scale as f64 / sum as f64).log10()).round() as u8
+    })
+}
+
+fn measured(
+    samples: u32,
+    live_sum: u64,
+    (live, sums): (u8, [u64; 2]),
+) -> Option<Zeroizing<[u8; 3]>> {
+    if *sums.get(usize::from(live))? != live_sum {
+        return None;
+    }
+    Some(Zeroizing::new([
+        live,
+        level(sums[0], samples)?,
+        level(sums[1], samples)?,
+    ]))
+}
+
+/// Optional energy over exactly the original clip, in physical channel
+/// order. An unavailable measurement cannot veto an eligible mono signal.
+/// The negotiated flag is bound by the existing grant authentication.
+pub fn seal_with_levels(
     grant: &ReviewGrant,
     mut meta: ReviewIncomplete,
     pcm: &[f32],
+    energy: Option<(u8, [u64; 2])>,
 ) -> Option<ReviewIncomplete> {
     if meta.samples != 0
         || meta.issued_at_unix_ms != 0
@@ -132,32 +169,84 @@ pub fn seal(
         &aad,
         &meta.exchange_key,
     )?;
-    let mut bytes = Zeroizing::new(Vec::with_capacity(pcm.len() * 2));
+    let mut bytes = Zeroizing::new(Vec::with_capacity(pcm.len() * 2 + 3));
+    let mut live_sum = 0_u64;
     for &sample in pcm {
         let s16 = (sample * 32768.0) as i16;
         if (f32::from(s16) / 32768.0).to_bits() != sample.to_bits() {
             return None;
         }
+        live_sum += u64::from(s16.unsigned_abs()).pow(2);
         bytes.extend_from_slice(&s16.to_le_bytes());
+    }
+    if grant.cap_levels
+        && let Some(levels) = energy.and_then(|m| measured(meta.samples, live_sum, m))
+    {
+        bytes.extend_from_slice(&*levels);
     }
     meta.body = seal_body(key, &aad, bytes)?;
     Some(meta)
+}
+
+/// Decrypted only after the original one-use exchange. Never pass the
+/// three level bytes to an audio consumer. No clone or serialization.
+pub struct Opened {
+    pub pcm: Zeroizing<Vec<u8>>,
+    pub levels: Option<Zeroizing<[u8; 3]>>,
+}
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[private review]")
+    }
 }
 
 impl Keys {
     /// The associated metadata is trusted only after authentication. A
     /// failed decryption consumes the selected private key as well.
     pub fn open(&mut self, msg: &mut ReviewIncomplete) -> Option<Zeroizing<Vec<u8>>> {
+        self.open_with_levels(msg).map(|value| value.pcm)
+    }
+
+    /// The optional trailer is inside the authenticated ciphertext. Legacy
+    /// grants accept precisely the original number of bytes.
+    pub fn open_with_levels(&mut self, msg: &mut ReviewIncomplete) -> Option<Opened> {
         let body = std::mem::take(&mut msg.body);
         let i = slot(&self.grant, msg)?;
         let private = self.private.get_mut(i)?.take()?;
         let len = msg.samples as usize * 2;
-        if body.len() != len + aead::CHACHA20_POLY1305.tag_len() {
+        let size = body.len().checked_sub(aead::CHACHA20_POLY1305.tag_len())?;
+        if size != len && (!self.grant.cap_levels || size != len + 3) {
             return None;
         }
         let aad = context(&self.grant, msg)?;
         let key = derive(PURPOSE, private, &msg.exchange_key, &aad, &msg.exchange_key)?;
-        open_body(key, &aad, body, len)
+        let mut pcm = open_body(key, &aad, body, size)?;
+        let levels = if size == len {
+            None
+        } else {
+            let trailer: Zeroizing<[u8; 3]> = Zeroizing::new(pcm[len..].try_into().ok()?);
+            let max = level(1, msg.samples)?;
+            let active = pcm[..len]
+                .chunks_exact(2)
+                .map(|b| {
+                    let sample = i16::from_le_bytes([b[0], b[1]]);
+                    u64::from(sample.unsigned_abs()).pow(2)
+                })
+                .sum();
+            if trailer[0] > 1
+                || trailer[1] > max
+                || trailer[2] > max
+                || trailer[1 + usize::from(trailer[0])] != level(active, msg.samples)?
+            {
+                return None;
+            }
+            use zeroize::Zeroize;
+            pcm[len..].zeroize();
+            pcm.truncate(len);
+            Some(trailer)
+        };
+        Some(Opened { pcm, levels })
     }
 }
 

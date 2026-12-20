@@ -17,10 +17,12 @@ const row = (literal_probe: unknown, duration_ms = 2000) =>
 const read = (...rows: unknown[]) => privatePage(rows, 'fixture', 'revision', 0, privateReviewDetails)
 
 describe('private whole-phrase comparison', () => {
-  it('requires the explicit final capability and leaves both earlier projections unchanged', () => {
-    const { literal_probe, ...previous } = privateReviewDetails
+  it('requires the explicit literal capability and leaves both earlier projections unchanged', () => {
+    const { cap_levels: _, ...literal } = privateReviewDetails
+    const { literal_probe, ...previous } = literal
     expect(literal_probe).toBe(true)
-    expect(Object.keys(privateReviewDetails).slice(-2)).toEqual(['signal_bands', 'literal_probe'])
+    expect(Object.keys(literal).slice(-2)).toEqual(['signal_bands', 'literal_probe'])
+    expect(privatePage([row(result)], 'fixture', 'revision', 0, literal)).toEqual(read(row(result)))
     const old = { ...base, evaluation: response }
     for (const details of [undefined, previous]) {
       const decode = (entry: unknown) => privatePage([entry], 'fixture', 'revision', 0, details)

@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "channels/grant_prefix.rs"]
+mod grant_prefix;
+
 struct StereoSource {
     active: usize,
     blocks: mpsc::Receiver<([i16; 2], usize)>,

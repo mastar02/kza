@@ -2,13 +2,15 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 use crate::{
-    paired::{Hub, Window},
+    paired::{Hub, Window, Witness},
     ring::capture_ring,
 };
 use futures_util::{FutureExt, StreamExt};
+use nexa_proto::v1::{CaptureControlStatus, CapturePhase};
 use std::pin::Pin;
 
 mod coverage;
+mod levels;
 
 type Output = Pin<Box<dyn Stream<Item = ReviewFrame> + Send>>;
 
@@ -21,6 +23,10 @@ struct Case {
     live: Arc<AtomicBool>,
     end: AmbientStamp,
     pcm: Vec<f32>,
+    levels: bool,
+    status: watch::Sender<CaptureControlStatus>,
+    listener: Witness,
+    audience: watch::Sender<crate::grpc::AmbientDemand>,
 }
 
 fn prior(mut now: AmbientStamp, ms: u64) -> AmbientStamp {
@@ -38,7 +44,14 @@ impl Case {
         let (tx, rx) = mpsc::channel(1);
         let live = Arc::new(AtomicBool::new(true));
         let witness = live.clone();
-        let (sink, output) = outgoing(rx, move || witness.load(Ordering::Acquire));
+        let (mut sink, output) = outgoing(rx, move || witness.load(Ordering::Acquire));
+        let listener = Witness(Arc::new(AtomicBool::new(true)));
+        let (status, state) = watch::channel(CaptureControlStatus {
+            phase: CapturePhase::Running.into(),
+            revision: 42,
+            ..Default::default()
+        });
+        sink.scope = Some(Scope::new(listener.clone(), state));
         let mut window = Window::new(hub, 42);
         window.incomplete = Some(sink);
         Self {
@@ -50,12 +63,17 @@ impl Case {
             live,
             end: AmbientStamp::now(),
             pcm: vec![0.125; 7_000 * 16],
+            levels: false,
+            status,
+            listener,
+            audience: watch::channel(crate::grpc::AmbientDemand::for_test(3)).0,
         }
     }
 
     fn grant(&self, ms_ago: u64) -> ReviewGrant {
         ReviewGrant {
             capture_epoch: Some(42),
+            cap_levels: self.levels,
             issued_at_unix_ms: self.end.unix_ms - ms_ago,
             since_unix_ms: self.end.unix_ms - 12_000,
             session: vec![7; 16],
@@ -90,6 +108,13 @@ impl Case {
             captured: self.end.unix_ms - 5_000,
             vad_voice_ms: 240,
             pcm: &self.pcm,
+            audience: Audience::observe(
+                42,
+                &self.status.subscribe(),
+                Some(3),
+                &self.audience.subscribe(),
+            ),
+            energy: None,
         }
     }
 

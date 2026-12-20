@@ -34,6 +34,7 @@ pub(super) enum Panel {
     VoiceBounds,
     SignalBands,
     LiteralProbe,
+    CapLevels,
     AcousticOnly,
     CommandOrigin,
 }
@@ -64,7 +65,11 @@ impl Panel {
     }
 
     fn supports_signal_bands(self) -> bool {
-        self.acoustic() || matches!(self, Self::SignalBands | Self::LiteralProbe)
+        self.acoustic() || self == Self::SignalBands || self.supports_literal_probe()
+    }
+
+    fn supports_literal_probe(self) -> bool {
+        matches!(self, Self::LiteralProbe | Self::CapLevels)
     }
 
     /// The four original capabilities only affect the Web projection.
@@ -90,8 +95,11 @@ impl Panel {
         if self.supports_signal_bands() {
             body["signal_bands"] = json!(true);
         }
-        if self == Self::LiteralProbe {
+        if self.supports_literal_probe() {
             body["literal_probe"] = json!(true);
+        }
+        if self == Self::CapLevels {
+            body["cap_levels"] = json!(true);
         }
         if self.acoustic() {
             body["acoustic_only"] = json!(true);
@@ -128,12 +136,19 @@ pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
             _ => return Err(INVALID),
         }
     }
-    // Literal comparisons and acoustic-only reviews branch at SignalBands.
-    match fields.remove("literal_probe") {
-        None => Ok(current),
-        Some(Value::Bool(true)) if current == Panel::SignalBands => Ok(Panel::LiteralProbe),
-        _ => Err(INVALID),
+    // The transcription branch starts at SignalBands, never on either
+    // acoustic-only panel. Each extension requires its immediate predecessor.
+    for (name, required, panel) in [
+        ("literal_probe", Panel::SignalBands, Panel::LiteralProbe),
+        ("cap_levels", Panel::LiteralProbe, Panel::CapLevels),
+    ] {
+        match fields.remove(name) {
+            None => {}
+            Some(Value::Bool(true)) if current == required => current = panel,
+            _ => return Err(INVALID),
+        }
     }
+    Ok(current)
 }
 
 /// No search text, room or revision may go in a URL. Check the actual RPC
@@ -239,6 +254,28 @@ impl Replay {
 struct LiteralProbe {
     label: u8,
     band: u8,
+}
+
+// Measured at the duration cap, independently of later model responses.
+// Both channels are required. Only an explicit null means digital zero.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct CapLevels {
+    live: u8,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    ch0_dbfs: Option<i16>,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    ch1_dbfs: Option<i16>,
+}
+
+impl CapLevels {
+    fn valid(&self) -> bool {
+        self.live <= 1
+            && [self.ch0_dbfs, self.ch1_dbfs]
+                .into_iter()
+                .flatten()
+                .all(|db| (-141..=0).contains(&db))
+    }
 }
 
 // Indices are one-based in the emitted view, after its own silent prefix.
@@ -435,6 +472,8 @@ struct Evaluation {
     rate_replay: Option<RateReplay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     literal_probe: Option<LiteralProbe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cap_levels: Option<CapLevels>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     first: Option<Guess>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
@@ -471,10 +510,15 @@ impl Evaluation {
                 .as_ref()
                 .is_none_or(|rates| self.replay.is_some() && rates.valid(row.duration_ms))
             && self.literal_probe.as_ref().is_none_or(|probe| {
-                panel == Panel::LiteralProbe
+                panel.supports_literal_probe()
                     && self.rate_replay.is_some()
                     && (320..=7000).contains(&row.duration_ms)
                     && matches!((probe.label, probe.band), (0, 0) | (1..=4, 1..=3))
+            })
+            && self.cap_levels.as_ref().is_none_or(|levels| {
+                panel == Panel::CapLevels
+                    && matches!(self.origin, Origin::Incomplete)
+                    && levels.valid()
             })
             && [
                 (&self.first, &row.text),
@@ -534,9 +578,9 @@ impl Row {
         // Neither serde's positional structs nor explicit null denote omission.
         if evaluation.get("rate_replay").is_some_and(|rates| {
             !rates.is_object() || !evaluation.get("replay").is_some_and(Value::is_object)
-        }) || evaluation
-            .get("literal_probe")
-            .is_some_and(|probe| !probe.is_object())
+        }) || ["literal_probe", "cap_levels"]
+            .into_iter()
+            .any(|key| evaluation.get(key).is_some_and(|v| !v.is_object()))
         {
             return false;
         }
@@ -861,6 +905,10 @@ mod tests {
         bands["signal_bands"] = json!(true);
         let mut literal = bands.clone();
         literal["literal_probe"] = json!(true);
+        let mut capped = literal.clone();
+        capped["cap_levels"] = json!(true);
+        assert!(authorize_query(&actor, false, &capped).is_err());
+        assert_eq!(take_panel(&mut capped).ok(), Some(Panel::CapLevels));
         assert!(authorize_query(&actor, false, &literal).is_err());
         assert_eq!(take_panel(&mut literal).ok(), Some(Panel::LiteralProbe));
         let mut acoustic = bands.clone();
@@ -875,6 +923,7 @@ mod tests {
         assert_eq!(take_panel(&mut turns).ok(), Some(Panel::TurnSignals));
         assert!(authorize_query(&actor, false, &full).is_err());
         assert_eq!(take_panel(&mut full).ok(), Some(Panel::TrialVoice));
+        assert_eq!(capped, literal);
         assert_eq!(literal, bands);
         assert_eq!(acoustic, bands);
         assert_eq!(bands, bounds);
@@ -884,18 +933,22 @@ mod tests {
         assert_eq!(take_panel(&mut req).ok(), Some(Panel::Paired));
         // Identical base query, with the same permission and lease checks.
         assert_eq!(full, req);
-        assert!(authorize_query(&actor, false, &req).is_ok());
-        assert_eq!(
-            authorize_query(&actor, true, &req).err().map(|e| e.0),
-            Some(INVALID.0)
-        );
-        for i in 0..actor.permissions.len() {
-            let mut limited = actor.clone();
-            limited.permissions.remove(i);
+        for normalized in [&req, &capped] {
+            assert!(authorize_query(&actor, false, normalized).is_ok());
             assert_eq!(
-                authorize_query(&limited, false, &req).err().map(|e| e.0),
-                Some(StatusCode::FORBIDDEN)
+                authorize_query(&actor, true, normalized).err().map(|e| e.0),
+                Some(INVALID.0)
             );
+            for i in 0..actor.permissions.len() {
+                let mut limited = actor.clone();
+                limited.permissions.remove(i);
+                assert_eq!(
+                    authorize_query(&limited, false, normalized)
+                        .err()
+                        .map(|e| e.0),
+                    Some(StatusCode::FORBIDDEN)
+                );
+            }
         }
         let active = CommandReviewStatus {
             enabled: true,

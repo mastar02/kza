@@ -27,6 +27,8 @@ message ReviewDirective {
 message ReviewHello {
   // Required by the receiver. Zero is a valid initial capture epoch.
   optional uint64 capture_epoch = 1;
+  // Can append a private, whole-clip stereo level summary to capped audio.
+  bool cap_levels = 2;
 }
 
 message ReviewGrant {
@@ -39,6 +41,9 @@ message ReviewGrant {
   // for at most one private capped observation per room and renewal.
   // An empty list keeps this path disabled.
   repeated bytes incomplete_keys = 6;
+  // Only after a matching hello. False preserves the original grant bytes.
+  // Never authorizes more samples, a second recording, or a new observation.
+  bool cap_levels = 7;
 }
 
 // A rejected endpoint with speech at the hard duration limit. No live
@@ -53,7 +58,9 @@ message ReviewIncomplete {
   uint32 vad_voice_ms = 6;
   uint32 samples = 7;
   bytes exchange_key = 8;
-  bytes body = 9; // Encrypted active mono S16LE and authentication tag.
+  // Encrypted active mono S16LE and authentication tag. With a negotiated
+  // grant only, the plaintext can end in three level bytes after the PCM.
+  bytes body = 9;
 }
 
 message ReviewFetch {
