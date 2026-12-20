@@ -45,12 +45,13 @@ def _original(root, cases, pcm, ledger):
 def _producer_source(current):
     """Match the sealed FT59 reader, including its original binary registry."""
     source = dict(current, reader=dict(current["reader"], git=PRODUCER))
-    # The two FJ2 additions, then the two .58 additions, extend only NATIVES.
+    # The FJ2, .58 and .59 additions extend only NATIVES.
     # Pin each complete source, never a registry subset or a module in isolation.
     # Preserve the live inventory for the final drift check.
     if _digest(source) in (
         "e7df9925cbf1fce43836edac35ab83bd3f0e6fea5f50f94e9380b3d527f493d6",
         "b8249b38aabcd131dafa0f952ea22adadf4e0cd1bf10b666188cf8d625af7fc2",
+        "acfc4499c4cb69f0b45dc3136f8030b66cf8d05a0d5b8ebe08aae15477b0dda4",
     ):
         modules = dict(
             source["modules"],
