@@ -27,6 +27,7 @@ import grpc
 import numpy as np
 from google.protobuf.unknown_fields import UnknownFieldSet
 
+from nexa_ml import review_spanish
 from nexa_ml.audio import WHISPER_SAMPLE_RATE, decode_pcm_f32le
 from nexa_ml.embed_slot import EMBED_SLOT_ID
 from nexa_ml.literal_probe import LiteralReading
@@ -56,6 +57,9 @@ MESSAGE_OVERHEAD_BYTES = 1024 * 1024
 STOP_GRACE_S = 5.0
 # sockaddr_un.sun_path: 104 bytes on Darwin/BSD, 108 on Linux (incl. NUL).
 MAX_SOCKET_PATH = 103 if sys.platform == "darwin" else 107
+_REPLAY_ERRORS = (AttributeError, OverflowError, TypeError, ValueError)
+_SPANISH_RECIPE = ml_pb2.SPANISH_PAIR_RECIPE_ES_RNNT_160_V1
+_SPANISH_RPC_MAX = 64_000  # A tighter RPC budget than the reader's physical limit.
 _TRIAL_MAX_SECONDS = 7
 _TRIAL_RPC_S = 2.0
 _TRIAL_MODEL = "whisper-v3-turbo"
@@ -118,6 +122,7 @@ def _write_replay(
     include_rates: bool,
     include_voice: bool = False,
     include_literal: bool = False,
+    spanish_pair_recipe: int = 0,
 ) -> None:
     if replay.revoked is not None and replay.revoked.is_set():
         return
@@ -150,10 +155,28 @@ def _write_replay(
     if not valid_rates(rates, samples):
         raise ValueError
     response.wake_replay.rates.CopyFrom(ml_pb2.WakeRates(recipe="oww-tempo-v1", **asdict(rates)))
-    # Neither an old request nor an optional result owns permission to
-    # publish this field. Absence is different from an explicit abstention.
-    if not include_literal or replay.revoked is None or replay.revoked.is_set():
+    # Neither a legacy request nor an optional result opts into a new view.
+    # Absence is different from an explicit abstention.
+    if not include_literal:
         return
+    writers = (_write_literal,)
+    if type(spanish_pair_recipe) is int and spanish_pair_recipe == _SPANISH_RECIPE:
+        writers += (_write_spanish_pair,)
+    # Both optional measurements depend on the rates but are independent of
+    # one another. Preserve a valid sibling even with older protobuf bindings.
+    invalid = False
+    for write in writers:
+        if replay.revoked is None or replay.revoked.is_set():
+            break
+        try:
+            write(response.wake_replay, replay, samples)
+        except _REPLAY_ERRORS:
+            invalid = True
+    if invalid:
+        raise ValueError
+
+
+def _write_literal(wake: ml_pb2.WakeReplay, replay: ReplayRequest, samples: int) -> None:
     value = replay.literal
     if value is None:
         return
@@ -168,7 +191,34 @@ def _write_replay(
         and bool(value.label) == bool(value.band)
     ):
         raise ValueError
-    response.wake_replay.literal_probe.CopyFrom(ml_pb2.LiteralProbe(recipe="char-es-wn9-v1", **asdict(value)))
+    wake.literal_probe.CopyFrom(ml_pb2.LiteralProbe(recipe="char-es-wn9-v1", **asdict(value)))
+
+
+def _write_spanish_pair(wake: ml_pb2.WakeReplay, replay: ReplayRequest, samples: int) -> None:
+    pair = replay.spanish_pair
+    if pair is None:
+        return
+    recipe = replay.spanish_pair_recipe
+    if not (
+        type(recipe) is int
+        and recipe == _SPANISH_RECIPE
+        and replay.include_rates is True
+        and replay.include_literal is True
+        and replay.include_voice is False
+        and type(pair) is review_spanish.Pair
+        and pair.valid()
+        and pair.samples == samples <= _SPANISH_RPC_MAX
+    ):
+        raise ValueError
+    # Construct before attaching so neither view can escape on its own.
+    result = ml_pb2.SpanishPair(
+        recipe=recipe,
+        samples=samples,
+        plain=ml_pb2.SpanishMarks(**pair.plain._asdict()),
+        lead160=ml_pb2.SpanishMarks(**pair.lead160._asdict()),
+    )
+    if replay.revoked is not None and not replay.revoked.is_set():
+        wake.spanish_pair.CopyFrom(result)
 
 
 def _role_name(value: int) -> str:
@@ -323,6 +373,14 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                 not request.include_wake_rates or self._rt.config.offline is not True
             ):
                 raise InvalidInputError("literal probe requires offline REVIEW with rates")
+            recipe = request.spanish_pair_recipe
+            # The literal opt-in already requires offline REVIEW and both rates.
+            if recipe and (
+                recipe != _SPANISH_RECIPE
+                or not request.include_literal_probe
+                or not 4 * review_spanish.MIN_SAMPLES <= len(request.pcm_f32le) <= 4 * _SPANISH_RPC_MAX
+            ):
+                raise InvalidInputError("invalid Spanish review request")
             max_seconds = self._rt.config.max_audio_seconds
             trial = request.mode == ml_pb2.STT_MODE_SIGNAL_TRIAL
             if request.include_trial_voice and not trial:
@@ -347,7 +405,8 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
             else:
                 raise InvalidInputError("mode must be COMMAND, AMBIENT, REVIEW or SIGNAL_TRIAL")
             audio = decode_pcm_f32le(request.pcm_f32le, request.sample_rate, max_seconds=max_seconds)
-            obs.audio_ms = len(audio) * 1000 // WHISPER_SAMPLE_RATE
+            samples = len(audio)
+            obs.audio_ms = samples * 1000 // WHISPER_SAMPLE_RATE
             if trial:
                 opts = _trial_options(self._rt, request, audio)
             else:
@@ -374,6 +433,7 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                 return local if rpc is None else min(rpc, local)
 
             replay = None
+            revoked = None
             if request.mode == ml_pb2.STT_MODE_REVIEW:
                 if request.include_wake_rates:
                     # The completion callback retains only this RPC's one-way event.
@@ -384,6 +444,7 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                         include_rates=True,
                         revoked=revoked,
                         include_literal=request.include_literal_probe,
+                        spanish_pair_recipe=recipe,
                     )
                 else:
                     replay = ReplayRequest(remaining)
@@ -433,14 +494,20 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                     _write_replay(
                         response,
                         replay,
-                        len(audio),
+                        samples,
                         include_rates=request.include_wake_rates,
                         include_voice=trial and request.include_trial_voice,
                         include_literal=request.include_literal_probe,
+                        spanish_pair_recipe=recipe if replay.revoked is revoked else 0,
                     )
-                except (AttributeError, OverflowError, TypeError, ValueError):
+                except _REPLAY_ERRORS:
                     # Keep the text even during a mixed-version rollout.
                     obs.replay_status = "invalid_output"
+                # A cancelled or replaced grant also revokes fields already
+                # written while the two independent probes were serialized.
+                if revoked is not None and (replay.revoked is not revoked or revoked.is_set()):
+                    response.ClearField("wake_replay")
+                    obs.replay_status = "cancelled"
             return response
 
     async def SynthesizeStream(

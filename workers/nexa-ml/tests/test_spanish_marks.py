@@ -107,6 +107,12 @@ def test_caution_survives_quoting(fragment, caution):
         "Nexa, ¿está prendida la luz de acá?",
         "Nexa, ¿quién apagó la luz?",
         "Nexa, ¿me apagás la luz",
+        "¿Nexa, ¿me apagás la luz?",
+        "¡Nexa, ¡apagá la luz!",
+        "¡Nexa, ¿me apagás la luz?",
+        "¿Nexa, me apagás la luz!",
+        "¡Nexa, apagá la luz.",
+        "Nexa, ¿me apagás la luz??",
         "Nexa, porfa apagá la luz, por favor",
         "Nexa, me pagás la luz",
         "Nexa, a paga la luz",
@@ -165,3 +171,9 @@ def test_strict_inputs_and_private_errors(capsys, caplog):
     assert secret not in repr(result)
     assert capsys.readouterr() == ("", "")
     assert not caplog.records
+
+
+def test_unpunctuated_narration_has_no_observable_difference_from_an_order():
+    # The same final string might also be all that survived a clipped quotation.
+    assert marks("Nexa apaga la luz") == marks("Nexa, apaga la luz.") == Marks(2, 0, 1, 2)
+    assert marks("Dicen que Nexa apaga la luz").action == 0

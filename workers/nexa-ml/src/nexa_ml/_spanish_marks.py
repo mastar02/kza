@@ -99,6 +99,10 @@ def marks(text: str) -> Marks:
     3 on / 4 off bare infinitive with object. Positive only with address 2,
     caution 0 and target 1..3. The converse does not hold.
 
+    Punctuation may be absent in ASR. A narration or a truncated
+    quotation can leave the same words as a direct request. Never
+    treat these diagnostics as evidence that someone gave an order.
+
     At most 2048 code points, printable, NFC, no residual combining marks
     or decoder sentinels. Preserve accents and sentence boundaries.
     """
