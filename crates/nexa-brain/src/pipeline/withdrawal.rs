@@ -1,9 +1,32 @@
 //! Narrow veto of a pending local lamp switch. The caller verifies the
-//! no-change route, direct address, source, freshness and pending ownership.
+//! rejection, direct address, source, freshness and pending ownership.
 //! This comparison cannot select an entity, dispatch anything or undo a POST.
 
 use nexa_ha::Operation;
-use nexa_nlu::normalize::{fold, normalize_utterance, without_terminal_courtesy, words};
+use nexa_nlu::{
+    gate::GateReason,
+    grammar::GrammarBlock,
+    normalize::{fold, normalize_utterance, without_terminal_courtesy, words},
+    router_engine::{Route, RoutedTurn},
+};
+
+// ASR can omit the inverted opening mark. The closing mark must
+// still touch the literal name and be separated from the prohibition.
+const EXCLAMATION: &str = "! ";
+
+fn after_name(text: &str) -> Option<&str> {
+    text.strip_prefix('¡').unwrap_or(text).strip_prefix("nexa")
+}
+
+/// The standalone vocative is not a notice. Only a rejected negation
+/// can reach the pending switch's full two-reading and target checks.
+pub(super) fn exclaimed_rejection(turn: &RoutedTurn) -> bool {
+    matches!(turn.route, Route::Rejected)
+        && !turn.acceptance.accept
+        && turn.acceptance.reason == GateReason::NonImmediate(GrammarBlock::Negation)
+        && after_name(&turn.decision.normalized_text)
+            .is_some_and(|tail| tail.starts_with(EXCLAMATION))
+}
 
 /// Require a complete, matching prohibition in every available reading.
 /// Check grammar before comparing tokens: words() alone loses quotes and '?'.
@@ -14,19 +37,39 @@ pub(super) fn matches(text: &str, shadow: &str, room: &str, pending: &Operation)
             || (prohibition(shadow, room, pending) && words(text) == words(shadow)))
 }
 
+/// A narrow subset of the NLU head syntax, only after the rejection gate.
+/// Keep the literal name, one pause and at most one courtesy. Stripping the
+/// general wake/alias list here would also erase competing recipients.
+fn addressed_body(text: &str) -> Option<&str> {
+    let tail = after_name(text)?;
+    let paused = tail.trim_start();
+    let body = paused
+        .strip_prefix("...")
+        .or_else(|| paused.strip_prefix(['.', '…', '—', '–']))
+        .or_else(|| tail.strip_prefix(EXCLAMATION))
+        .or_else(|| tail.strip_prefix([',', ' ']))?
+        .trim_start();
+    let terminal = without_terminal_courtesy(body);
+    if terminal != body {
+        return Some(terminal);
+    }
+    Some(
+        ["por favor", "porfa"]
+            .into_iter()
+            .find_map(|lead| body.strip_prefix(lead)?.strip_prefix([',', ' ']))
+            .unwrap_or(body)
+            .trim_start(),
+    )
+}
+
 fn prohibition(raw: &str, room: &str, pending: &Operation) -> bool {
     if raw.chars().any(char::is_control) {
         return false;
     }
     let normalized = normalize_utterance(raw);
-    let text = normalized.strip_prefix('¡').unwrap_or(&normalized);
-    let Some(tail) = text.strip_prefix("nexa") else {
+    let Some(body) = addressed_body(&normalized) else {
         return false;
     };
-    let Some(body) = tail.strip_prefix([',', ' ']) else {
-        return false;
-    };
-    let body = without_terminal_courtesy(body.trim_start());
     let body = body.strip_suffix(['.', '!']).unwrap_or(body);
     let body = body.strip_prefix('¡').unwrap_or(body);
     // Preserve every other boundary. A second clause or a quoted verb must
@@ -112,6 +155,128 @@ mod tests {
                     assert_eq!(matches(&text, &shadow, source, &op), room == source);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_single_pause_does_not_consume_any_body_punctuation_or_other_name() {
+        let valid = "Nexa. No apagues la luz.";
+        for head in ["Nexa…", "Nexa...", "Nexa —", "Nexa –", "Nexa."] {
+            let text = format!("{head} No apagués la luz");
+            for tail in ["", ", por favor.", " porfa!"] {
+                let primary = format!("{text}{tail}");
+                assert!(matches(&primary, "", "living", &TurnOff), "{primary}");
+            }
+            assert!(matches(valid, &text, "living", &TurnOff), "{head}");
+            assert!(!matches(&text, "", "living", &TurnOn), "{head}");
+        }
+        let polite = "Nexa, por favor, no apagues la luz";
+        assert!(matches(
+            polite,
+            "Nexa… por favor no apagues la luz",
+            "living",
+            &TurnOff
+        ));
+        assert!(!matches(polite, valid, "living", &TurnOff));
+        for text in [
+            "Nexa.com no apagues la luz.",
+            "Nexa.no, no apagues la luz.",
+            "Nexa.no no apagues la luz.",
+            "Nexa.. No apagues la luz.",
+            "Nexa., no apagues la luz.",
+            "Nexa , no apagues la luz.",
+            "Nexa.... No apagues la luz.",
+            "Nexa. ¿No apagues la luz?",
+            "Nexa. «No apagues la luz»",
+            "Nexa… no apagues. La luz.",
+            "Nexa. No apagues la luz, Alexa.",
+            "Nexa. Por favor, Nexa, no apagues la luz.",
+            "Nexa. Alexa, no apagues la luz.",
+            "Nexa… por favor, no apagues la luz, porfa.",
+            "Nexa. Por favor, no apagues la luz del escritorio.",
+            "Nexa. Por favor, no apagues la luz y prendé el aire.",
+            "Nexa… por favor, no apagues el living.",
+            "Nexa. Por favor, no la apagues.",
+        ] {
+            assert!(!matches(text, "", "living", &TurnOff), "{text}");
+            assert!(!matches(valid, text, "living", &TurnOff), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_joined_period_still_requires_the_entire_prohibition() {
+        // Without a space, "no" can be the first word of the prohibition.
+        // A separate domain component before the negation cannot disappear.
+        let joined = "Nexa.no apagues la luz.";
+        assert!(matches(joined, "", "escritorio", &TurnOff));
+        assert!(!matches(joined, "", "escritorio", &TurnOn));
+        assert!(!matches("Nexa.no", "", "escritorio", &TurnOff));
+    }
+
+    #[test]
+    fn an_exclaimed_name_is_only_a_pending_veto_never_a_notice() {
+        use nexa_nlu::{
+            gate::GateReason,
+            grammar::GrammarBlock,
+            router_engine::{Route, RouteContext, RouterEngine},
+        };
+        let router = RouterEngine::default();
+        for (text, recognized) in [
+            ("¡Nexa, no apagues la luz!", true),
+            ("¡Nexa, no apagues la luz.", true),
+            ("¡Nexa! No apagues la luz.", false),
+            ("Nexa! No apagues la luz.", false),
+            ("¡Nexa! Por favor, no apagues la luz.", false),
+            ("¡Nexa! No apagues la luz, por favor.", false),
+            ("Nexa! Porfa, no apagues la luz.", false),
+            ("Nexa! No apagues la luz, porfa.", false),
+        ] {
+            let turn = router.route(
+                text,
+                RouteContext {
+                    source_room: Some("escritorio"),
+                    acoustic_wake: true,
+                    wake_score: 0.8,
+                    rms: 0.3,
+                    ..RouteContext::default()
+                },
+            );
+            assert_eq!(turn.route, Route::Rejected);
+            assert_eq!(
+                turn.acceptance.reason,
+                GateReason::NonImmediate(GrammarBlock::Negation)
+            );
+            assert_eq!(router.rejected_light_switch(&turn), recognized);
+            assert_eq!(super::exclaimed_rejection(&turn), !recognized);
+            assert!(matches(text, "", "escritorio", &TurnOff));
+        }
+    }
+
+    #[test]
+    fn a_standalone_vocative_cannot_supply_an_address_or_repair_quotes() {
+        let valid = "¡Nexa! No apagues la luz.";
+        for text in [
+            "¡Nexa!No apagues la luz.",
+            "Nexa!No apagues la luz.",
+            "Nexa ! No apagues la luz.",
+            "Nexa!! No apagues la luz.",
+            "¡¡Nexa! No apagues la luz.",
+            "Nexa! Por favor, no apagues la luz, por favor.",
+            "¡Nexa! Por favor, no la apagues.",
+            "¡Nexa! Por favor, no apagues la luz. No prendas el aire.",
+            "¡Nexa!! No apagues la luz.",
+            "«¡Nexa! No apagues la luz.»",
+            "¡Nexa! ¿No apagues la luz?",
+            "¡Nexa! «No apagues la luz».",
+            "¡Nexa! Alexa, no apagues la luz.",
+            "¡Nexa! No apagues la luz del living.",
+            "¡Nexa! No apagues la luz de pie.",
+            "¡Nexa! No apagues la luz y cerrá la puerta.",
+            "¡Nexa! No prendas la luz.",
+            "¡Nexa! No la apagues.",
+        ] {
+            assert!(!matches(text, "", "escritorio", &TurnOff), "{text}");
+            assert!(!matches(valid, text, "escritorio", &TurnOff), "{text}");
         }
     }
 

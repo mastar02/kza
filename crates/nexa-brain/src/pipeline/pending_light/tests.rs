@@ -185,3 +185,35 @@ async fn withdrawal_and_submission_have_a_single_winner() {
         finished(&p).await;
     }
 }
+
+#[test]
+fn an_exclaimed_prohibition_cannot_cross_a_stream_boundary_or_undo_submission() {
+    let text = "¡Nexa! No apagues la luz.";
+    let mut u = AudioUtterance {
+        room_id: "escritorio".into(),
+        parakeet_shadow_text: "Nexa, no apagues la luz.".into(),
+        captured_at_unix_ms: 1001,
+        ..Default::default()
+    };
+    let p = pending();
+    assert!(!p.withdraw(&u, 8, text));
+    u.capture_epoch = 1;
+    assert!(!p.withdraw(&u, 7, text));
+    u.capture_epoch = 0;
+    for ms in [0, 999, 1000] {
+        u.captured_at_unix_ms = ms;
+        assert!(!p.withdraw(&u, 7, text));
+    }
+    u.captured_at_unix_ms = 1001;
+    let Ok(observation) = p.send("private-owner", &lamp(), 7, 1002, Ok) else {
+        panic!("owner rejected")
+    };
+    assert!(!p.withdraw(&u, 7, text));
+    assert!(!p.stop_owner.is_cancelled());
+    observation.cancel();
+
+    let waiting = pending();
+    assert!(waiting.withdraw(&u, 7, text));
+    assert!(waiting.stop_owner.is_cancelled());
+    assert!(!waiting.withdraw(&u, 7, text));
+}

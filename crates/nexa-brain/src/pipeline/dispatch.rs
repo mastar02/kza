@@ -1227,11 +1227,9 @@ impl Brain {
         // The negation was rejected by the gate. A fresh independently
         // addressed capture may receive a literal notice only. Do not
         // weaken direct_command or count this as an admitted route.
-        let no_change = utterance.kind() == UtteranceKind::Command
-            && admitted
-            && trusted
-            && addressed
-            && self.router.rejected_light_switch(&routed);
+        let named_command =
+            utterance.kind() == UtteranceKind::Command && admitted && trusted && addressed;
+        let no_change = named_command && self.router.rejected_light_switch(&routed);
         let notice = if repeat {
             routed.decision.reason = Some(crate::events::WEAK_NAMED_FRAGMENT.into());
             Some(crate::events::REPEAT_PROMPT)
@@ -1446,8 +1444,18 @@ impl Brain {
         };
         // A rejected prohibition may only withdraw the exact pending
         // local switch. It remains silent, unadmitted and single-purpose.
-        if no_change
-            && silent_drop_reason == Some("busy_recovery")
+        // “¡Nexa!” alone creates no notice or restricted turn. Require
+        // the current stream and all expected readings. withdraw_switch
+        // itself requires a busy room with the matching unsent switch.
+        let exclaimed_veto = silent_drop_reason.is_none()
+            && named_command
+            && super::withdrawal::exclaimed_rejection(&routed)
+            && (corroborated
+                || (utterance.parakeet_shadow_text.is_empty()
+                    && utterance.parakeet_latency_ms == 0
+                    && self.config.core.audio.parakeet_model.trim().is_empty()))
+            && self.active.followups.generation() == generation;
+        if (exclaimed_veto || (no_change && silent_drop_reason == Some("busy_recovery")))
             && !ambiguous_source
             && utterance.uncontested_wake
             && !utterance.continues_segment
