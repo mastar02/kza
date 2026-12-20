@@ -4,6 +4,8 @@
 //! on a matching explicit prohibition.
 //! This probe never resends B or treats cancelling speech as a permission.
 
+#[path = "cancel_off/pending_room.rs"]
+mod pending_room;
 #[path = "cancel_off/receipt.rs"]
 mod receipt;
 #[path = "cancel_off/reminders.rs"]
