@@ -544,3 +544,6 @@ async fn a_real_clock_followup_is_not_a_new_room_wake() -> Result {
 mod ba26;
 #[path = "ba31.rs"]
 mod ba31;
+
+#[path = "room_on/vocative.rs"]
+mod vocative;
