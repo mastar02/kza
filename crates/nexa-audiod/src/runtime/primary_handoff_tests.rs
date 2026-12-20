@@ -1,5 +1,6 @@
 //! Same live PCM and election, different queue occupancy when review renews.
 //! No subscriber, device, recognizer or publisher is needed.
+mod hf128;
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
