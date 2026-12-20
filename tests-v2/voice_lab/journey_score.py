@@ -321,19 +321,22 @@ def analyze(root, cases, rows, asr):
         w = journey_effects.check(c, row)
         t = journey_clock.check(c, row)
         a = journey_signal.check(root, c, row, joins)
-        b, stage, code, flags = outcome(c, row, a, w, t)
-        items.append(
-            dict(
-                case=c,
-                signal=a,
-                clock=t,
-                effects=w,
-                bits=b,
-                first=stage,
-                code=code,
-                flags=flags,
-                posts=len(row["house"]["posts"]),
-                kind=fj.oracle(c, row["case"]["initial"])["kind"],
-            )
-        )
+        kind = fj.oracle(c, row["case"]["initial"])["kind"]
+        items.append(_item(c, row, a, w, t, kind))
     return items
+
+
+def _item(c, row, a, w, t, kind):
+    b, stage, code, flags = outcome(c, row, a, w, t)
+    return dict(
+        case=c,
+        signal=a,
+        clock=t,
+        effects=w,
+        bits=b,
+        first=stage,
+        code=code,
+        flags=flags,
+        posts=len(row["house"]["posts"]),
+        kind=kind,
+    )
