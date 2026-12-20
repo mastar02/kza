@@ -274,3 +274,89 @@ def test_invalid_payload_aborts_at_first_bad_rpc_with_only_a_constant_error(bad)
     with pytest.raises(ValueError, match="^room_energy_invalid$") as exc:
         wire.run()
     assert wire.sent == 4 and exc.value.__context__ is None
+
+
+def _dense(i, *, broken=None):
+    # Idle at the start. Hall then alternates (high raw level, VAD true)
+    # with (low raw level, VAD false). Frame n carries the vote for n-1.
+    n, age = divmod((i - 1) * 55, 80)
+    stamp = 128000 + 80 * n
+
+    def data(room):
+        high = room == "hall" and n % 2 == 0
+        normal = 1279 + n
+        wake = _field(11, normal) + _field(18, (n + 1) // 2 if room == "hall" else 0)
+        fields = {
+            5: (512 if high else 1) / 32768,
+            6: normal + 1,
+            8: stamp,
+            10: age,
+            16: wake,
+        }
+        if room == "living" and broken is not None:
+            fields.update(broken)
+        return _mic(0, room, fields)
+
+    return (
+        _field(1, stamp)
+        + _field(4, 2000)
+        + _field(5, 1)
+        + b"".join(map(data, meter.ROOMS))
+    )
+
+
+class Dense(Wire):
+    def __init__(self):
+        super().__init__()
+        self.payload = _dense
+
+    def wait(self, amount):
+        assert amount == (0.055 if self.sent else 0.32)
+        self.time += round(amount * 1e9)
+
+    def run(self):
+        return lab.measure_voice(
+            watch, self, self.guard, now=lambda: self.time, wait=self.wait
+        )
+
+
+def test_denser_reader_respects_the_one_frame_delay_and_counts_only_once():
+    channel = Dense()
+    rooms = channel.run()
+    assert channel.sent == 2400 and channel.checked == 4802
+    assert set(rooms) == set(meter.ROOMS)
+    for room, r in rooms.items():
+        assert r["polls"] == 2400 and r["span_frames"] == r["observations"] == 1649
+        assert r["duplicates"] == 750 and r["unconfirmed"] == 1
+        assert r["aligned"] == 1648 and r["gaps"] == 0
+        assert r["voice_observations"] == (825 if room == "hall" else 0)
+        assert r["aligned_voice"] == r["voice_ge328"] == (824 if room == "hall" else 0)
+        assert r["voice_windows_3"] == r["voice_ge36_windows_10"] == 0
+
+
+@pytest.mark.parametrize(
+    "edits",
+    [
+        {16: b""},
+        {16: _field(11, 1279) + _field(21, 0)},
+        {16: _field(11, 1279) + _field(11, 1279)},
+        {16: _field(11, 1279) + _field(13, b"")},
+        {6: 1281},
+        {8: 128001, 10: 54},
+        {5: 0.125},
+    ],
+)
+def test_dense_duplicate_must_agree_and_carry_a_known_wire_format(edits):
+    wire = Dense()
+    wire.payload = lambda i: _dense(i, broken=edits if i == 2 else None)
+    with pytest.raises(ValueError):
+        wire.run()
+    assert wire.sent == 2
+
+
+def test_dense_votes_cannot_escape_a_grant_revoked_at_the_end():
+    wire = Dense()
+    wire.before_stop = 4802
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
+        wire.run()
+    assert wire.sent == 2400
