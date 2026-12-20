@@ -16,6 +16,12 @@ struct Clause<'a> {
 }
 
 fn clause(text: &str) -> Option<Clause<'_>> {
+    marked(text).filter(|s| !s.core.contains(','))
+}
+
+// Keep a possible courtesy comma intact for the full imperative parser.
+// All other callers of clause() still require an uninterrupted surface.
+fn marked(text: &str) -> Option<Clause<'_>> {
     let outer = text
         .strip_prefix("¿nexa, ")
         .map(|s| (s, '?'))
@@ -38,11 +44,15 @@ fn clause(text: &str) -> Option<Clause<'_>> {
             )
         }
     };
-    (!core.is_empty() && core.trim() == core && core.chars().all(|c| c.is_alphabetic() || c == ' '))
-        .then_some(Clause {
-            core,
-            interrogative,
-        })
+    (!core.is_empty()
+        && core.trim() == core
+        && core
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, ' ' | ',')))
+    .then_some(Clause {
+        core,
+        interrogative,
+    })
 }
 
 impl Clause<'_> {
@@ -155,7 +165,7 @@ impl Brain {
         {
             return false;
         }
-        let (Some(first), Some(second)) = (clause(&turn.decision.normalized_text), clause(shadow))
+        let (Some(first), Some(second)) = (marked(&turn.decision.normalized_text), marked(shadow))
         else {
             return false;
         };
@@ -164,6 +174,23 @@ impl Brain {
             return false;
         }
         let room = u.room_id.as_str();
+        // Only imperative forms may take this path after a pause. Check
+        // the complete wording on each side before the two routed plans.
+        let parsed = |core| super::local_switch::imperative(core, room);
+        match (parsed(first.core), parsed(second.core)) {
+            (None, None) => {}
+            (Some(switch), Some(other)) => {
+                return !first.interrogative
+                    && !second.interrogative
+                    && u.rms.is_finite()
+                    && u.rms > 0.0
+                    && self.paired_local_switch(u, turn, Some(other), switch);
+            }
+            _ => return false,
+        }
+        if first.core.contains(',') || second.core.contains(',') {
+            return false;
+        }
         let other = self.router.route(
             &u.parakeet_shadow_text,
             RouteContext {

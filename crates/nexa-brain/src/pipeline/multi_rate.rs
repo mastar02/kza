@@ -176,7 +176,8 @@ impl Brain {
             return true;
         }
         if let Some(switch) = local_switch::parse(primary, room) {
-            return self.paired_local_switch(u, turn, second, switch);
+            let other = local_switch::parse(second, room);
+            return self.paired_local_switch(u, turn, other, switch);
         }
         if let Route::Domotics(command) = &turn.route
             && command.room_only

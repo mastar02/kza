@@ -264,6 +264,10 @@ impl<V: VadEngine + 'static, W: WakeEngine + 'static, S: ShadowStt + 'static> Se
                 THRESHOLD,
             )
             .with_arbiter(arbiter.clone());
+            // Use the production capture policy except in the isolated
+            // replay that compares the historical late-prefix algorithms.
+            #[cfg(not(feature = "journey-late-prefix"))]
+            let pipe = pipe.with_quiet_context();
             #[cfg(feature = "journey-late-prefix")]
             let pipe = match self.prefix {
                 Prefix::Original => pipe,

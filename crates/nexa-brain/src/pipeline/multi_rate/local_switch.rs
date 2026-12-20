@@ -58,6 +58,10 @@ pub(super) fn parse<'a>(input: &'a str, room: &str) -> Option<Switch<'a>> {
             target: "",
         });
     }
+    imperative(input, room)
+}
+
+pub(super) fn imperative<'a>(input: &'a str, room: &str) -> Option<Switch<'a>> {
     let (text, polite) = phrasing(input);
     let (verb, noun) = text.split_once(' ')?;
     let operation = match verb {
@@ -108,7 +112,7 @@ impl Brain {
         &self,
         u: &AudioUtterance,
         primary: &RoutedTurn,
-        second: &str,
+        second: Option<Switch<'_>>,
         switch: Switch<'_>,
     ) -> bool {
         let room = u.room_id.as_str();
@@ -116,7 +120,7 @@ impl Brain {
             || u.ambiguous_source
             || u.leading_speech_cut
             || !(0.60..=1.0).contains(&u.wake_score)
-            || parse(second, room) != Some(switch)
+            || second != Some(switch)
             || !switch.agrees(primary, room)
         {
             return false;
