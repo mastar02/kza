@@ -182,6 +182,7 @@ def _make(root, tmp, slots, recipe):
             before = time.perf_counter_ns()
             separated = reader(sample)
             wav, detail = project(sample, separated)
+            _decision(recipe["arm"], detail)
             ns.append(time.perf_counter_ns() - before)
             require(sample.tobytes() == x.tobytes(), "ss98_mutation")
             item = dict(
@@ -216,35 +217,60 @@ def _make(root, tmp, slots, recipe):
     return sha(raw)
 
 
+def _score(value, ppm):
+    require(type(value) is str and len(value) <= 32, "ss98_number")
+    try:
+        number = float.fromhex(value)
+    except (ValueError, OverflowError):
+        raise Invalid("ss98_number") from None
+    require(
+        0 <= number <= 1
+        and not value.startswith("-")
+        and number.hex() == value
+        and type(ppm) is int
+        and round(number * 1_000_000) == ppm,
+        "ss98_number",
+    )
+    return number
+
+
 def _decision(arm, d):
     require(
         type(d) is dict
         and d.keys()
-        == {"choice", "best_ppm", "next_ppm", "limited", "flipped", "status"},
+        == {
+            "choice",
+            "best_hex",
+            "next_hex",
+            "best_ppm",
+            "next_ppm",
+            "limited",
+            "flipped",
+            "status",
+        },
         "ss98_fields",
     )
     status, k = d["status"], d["choice"]
-    top, second = d["best_ppm"], d["next_ppm"]
+    top = _score(d["best_hex"], d["best_ppm"])
     count = 1 if arm == "enhance" else 2
+    if count == 1:
+        require(d["next_hex"] is None and d["next_ppm"] is None, "ss98_single")
+        second = None
+    else:
+        second = _score(d["next_hex"], d["next_ppm"])
+        require(second <= top, "ss98_order")
     require(
         status in ("selected", "silent", "empty", "weak", "tie")
-        and type(top) is int
-        and 0 <= top <= 1000000
-        and (
-            (count == 1 and second is None)
-            or (count == 2 and type(second) is int and 0 <= second <= top)
-        )
         and type(d["limited"]) is type(d["flipped"]) is bool,
         "ss98_detail",
     )
-    # Ppm fields describe a decision already made at full precision. Keep
-    # either answer at a rounded boundary rather than re-deciding the tie.
+    # Replay the FP64 predicates, even when the printed scores round to a tie.
     if status == "selected":
         require(
             type(k) is int
             and 0 <= k < count
-            and top >= 650000
-            and (count == 1 or top - second >= 49999),
+            and top >= 0.65
+            and (count == 1 or top - second >= 0.05),
             "ss98_choice",
         )
     else:
@@ -254,12 +280,12 @@ def _decision(arm, d):
             and not d["flipped"]
             and (
                 (status in ("silent", "empty") and top == 0)
-                or (status == "weak" and top <= 650000)
+                or (status == "weak" and top < 0.65)
                 or (
                     status == "tie"
                     and count == 2
-                    and top >= 650000
-                    and top - second <= 50001
+                    and top >= 0.65
+                    and top - second < 0.05
                 )
             ),
             "ss98_fallback",

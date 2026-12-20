@@ -43,6 +43,8 @@ def project(original, streams):
     runner = ranked[1][0] if len(ranked) == 2 else None
     info = dict(
         choice=None,
+        best_hex=best.hex(),
+        next_hex=None if runner is None else runner.hex(),
         best_ppm=round(best * 1_000_000),
         next_ppm=None if runner is None else round(runner * 1_000_000),
         limited=False,

@@ -89,6 +89,7 @@ def test_both_directions_are_generated_and_never_double_the_case_count(study):
         "missing",
         "symlink",
         "added",
+        "nested",
         "order",
         "changed",
     ],
@@ -113,6 +114,8 @@ def test_input_and_output_drift_is_fatal(study, monkeypatch, bad):
         wav.symlink_to(folder / "forward" / wav.name)
     if bad == "added":
         (folder / "extra").touch(mode=0o600)
+    if bad == "nested":
+        (wav.parent / lab.INDEX).touch(mode=0o600)
     if bad == "order":
         (wav.parent / "manifest.jsonl").write_bytes(
             (folder / "forward" / "manifest.jsonl").read_bytes()
@@ -161,3 +164,50 @@ def test_checks_candidate_and_baseline_even_with_a_new_pin(study):
         path.write_bytes(data)
         with pytest.raises(Invalid):
             lab.verified(*args, sha(data))
+
+
+def test_single_channel_mismatch_exits_after_one_signal(study, monkeypatch):
+    args, calls = study
+    root = args[0]
+    with pytest.raises(Invalid, match="ss98_single"):
+        lab.run(root, "vd86", "enhance", SEAL)
+    assert calls == [128] and not list(root.iterdir())
+    monkeypatch.setattr(lab.model, "load", lambda root, arm: lambda x: x[None, :])
+    pin = lab.run(root, "vd86", "enhance", SEAL)
+    _, _, _, index = lab.verified(root, "vd86", "enhance", SEAL, pin)
+    assert index["counts"] == {"selected": 3}
+
+
+@pytest.mark.parametrize(
+    "top, second, status",
+    [
+        (0.64999999, 0.2, "weak"),
+        (0.65, 0.2, "selected"),
+        (0.7, 0.65000001, "tie"),
+        (0.7, 0.64999999, "selected"),
+    ],
+)
+def test_no_rounded_rescoring(top, second, status):
+    d = dict(
+        best_hex=top.hex(),
+        next_hex=second.hex(),
+        best_ppm=round(top * 1e6),
+        next_ppm=round(second * 1e6),
+        limited=False,
+        flipped=False,
+    )
+    for attempt in ("selected", "weak", "tie"):
+        proposal = dict(d, status=attempt, choice=0 if attempt == "selected" else None)
+        if attempt == status:
+            lab._decision("noisy", proposal)
+        else:
+            with pytest.raises(Invalid):
+                lab._decision("noisy", proposal)
+
+
+@pytest.mark.parametrize(
+    "bad", [True, None, "nan", "-0x0.0p+0", "0x1p+999999", "0x1.0000000000000p+0", "0"]
+)
+def test_unusable_score(bad):
+    with pytest.raises(Invalid):
+        lab._score(bad, 0)
