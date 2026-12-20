@@ -192,3 +192,17 @@ async fn the_level_must_be_unique_local_and_final() -> Result {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn an_exclaimed_vocative_preserves_the_explicit_local_percentage() -> Result {
+    for (tag, text) in [
+        ("exclaimed", "¡Nexa! Poné la luz al 40 por ciento."),
+        ("bare_close", "Nexa! Pone la luz al cuarenta por ciento."),
+        ("paired", "¡Nexa! ¡Poné la luz al 40%!"),
+        ("beneficiary", "¡Nexa! Poneme la luz al 40%."),
+        ("brightness", "Nexa! Poné el brillo de la luz al 40 %."),
+    ] {
+        check(tag, text, Primary, Set).await?;
+    }
+    Ok(())
+}
