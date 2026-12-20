@@ -264,6 +264,19 @@ impl RejectedVoice {
     }
 }
 
+/// The two open frames can enter the ordinary rank. Complete triples
+/// before the trigger may only contradict an otherwise clear attribution.
+pub(crate) struct VoiceLead {
+    pub(crate) open: [f32; 2],
+    pub(crate) earlier: f32,
+}
+
+impl From<[f32; 2]> for VoiceLead {
+    fn from(open: [f32; 2]) -> Self {
+        Self { open, earlier: 0. }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Claim {
     #[cfg(feature = "voice-lab")]
@@ -284,6 +297,8 @@ struct Claim {
     peak_rms: f32,
     last_voice: [f32; 2],
     sustained_voice: f32,
+    earlier_voice: f32,
+    yielded_earlier: f32,
     source_scale: f32,
     wake_score: f32,
     won: bool,
@@ -456,6 +471,19 @@ impl Claim {
         // independent of the recent floor. Only a publication can lose its
         // localization here. Never attenuate a peer to manufacture a lead.
         source.ambiguous |= trace.unstable_floor;
+        // A peer may fire just after the strongest syllable. Require the
+        // same advantage when both include complete pre-trigger triples.
+        // Only direct contenders count. Never use these levels for ranking,
+        // for a reserve or to undo any existing veto.
+        if !source.alone && !source.ambiguous {
+            let earlier = active
+                .clone()
+                .filter(|other| other.epoch == self.epoch && self.capture.overlaps(other.capture))
+                .map(|other| other.earlier_voice)
+                .fold(self.yielded_earlier, f32::max);
+            let own = self.sustained_voice.max(self.earlier_voice) * self.source_scale;
+            source.ambiguous = earlier > 0. && !Group::clear_lead(own, earlier);
+        }
         if !source.alone
             && !source.ambiguous
             && active.any(|other| {
@@ -1000,9 +1028,10 @@ impl WakeArbiter {
         time: impl Into<FrameTime>,
         wake_score: f32,
         initial_rms: f32,
-        lead: [f32; 2],
+        lead: impl Into<VoiceLead>,
         source_scale: f32,
     ) -> WakeClaim {
+        let lead = lead.into();
         let FrameTime {
             epoch,
             decided: now,
@@ -1063,7 +1092,7 @@ impl WakeArbiter {
                 arrived,
                 frames: 0,
                 quiet: true,
-                no_lead: prefix.is_none() && lead == [0.; 2],
+                no_lead: prefix.is_none() && lead.open == [0.; 2],
             }),
             id,
             epoch,
@@ -1076,8 +1105,10 @@ impl WakeArbiter {
             blocker_until: None,
             transfers,
             peak_rms: sanitize(initial_rms),
-            last_voice: lead.map(sanitize),
+            last_voice: lead.open.map(sanitize),
             sustained_voice: 0.,
+            earlier_voice: sanitize(lead.earlier),
+            yielded_earlier: 0.,
             source_scale: sanitize(source_scale).min(1.),
             wake_score: sanitize(wake_score),
             won: false,
@@ -1362,6 +1393,9 @@ impl WakeArbiter {
             if current.sustained_voice > 0. {
                 #[cfg(feature = "voice-lab")]
                 peer.note_tie(&current);
+                if peer.epoch == current.epoch && peer.capture.overlaps(current.capture) {
+                    peer.yielded_earlier = peer.yielded_earlier.max(current.earlier_voice);
+                }
                 peer.voiced_yields = peer.voiced_yields.saturating_add(1);
                 peer.yielded_voices
                     .record(&current.room_id, current.sustained_voice);

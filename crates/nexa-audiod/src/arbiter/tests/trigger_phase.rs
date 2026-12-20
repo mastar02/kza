@@ -33,6 +33,8 @@ enum Prefix {
     Ordinary,
     Extended,
     PriorClause,
+    Separate,
+    Impact,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -56,8 +58,15 @@ impl Scene {
         } else {
             32
         };
-        let tone = if (35..40).contains(&i) {
-            2048
+        let tone = if self.prefix == Prefix::Separate && i == 39 {
+            0
+        } else if (35..40).contains(&i) {
+            match self.prefix {
+                Prefix::Separate if role == 1 => 8192,
+                Prefix::Impact if role == 1 && i >= 38 => 8192,
+                Prefix::Impact => self.tail,
+                _ => 2048,
+            }
         } else if (onset..=50).contains(&i)
             || self.prefix == Prefix::PriorClause && (10..14).contains(&i)
         {
@@ -402,4 +411,73 @@ async fn a_delayed_copy_of_equal_strength_still_requires_a_room() {
         clear += c.near_clear + c.other_clear;
     }
     assert_eq!(clear, 0);
+}
+
+// When both triggers trail the peak, compare the same kind of evidence
+// on both sides. A stronger peer before silence or a two-frame knock do
+// not belong to the continuous triple, even inside the original recording.
+#[tokio::test(start_paused = true)]
+async fn common_phase_and_unrelated_peaks_preserve_the_clear_leader() {
+    for prefix in [Prefix::Ordinary, Prefix::Separate, Prefix::Impact] {
+        let scene = Scene {
+            wakes: [40, 40],
+            prefix,
+            ..CONTROL
+        };
+        let c = measure(scene).await;
+        assert_eq!((c.near_audio, c.near_clear), (8, 8));
+    }
+}
+
+// Adversarial arbiter input. A live pause would retire the old epoch.
+// Even if its claim is still present, the extra prefix comparison must
+// not cross that boundary. Compare with the same calls without a prefix.
+#[test]
+fn the_extra_veto_is_local_to_the_contested_epoch_in_both_closing_orders() {
+    let run = |epoch, earlier, weak_first| {
+        let arb = WakeArbiter::default();
+        let start = Instant::now();
+        let frame = |id, n: u64| {
+            let now = start + Duration::from_millis(80 * n);
+            FrameTime::new(now, now).in_epoch(id)
+        };
+        let strong = arb.begin_with_lead(ROOMS[0], frame(7, 3), 0.8, 0.06, [6.; 2]);
+        let weak = arb.begin_with_floor(
+            ROOMS[1],
+            frame(epoch, 3).with_preroll(Some((start, frame(epoch, 2).arrived))),
+            0.8,
+            0.02,
+            VoiceLead {
+                open: [8.; 2],
+                earlier,
+            },
+            1.,
+        );
+        for n in 3..=16 {
+            strong.observe_frame_at(0.06, 0.95, 0.01, Some(frame(7, n)));
+            weak.observe_frame_at(0.02, 0.95, 0.01, Some(frame(epoch, n)));
+        }
+        let mut weak = Some(weak);
+        let mut yield_clip = || {
+            let (result, _, _) = weak
+                .take()
+                .unwrap()
+                .finish_capture(0.02, frame(epoch, 16), false);
+            assert!(matches!(result, ArbitrationOutcome::Yielded { .. }));
+        };
+        if weak_first {
+            yield_clip();
+        }
+        let (result, _, source) = strong.finish_capture(0.06, frame(7, 16), false);
+        assert_eq!(result, ArbitrationOutcome::Won);
+        if !weak_first {
+            yield_clip();
+        }
+        source.ambiguous
+    };
+    for weak_first in [false, true] {
+        assert!(!run(7, 0., weak_first));
+        assert!(run(7, 8., weak_first));
+        assert_eq!(run(8, 8., weak_first), run(8, 0., weak_first));
+    }
 }

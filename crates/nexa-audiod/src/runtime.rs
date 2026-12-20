@@ -12,7 +12,9 @@ use nexa_proto::v1::{
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::ambient_guard::{AmbientGuard, CaptureOutcome};
-use crate::arbiter::{ArbitrationOutcome, FrameTime, PendingWake, WakeArbiter, WakeClaim};
+use crate::arbiter::{
+    ArbitrationOutcome, FrameTime, PendingWake, VoiceLead, WakeArbiter, WakeClaim,
+};
 use crate::barge_in::Evidence;
 use crate::capture_seal::{
     CaptureError, CaptureTransition, SharedCapture, change_capture, running_epoch,
@@ -1170,6 +1172,42 @@ fn voice_lead(
     result
 }
 
+/// Strongest complete pre-trigger triple on the same uninterrupted run
+/// as W0, limited to the ordinary prefix. No samples or clocks are retained.
+/// Reuse the two normalized levels already proved by voice_lead.
+fn earlier_voice(
+    clock: &AmbientClock,
+    history: &VecDeque<PrerollFrame>,
+    at: Option<FrameOrigin>,
+    threshold: f32,
+    open: [f32; 2],
+    strong_run: u8,
+) -> f32 {
+    let len = history.len();
+    let n = usize::from(strong_run).min(WAKE_PREROLL_FRAMES).min(len);
+    if n < 3
+        || open.contains(&0.)
+        || !clock
+            .primary
+            .through_trigger(history, len - n, clock.frame, at)
+    {
+        return 0.;
+    }
+    let [mut a, mut b] = open;
+    let mut best = 0_f32;
+    for (pcm, voiced, _) in history.range(len - n..len - 2).rev() {
+        let rms = frame_rms(pcm);
+        if !voiced || !(rms >= threshold && threshold > 0.) {
+            break;
+        }
+        let level = rms / threshold;
+        best = best.max(a.min(b).min(level));
+        b = a;
+        a = level;
+    }
+    best
+}
+
 // Keep the original stamp-only computation as a negative control. Neither
 // channel analysis nor a secondary activation can use the primary clock.
 #[cfg(test)]
@@ -2188,9 +2226,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut provisional: Option<(PostWakeEndpoint, Recording)> = None;
     let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_LOOKBACK_FRAMES);
     let mut voice_times = prefix_time::VoiceTimes::default();
-    // Pre-roll accepts a softer onset than room ranking. Keep the last
-    // two strict VAD decisions, synchronized with the retained frames.
-    let mut strong_lead = [false; 2];
+    // Only the consecutive strict VAD suffix can seed the ordinary lead
+    // or supply earlier evidence against an unambiguous room.
+    let mut strong_run = 0_u8;
     let mut prefix_guard = PrefixGuard::default();
     let mut interrupted = InterruptedSpeech::default();
     let mut echo_tail = crate::echo::EchoTail::default();
@@ -2326,6 +2364,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             continuation = None;
             non_wake = None;
             preroll.clear();
+            strong_run = 0;
             voice_times = prefix_time::VoiceTimes::default();
             prefix_guard = PrefixGuard::default();
             interrupted.clear();
@@ -3058,15 +3097,31 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     &ambient_clock,
                     &preroll,
                     start,
-                    strong_lead,
+                    [strong_run >= 2, strong_run >= 1],
                     origin,
                     endpoint.level_threshold(),
                 )
             } else {
                 [0.; 2]
             };
+            let earlier = if !recording.clipped_prefix()
+                && (0.5..=1.).contains(&speech)
+                && rms >= endpoint.level_threshold()
+            {
+                earlier_voice(
+                    &ambient_clock,
+                    &preroll,
+                    origin,
+                    endpoint.level_threshold(),
+                    lead,
+                    strong_run,
+                )
+            } else {
+                0.
+            };
             let kept = preroll.len() - start;
             let prefix_at = voice_times.take(kept);
+            strong_run = 0;
             debug_assert_eq!(
                 prefix_at.is_some(),
                 preroll_voiced_frames >= PREROLL_MIN_VOICED_FRAMES
@@ -3080,7 +3135,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 frame_time.with_preroll(prefix_at),
                 score,
                 rms.max(voiced_level),
-                lead,
+                VoiceLead {
+                    open: lead,
+                    earlier,
+                },
                 source_scale,
             );
             #[cfg(feature = "voice-lab")]
@@ -3229,6 +3287,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 interrupted.push(frame, origin);
             }
             preroll.clear();
+            strong_run = 0;
             voice_times = prefix_time::VoiceTimes::default();
             prefix_guard = PrefixGuard::default();
         } else {
@@ -3238,7 +3297,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // Require real Silero VAD speech for pre-roll voicing so non-speech clatter
             // (e.g. dishes/water in cocina) never sets preroll_voiced=true.
             let frame_voiced = (PREROLL_VAD_THRESHOLD..=1.0).contains(&speech);
-            strong_lead = [strong_lead[1], (0.5..=1.0).contains(&speech)];
+            strong_run = if (0.5..=1.).contains(&speech) {
+                strong_run.saturating_add(1)
+            } else {
+                0
+            };
             prefix_guard.push(frame_voiced, rms);
             voice_times.push(frame_voiced, arrived);
             preroll.push_back((*frame, frame_voiced, origin));
@@ -3881,6 +3944,43 @@ mod onset_tests {
         history[2].1 = true;
         history[2].2 = None;
         assert_eq!(lead(&history), [0.; 2]);
+    }
+
+    #[test]
+    fn earlier_voice_needs_a_continuous_strong_suffix_through_the_trigger() {
+        let (_, demand) = watch::channel(AmbientDemand::for_test(1));
+        let mut clock = AmbientClock::new(demand);
+        clock.frame = 7;
+        let start = AmbientStamp::now();
+        let at = |index| {
+            Some(FrameOrigin {
+                index,
+                bound: later(start, index * 80),
+                channels: None,
+            })
+        };
+        let mut history: VecDeque<_> = (1..=6)
+            .map(|i| {
+                let level = if i <= 3 { 0.5 } else { 0.125 };
+                ([level; FRAME_SAMPLES], true, at(i))
+            })
+            .collect();
+        let read = |h: &VecDeque<_>, run, trigger| {
+            let open = voice_lead(&clock, h, 0, [true; 2], trigger, 0.0625);
+            earlier_voice(&clock, h, trigger, 0.0625, open, run)
+        };
+        assert_eq!(read(&history, 6, at(7)), 8.);
+        assert_eq!(read(&history, 5, at(7)), 2.); // an isolated louder pair
+        assert_eq!(read(&history, 2, at(7)), 0.);
+        assert_eq!(read(&history, 6, None), 0.);
+        assert_eq!(read(&history, 6, at(8)), 0.);
+        history[3].0.fill(0.03125);
+        assert_eq!(read(&history, 6, at(7)), 0.); // below floor despite VAD
+        history[3].0.fill(0.125);
+        history[1].2 = None;
+        assert_eq!(read(&history, 6, at(7)), 0.);
+        history[1].2 = at(1);
+        assert_eq!(read(&history, 6, at(7)), 0.);
     }
 
     #[test]
