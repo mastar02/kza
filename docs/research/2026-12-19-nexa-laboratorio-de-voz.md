@@ -1043,3 +1043,105 @@ el veto ante una corrección inconclusa y la recuperación de la voz inicial.
 No hubo duplicados ni confirmaciones falsas observados. Eliminar tres
 intentos accidentales del simulador sin mejorar la tasa de éxito ni
 eliminar los riesgos pendientes no habilitó la sustitución de 2.5.52.
+
+### Separación de voces y ejecución a partir de la primera entrega
+
+El 20 de diciembre de 2026 se compararon las tres transformaciones
+ConvTasNet de [SS98](../../tests-v2/voice_lab/SEPARATION_STUDY.md).
+El primer control de SS98 sobre BA1 no reprodujo todos los eventos
+originales. Se conservó el fallo. Los dos controles posteriores de SS114
+sí coincidieron. El ensayo [SS120](../../tests-v2/voice_lab/SEPARATION_REPLAY.md)
+hizo que Turbo leyera las 1.406 primeras entregas de las cuatro opciones
+en dos órdenes. Se obtuvo el mismo resultado por posición. El doble de
+Brain de 2.5.60 simuló una sola sala, sin propuesta del generador. Recibió
+una sola lectura primaria por entrega y el resultado del verificador.
+
+| BA1 | Original | noisy | clean | enhance |
+|---|---:|---:|---:|---:|
+| Pedidos entregados de 222 | 132 | 157 | 153 | 142 |
+| Con inicio y final de referencia | 124 | 147 | 143 | 130 |
+| Texto exacto | 70 | 66 | 71 | 73 |
+| WER en lo entregado | 11,61 % | 13,24 % | 14,05 % | 11,73 % |
+| Admitidos | 72 | 78 | 76 | 75 |
+| Éxitos integrales | 51 | 48 | 52 | 46 |
+| Éxitos nuevos / perdidos | 0 / 0 | 13 / 16 | 9 / 8 | 8 / 13 |
+| Éxitos con superposición de 30 | 0 | 4 | 5 | 0 |
+| Apagado literal resuelto de 6 | 0 | 0 | 0 | 1 |
+| Riesgos en pedidos | 3 | 3 | 3 | 3 |
+| Controles entregados de 982 | 180 | 241 | 208 | 193 |
+| Exposiciones en controles | 48 | 54 | 46 | 45 |
+
+La mejora neta de un pedido con `clean` oculta ocho pérdidas. Sobre
+la partición de evaluación, los éxitos pasaron de 20 a 24 y los riesgos
+de dos a tres. La única entrega original con superposición no llegó a
+ejecutarse. Los nuevos resultados en esa condición justifican mirar qué
+aportan los intervalos descubiertos y qué aporta cambiar la señal.
+El original de esta tabla y FJ2 tienen diferentes condiciones de
+relectura y de seguimiento. Se mantienen separados.
+
+### Pedidos ausentes en la vía original
+
+[SS132](../../tests-v2/voice_lab/SEPARATION_RESCUE.md) conservó en VD86
+sólo la primera entrega adicional de cada método en posiciones sin ninguna
+publicación de la vía original. Se contaron 768 pedidos, 760 controles
+observables y ocho posiciones sin señal. Una misma posición puede
+aparecer bajo varios métodos. Las columnas no se suman. La evaluación
+es exploratoria porque se conocían las entregas antes de medir los efectos.
+
+| VD86 | noisy | clean | enhance |
+|---|---:|---:|---:|
+| Pedidos adicionales | 157 | 135 | 28 |
+| De ellos, nombre al inicio | 113 | 107 | 10 |
+| Texto exacto | 96 | 96 | 10 |
+| WER en lo adicional | 12,03 % | 10,56 % | 41,78 % |
+| Admitidos | 90 | 87 | 5 |
+| Con inicio y final de referencia | 100 | 86 | 21 |
+| Éxitos integrales adicionales | 39 | 32 | 3 |
+| Efectos en tomas incompletas | 7 | 16 | 0 |
+| Éxitos con el filtro conservador | 36 | 28 | 1 |
+| Apagado literal adicional de 24 | 5 | 2 | 0 |
+| Apagado literal adicional resuelto | 0 | 0 | 0 |
+| Controles adicionales | 88 | 76 | 28 |
+| Exposiciones en controles | 21 | 20 | 3 |
+
+Ninguna de las nuevas lecturas del apagado literal empezó por el nombre.
+Al limitar a los 512 pedidos de evaluación hubo 28, 20 y 2 éxitos
+adicionales, con 4, 13 y 0 efectos sobre tomas incompletas. Los 512
+controles de esa partición aportaron 15, 14 y 3 exposiciones.
+No se observaron cambios por el orden, acciones accidentales, duplicados
+ni confirmaciones falsas en estas simulaciones. El primer intento con
+`enhance` se canceló al comprobar la carga de la GPU y no dejó resultados.
+Se repitió con las mismas condiciones de admisión. La separación usa la
+onda completa. Queda sin probar que se pueda aplicar a tiempo en vivo.
+No se habilitó para actuar.
+
+| Índice verificado de la simulación | SHA-256 |
+|---|---|
+| SS120 | `b2ddb1841ad73af22d729acdeb829596f936450d64a919a3ba141e83161d93a6` |
+| SS132 noisy | `ce6ca757781d2aba084331ea76eda8ce31aa8933eac20e4855037edc911611d7` |
+| SS132 clean | `656b178c45b7e891e9667aa37009f98b1c219ac9d14ee168fbdfe9bf93f68fda` |
+| SS132 enhance | `a1a82869c1e89d7ebe9ed8e1a66210f768af909f422dec8e14c8f2c85b6aa937` |
+
+### Comparación de ambos canales bajo carga
+
+HF118 y HF123 usaron el mismo conjunto sintético de HF5, los mismos
+modelos locales en CPU y las mismas comprobaciones de vigencia del permiso
+de revisión. Se midió sólo el proceso de comparación que evalúa actividad
+y nombre en los dos canales. El primer intento de referencia de HF118
+incumplió el criterio de aceptación. En la repetición del 20 de diciembre
+ambos recorridos lo cumplieron con los mismos conteos de voz y nombre.
+Ninguna tarea agotó su plazo en esa comparación.
+
+| Salas | Ventanas por sala | p99 secuencial en ms | p99 paralelo en ms |
+|---:|---:|---:|---:|
+| 1 | 184 | 153,409 | 104,734 |
+| 4 | 184 | 148,921 | 101,648 |
+| 1 | 180 | 148,704 | 94,093 |
+| 4 | 180 | 140,381 | 103,329 |
+
+Se observaron tiempos inferiores al solapar los dos lectores en esa
+ejecución. Harían falta repeticiones alternando el orden y mediciones
+sobre capturas reales para atribuir cambios de disponibilidad o de
+latencia integral. La implementación se limita al banco de pruebas.
+El sello del manifiesto de tiempos fue
+`3d03c683888ee4982a0d7ff143f7dae3672b3672e66a3359daa6c15f127710d8`.
