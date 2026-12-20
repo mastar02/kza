@@ -109,7 +109,9 @@ impl Archive {
 
         // No eviction on this path. A burst of rejected captures can
         // occupy at most an eighth of the existing private budget.
-        let bytes = pcm.len() + 3 * MAX_TEXT + super::ROW_OVERHEAD + signal_trials::RESERVATION;
+        let input = self.audio_format.prepare(pcm)?;
+        let bytes =
+            input.charge() + 3 * MAX_TEXT + super::ROW_OVERHEAD + signal_trials::RESERVATION;
         let (rows, used) = self
             .rows
             .iter()
@@ -127,7 +129,7 @@ impl Archive {
         let until = start.checked_add(LIFETIME.as_millis() as u64)?;
         let deadline =
             Instant::now().checked_add(Duration::from_millis(until.checked_sub(now)?))?;
-        let audio = self.cipher.seal(index, room, Part::Audio, pcm)?;
+        let audio = input.seal(&mut self.cipher, index, room)?;
         // Seal only after authentication, lease checks and admission.
         // Optional evidence cannot displace a valid mono observation.
         let cap_levels = levels

@@ -1,5 +1,6 @@
 //! Voice review for an explicitly consenting household. All retained speech
 //! is sealed in a bounded volatile store. Never send a clip to an action API.
+mod audio;
 mod channels;
 mod comparison;
 mod incomplete;
@@ -38,10 +39,14 @@ const MAX_TEXT: usize = 4096;
 // Already charged to each row, separately from PCM and the three text
 // budgets. Include their four AEAD tags and separately authenticated
 // observations for WN10 (two bytes), HF25 (three) and RT55 (eight).
+// Reserve the RW26 inner trailer here so the original F32 body charge
+// remains unchanged even if a single sample prevents compaction.
+const PCM_TRAILER: usize = 5;
 const ROW_OVERHEAD: usize = 1024;
 const CAP_BYTES: usize = 3 + 16;
-const _: () =
-    assert!(size_of::<Segment>() + 4 * 16 + (2 + 16) + CAP_BYTES + (8 + 16) <= ROW_OVERHEAD);
+const _: () = assert!(
+    size_of::<Segment>() + 4 * 16 + (2 + 16) + CAP_BYTES + (8 + 16) + PCM_TRAILER <= ROW_OVERHEAD
+);
 const MINUTE: Duration = Duration::from_secs(60);
 const LIFETIME: Duration = Duration::from_secs(MAX_HOURS as u64 * 3600 - 60);
 const NEWEST_UNIX_MS: u64 = 45_000;
@@ -265,6 +270,7 @@ fn streak(count: u8, continued: bool) -> u8 {
 
 pub(super) struct Archive {
     cipher: Cipher,
+    audio_format: audio::Format,
     count: u64,
     max_bytes: usize,
     used: usize,
@@ -295,6 +301,7 @@ impl Archive {
     pub(super) fn new() -> Option<Self> {
         Some(Self {
             cipher: Cipher::new()?,
+            audio_format: audio::Format::Raw,
             count: 0,
             max_bytes: LIMIT_MIB as usize * 1024 * 1024,
             used: 0,
@@ -309,6 +316,16 @@ impl Archive {
             expired: ArchiveWorkRows::default(),
             erased: VecDeque::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn enable_compact_audio(&mut self) {
+        assert!(
+            self.count == 0 && self.used == 0 && self.rows.is_empty(),
+            "choose the format before the first row"
+        );
+        assert!(matches!(self.audio_format, audio::Format::Raw));
+        self.audio_format = audio::Format::Compact;
     }
 
     pub(super) fn retained_rows(&self) -> usize {
@@ -597,7 +614,8 @@ impl Archive {
         // An absent or invalid response must not evict another row.
         let channels = channels::Paired::validated(u);
         let signals = signal_trials::Series::for_request(u, channels.as_ref());
-        let bytes = u.pcm_f32le.len()
+        let input = self.audio_format.prepare(&u.pcm_f32le)?;
+        let bytes = input.charge()
             + 3 * MAX_TEXT
             + ROW_OVERHEAD
             + signals.as_ref().map_or(0, |_| signal_trials::RESERVATION);
@@ -606,7 +624,7 @@ impl Archive {
         }
         self.count = self.count.checked_add(1)?;
         let index = self.count;
-        let audio = self.cipher.seal(index, room, Part::Audio, &u.pcm_f32le)?;
+        let audio = input.seal(&mut self.cipher, index, room)?;
         let until = start.checked_add(LIFETIME.as_millis() as u64)?;
         let deadline =
             Instant::now().checked_add(Duration::from_millis(until.checked_sub(now)?))?;
@@ -734,7 +752,9 @@ impl Archive {
         }
         // Do not keep a second plaintext fingerprint of any clip. Bind the
         // exact F32LE bytes in this call to the authenticated original.
-        let original = self.cipher.open(row.index, room, Part::Audio, &row.audio)?;
+        let original = self
+            .audio_format
+            .open(&self.cipher, row.index, room, &row.audio)?;
         if *original != u.pcm_f32le {
             return None;
         }
@@ -960,8 +980,8 @@ impl Archive {
         row.resume_after = 0;
         row.check = Check::Failed(Failure::Storage);
         let pcm = self
-            .cipher
-            .open(row.index, row.room, Part::Audio, &row.audio)?;
+            .audio_format
+            .open(&self.cipher, row.index, row.room, &row.audio)?;
         row.check = Check::Running;
         let mut audio = Vec::with_capacity(pcm.len() + 2 * 16_000);
         audio.resize(16_000, 0);

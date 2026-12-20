@@ -549,8 +549,8 @@ impl Archive {
             };
             pcm
         } else {
-            self.cipher
-                .open(row.index, row.room, Part::Audio, &row.audio)?
+            self.audio_format
+                .open(&self.cipher, row.index, row.room, &row.audio)?
         };
         view.attempts += 1;
         view.check = Check::Running;

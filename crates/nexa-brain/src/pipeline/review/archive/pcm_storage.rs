@@ -1,12 +1,12 @@
-//! RW26. Synthetic study of an inner record for one authenticated audio part.
+//! RW26 codec and RW27 test-only archive path for one authenticated audio part.
 //! The two slices belong in the same seal. Existing unframed audio must never
 //! be identified by sniffing the first bytes of a sample.
 
-use super::MAX_PCM_BYTES;
+use super::{Cipher, MAX_PCM_BYTES, PCM_TRAILER as TRAILER, Part, Sealed};
 use zeroize::{Zeroize, Zeroizing};
 
 type Clear = Zeroizing<Vec<u8>>;
-const TRAILER: usize = 5;
+const TAG: usize = 16;
 const F32_V1: u8 = 1;
 const S16_V1: u8 = 2;
 
@@ -48,29 +48,78 @@ fn expand(code: i16) -> [u8; 4] {
     (f32::from(code) / 32_768.0).to_le_bytes()
 }
 
+// Borrow the exact bytes checked at admission. The archive checks the
+// body charge against its budget before staging the contiguous record.
+pub(super) struct Plan<'a> {
+    pcm: &'a [u8],
+    trailer: Zeroizing<[u8; TRAILER]>,
+}
+
+impl<'a> Plan<'a> {
+    pub(super) fn new(pcm: &'a [u8]) -> Option<Self> {
+        if !valid(pcm.len()) {
+            return None;
+        }
+        let mut trailer = Zeroizing::new([0; TRAILER]);
+        trailer[1..].copy_from_slice(&u32::try_from(pcm.len()).ok()?.to_le_bytes());
+        // Keep original bits for saturation, fractions, negative zero and NaNs.
+        trailer[0] = if pcm.as_chunks::<4>().0.iter().all(|&b| expand(code(b)) == b) {
+            S16_V1
+        } else {
+            F32_V1
+        };
+        Some(Self { pcm, trailer })
+    }
+
+    pub(super) fn charge(&self) -> usize {
+        if self.trailer[0] == S16_V1 {
+            self.pcm.len() / 2
+        } else {
+            self.pcm.len()
+        }
+    }
+
+    fn write_codes(&self, body: &mut [u8]) {
+        for (word, &sample) in body
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(self.pcm.as_chunks::<4>().0)
+        {
+            *word = code(sample).to_le_bytes();
+        }
+    }
+
+    pub(super) fn seal(self, cipher: &mut Cipher, id: u64, room: usize) -> Option<Sealed> {
+        // Cipher::seal takes one slice. Write codes directly into the only
+        // clear staging buffer and wipe it even if sealing fails.
+        let len = self.charge();
+        let mut wire = sized(len + TRAILER)?;
+        let (body, trailer) = wire.split_at_mut(len);
+        if self.trailer[0] == S16_V1 {
+            self.write_codes(body);
+        } else {
+            body.copy_from_slice(self.pcm);
+        }
+        trailer.copy_from_slice(&*self.trailer);
+        let sealed = cipher.seal(id, room, Part::Audio, &wire)?;
+        (sealed.reserved_bytes() <= wire.len() + TAG).then_some(sealed)
+    }
+}
+
+// Keep the original RW26 two-slice experiment for comparison.
 fn pack(pcm: &[u8]) -> Option<Record<'_>> {
-    if !valid(pcm.len()) {
-        return None;
-    }
-    let mut trailer = Zeroizing::new([F32_V1; TRAILER]);
-    trailer[1..].copy_from_slice(&u32::try_from(pcm.len()).ok()?.to_le_bytes());
-    // Check the entire immutable source before reserving a single output byte.
-    // Keep original bits for saturation, fractions, negative zero and NaNs.
-    let samples = pcm.as_chunks::<4>().0;
-    if samples.iter().any(|&b| expand(code(b)) != b) {
-        return Some(Record {
-            trailer,
-            body: Bytes::Borrowed(pcm),
-        });
-    }
-    trailer[0] = S16_V1;
-    let mut body = sized(pcm.len() / 2)?;
-    for (out, &sample) in body.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
-        *out = code(sample).to_le_bytes();
-    }
+    let plan = Plan::new(pcm)?;
+    let body = if plan.trailer[0] == S16_V1 {
+        let mut codes = sized(plan.charge())?;
+        plan.write_codes(&mut codes);
+        Bytes::Converted(codes)
+    } else {
+        Bytes::Borrowed(pcm)
+    };
     Some(Record {
-        trailer,
-        body: Bytes::Converted(body),
+        trailer: plan.trailer,
+        body,
     })
 }
 
@@ -101,7 +150,7 @@ fn unpack(frame: &[u8]) -> Option<Bytes<'_>> {
 }
 
 // A suffix lets callers transfer F32 to an owned request without shifting it.
-fn into_pcm(mut frame: Clear) -> Option<Clear> {
+pub(super) fn into_pcm(mut frame: Clear) -> Option<Clear> {
     match unpack(&frame)? {
         Bytes::Converted(out) => Some(out),
         Bytes::Borrowed(raw) => {
@@ -115,15 +164,12 @@ fn into_pcm(mut frame: Clear) -> Option<Clear> {
 
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::super::{
-        Cipher, LIMIT_MIB, MAX_ROWS, MAX_TEXT, Part, ROW_OVERHEAD, expand_s16, signal_trials,
-    };
+    use super::super::{LIMIT_MIB, MAX_ROWS, MAX_TEXT, ROW_OVERHEAD, expand_s16, signal_trials};
     use super::*;
     use serde_json::{Value, json};
     use std::{hint::black_box, time::Instant};
 
     const SECOND: usize = 16_000;
-    const TAG: usize = 16;
 
     fn synthetic(n: usize) -> Clear {
         let mut pcm = sized(n * 4).unwrap();
@@ -337,14 +383,8 @@ mod tests {
         json!({"batch": batch, "p50": ns[50], "p95": ns[95]})
     }
 
-    #[test]
-    #[ignore = "RW26 synthetic CPU timings, run alone in release mode"]
-    fn synthetic_cost() {
-        // Each timing includes destruction of temporary buffers. Only the
-        // combined write includes staging a contiguous copy in the test adapter.
-        let mut cipher = Cipher::new().unwrap();
-        eprintln!();
-        for (n, exception) in [
+    fn bank() -> impl Iterator<Item = (usize, Option<usize>, Clear)> {
+        [
             (1_280, None),
             (SECOND, None),
             (4 * SECOND, None),
@@ -353,11 +393,25 @@ mod tests {
             (7 * SECOND, Some(0)),
             (7 * SECOND, Some(7 * SECOND / 2)),
             (7 * SECOND, Some(7 * SECOND - 1)),
-        ] {
+        ]
+        .into_iter()
+        .map(|(n, exception)| {
             let mut source = synthetic(n);
             if let Some(i) = exception {
                 source[i * 4..][..4].copy_from_slice(&(-0.0_f32).to_le_bytes());
             }
+            (n, exception, source)
+        })
+    }
+
+    #[test]
+    #[ignore = "RW26 synthetic CPU timings, run alone in release mode"]
+    fn synthetic_cost() {
+        // Each timing includes destruction of temporary buffers. Only the
+        // combined write includes staging a contiguous copy in the test adapter.
+        let mut cipher = Cipher::new().unwrap();
+        eprintln!();
+        for (n, exception, source) in bank() {
             let pcm = source.as_slice();
             let wire = check(pcm, if exception.is_some() { F32_V1 } else { S16_V1 });
             let original = cipher.seal(1, 0, Part::Audio, pcm).unwrap();
@@ -387,6 +441,60 @@ mod tests {
                 }),
             });
             eprintln!("RW26={result}");
+        }
+    }
+
+    #[test]
+    #[ignore = "RW27-C synthetic archive timings, run alone in release mode"]
+    fn synthetic_archive_cost() {
+        use super::super::Archive;
+
+        // Time the two storage paths directly. Admission, retention and
+        // scheduling are outside this measurement.
+        fn write(a: &mut Archive, pcm: &[u8]) -> Sealed {
+            let input = a.audio_format.prepare(black_box(pcm)).unwrap();
+            black_box(input.charge());
+            input.seal(&mut a.cipher, 1, 0).unwrap()
+        }
+        fn read(a: &Archive, sealed: &Sealed) -> Clear {
+            a.audio_format
+                .open(&a.cipher, 1, 0, black_box(sealed))
+                .unwrap()
+        }
+
+        let mut raw = Archive::new().unwrap();
+        let mut candidate = Archive::new().unwrap();
+        candidate.enable_compact_audio();
+        eprintln!();
+        for (n, exception, pcm) in bank() {
+            let original = write(&mut raw, &pcm);
+            let framed = write(&mut candidate, &pcm);
+            assert!(read(&raw, &original).as_slice() == pcm.as_slice());
+            assert!(read(&candidate, &framed).as_slice() == pcm.as_slice());
+            let charge = candidate.audio_format.prepare(&pcm).unwrap().charge();
+            assert_eq!(
+                charge,
+                if exception.is_some() {
+                    pcm.len()
+                } else {
+                    pcm.len() / 2
+                }
+            );
+            assert_eq!(original.reserved_bytes(), pcm.len() + TAG);
+            assert_eq!(framed.reserved_bytes(), charge + TRAILER + TAG);
+            // RW27 accounts for the trailer in the existing fixed row budget.
+            let result = json!({
+                "samples": n, "first_exception": exception, "n": RUNS,
+                "sealed_f32_bytes": original.reserved_bytes(),
+                "sealed_candidate_bytes": framed.reserved_bytes(),
+                "rows_without_signals_f32": row_ceiling(pcm.len(), 0),
+                "rows_without_signals_candidate": row_ceiling(charge, 0),
+                "seal_f32_ns": timings(1, || write(&mut raw, &pcm)),
+                "seal_candidate_ns": timings(1, || write(&mut candidate, &pcm)),
+                "open_f32_ns": timings(1, || read(&raw, &original)),
+                "open_and_unpack_ns": timings(1, || read(&candidate, &framed)),
+            });
+            eprintln!("RW27C={result}");
         }
     }
 }

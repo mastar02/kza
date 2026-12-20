@@ -1,5 +1,6 @@
 mod ambient_signals;
 mod channel_cards;
+mod compact_audio;
 mod fairness;
 mod incomplete;
 mod other_channel;
