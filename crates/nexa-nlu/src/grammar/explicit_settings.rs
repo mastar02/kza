@@ -57,6 +57,12 @@ fn absolute_percent(text: &str) -> bool {
     matches!(value, Some(1..=100))
 }
 
+/// Syntax only, for a final withdrawal veto. The caller has already
+/// checked the name. No target, slots, permission or operation are inferred.
+pub fn has_explicit_light_setting(body: &str) -> bool {
+    setting(body).is_some()
+}
+
 /// Only for the direct, independently verified voice route. Never enable
 /// additional actions in the ordinary router, follow-ups or suggestions.
 pub fn direct_light_setting(text: &str, source: Option<&str>) -> Option<HomeCommand> {

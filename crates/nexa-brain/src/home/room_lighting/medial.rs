@@ -12,6 +12,10 @@ fn parts(text: &str) -> Option<(&str, &str, Operation)> {
         .strip_prefix("nexa, ")
         .or_else(|| text.strip_prefix("nexa "))?;
     let core = body.strip_suffix(['.', '!']).unwrap_or(body);
+    medial_body(core)
+}
+
+fn medial_body(core: &str) -> Option<(&str, &str, Operation)> {
     let (head, rest) = core.split_once(' ')?;
     let (verb, prefixes) = match head.strip_suffix(',') {
         Some(verb) => (verb, ["por favor, ", "porfa, "]),
@@ -25,6 +29,11 @@ fn parts(text: &str) -> Option<(&str, &str, Operation)> {
 }
 
 impl Brain {
+    /// A final withdrawal needs only the syntax, never a new route.
+    pub(crate) fn names_medial_switch(body: &str) -> bool {
+        medial_body(body).is_some()
+    }
+
     /// Match the ordinary unqualified command independently. A room
     /// name must remain a room name, never a local lamp or a scene.
     pub(crate) fn medial_switch(turn: &RoutedTurn, source: &str) -> Option<HomeCommand> {
