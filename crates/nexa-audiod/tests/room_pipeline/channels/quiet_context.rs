@@ -3,6 +3,8 @@
 
 #[path = "quiet_context/barriers.rs"]
 mod barriers;
+#[path = "quiet_context/priority.rs"]
+mod priority;
 #[path = "quiet_context/width.rs"]
 mod width;
 
@@ -36,10 +38,19 @@ enum Case {
 struct Wake {
     pause: Option<Arc<Notify>>,
     resume: std::sync::mpsc::Receiver<()>,
+    preview: Option<(usize, f32)>,
+    bank: Option<f32>,
 }
 
 impl WakeEngine for Wake {
     fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        self.bank = self.preview.map(|(early, score)| {
+            if samples[0] == (4096 + W0 - early) as f32 / 32768. {
+                score
+            } else {
+                0.
+            }
+        });
         if samples[0] == (4096 + W0 + 2) as f32 / 32768.
             && let Some(pause) = self.pause.take()
         {
@@ -47,6 +58,10 @@ impl WakeEngine for Wake {
             self.resume.recv().unwrap();
         }
         Detector.wake_score(samples)
+    }
+
+    fn additional_score(&self) -> Option<f32> {
+        self.bank
     }
 }
 
@@ -108,6 +123,16 @@ async fn kept(active: usize, case: Case, first: usize, body: usize) -> usize {
 }
 
 async fn outcome(active: usize, case: Case, first: usize, body: usize) -> (usize, bool) {
+    with_preview(active, case, first, body, None).await
+}
+
+async fn with_preview(
+    active: usize,
+    case: Case,
+    first: usize,
+    body: usize,
+    preview: Option<(usize, f32)>,
+) -> (usize, bool) {
     let renew = matches!(case, Case::Renew | Case::RiseRenew);
     // Eight trailing frames close the level + VAD endpoint. Feed four more
     // to expose a shifted end. Every active frame has a distinct S16 level.
@@ -152,6 +177,8 @@ async fn outcome(active: usize, case: Case, first: usize, body: usize) -> (usize
     let wake = Wake {
         pause: renew.then(|| pause.clone()),
         resume: wait,
+        preview,
+        bank: None,
     };
     let (capture, mut observed) = mpsc::unbounded_channel();
     let pipe = RoomPipeline::new(
