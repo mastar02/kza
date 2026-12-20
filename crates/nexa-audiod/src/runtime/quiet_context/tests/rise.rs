@@ -12,6 +12,12 @@ fn rise() -> Pulse {
     pulse
 }
 
+fn notch() -> Pulse {
+    let mut pulse = rise();
+    pulse[24 - 17..=24 - 16].fill((0.50, 0.006));
+    pulse
+}
+
 fn observed(pulse: Pulse) -> Scene {
     let mut scene = Scene::new();
     let mut history = History::default();
@@ -84,10 +90,17 @@ fn speech_before_the_rise_cannot_be_treated_as_a_weak_frame() {
 
 #[test]
 fn a_long_rise_never_overrides_the_original_vetoes() {
-    let scene = observed(rise());
+    check_final_vetoes(&observed(rise()), 51);
+    // LP147 must neither add a cut on a competing veto nor extend the PCM.
+    for n in [50, 51] {
+        check_final_vetoes(&observed(notch()), n);
+    }
+}
+
+fn check_final_vetoes(scene: &Scene, n: usize) {
     for fault in 0..9 {
         let mut rec = scene.capture();
-        rec.samples.resize(51 * FRAME, SPEECH);
+        rec.samples.resize(n * FRAME, SPEECH);
         match fault {
             0 => rec.follow_up_of = Some(uuid::Uuid::new_v4()),
             1 => rec.leading_speech_cut = true,
@@ -99,6 +112,7 @@ fn a_long_rise_never_overrides_the_original_vetoes() {
             7 => rec.onset_samples = FRAME,
             _ => rec.kind = UtteranceKind::MultiRateWake,
         }
+        let leading = rec.leading_speech_cut;
         let before = (
             rec.id,
             rec.samples.clone(),
@@ -106,6 +120,7 @@ fn a_long_rise_never_overrides_the_original_vetoes() {
             rec.clipped_prefix(),
         );
         finish(&mut rec);
+        assert_eq!(rec.leading_speech_cut, leading);
         let cut = rec.clipped_prefix();
         assert_eq!(before, (rec.id, rec.samples, rec.onset_samples, cut));
     }
@@ -203,6 +218,10 @@ fn a_clause_older_than_the_observed_frames_still_vetoes_a_rise() {
 // Exercise the commit bounds independently of the endpoint's shorter limit.
 // Account for each original frame, including W0, through the normal mono path.
 fn commit(scene: &Scene, samples: usize, cut: bool) -> usize {
+    check_commit(scene, samples, cut, cut)
+}
+
+fn check_commit(scene: &Scene, samples: usize, cut: bool, expected_cut: bool) -> usize {
     let mut rec = Recording::new(UtteranceKind::Command, 0.90);
     rec.quiet_lead = scene.lead();
     rec.uncontested_wake = true;
@@ -222,11 +241,18 @@ fn commit(scene: &Scene, samples: usize, cut: bool) -> usize {
     rec.leading_speech_cut = cut;
     let original = (rec.id, rec.time, rec.decision_rms());
     let body = rec.samples.clone();
+    let bound = rec.audio_start_bound(stamp.bound);
     if rec.quiet_lead.is_some() {
         finish(&mut rec);
     }
     assert_eq!(original, (rec.id, rec.time, rec.decision_rms()));
-    assert_eq!(rec.leading_speech_cut, cut);
+    assert_eq!(rec.leading_speech_cut, expected_cut);
+    let expected_bound = if rec.onset_samples == 0 {
+        bound
+    } else {
+        scene.frames[BEGIN].2.unwrap().bound.source_bound_ms
+    };
+    assert_eq!(rec.audio_start_bound(stamp.bound), expected_bound);
     assert!(matches!(rec.onset_samples, 0 | 3840));
     assert!(rec.samples[rec.onset_samples..] == body);
     let (prefix, partial) = rec.samples[..rec.onset_samples].as_chunks::<FRAME>();
@@ -257,4 +283,78 @@ fn neither_rise_nor_ordinary_lead_can_cross_the_original_readable_budget() {
             assert_eq!(commit(scene, n, true), n);
         }
     }
+}
+
+#[test]
+fn lp147_dip_requires_a_quiet_lead_and_strong_voice_on_both_sides() {
+    for vad in [0.20, PREROLL_VAD_THRESHOLD.next_down()] {
+        let mut pulse = notch();
+        pulse[24 - 15].0 = vad;
+        let scene = observed(pulse);
+        assert_eq!(wake_preroll_start(&scene.frames, false, 0.002), START);
+        assert!(scene.lead().is_some());
+    }
+    for lag in [17, 16, 15, 14, 13] {
+        let mut pulse = notch();
+        pulse[24 - lag].0 = pulse[24 - lag].0.next_down();
+        assert!(observed(pulse).lead().is_none(), "VAD W-{lag}");
+    }
+    for lag in 18..=24 {
+        let mut pulse = notch();
+        pulse[24 - lag] = (0.1, 0.004_f32.next_up());
+        assert!(observed(pulse).lead().is_none(), "detached W-{lag}");
+    }
+    // At the ordinary VAD boundary, the original primary owns the onset.
+    let mut pulse = notch();
+    pulse[24 - 15].0 = PREROLL_VAD_THRESHOLD;
+    let scene = observed(pulse);
+    assert!(wake_preroll_start(&scene.frames, false, 0.002) < START);
+    assert!(scene.lead().is_none());
+    let mut scene = observed(notch());
+    scene.frames[24 - 17].2 = None;
+    assert!(scene.lead().is_none());
+}
+
+#[test]
+fn lp147_no_gap_in_the_energy_bridge_including_minus_seventeen() {
+    for peak in [QUIET, 0.004] {
+        let threshold = (3. * peak).max(0.006);
+        let mut pulse = notch();
+        pulse[24 - 18].1 = peak;
+        for frame in &mut pulse[24 - 17..=24 - 14] {
+            frame.1 = threshold;
+        }
+        assert!(observed(pulse).lead().is_some());
+        for lag in 14..=17 {
+            let mut gap = pulse;
+            gap[24 - lag].1 = threshold.next_down();
+            assert!(observed(gap).lead().is_none(), "peak {peak}, W-{lag}");
+        }
+    }
+}
+
+#[test]
+fn lp147_only_whole_voiced_rises_blocked_by_length_mark_a_new_cut() {
+    let mut one = rise();
+    one[24 - 16].0 = PREROLL_VAD_THRESHOLD;
+    for pulse in [one, notch()] {
+        let scene = observed(pulse);
+        assert!(scene.lead().is_some());
+        for n in [47, 51, 84] {
+            assert_eq!(commit(&scene, n * FRAME, false), (n + 3) * FRAME);
+        }
+        for n in [48, 49, 50, 85] {
+            assert_eq!(check_commit(&scene, n * FRAME, false, true), n * FRAME);
+            assert_eq!(commit(&scene, n * FRAME, true), n * FRAME);
+        }
+        // The first and last partial clips also exceed their respective
+        // extension budgets. An ineligible shape must not set a cut.
+        for samples in [63_999, 64_001, 108_801] {
+            assert_eq!(commit(&scene, samples, false), samples);
+        }
+    }
+    one[24 - 16].0 = PREROLL_VAD_THRESHOLD.next_down();
+    let unvoiced = observed(one);
+    assert!(unvoiced.lead().is_some());
+    assert_eq!(commit(&unvoiced, 64_000, false), 64_000);
 }

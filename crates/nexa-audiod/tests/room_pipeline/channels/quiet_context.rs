@@ -3,6 +3,10 @@
 
 #[path = "quiet_context/barriers.rs"]
 mod barriers;
+#[path = "quiet_context/priority.rs"]
+mod priority;
+#[path = "quiet_context/width.rs"]
+mod width;
 
 use super::*;
 use futures_util::FutureExt;
@@ -34,10 +38,20 @@ enum Case {
 struct Wake {
     pause: Option<Arc<Notify>>,
     resume: std::sync::mpsc::Receiver<()>,
+    preview: Option<(usize, f32)>,
+    bank: Option<f32>,
+    hits: Arc<AtomicUsize>,
 }
 
 impl WakeEngine for Wake {
     fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        self.bank = self.preview.map(|(early, score)| {
+            if samples[0] == (4096 + W0 - early) as f32 / 32768. {
+                score
+            } else {
+                0.
+            }
+        });
         if samples[0] == (4096 + W0 + 2) as f32 / 32768.
             && let Some(pause) = self.pause.take()
         {
@@ -45,6 +59,13 @@ impl WakeEngine for Wake {
             self.resume.recv().unwrap();
         }
         Detector.wake_score(samples)
+    }
+
+    fn additional_score(&self) -> Option<f32> {
+        if self.bank.is_some_and(|s| s > 0.) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        self.bank
     }
 }
 
@@ -69,12 +90,12 @@ impl ShadowStt for Tap {
     }
 }
 
-fn check_totals(stats: ChannelComparison, active: usize, pairs: &[[i16; 2]]) {
+fn check_totals(stats: &ChannelComparison, active: usize, pairs: &[[i16; 2]], neutral: i16) {
     assert_eq!(stats.live_channel, Some(active as u32));
-    // 300 maps to VAD 0.20. It contributes to the total but is neither
-    // background (<0.20) nor speech (>=0.50). Marker 301 is background.
-    let voiced = |p: &&[i16; 2]| p[0] > 327;
-    let quiet = |p: &&[i16; 2]| p[0] <= 327 && p[0] != 300;
+    // The neutral marker maps to VAD 0.20. It contributes to the total
+    // but neither background (<0.20) nor speech (>=0.50).
+    let voiced = |p: &&[i16; 2]| p[0] > 327 && p[0] != neutral;
+    let quiet = |p: &&[i16; 2]| p[0] <= 327 && p[0] != neutral;
     let n = pairs.iter().filter(voiced).count();
     assert_eq!(stats.voice_frames as usize, n);
     assert_eq!(
@@ -100,6 +121,22 @@ fn check_totals(stats: ChannelComparison, active: usize, pairs: &[[i16; 2]]) {
 }
 
 async fn kept(active: usize, case: Case, first: usize, body: usize) -> usize {
+    let (prefix, cut) = outcome(active, case, first, body).await;
+    assert_eq!(cut, case == Case::PriorClause);
+    prefix
+}
+
+async fn outcome(active: usize, case: Case, first: usize, body: usize) -> (usize, bool) {
+    with_preview(active, case, first, body, None).await
+}
+
+async fn with_preview(
+    active: usize,
+    case: Case,
+    first: usize,
+    body: usize,
+    preview: Option<(usize, f32)>,
+) -> (usize, bool) {
     let renew = matches!(case, Case::Renew | Case::RiseRenew);
     // Eight trailing frames close the level + VAD endpoint. Feed four more
     // to expose a shifted end. Every active frame has a distinct S16 level.
@@ -141,9 +178,13 @@ async fn kept(active: usize, case: Case, first: usize, body: usize) -> usize {
     let (tx, blocks) = mpsc::channel(1);
     let pause = Arc::new(Notify::new());
     let (resume, wait) = std::sync::mpsc::channel();
+    let hits = Arc::new(AtomicUsize::new(0));
     let wake = Wake {
         pause: renew.then(|| pause.clone()),
         resume: wait,
+        preview,
+        bank: None,
+        hits: hits.clone(),
     };
     let (capture, mut observed) = mpsc::unbounded_channel();
     let pipe = RoomPipeline::new(
@@ -183,6 +224,7 @@ async fn kept(active: usize, case: Case, first: usize, body: usize) -> usize {
     let shadow = observed.recv().await.unwrap();
     stop.send_replace(true);
     worker.await.unwrap().unwrap();
+    assert_eq!(hits.load(Ordering::Relaxed), usize::from(preview.is_some()));
     assert!(plain.next().now_or_never().is_none());
     assert!(review.next().now_or_never().is_none());
     assert!(observed.try_recv().is_err());
@@ -192,7 +234,6 @@ async fn kept(active: usize, case: Case, first: usize, body: usize) -> usize {
     assert_eq!((clip.capture_epoch, clip.sample_rate), (0, 16_000));
     assert_eq!(clip.wake_score, 0.9);
     assert!(clip.uncontested_wake && !clip.ambiguous_source && clip.follow_up_of.is_empty());
-    assert_eq!(clip.leading_speech_cut, case == Case::PriorClause);
     assert_eq!(clip.parakeet_shadow_text, "synthetic");
     assert_eq!(clip.audio_start_bound_unix_ms == 0, renew, "{case:?}");
     assert!(clip.audio_start_bound_unix_ms <= clip.captured_at_unix_ms);
@@ -228,9 +269,9 @@ async fn kept(active: usize, case: Case, first: usize, body: usize) -> usize {
     if renew {
         assert!(stats.is_none());
     } else {
-        check_totals(stats.unwrap(), active, &pairs[start..end]);
+        check_totals(&stats.unwrap(), active, &pairs[start..end], 300);
     }
-    W0 - start
+    (W0 - start, clip.leading_speech_cut)
 }
 
 #[tokio::test]
