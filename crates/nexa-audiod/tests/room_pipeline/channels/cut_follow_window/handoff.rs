@@ -10,6 +10,10 @@ enum Handoff {
     Between,
     During,
     Renew,
+    RenewDuring,
+    NoReview,
+    BriefBetween,
+    BriefDuring,
 }
 
 struct Source(mpsc::UnboundedSender<CaptureProducer>);
@@ -75,7 +79,11 @@ async fn trial(handoff: Handoff, lost: bool) -> Outcome {
 
     let (_, service) = services();
     let mut commands = subscribe(&service, false).await;
-    let mut review = subscribe(&service, true).await;
+    let paired = !matches!(
+        handoff,
+        Handoff::NoReview | Handoff::BriefBetween | Handoff::BriefDuring
+    );
+    let mut review = subscribe(&service, paired).await;
     let (writers, mut sessions) = mpsc::unbounded_channel();
     let (entered, mut paused) = oneshot::channel();
     let (resume, release) = oneshot::channel();
@@ -94,7 +102,13 @@ async fn trial(handoff: Handoff, lost: bool) -> Outcome {
         ),
     );
     let mut writer = sessions.recv().await.unwrap();
-    let generation = writer.comparison_generation().unwrap();
+    let generation = writer.comparison_generation();
+    assert_eq!(generation.is_some(), paired);
+    let renewed_at = match handoff {
+        Handoff::Renew => Some(58),
+        Handoff::RenewDuring => Some(59),
+        _ => None,
+    };
     let mut tick = tokio::time::interval(Duration::from_millis(80));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     for (i, level) in input.iter().copied().enumerate() {
@@ -128,32 +142,44 @@ async fn trial(handoff: Handoff, lost: bool) -> Outcome {
                 Handoff::Renew => {
                     drop(review);
                     review = subscribe(&service, true).await;
-                    while writer
-                        .comparison_generation()
-                        .is_none_or(|g| g == generation)
-                    {
-                        tokio::task::yield_now().await;
-                    }
                 }
+                Handoff::BriefBetween => drop(subscribe(&service, true).await),
                 _ => (),
             }
         }
-        let before = writer.comparison_generation().unwrap();
-        assert_eq!(before != generation, handoff == Handoff::Renew && i >= 58);
+        if renewed_at == Some(i) {
+            while writer
+                .comparison_generation()
+                .is_none_or(|g| Some(g) == generation)
+            {
+                tokio::task::yield_now().await;
+            }
+        }
+        let before = writer.comparison_generation();
+        assert_eq!(before.is_some(), paired);
+        assert_eq!(before != generation, renewed_at.is_some_and(|at| i >= at));
         writer
             .try_push_stereo(
                 &[f32::from(level) / 32768.; FRAME_SAMPLES],
                 &[level, 64].repeat(FRAME_SAMPLES),
                 0,
-                Some(before),
+                before,
             )
             .unwrap();
         if i == 58 {
             (&mut paused).await.unwrap();
-            if handoff == Handoff::During {
-                let next = subscribe(&service, true).await;
-                drop(review);
-                review = next;
+            match handoff {
+                Handoff::During => {
+                    let next = subscribe(&service, true).await;
+                    drop(review);
+                    review = next;
+                }
+                Handoff::RenewDuring => {
+                    drop(review);
+                    review = subscribe(&service, true).await;
+                }
+                Handoff::BriefDuring => drop(subscribe(&service, true).await),
+                _ => (),
             }
             resume.take().unwrap().send(()).unwrap();
         }
@@ -165,7 +191,7 @@ async fn trial(handoff: Handoff, lost: bool) -> Outcome {
     assert_eq!(first.wake_score, 0.55);
     check_pcm(
         &mut first,
-        (handoff != Handoff::Renew).then_some(0),
+        (paired && renewed_at.is_none()).then_some(0),
         &input[53..72],
     );
     assert!(commands.next().await.unwrap().unwrap() == first);
@@ -186,7 +212,7 @@ async fn trial(handoff: Handoff, lost: bool) -> Outcome {
         }
         _ => panic!("unexpected next kind"),
     };
-    check_pcm(&mut next, Some(0), &input[range]);
+    check_pcm(&mut next, paired.then_some(0), &input[range]);
     assert!(commands.next().await.unwrap().unwrap() == next);
     stop.send_replace(true);
     worker.await.unwrap().unwrap();
@@ -199,7 +225,7 @@ async fn trial(handoff: Handoff, lost: bool) -> Outcome {
     );
     println!(
         "HF76 {handoff:?} lost={lost} changed={} (cut,next,verified)={result:?}",
-        handoff == Handoff::Renew
+        renewed_at.is_some()
     );
     result
 }
@@ -228,6 +254,26 @@ async fn hf76_same_grant_handoff_cannot_erase_an_already_detected_cut() {
             tokio::join!(trial(Handoff::Between, true), trial(Handoff::During, true),);
         assert_eq!(between, INDEPENDENT);
         assert_eq!(during, between);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn hf76_a_real_or_unverifiable_change_still_clears_onset_evidence() {
+    tokio::time::timeout(Duration::from_secs(16), async {
+        let (no_review, renewed, between, during) = tokio::join!(
+            trial(Handoff::NoReview, true),
+            trial(Handoff::RenewDuring, true),
+            trial(Handoff::BriefBetween, true),
+            trial(Handoff::BriefDuring, true),
+        );
+        assert_eq!(no_review, INDEPENDENT);
+        assert_eq!(renewed, LINKED);
+        // None at both ends cannot prove uninterrupted demand if an ambient
+        // subscription opened and closed before the processor could poll.
+        assert_eq!(during, LINKED);
+        assert_eq!(between, LINKED);
     })
     .await
     .unwrap();

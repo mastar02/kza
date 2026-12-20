@@ -1784,6 +1784,22 @@ impl AmbientClock {
         }
     }
 
+    // LP3 can outlive a listener count change only within the same active
+    // generation. Two absent endpoints can hide a complete subscription.
+    fn same_onset_generation(&self, next: Option<u64>) -> bool {
+        next.is_some() && next == self.generation
+    }
+
+    // Inference can finish before the demand branch runs. Leave the watch
+    // notification untouched for that branch, including all review cleanup.
+    fn onset_demand_stable(&self) -> bool {
+        match self.demand.has_changed() {
+            Ok(false) => true,
+            Ok(true) => self.same_onset_generation(self.demand.borrow().generation()),
+            Err(_) => false,
+        }
+    }
+
     fn reset(&mut self, consumer: &CaptureConsumer, filled: usize) {
         self.primary = primary_continuity::PrimaryContinuity::default();
         self.restart(self.snapshot(AmbientStamp::now(), consumer, filled));
@@ -2216,8 +2232,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     *history = late_prefix::History::default();
                 }
                 let next = ambient_clock.demand.borrow_and_update().generation();
-                if next != ambient_clock.generation {
+                if !ambient_clock.same_onset_generation(next) {
                     onset.clear();
+                }
+                if next != ambient_clock.generation {
                     incomplete.exclude_through(ambient_clock.frame);
                     #[cfg(feature = "voice-lab")]
                     probe.veto();
@@ -2576,7 +2594,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 && standby.is_none()
                 && secondary.pending.is_none()
                 && delivered.0.load(Ordering::Acquire) == 0
-                && matches!(ambient_clock.demand.has_changed(), Ok(false));
+                && ambient_clock.onset_demand_stable();
             onset.frame(origin.filter(|_| clean).map(|o| o.index), speech, rms)
         } else {
             onset_debt::Level::Other
@@ -4168,6 +4186,29 @@ mod onset_tests {
         assert!(producer.try_push(&frame).is_ok());
         assert_eq!(consumer.try_read(&mut frame), FRAME_SAMPLES);
         assert!(clock.finish_frame(&consumer, later(start, 4_160)).is_some());
+    }
+
+    #[test]
+    fn hf76_onset_only_ignores_notifications_with_a_proven_same_generation() {
+        let absent = AmbientDemand::default();
+        let active = AmbientDemand::for_test(1);
+        let renewed = AmbientDemand::for_test(2);
+        for (before, after, stable) in [
+            (active, active, true),
+            (active, renewed, false),
+            (active, absent, false),
+            (absent, active, false),
+            (absent, absent, false),
+        ] {
+            let (tx, rx) = watch::channel(before);
+            let clock = AmbientClock::new(rx);
+            assert!(clock.onset_demand_stable());
+            tx.send_replace(after);
+            assert_eq!(clock.onset_demand_stable(), stable);
+            assert!(matches!(clock.demand.has_changed(), Ok(true)));
+            drop(tx);
+            assert!(!clock.onset_demand_stable());
+        }
     }
 
     #[test]
