@@ -33,6 +33,7 @@ NATIVES = {
     "8f404b413399de6fb5124f2330940f31fba43bae": "477067ff34b96f09ac7e5f7bb60e25aae6db306170517f50a939ae7909ea11c6",
     "13bec681ae1e19bf023122b3f7160223fdc76ed1": "f66419704da12b00323ae6d3f41de3beac818ce4f0a1cc67ba4cab0e780b9bd9",
     "59af7a2c12968b4b7d2fdfb8a8fb9c8954d2773c": "28650b9f4107ebaa3e93a1bbb0682127bf92f80e2f2a3cbbddfeed687e2fc759",
+    "a067488047b99eb1ba7bd7180ad2c27fb72e2d82": "4ecfa53f069107e0b304078836b4f9c63b28efb3d432ea6543af7b50d08f2005",
 }
 BATCHES = {"reference": 1, "variant": 2, "control": 13}
 REPORT = "comparison.json"
