@@ -9,6 +9,7 @@ for the external digest cannot establish which trial historically ran.
 
 import asyncio
 import logging
+import math
 import os
 from pathlib import Path
 import sys
@@ -34,6 +35,18 @@ TARGET = MappingProxyType(
         test="echo63::synthetic_echo",
     )
 )
+# SS120-M emits these six flags. Only the outer index has pilot and
+# initial_trial_eligible. Never silently accept them in the score itself.
+_STATUS = MappingProxyType(
+    dict(
+        synthetic_only=True,
+        diagnostic_only=True,
+        independent_validation=False,
+        production_authorized_by_report=False,
+        physical_actions_measured=False,
+        deadlines_observed=False,
+    )
+)
 OUT = "ss120-house"
 TABLE = "summary.json"
 INDEX = "index.json"
@@ -50,7 +63,7 @@ def _directory(path):
             and path.is_dir()
             and path == path.resolve(strict=True)
         )
-    except (RuntimeError, OSError):
+    except (RuntimeError, OSError, ValueError):
         return False
 
 
@@ -114,13 +127,37 @@ def _stored(folder, pin):
 
 def _bindings(pin, grid, files, inputs):
     """Bind name, sequence, evidence and all clip metadata outside FT63."""
+    require(type(grid) is tuple and len(grid) == 3, "ss120u_sequence")
     cases, clips, passes = grid
-    require(tuple(inputs) == tuple(files) == RECEIPTS, "ss120u_slots")
+    require(
+        type(inputs) is type(files) is dict
+        and tuple(inputs) == tuple(files) == RECEIPTS,
+        "ss120u_slots",
+    )
+    # Only the cases span all BA1 positions. Each arm has its own ordered
+    # subset. SS120-W has already restored both reads to that canonical order.
+    require(
+        type(cases) is dict
+        and len(cases) == 1204
+        and type(clips) is dict
+        and tuple(clips) == src.ARMS
+        and all(
+            type(group) is dict and len(group) == n
+            for group, n in zip(clips.values(), src.SIZES, strict=True)
+        )
+        and type(passes) is dict
+        and tuple(passes) == words.ORDERS
+        and all(type(p) is dict and tuple(p) == src.ARMS for p in passes.values()),
+        "ss120u_sequence",
+    )
     result = {}
     for i, (name, (order, arm)) in enumerate(zip(RECEIPTS, SLOTS, strict=True)):
         keys = list(clips[arm])
         require(
-            order in ("forward", "reverse") and keys == list(passes[order][arm]),
+            type(passes[order][arm]) is dict
+            and keys
+            == list(passes[order][arm])
+            == [k for k in cases if k in clips[arm]],
             "ss120u_sequence",
         )
         if order == "reverse":
@@ -139,6 +176,16 @@ def _bindings(pin, grid, files, inputs):
     return result
 
 
+def _metrics(value):
+    # SS120-M groups contain only counts and optional rates. Boolean flags
+    # are confined to the top level, even under an unrecognized name.
+    if type(value) is dict:
+        return all(type(k) is str and _metrics(v) for k, v in value.items())
+    return (type(value) is int and value >= 0) or (
+        type(value) is float and math.isfinite(value) and value >= 0
+    )
+
+
 def _materialize(root, pin, grid, source, target, cached):
     if cached is None:
         binary, stamp = target
@@ -155,32 +202,28 @@ def _materialize(root, pin, grid, source, target, cached):
     report = score.report(*grid, scores)
     require(
         type(report) is dict
-        and report.get("synthetic_only") is report.get("diagnostic_only") is True
-        and report.get("pilot", False)
-        is report.get("initial_trial_eligible", False)
-        is False
+        and report.keys() == _STATUS.keys() | {"groups"}
+        and all(report[k] is flag for k, flag in _STATUS.items())
+        and type(report["groups"]) is dict
+        and "all" in report["groups"]
         and all(
-            report.get(k) is False
-            for k in (
-                "independent_validation",
-                "physical_actions_measured",
-                "deadlines_observed",
-                "production_authorized_by_report",
-            )
-        ),
+            type(group) is dict
+            and group.keys() == {"scheduled", "requests", "controls", "unnamed", "arms"}
+            and type(group["scheduled"]) is int
+            and type(group["arms"]) is dict
+            and group["arms"].keys() == set(src.ARMS)
+            for group in report["groups"].values()
+        )
+        and report["groups"]["all"]["scheduled"] == len(grid[0])
+        and _metrics(report["groups"]),
         "ss120u_status",
     )
     files[TABLE] = encode(report)
     header = dict(
         schema="nexa-ss120-house-v1",
         pilot=False,
-        synthetic_only=True,
-        diagnostic_only=True,
-        independent_validation=False,
-        production_authorized_by_report=False,
         initial_trial_eligible=False,
-        physical_actions_measured=False,
-        deadlines_observed=False,
+        **_STATUS,
         target=dict(TARGET),
         source=source,
         plan=src.PLAN,
