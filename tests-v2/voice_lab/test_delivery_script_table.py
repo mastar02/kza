@@ -26,6 +26,7 @@ def sample(sealed):
                 continue
             row = deepcopy(row)
             row["events"][js[0]["finish"]]["body"]["model"] = "ft70-script"
+            row["events"][js[0]["finish"]]["body"]["latency_ms"] = 0
             attempts[key] = (row, js)
     keys = [k for k, e in ledger.items() if e]
     with pytest.MonkeyPatch.context() as m:
@@ -196,6 +197,38 @@ def test_missing_book_entry_and_transport_failure_differ_from_empty(sample, code
     }
     assert result["recorded"]["counts"]["not_found"] == int(code == 5)
     assert result["raw"]["recorded_read"] == 311
+
+
+@pytest.mark.parametrize("padding", [2560, 5120])
+def test_a_padded_reread_must_bind_the_whole_historical_pcm(sample, padding):
+    data, _, attempts = sample
+    k = _clean(sample)
+    row, js = deepcopy(attempts[k])
+    case, entry = data[0][k], data[1][k]
+    pcm = table.crops._tracks(ROOT, case, "solo")[case["room"]][0]
+    crop = pcm[entry["begin"] : entry["end"]].tobytes()
+    assert sha(crop) == entry["key"]
+    events = row["events"]
+    start = len(events)
+    before = deepcopy(events[js[0]["start"]])
+    after = deepcopy(events[js[0]["finish"]])
+    before["body"]["samples"] += padding
+    before["body"]["pcm_sha256"] = sha(bytes(4 * padding) + crop)
+    before["us"] = events[-1]["us"] + 1
+    after["body"]["start"] = start
+    after["us"] = before["us"] + 1
+    events.extend([before, after])
+    js.append(dict(start=start, finish=start + 1, call=42, paired=True, reasons=[]))
+    measured = _one(data, k, row, js)
+    assert measured["first"] == "read" and measured["counts"]["calls"] == 2
+    for wrong in (
+        sha(bytes(4 * padding) + crop[4:]),
+        sha(bytes(4 * padding - 4) + crop),
+        sha(crop + bytes(4 * padding)),
+    ):
+        before["body"]["pcm_sha256"] = wrong
+        with pytest.raises(Invalid):
+            _one(data, k, row, js)
 
 
 def test_later_miss_does_not_substitute_for_the_first_read_or_erase_the_receipt(sample):

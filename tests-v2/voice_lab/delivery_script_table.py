@@ -57,7 +57,7 @@ def _inventory(cases, ledger, baseline, items):
     return tables._inventory(cases, ledger, baseline, items)
 
 
-def _calls(events, joins, case, entry, item):
+def _calls(events, joins, case, entry, item, tracks):
     """Reconcile client events with the authenticated attempt list, including misses."""
     starts = []
     ends = {}
@@ -106,13 +106,30 @@ def _calls(events, joins, case, entry, item):
             )
             statuses.append("not_found" if code == 5 else "error")
             continue
+        # A post-turn reread may have the original cold-start padding. It
+        # must come from the same historical interval and the exact zero
+        # prefix, even if the current publication was different or absent.
+        native = key == entry["key"] and n == item["samples"]
         require(
             body.keys() == rpc.END
             and body["model"] == "ft70-script"
             and rpc._uint(body["latency_ms"])
+            and body["latency_ms"] == 0
             and type(body["text"]) is str
-            and key == entry["key"]
-            and n == item["samples"]
+            and (
+                native
+                or signal._padded(
+                    lambda: tracks,
+                    dict(
+                        samples=item["samples"],
+                        room=case["room"],
+                        rate=16000,
+                        pcm_sha256=entry["key"],
+                    ),
+                    dict(status="unique", begin=entry["begin"], end=entry["end"]),
+                    events[i]["body"],
+                )
+            )
             and rpc._quality(body, False) == rpc._quality(recorded, True),
             "ft70e_book",
         )
@@ -249,8 +266,8 @@ def _evaluate(root, c, entry, baseline, item, row, joins):
         "ft70e_condition",
     )
     events = row["events"]
-    calls, matches = _calls(events, joins, c, entry, item)
     tracks = crops._tracks(root, c, "solo")
+    calls, matches = _calls(events, joins, c, entry, item, tracks)
     positions = crops._intervals(c, row, tracks)
     a = signal._check(c, row, joins, lambda: positions, lambda: tracks)
     w, t = effects.check(c, row), clock.check(c, row)
