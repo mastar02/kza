@@ -1,4 +1,4 @@
-"""HF143. A closed distribution of simultaneous status readings, never PCM.
+"""HF143. A distribution of status readings across common polls, never PCM.
 
 Caller supplies the checked local UDS, a continuous review grant and the
 same configuration and process guard as for the XVF routing study. No
@@ -12,6 +12,7 @@ import time
 import room_energy as meter
 
 _STEP_NS = 239_000_000
+_FIRST_NS = 320_000_000
 _GAP_NS = 680_000_000
 _BUDGET_NS = 166_000_000_000
 
@@ -22,7 +23,18 @@ def _require(ok):
 
 
 def _read(watch, raw, previous):
+    try:
+        return _parse(watch, raw, previous)
+    except (KeyError, ValueError, struct.error):
+        pass
+    finally:
+        del raw
+    raise ValueError("room_energy_invalid")
+
+
+def _parse(watch, raw, previous):
     stamps, levels, other = {}, {}, {}
+    snapshot_times = set()
     for field, value in watch.fields(raw, watch._PC2_SNAPSHOT):
         if field != 3:
             _require(field not in other)
@@ -51,6 +63,7 @@ def _read(watch, raw, previous):
             faults["frozen"],
         )
         _require(0 < frames < 2**64 - 1 and 0 < last < 2**64 - 1)
+        snapshot_times.add(watch.number(last + age))
         if previous is not None:
             f, stamp, key = previous[room]
             _require(
@@ -61,33 +74,45 @@ def _read(watch, raw, previous):
         stamps[room] = frames, last, signature
         levels[room] = value
     _require(
-        stamps.keys() == set(meter.ROOMS) and other[5] == 1 and not other.get(2, 0)
+        stamps.keys() == set(meter.ROOMS)
+        and other.get(5) == 1
+        and not other.get(2, 0)
+        and other.get(4) == 2000
+        and len(snapshot_times) == 1
     )
     ticks = [item[1] for item in stamps.values()]
+    # The last writer updates observed_at under the lock. A more recent
+    # frame on a peer can have acquired and released that lock first.
+    _require(min(ticks) <= other.get(1, 0) <= snapshot_times.pop())
     _require(max(ticks) - min(ticks) < 180)
     return stamps, levels
 
 
 def measure(watch, channel, allowed, *, now=time.monotonic_ns, wait=time.sleep):
     """Sample all rooms at the same poll, abandoning an incomplete run."""
+    _require(allowed() is True)
     start = now()
-    _require(type(start) is int and start >= 0 and allowed() is True)
+    _require(type(start) is int and start >= 0)
     fetch = channel.unary_unary("/nexa.v1.AudioService/GetMicrophones")
     previous, end = None, start
     report = meter.Energy()
-    for _ in range(meter.POLLS):
-        # Also wait before sampling for the first time. A fresh status
-        # snapshot cannot then correspond to a frame preceding this grant.
-        wait(_STEP_NS / 1e9)
+    for index in range(meter.POLLS):
+        # Allow for one frame (80 ms) and the permitted age (<180 ms)
+        # after the first check. The independent epoch guard spans the run.
+        step = _STEP_NS if index else _FIRST_NS
+        wait(step / 1e9)
         before = now()
-        _require(type(before) is int and before - end >= _STEP_NS)
+        _require(type(before) is int and before - end >= step)
         _require(end <= before <= start + _BUDGET_NS and before - end <= _GAP_NS)
         _require(allowed() is True)
-        raw = fetch(b"", timeout=0.35, wait_for_ready=False)
-        _require(allowed() is True)
-        previous, levels = _read(watch, raw, previous)
-        report.add(levels)
-        del raw, levels
+        raw = levels = None
+        try:
+            raw = fetch(b"", timeout=0.35, wait_for_ready=False)
+            _require(allowed() is True)
+            previous, levels = _read(watch, raw, previous)
+            report.add(levels)
+        finally:
+            del raw, levels
         tick = now()
         _require(
             type(tick) is int

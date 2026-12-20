@@ -46,11 +46,10 @@ def _mic(i, k, opts):
     )
 
 
-def _snap(i, *, keys=meter.ROOMS, extra=b"", count=1, edits=None):
+def _snap(i, *, keys=meter.ROOMS, extra=b"", count=1, edits=None, header=None):
+    meta = {1: 128000 + i * 239, 4: 2000, 5: count} | (header or {})
     return (
-        _field(1, 128000 + i * 239)
-        + _field(4, 2000)
-        + _field(5, count)
+        b"".join(_field(k, v) for k, v in meta.items() if v is not None)
         + extra
         + b"".join(_mic(i, k, (edits or {}) if k == "living" else {}) for k in keys)
     )
@@ -80,7 +79,7 @@ class Wire:
         return read
 
     def wait(self, amount):
-        assert amount == 0.239
+        assert amount == (0.239 if self.sent else 0.320)
         self.time += round(amount * 1e9)
 
     def run(self):
@@ -119,7 +118,10 @@ def test_scalar_default_is_exact_zero():
         {6: 1280},
         {6: 1293},
         {7: 1},
+        {8: None},
         {8: 128000},
+        {8: 128238},
+        {10: 34},
         {8: 129020},
         {8: 128059},
         {9: 1},
@@ -139,8 +141,9 @@ def test_scalar_default_is_exact_zero():
 )
 def test_invalid_facts_or_broken_continuity_abort_every_room(opts):
     previous, _ = lab._read(watch, _snap(0), None)
-    with pytest.raises((ValueError, KeyError)):
+    with pytest.raises(ValueError, match="^room_energy_invalid$") as exc:
         lab._read(watch, _snap(1, edits=opts), previous)
+    assert exc.value.__context__ is None
 
 
 @pytest.mark.parametrize(
@@ -150,13 +153,29 @@ def test_invalid_facts_or_broken_continuity_abort_every_room(opts):
         dict(extra=_field(2, 1)),
         dict(count=0),
         dict(count=2),
+        dict(header={5: None}),
+        dict(header={1: None}),
+        dict(header={1: 127999}),
+        dict(header={1: 128034}),
+        dict(header={4: None}),
+        dict(header={4: 1999}),
         dict(keys=("escritorio", "hall", "cocina")),
         dict(keys=[*meter.ROOMS, "hall"]),
     ],
 )
 def test_full_snapshot_or_nothing(kwargs):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
         lab._read(watch, _snap(0, **kwargs), None)
+
+
+def test_last_writer_may_be_an_older_frame_with_the_same_age_clock():
+    previous, _ = lab._read(watch, _snap(0), None)
+    later, _ = lab._read(
+        watch, _snap(1, edits={8: 128238, 10: 34}, header={1: 128238}), previous
+    )
+    assert later["living"][1] == 128238
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
+        lab._read(watch, _snap(2, header={1: 128238}), later)
 
 
 @pytest.mark.parametrize(
@@ -176,6 +195,6 @@ def test_time_regression_pause_or_sustained_pressure(delta):
     wire.extra = delta
     with pytest.raises(ValueError):
         wire.run()
-    # At 278 ms per poll, 597 end at 165.966 s. The next 239 ms wait
+    # At 278 ms per poll plus 81 ms initially, 596 end at 165.769 s. The next wait
     # crosses the ceiling before a request can go onto the socket.
-    assert wire.sent == (1 if delta <= 0 or delta > 441_000_000 else 597)
+    assert wire.sent == (1 if delta <= 0 or delta > 441_000_000 else 596)
