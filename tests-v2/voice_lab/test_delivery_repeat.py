@@ -30,6 +30,9 @@ def run(monkeypatch, tmp_path):
         files = {name: encode({"ok": True}) for _, _, name in echo.series(False)}
         files[echo.TABLE] = encode({"all": 312})
         index = dict(
+            schema="ft63-run-v1",
+            inputs={n: sha(encode(n)) for _, _, n in echo.series(False)},
+            order="9" * 64,
             source=dict(live),
             n=312,
             cases=echo.CASES,
@@ -60,7 +63,7 @@ def test_new_per_revision_and_rebuild_without_execution(run):
             repeat.run(*args, verify=code)
     assert calls == [False, True]
     changes["extra"] = 1
-    with pytest.raises(Invalid, match="ft109_recheck"):
+    with pytest.raises(Invalid, match="ft109_identity"):
         repeat.run(*args, verify=seal)
     changes.clear()
     live["git"] = "a" * 40
@@ -92,6 +95,9 @@ def test_only_exact_clean_revision(run, revision):
         dict(source=dict(git=REV, binary="a" * 64, test=echo.TEST)),
         dict(source=dict(git="b" * 40, binary=PIN, test=echo.TEST)),
         dict(n=311),
+        dict(n=312.0),
+        dict(extra=True),
+        dict(outputs={}),
         dict(cases="f" * 64),
         dict(deliveries="e" * 64),
         dict(pilot=0),
@@ -111,6 +117,33 @@ def test_stale_target_stamp(run, monkeypatch):
     with pytest.raises(Invalid, match="ft109_identity"):
         repeat.run(*args)
     assert not list(args[0].iterdir())
+
+
+def test_failure_while_checking_seals_precedes_publication(run, monkeypatch):
+    args, _, _, _ = run
+
+    def fail(folder, *args):
+        assert (folder / echo.INDEX).is_file()
+        raise Invalid("unreadable")
+
+    monkeypatch.setattr(echo, "_saved", fail)
+    with pytest.raises(Invalid, match="unreadable"):
+        repeat.run(*args)
+    assert not list(args[0].iterdir())
+
+
+@pytest.mark.parametrize("error,code", [(KeyboardInterrupt, 130), (OSError, 2)])
+def test_cli_separates_interrupts_and_unexpected_errors(
+    run, monkeypatch, capsys, error, code
+):
+    args, _, _, _ = run
+
+    def fail(*args):
+        raise error("sensitive")
+
+    monkeypatch.setattr(echo, "_target", fail)
+    assert repeat.main(list(map(str, args))) == code
+    assert capsys.readouterr() == ("", "ft109_error\n" if code == 2 else "")
 
 
 def test_cli_rejects_silently(run, capsys):
