@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic_ns
 from typing import Any
 
 import numpy as np
@@ -21,6 +22,7 @@ RECIPE = "oww-p12-v1"
 _FRAME = 1280
 _LEAD = 30
 _TAIL = 10
+_SESSION_RETRY_NS = 60_000_000_000
 _PINS = {
     "melspectrogram.onnx": "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f",
     "embedding_model.onnx": "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f",
@@ -80,6 +82,10 @@ def valid_rates(rates: RatePeaks | None, samples: int) -> bool:
         and _valid_peak(rates.peak_11, rates.frame_11, frames * 11 // 10)
         and _valid_peak(rates.peak_12, rates.frame_12, frames * 12 // 10)
     )
+
+
+class _SessionFailure(Exception):
+    """Only a RuntimeError constructing a session qualifies for one delayed retry."""
 
 
 class _Stopped(Exception):
@@ -244,7 +250,11 @@ class _Models:
 
         def load(name: str) -> Any:
             _check(stop)
-            session = ort.InferenceSession(blobs.pop(name), opts, providers=["CPUExecutionProvider"])
+            data = blobs.pop(name)
+            try:
+                session = ort.InferenceSession(data, opts, providers=["CPUExecutionProvider"])
+            except RuntimeError:
+                raise _SessionFailure from None
             if session.get_providers() != ["CPUExecutionProvider"]:
                 raise ValueError
             return session
@@ -343,6 +353,7 @@ class WakeReplay:
         self._root = Path(paths_models_dir)
         self._models: _Models | None = None
         self._unavailable = False
+        self._retry_at_ns: int | None = None
 
     @property
     def warm(self) -> bool:
@@ -358,8 +369,20 @@ class WakeReplay:
             if not np.isfinite(pcm).all():
                 return None
             if self._models is None:
+                if self._retry_at_ns is not None:
+                    now = monotonic_ns()
+                    if now < self._retry_at_ns:
+                        return None
+                    # A cancelled retry must neither poison the lane nor spin.
+                    self._retry_at_ns = now + _SESSION_RETRY_NS
                 self._models = _Models.open(self._root, stop)
             return self._models.evaluate(pcm, stop)
+        except _SessionFailure:
+            if self._retry_at_ns is None:
+                self._retry_at_ns = monotonic_ns() + _SESSION_RETRY_NS
+            else:
+                self._unavailable = True
+            return None
         except _Stopped:
             return None
         except Exception:  # noqa: BLE001 - optional, never propagate native errors or input details

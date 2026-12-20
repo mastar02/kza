@@ -281,7 +281,7 @@ def test_ort_receives_same_verified_bytes_even_if_file_is_replaced(ort):
 @pytest.fixture
 def replay_clock(monkeypatch):
     clock = SimpleNamespace(ns=5_000_000_000)
-    monkeypatch.setattr(wr, "monotonic_ns", lambda: clock.ns, raising=False)
+    monkeypatch.setattr(wr, "monotonic_ns", lambda: clock.ns)
     return clock
 
 
@@ -314,6 +314,83 @@ def test_transient_session_failure_waits_for_another_review(ort, replay_clock, m
     assert replay.warm and attempts == first + list(ort.files)
     assert wr.valid_base(replay.evaluate(signal), signal.size)
     assert attempts == first + list(ort.files)
+
+
+def test_second_session_failure_exhausts_retry_even_after_a_long_wait(ort, replay_clock, monkeypatch):
+    replay = wr.WakeReplay(ort.root)
+    signal = np.zeros(1280, np.float32)
+    attempts = fail_sessions(ort, monkeypatch, 1, 5)
+    # Time spent in setup does not count towards the wait after failure.
+    ort.before_load = lambda: setattr(replay_clock, "ns", replay_clock.ns + 1_000_000_000)
+    assert replay.evaluate(signal) is None
+    ort.before_load = None
+    replay_clock.ns += 59_000_000_000
+    assert replay.evaluate(signal) is None and len(attempts) == 1
+    replay_clock.ns += 1_000_000_000
+    assert replay.evaluate(signal) is None and len(attempts) == 5
+    replay_clock.ns += 3_600_000_000_000
+    assert replay.evaluate(signal) is None and len(attempts) == 5
+    assert not replay.warm and not ort.names
+
+
+@pytest.mark.parametrize("name", list(wr._PINS))
+def test_retry_verifies_every_pin_before_any_session(ort, replay_clock, monkeypatch, name):
+    replay = wr.WakeReplay(ort.root)
+    attempts = fail_sessions(ort, monkeypatch, 4)
+    signal = np.zeros(1, np.float32)
+    assert replay.evaluate(signal) is None and attempts == list(ort.files)
+    ort.files[name].write_bytes(b"changed")
+    replay_clock.ns += 60_000_000_000
+    assert replay.evaluate(signal) is None and attempts == list(ort.files)
+    ort.files[name].write_bytes(name.encode())
+    replay_clock.ns += 60_000_000_000
+    assert replay.evaluate(signal) is None and attempts == list(ort.files)
+
+
+@pytest.mark.parametrize("cause", ["disk", "assets", "setup", "constructor", "provider", "shape"])
+def test_no_session_retry_for_other_load_failures(ort, replay_clock, monkeypatch, cause):
+    def failed(*args, **kwargs):
+        if cause == "constructor":
+            raise ValueError
+        if cause == "disk":
+            raise OSError
+        raise RuntimeError
+
+    replay = wr.WakeReplay(ort.root)
+    signal = np.zeros(1280, np.float32)
+    with monkeypatch.context() as patch:
+        if cause in ("disk", "assets"):
+            patch.setattr(wr, "_verified", failed)
+        elif cause == "setup":
+            patch.setattr(ort, "before_load", failed)
+        elif cause == "constructor":
+            patch.setattr(ort, "InferenceSession", failed)
+        elif cause == "provider":
+            patch.setattr(ort, "providers", ["CUDAExecutionProvider"])
+        else:
+            patch.setitem(ort.windows, "nexa.onnx", 121)
+        assert replay.evaluate(signal) is None
+    replay_clock.ns += 120_000_000_000
+    assert replay.evaluate(signal) is None and not replay.warm and not ort.names
+
+
+@pytest.mark.parametrize("opened", [1, 3])
+def test_interrupted_retry_stays_cold_and_does_not_consume_a_failure(ort, replay_clock, monkeypatch, opened):
+    replay = wr.WakeReplay(ort.root)
+    attempts = fail_sessions(ort, monkeypatch, 1)
+    signal = np.zeros(1280, np.float32)
+    assert replay.evaluate(signal) is None
+    replay_clock.ns += 60_000_000_000
+    # A request already cancelled at admission cannot claim the retry.
+    assert replay.evaluate(signal, stop=lambda: True) is None and len(attempts) == 1
+    # Cancel another request in the middle of rebuilding all four sessions.
+    assert replay.evaluate(signal, stop=lambda: len(attempts) == 1 + opened) is None
+    partial = list(ort.files)[:1] + list(ort.files)[:opened]
+    assert attempts == partial and not replay.warm
+    assert replay.evaluate(signal) is None and attempts == partial
+    replay_clock.ns += 60_000_000_000
+    assert wr.valid_base(replay.evaluate(signal), signal.size)
+    assert replay.warm and attempts == partial + list(ort.files)
 
 
 def test_interrupted_setup_can_retry_without_keeping_pcm_or_features(ort):
@@ -371,6 +448,29 @@ async def live(harness):
     health = await harness.stub.GetHealth(common_pb2.Empty(), timeout=1)
     assert health.base.state == common_pb2.HEALTH_STATE_OK
     assert len(health.models) == 4
+
+
+async def test_retry_only_on_private_review_never_on_trial_or_live(
+    harness, ort, replay_clock, monkeypatch, caplog
+):
+    review = harness.runtime.review
+    attempts = fail_sessions(ort, monkeypatch, 1)
+    for _ in range(2):
+        result = await harness.stub.Transcribe(request(), timeout=2)
+        assert result.text == "review hola mundo" and not result.HasField("wake_replay")
+    replay_clock.ns += 60_000_000_000
+    await live(harness)
+    trial = ReplayRequest(lambda: 1.0)
+    signal = np.zeros(1280, np.float32)
+    await review.trial_replay(signal, trial)
+    assert trial.status == "not_ready" and trial.result is None
+    assert review._wake.evaluate_rate(signal, 11, stop=lambda: False) is None
+    assert len(attempts) == 1 and not review._permit.locked()
+    result = await harness.stub.Transcribe(request(), timeout=2)
+    assert result.text == "review hola mundo" and result.HasField("wake_replay")
+    assert len(attempts) == 5 and not review._permit.locked()
+    assert set(ort.threads) == set(harness.fakes.review.models[0].thread_names)
+    assert "private session failure" not in caplog.text
 
 
 async def test_only_private_success_runs_replay_on_whisper_thread(harness: Harness, ort, caplog):
