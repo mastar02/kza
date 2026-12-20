@@ -90,7 +90,17 @@ def test_control_with_guidance_keeps_exposure_through_route_classification(
 
 
 def _acquire(
-    root, cases, signals, name, git, guides, order, *, arm="reference", batch=0
+    root,
+    cases,
+    signals,
+    name,
+    git,
+    guides,
+    order,
+    *,
+    arm="reference",
+    batch=0,
+    model="silent",
 ):
     target = dict(
         git=git,
@@ -98,13 +108,15 @@ def _acquire(
         test=p.inputs.TEST,
         path="target/release/deps/voice_lab-" + "0" * 16,
     )
-    opts = dict(p.inputs.DEFAULTS, order=order, arm=arm, batch=batch)
+    opts = dict(p.inputs.DEFAULTS, order=order, arm=arm, batch=batch, model=model)
     schedule = p.inputs.schedule(cases, opts)
     rows, calls = [], []
     for case in schedule:
         k = case["id"]
         c = cases[k]
         [row], asr = _batch((cases, signals), k, hi=c["end"] // 1280)
+        if model != "silent":
+            row["case"]["model"] = row["house"]["suggestion"] = model
         if c["expected"] == "ask_climate":
             for snapshot in row["catalog"].values():
                 snapshot["entities"].append(
@@ -196,10 +208,13 @@ def series(tmp_path_factory):
                 ("future", OLD, NEW, "forward"),
             )
         }
-        for name, git, order in (
-            ("variant61", NEW_GIT, "forward"),
-            ("variant134", QUIET_GIT, "forward"),
-            ("variant134-reverse", QUIET_GIT, "reverse"),
+        for name, git, order, model in (
+            ("variant61", NEW_GIT, "forward", "silent"),
+            ("variant61-reverse", NEW_GIT, "reverse", "silent"),
+            ("variant134", QUIET_GIT, "forward", "silent"),
+            ("variant134-reverse", QUIET_GIT, "reverse", "silent"),
+            ("variant134-repeat", QUIET_GIT, "reverse", "silent"),
+            ("variant134-other", QUIET_GIT, "forward", "turn_off"),
         ):
             specs[name] = []
             for i in range(2):
@@ -214,6 +229,7 @@ def series(tmp_path_factory):
                         order,
                         arm="variant",
                         batch=i,
+                        model=model,
                     )
                 )
         del signals
@@ -282,12 +298,7 @@ def test_cli_replay_full_arms_and_provenance(series, a, b, capsys):
     assert result["after"]["incomplete_light_correction"] == dict(
         turns=0, positions=[], digest=sha(encode([]))
     )
-    # Look inside the serialized values too, including text with a prefix.
-    visible = json.dumps(result, ensure_ascii=False)
-    texts = {c["text"] for c in cases.values() if c["cohort"] == "reference"}
-    texts.update(NEW.values())
-    texts.update(fj._REPLIES.values())
-    assert all(text not in visible for text in texts)
+    assert not _exposes_phrase(result, _phrases(cases.values()))
     with pytest.raises(Invalid):
         p.publish(root, label, specs[a], specs[b])
     assert path.read_bytes() == raw
@@ -296,6 +307,56 @@ def test_cli_replay_full_arms_and_provenance(series, a, b, capsys):
     with pytest.raises(Invalid, match="pj_result"):
         p.publish(root, label, specs[a], specs[b], verify=sha(edited))
     assert path.read_bytes() == edited
+
+
+def _phrases(cases):
+    # Compare whole utterances from every cohort, not individual words that
+    # can also be legitimate labels such as "scene" or "control".
+    phrases = set(NEW.values()) | set(fj._REPLIES.values())
+    cohorts = set()
+    for case in cases:
+        cohorts.add(case["cohort"])
+        phrases.add(case["text"])
+    assert cohorts == {"reference", "variant", "control"}
+    assert all(len(text.split()) > 1 for text in phrases)
+    return phrases
+
+
+def _exposes_phrase(data, phrases):
+    # Walk decoded keys and values separately: JSON quotes/backslashes can
+    # hide a string on re-encoding. Also catch embedded ASCII-escaped JSON.
+    needles = phrases | {json.dumps(text)[1:-1] for text in phrases}
+
+    def exposed(value):
+        if isinstance(value, dict):
+            return any(exposed(k) or exposed(v) for k, v in value.items())
+        if isinstance(value, list):
+            return any(map(exposed, value))
+        return (
+            isinstance(value, str)
+            and " " in value
+            and any(text in value for text in needles)
+        )
+
+    return exposed(data)
+
+
+def test_phrase_guard_checks_escaped_nested_keys_and_values_but_not_labels(series):
+    _, cases, _ = series
+    phrases = _phrases(cases.values())
+    assert {c["text"] for c in cases.values()} <= phrases
+    assert set(NEW.values()) | set(fj._REPLIES.values()) <= phrases
+    assert not _exposes_phrase(
+        {"control": ["variant", "scene", "luz", "escritorio", "la", "Nexa"]}, phrases
+    )
+    guide = NEW["ask_climate"]
+    assert rb"\u" in encode(guide)
+    phrases.add('Se dijo "apagá la luz".')
+    for text in phrases:
+        raw = encode({"rows": [None, {"body": "prefix " + text}]})
+        assert _exposes_phrase(json.loads(raw), phrases)
+    assert _exposes_phrase({"rows": [{guide: 0}]}, phrases)
+    assert _exposes_phrase({"rows": [json.dumps({"reply": guide})]}, phrases)
 
 
 def _loaded(series, side="candidate"):
@@ -344,10 +405,65 @@ def test_variant_batches_must_share_build_order_and_calendar(series):
 
     first, second = specs["variant134"]
     before, after = specs["variant61"]
-    _, reverse = specs["variant134-reverse"]
-    for mixed in ([before, second], [first, after], [first, reverse], [second, first]):
+    rev_first, rev_last = specs["variant134-reverse"]
+    for mixed in (
+        [before, second],
+        [first, after],
+        [first, rev_last],
+        [rev_first, second],
+        [second, first],
+        [first, first],
+        [first],
+        [first, specs["variant134-other"][1]],
+    ):
         with pytest.raises(Invalid, match="^pj_batches$"):
             p._candidate(root, cases, p._inputs(root, mixed))
+
+
+@pytest.mark.parametrize(
+    "right, repeat, changed_order",
+    [
+        ("variant134", True, True),
+        ("variant134-repeat", True, False),
+        ("variant61-reverse", False, False),
+    ],
+)
+def test_reverse_left_variant_pairs_keep_all_waves_in_canonical_order(
+    series, right, repeat, changed_order
+):
+    root, cases, specs = series
+    left = "variant134-reverse"
+    data = json.loads(p.build(root, specs[left], specs[right]))
+    assert data["repetition"] is repeat
+    assert data["order_changed"] is changed_order
+    assert data["delta"]["n"] == data["routes"]["total"]["n"] == 142
+    assert data["delta"]["changed"] == data["routes"]["changed"] == 0
+    assert [r["id"] for r in data["routes"]["waves"]] == [
+        key for key, c in cases.items() if c["cohort"] == "variant"
+    ]
+    for side, name in (("before", left), ("after", right)):
+        assert data[side]["options"]["order"] == (
+            "forward" if name == "variant134" else "reverse"
+        )
+        assert [r["pin"] for r in data[side]["acquisitions"]] == [
+            entry.split("=")[1] for entry in specs[name]
+        ]
+    assert not _exposes_phrase(data, _phrases(cases.values()))
+
+
+def test_valid_variant_schedules_with_different_model_conditions_cannot_pair(series):
+    root, cases, specs = series
+    original, changed = specs["variant134"], specs["variant134-other"]
+    for left, right in zip(original, changed, strict=True):
+        a, b = [
+            p.run.verified(root, *path, cases)[-1]
+            for path in p._inputs(root, [left, right])
+        ]
+        assert a["binary"] == b["binary"]
+        assert b["options"] == dict(a["options"], model="turn_off")
+        assert a["schedule"] != b["schedule"]
+    with pytest.raises(Invalid, match="^fj_pair_condition$"):
+        p.build(root, original, changed)
 
 
 def test_lp134_cannot_mix_revision_and_binary_with_prior_builds(series):
@@ -489,12 +605,18 @@ def test_reject_duplicate_series_cross_order_and_extra_cli_switches(series, caps
         ("lp134", "reverse", "fj_pair_confound"),
         ("old", "reverse", "fj_pair_confound"),
         ("candidate", "lp134-reverse", "fj_pair_confound"),
+        ("variant134-reverse", "variant61", "fj_pair_confound"),
         ("candidate", "old", "pj_origin"),
     ):
-        with pytest.raises(Invalid, match=code):
+        with pytest.raises(Invalid, match=f"^{code}$"):
             p.build(root, specs[a], specs[b])
-    for malformed in ([], ["../bad=" + "0" * 64], specs["candidate"] * 14):
-        with pytest.raises(Invalid):
+    for malformed, reason in (
+        ([], "pj_length"),
+        (["../bad=" + "0" * 64], "pj_pin"),
+        (specs["candidate"] * 14, "pj_length"),
+        (specs["variant134"][:1] * 2, "pj_unique"),
+    ):
+        with pytest.raises(Invalid, match=f"^{reason}$"):
             p.build(root, specs["old"], malformed)
     args = [
         str(root),

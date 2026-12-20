@@ -315,13 +315,12 @@ def _guide_batches(root, references, monkeypatch):
 def test_full_paired_totals_do_not_hide_equal_gains_and_losses(
     tmp_path, references, monkeypatch
 ):
+    from test_prompt_pair import _exposes_phrase, _phrases
+
     with TemporaryDirectory(dir=tmp_path.resolve()) as tmp:
         root = Path(tmp)
         old = _guide_batches(root, references, monkeypatch)
-        texts = {c["text"] for _, c, _, _ in vd._grid() if c["expected"] in NEW}
-        assert texts
-        texts.update(NEW.values())
-        texts.update(vd.fj._REPLIES[k] for k in NEW)
+        texts = _phrases(c for _, c, _, _ in vd._grid())
         for version in ("60", "61", "134"):
             updated = version in ("61", "134")
             pins = _split(root, old, version)
@@ -347,6 +346,5 @@ def test_full_paired_totals_do_not_hide_equal_gains_and_losses(
                     before=6, after=6, gained=count, lost=count
                 )
                 assert stats["controls"]["total"]["changed"] == 0
-            visible = json.dumps(data, ensure_ascii=False)
-            assert "blind-vd54" not in visible
-            assert all(text not in visible for text in texts)
+            assert "blind-vd54" not in json.dumps(data, ensure_ascii=False)
+            assert not _exposes_phrase(data, texts)
