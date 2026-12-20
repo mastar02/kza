@@ -46,7 +46,8 @@ individuales, fichas de hablantes ni pesos.
 * Usar las dos adaptaciones congeladas de
   [WLA3](WHISPER_LATERAL.md), con sus huellas originales de entrenamiento
   y el mismo estado base. La base de esta prueba es el decodificador
-  voraz FP32 sin adaptación. Difiere de Faster Whisper de producción.
+  voraz BF16 sin adaptación. El adaptador y los puntajes de salida usan
+  FP32. Difiere de Faster Whisper de producción.
   No comparar sus tiempos como si fuese el mismo despliegue.
 * Decodificar las claves únicas en ambos sentidos con los tres brazos
   base, WLA1 y WLA2, invirtiendo también los brazos a la vuelta.
@@ -82,6 +83,12 @@ individuales, fichas de hablantes ni pesos.
    mismas filas. Exponer los cortes sin cierre aparte. Una mejora de
    exactitud no compensa una activación accidental. No extrapolar por
    hora de uso en el hogar.
+
+## Aclaración previa a la inferencia
+
+El 20 de diciembre se corrigió la descripción de la precisión de la
+base después de verificar el código de WLA1. La receta congelada, las
+entradas y los criterios de evaluación permanecen iguales.
 
 ## Reproducción
 
