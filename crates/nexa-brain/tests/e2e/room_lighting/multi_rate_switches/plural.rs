@@ -96,3 +96,58 @@ async fn vf148_a_subject_correction_or_question_never_confirms_a_plural_switch()
     h.stop().await?;
     verify_posts(&ha, &["turn_on"]).await
 }
+
+#[tokio::test]
+async fn vf148_a_pause_keeps_verified_plural_state_questions_read_only() -> Result {
+    let mut missed = Vec::new();
+    for (i, question) in [
+        "¿Cómo están las luces?",
+        "¿Están apagadas las luces del escritorio?",
+        "¿Están prendidas las luces del escritorio?",
+        "¿Las luces del escritorio están apagadas?",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mut h, ha) = setup_fixture(Mode::Healthy, true, 60, true).await?;
+        let mut events = room_events(&mut h).await?;
+        let plain = format!("Nexa, {question}");
+        let marked = format!("Nexa… {question}");
+        for (side, primary, shadow) in [
+            ("plain", &plain, &plain),
+            ("both", &marked, &marked),
+            ("shadow", &plain, &marked),
+            ("primary", &marked, &plain),
+        ] {
+            h.clock.advance(12);
+            let id = format!("plural-read-{i}-{side}");
+            h.capture_clip(primary, multi_rate_clip(&h, &id, shadow))
+                .await?;
+            let turn: Value =
+                serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+            assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+            assert!(turn["executed_entity"].is_null() && turn["executed_status"].is_null());
+            if turn["admitted"] == false {
+                assert_ne!(side, "plain", "{id}");
+                assert_eq!(turn["multi_rate_gate"], "outside_pattern", "{id}");
+                missed.push(id);
+                continue;
+            }
+            assert_eq!(turn["admitted"], true, "{id}");
+            assert_eq!(turn["reason"], "verified_multi_rate_query", "{id}");
+            assert_eq!(turn["multi_rate_gate"], "matched", "{id}");
+            assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS", "{id}");
+            assert_eq!(receive(&mut h.spoken).await?, "La luz está apagada.");
+            h.playback().await?;
+        }
+        assert!(h.tail.requests.lock().await.is_empty());
+        assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
+        verify_lamp(&mut h, false).await?;
+        h.stop().await?;
+        // An answer can reuse the initial catalog. Never require an extra GET.
+        let requests = ha.received_requests().await.ok_or("trace")?;
+        assert!(!requests.is_empty() && requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
+    assert!(missed.is_empty(), "{} denied: {missed:?}", missed.len());
+    Ok(())
+}
