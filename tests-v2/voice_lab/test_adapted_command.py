@@ -263,7 +263,7 @@ async def test_substituting_identical_bytes_at_any_arm_is_detected_at_close(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blocked", ["load", "unload"])
+@pytest.mark.parametrize("blocked", ["load", "warm", "unload"])
 async def test_cancellation_drains_native_work_before_giving_up_the_lane(
     setup, runtime, blocked
 ):
@@ -277,12 +277,20 @@ async def test_cancellation_drains_native_work_before_giving_up_the_lane(
     task = asyncio.create_task(run())
     try:
         assert await asyncio.to_thread(h.started.wait, 2)
+        if blocked == "warm":
+            assert (runtime / "asr.sock").is_socket()
         for _ in range(2):
-            task.cancel()
+            assert task.cancel()
             await asyncio.sleep(0)
-            assert not task.done()
-        # No socket exists yet or remains. The process still owns one slot.
+            assert lab._ACTIVE.locked() and not task.done()
+        if blocked == "warm":
+            # The socket closes before the native warmup returns.
+            async with asyncio.timeout(2):
+                while list(runtime.iterdir()):
+                    await asyncio.sleep(0)
         assert not list(runtime.iterdir())
+        assert lab._ACTIVE.locked() and not task.done()
+        assert h.events[-1][0] == blocked
         with (
             tempfile.TemporaryDirectory(prefix="fj1-", dir="/tmp") as other,
             pytest.raises(Invalid, match="^wt136w_busy$"),
@@ -296,7 +304,7 @@ async def test_cancellation_drains_native_work_before_giving_up_the_lane(
     expected = ["load", "unload"] if blocked == "load" else ["load", "warm", "unload"]
     assert [k for k, _ in h.events] == expected
     assert len({tid for _, tid in h.events}) == 1
-    assert not list(runtime.iterdir())
+    assert not lab._ACTIVE.locked() and not list(runtime.iterdir())
 
 
 @pytest.mark.asyncio
@@ -403,13 +411,13 @@ async def test_native_load_outlives_its_waiter_without_losing_unload(
         def __getattr__(self, key):
             return getattr(asyncio, key)
 
-        async def shield(self, job):
+        async def wait(self, jobs):
             if not interrupted.is_set():
                 assert await asyncio.to_thread(h.started.wait, 2)
-                assert job is loading
+                assert jobs == (loading,)
                 interrupted.set()
                 raise Stop
-            return await asyncio.shield(job)
+            return await asyncio.wait(jobs)
 
     monkeypatch.setattr(ModelSlot, "load", track)
     if fault == "interruption":
@@ -423,9 +431,10 @@ async def test_native_load_outlives_its_waiter_without_losing_unload(
     try:
         if fault != "interruption":
             assert await asyncio.to_thread(h.started.wait, 2)
-            assert loading is not owner and loading.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await loading
+            assert loading is not owner and loading.cancel("loading")
+            # Observe completion without taking the child's exception from _drain.
+            done, _ = await asyncio.wait({loading}, timeout=2)
+            assert done and loading.cancelled()
         else:
             async with asyncio.timeout(2):
                 await interrupted.wait()
@@ -439,7 +448,11 @@ async def test_native_load_outlives_its_waiter_without_losing_unload(
         Stop if fault == "interruption" else asyncio.CancelledError
     ) as err:
         await owner
-    if fails and fault == "interruption":
+    if fault == "cancel_load":
+        assert not owner.cancelling()
+        assert err.value.__cause__ is None
+        assert err.value.args == ("loading",)
+    elif fails:
         assert isinstance(err.value.__cause__, SlotUnavailableError)
     expected = ["load"] if fails else ["load", "unload"]
     assert [kind for kind, _ in h.events] == expected
@@ -524,3 +537,33 @@ async def test_cancel_during_bind_registers_stop_before_releasing_slot(
         await task
     assert phases == ["bound", "stopped"] and not lab._ACTIVE.locked()
     assert [kind for kind, _ in setup.events] == ["load", "unload"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_owner", [False, True])
+async def test_child_cancellation_is_not_an_interruption_of_the_owner(cancel_owner):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def child():
+        started.set()
+        await release.wait()
+        raise asyncio.CancelledError("child")
+
+    async def drain():
+        await lab._drain(asyncio.create_task(child()))
+
+    owner = asyncio.create_task(drain())
+    await started.wait()
+    if cancel_owner:
+        assert owner.cancel("owner")
+    release.set()
+    with pytest.raises(asyncio.CancelledError) as err:
+        await owner
+    assert owner.cancelling() == int(cancel_owner)
+    if cancel_owner:
+        assert err.value.args == ("owner",)
+        assert isinstance(err.value.__cause__, asyncio.CancelledError)
+        assert err.value.__cause__.args == ("child",)
+    else:
+        assert err.value.__cause__ is None
+        assert err.value.args == ("child",)

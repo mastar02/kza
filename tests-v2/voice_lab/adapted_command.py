@@ -101,7 +101,9 @@ async def _drain(job):
     interrupted = None
     while not job.done():
         try:
-            await asyncio.shield(job)
+            # Wait for completion without cancelling the job on owner shutdown.
+            # Only job.result() should deliver the child's cancellation.
+            await asyncio.wait((job,))
         except BaseException as exc:
             if interrupted is None:
                 interrupted = exc
