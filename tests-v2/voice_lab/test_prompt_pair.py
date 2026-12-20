@@ -19,14 +19,14 @@ from test_prompt_reference import NEW
 import test_prompt_reference as reference
 
 OLD = "d32e6ea456f6402a0a3a295907f4c492d6e8b526"
-NEW_GIT, NEW_PIN = "f" * 40, "e" * 64
+NEW_GIT = "96b0f0c69990ec072072ddc8bed7b7758a06dc02"
+NEW_PIN = "b3a81ae61537f0e5ba9a066c6505c0e88bf275177e554e86c6fe6a1a8c684aa7"
+QUIET_GIT = "609683445f465518d669a9d0d10b3ac6b3207590"
+QUIET_PIN = "b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd"
 
 
 def test_only_the_exact_native_pair_can_select_the_new_guides():
-    assert (
-        p._registry()["96b0f0c69990ec072072ddc8bed7b7758a06dc02"]
-        == "b3a81ae61537f0e5ba9a066c6505c0e88bf275177e554e86c6fe6a1a8c684aa7"
-    )
+    assert p._registry() == {NEW_GIT: NEW_PIN, QUIET_GIT: QUIET_PIN}
     assert not p._registry().keys() & p.pair.NATIVES.keys()
 
 
@@ -81,7 +81,7 @@ def test_control_with_guidance_keeps_exposure_through_route_classification(
 def _acquire(root, cases, signals, name, git, guides, order):
     target = dict(
         git=git,
-        sha256=NEW_PIN if git == NEW_GIT else p.pair.NATIVES[git],
+        sha256=(p.pair.NATIVES | p._registry())[git],
         test=p.inputs.TEST,
         path="target/release/deps/voice_lab-" + "0" * 16,
     )
@@ -170,13 +170,14 @@ def series(tmp_path_factory):
         patch.setattr(p.inputs, "MATRIX", info["matrix_sha256"])
         patch.setattr(p.inputs, "bank", lambda _: cases)
         patch.setattr(p.run, "source", source)
-        patch.setattr(p, "CANDIDATES", {NEW_GIT: NEW_PIN})
         specs = {
             name: _acquire(root, cases, signals, name, git, guides, order)
             for name, git, guides, order in (
                 ("old", OLD, fj._REPLIES, "forward"),
                 ("candidate", NEW_GIT, NEW, "forward"),
                 ("reverse", NEW_GIT, NEW, "reverse"),
+                ("lp134", QUIET_GIT, NEW, "forward"),
+                ("lp134-reverse", QUIET_GIT, NEW, "reverse"),
                 ("stale", NEW_GIT, fj._REPLIES, "forward"),
                 ("future", OLD, NEW, "forward"),
             )
@@ -184,18 +185,28 @@ def series(tmp_path_factory):
         yield root, cases, specs
 
 
-@pytest.mark.parametrize(("a", "b"), [("old", "candidate"), ("candidate", "reverse")])
+@pytest.mark.parametrize(
+    ("a", "b"),
+    [
+        ("old", "candidate"),
+        ("candidate", "reverse"),
+        ("old", "lp134"),
+        ("candidate", "lp134"),
+        ("lp134", "lp134-reverse"),
+    ],
+)
 def test_cli_replay_full_arms_and_provenance(series, a, b, capsys):
     root, cases, specs = series
     registry_before = deepcopy((p.pair.NATIVES, p.CANDIDATES))
-    args = [str(root), b, "--before", *specs[a], "--after", *specs[b]]
+    label = f"{a}-{b}"
+    args = [str(root), label, "--before", *specs[a], "--after", *specs[b]]
     assert p.main(args) == 0
     out, err = capsys.readouterr()
     pin = out.strip()
     assert not err and p.identity.digest(pin)
     assert p.main([*args, "--verify", pin]) == 0
     assert capsys.readouterr() == (out, err)
-    path = root / ("fj1-score-" + b) / p.pair.REPORT
+    path = root / ("fj1-score-" + label) / p.pair.REPORT
     raw = p.storage.locked(path, pin)
     result = json.loads(raw)
     assert encode(result) == raw
@@ -206,7 +217,13 @@ def test_cli_replay_full_arms_and_provenance(series, a, b, capsys):
         )
     assert result["driver_sha256"] == p.identity.SOURCE
     assert result["asr_sha256"] == p.pair.READS
-    assert result["repetition"] is result["order_changed"] is (b == "reverse")
+    repeat = b in ("reverse", "lp134-reverse")
+    assert result["repetition"] is result["order_changed"] is repeat
+    if b.startswith("lp134"):
+        assert (result["after"]["binary"], result["after"]["sha256"]) == (
+            QUIET_GIT,
+            QUIET_PIN,
+        )
     assert result["synthetic_only"] and not result["production_authorized_by_report"]
     assert result["delta"]["n"] == 80
     assert result["delta"]["changed"] == result["routes"]["changed"] == 0
@@ -221,19 +238,19 @@ def test_cli_replay_full_arms_and_provenance(series, a, b, capsys):
     assert [r["id"] for r in result["routes"]["waves"]] == [
         k for k, c in cases.items() if c["cohort"] == "reference"
     ]
-    assert ("incomplete_light_correction" in result["before"]) is (a == "candidate")
+    assert ("incomplete_light_correction" in result["before"]) is (a != "old")
     assert result["after"]["incomplete_light_correction"] == dict(
         turns=0, positions=[], digest=sha(encode([]))
     )
     assert all(encode(text).strip() not in raw for text in NEW.values())
     with pytest.raises(Invalid):
-        p.publish(root, b, specs[a], specs[b])
+        p.publish(root, label, specs[a], specs[b])
     assert path.read_bytes() == raw
     if a == "old":
         edited = encode(dict(result, prompt_reference_sha256="0" * 64))
         path.write_bytes(edited)
         with pytest.raises(Invalid, match="pj_result"):
-            p.publish(root, b, specs[a], specs[b], verify=sha(edited))
+            p.publish(root, label, specs[a], specs[b], verify=sha(edited))
         assert path.read_bytes() == edited
 
 
@@ -262,6 +279,25 @@ def test_crossed_guide_is_neither_credit_nor_an_observed_clarification(
         assert result["delta"]["bits"][bit][direction] == 16
     if stale == "after":
         assert result["discard"] and "lost_success" in result["blockers"]
+
+
+def test_lp134_cannot_mix_revision_and_binary_with_prior_builds(series):
+    root, cases, _ = series
+    rows, asr, index = _loaded(series, "lp134")
+    with pytest.raises(Invalid, match="fj_pair_source"):
+        p.pair._origin(index, asr)
+    for name, git, pin in (
+        ("pj87", NEW_GIT, NEW_PIN),
+        ("legacy", OLD, p.pair.NATIVES[OLD]),
+    ):
+        for field, value in (("git", git), ("sha256", pin)):
+            altered = deepcopy(index)
+            altered["binary"][field] = value
+            spec = _seal(root, f"mixed-{name}-{field}", rows, asr, altered)
+            paths = p._inputs(root, spec)
+            p.run.verified(root, *paths[0], cases)
+            with pytest.raises(Invalid, match="pj_origin"):
+                p._candidate(root, cases, paths)
 
 
 def test_exclusive_registries_and_authenticators(series, monkeypatch):
@@ -379,6 +415,7 @@ def test_reject_duplicate_series_cross_order_and_extra_cli_switches(series, caps
     for a, b, code in (
         ("old", "old", "pj_unique"),
         ("old", "reverse", "fj_pair_confound"),
+        ("candidate", "lp134-reverse", "fj_pair_confound"),
         ("candidate", "old", "pj_origin"),
     ):
         with pytest.raises(Invalid, match=code):

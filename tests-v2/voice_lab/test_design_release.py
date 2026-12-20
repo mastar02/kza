@@ -1,4 +1,4 @@
-"""VD60-U / VD61-U. Numeric signals and the VD54-R receipt doubles only."""
+"""VD60-U / VD61-U / LP134. Numeric signals and the VD54-R receipt doubles only."""
 
 from copy import deepcopy
 from pathlib import Path
@@ -66,7 +66,8 @@ def test_cli_versions_and_only_authenticated_b_observes_new_vocabulary(
         return default(*args)
 
     monkeypatch.setattr(vd, "analyze", observe)
-    for version in ("61", "60"):
+    for version in ("61", "60", "134"):
+        updated = version in ("61", "134")
         pins = _split(root, old, version)
         out = _output(root, version)
         argv = _args(root, version, pins)
@@ -81,8 +82,8 @@ def test_cli_versions_and_only_authenticated_b_observes_new_vocabulary(
         assert meta["historical"] and not meta["concurrent_abba"]
         assert meta["versions"] == dict(a="52", b=version)
         assert meta["prefixes"] == dict(a="vd54r-main", b="vd54r-safe" + version)
-        assert meta["oracles"] == dict(a="FJ1", b="PJ87" if version == "61" else "FJ1")
-        assert ("prompt_reference.py" in meta["analyzer"]) == (version == "61")
+        assert meta["oracles"] == dict(a="FJ1", b="PJ87" if updated else "FJ1")
+        assert ("prompt_reference.py" in meta["analyzer"]) == updated
         assert (
             data["producer"] == complete.PRODUCER and data["asr_sha256"] == complete.ASR
         )
@@ -94,7 +95,7 @@ def test_cli_versions_and_only_authenticated_b_observes_new_vocabulary(
         assert lab.main([*argv, "--verify", pin]) == 0
         assert capsys.readouterr() == (pin + "\n", "")
         expected = [
-            lab._oracle61 if version == "61" and arm[0] == "b" else None
+            lab._oracle61 if updated and arm[0] == "b" else None
             for arm, _ in original.BATCHES
         ]
         assert seen == expected * 2
@@ -106,30 +107,38 @@ def test_cli_versions_and_only_authenticated_b_observes_new_vocabulary(
     assert complete.TARGETS == before
 
 
+def test_lp134_is_the_exact_synthetic_build():
+    assert lab.TARGETS["134"] == dict(
+        git="609683445f465518d669a9d0d10b3ac6b3207590",
+        sha256="b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd",
+    )
+
+
+@pytest.mark.parametrize(("version", "other"), [("61", "60"), ("134", "61")])
 @pytest.mark.parametrize(
     "bad", ["git", "sha256", "both", "left", "reverse", "block", "asr", "producer"]
 )
 def test_individually_valid_batches_cannot_mix_builds_sides_or_orders(
-    campaign, bad, monkeypatch
+    campaign, version, other, bad, monkeypatch
 ):
     root, old = campaign
-    pins = _split(root, old, "61")
+    pins = _split(root, old, version)
     default = vd.analyze
     monkeypatch.setattr(vd, "analyze", lambda *args, **kw: default(*args))
     i = 19 if bad == "left" else 14
-    folder = _folder(root, i, "61")
+    folder = _folder(root, i, version)
     idx = original._record(folder / "index.json")
     if bad in ("reverse", "block"):
         j = 9 if bad == "reverse" else 13
-        other = _folder(root, j, "61")
+        swapped = _folder(root, j, version)
         scratch = root / "temp"
         folder.rename(scratch)
-        other.rename(folder)
-        scratch.rename(other)
+        swapped.rename(folder)
+        scratch.rename(swapped)
         pins[i], pins[j] = pins[j], pins[i]
     else:
         if bad in ("git", "sha256"):
-            idx["binary"][bad] = lab.TARGETS["60"][bad]
+            idx["binary"][bad] = lab.TARGETS[other][bad]
         elif bad == "asr":
             path = folder / "asr.json"
             data = original._record(path)
@@ -138,11 +147,21 @@ def test_individually_valid_batches_cannot_mix_builds_sides_or_orders(
         elif bad == "producer":
             idx["source"]["git"] = "f" * 40
         else:
-            idx["binary"].update(lab.TARGETS["61" if bad == "left" else "60"])
+            idx["binary"].update(lab.TARGETS[version if bad == "left" else other])
         # Also keep the substituted left index distinct from B.
         idx["native"]["wall_ns"] += 1
         pins[i] = original._index(folder, idx)
     complete.runner.verified(root, folder, pins[i])
+    with pytest.raises(Invalid, match="^vd54u_identity$"):
+        lab.run(root, version, pins)
+    assert not _output(root, version).exists()
+
+
+def test_lp134_series_cannot_be_relabelled_as_61(campaign):
+    root, old = campaign
+    pins = _split(root, old, "134")
+    for i in range(5, 15):
+        _folder(root, i, "134").rename(_folder(root, i, "61"))
     with pytest.raises(Invalid, match="^vd54u_identity$"):
         lab.run(root, "61", pins)
     assert not _output(root, "61").exists()
@@ -150,7 +169,7 @@ def test_individually_valid_batches_cannot_mix_builds_sides_or_orders(
 
 def test_cli_is_closed_to_target_and_version_overrides(campaign, capsys):
     root, old = campaign
-    for version in (61, True, None, "061", "58", "62"):
+    for version in (61, 134, True, None, "061", "0134", "58", "62", "64"):
         with pytest.raises(Invalid, match="vd_release_version"):
             lab.run(root, version, old)
     argv = _args(root, "60", old)
@@ -281,7 +300,8 @@ def test_full_paired_totals_do_not_hide_equal_gains_and_losses(
     with TemporaryDirectory(dir=tmp_path.resolve()) as tmp:
         root = Path(tmp)
         old = _guide_batches(root, references, monkeypatch)
-        for version in ("60", "61"):
+        for version in ("60", "61", "134"):
+            updated = version in ("61", "134")
             pins = _split(root, old, version)
             pin = lab.run(root, version, pins)
             out = _output(root, version)
@@ -293,14 +313,14 @@ def test_full_paired_totals_do_not_hide_equal_gains_and_losses(
             for arm, stats in report["arms"].items():
                 requests = stats["requests"]
                 assert requests["total"]["bits"]["success"] == 6
-                expected = "far" if arm.startswith("b") and version == "61" else "near"
+                expected = "far" if arm.startswith("b") and updated else "near"
                 for key in ("near", "far"):
                     assert requests["by_profile"][key]["bits"]["success"] == (
                         6 if key == expected else 0
                     )
                 assert stats["controls"]["total"]["bits"]["exposure"] == 0
             for pair, stats in report["pairs"].items():
-                count = 6 if version == "61" and pair in ("af_bf", "ar_br") else 0
+                count = 6 if updated and pair in ("af_bf", "ar_br") else 0
                 assert stats["requests"]["total"]["bits"]["success"] == dict(
                     before=6, after=6, gained=count, lost=count
                 )

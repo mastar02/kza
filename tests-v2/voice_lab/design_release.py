@@ -1,4 +1,4 @@
-"""VD60-U / VD61-U. Compare VD54-R historical .52 to one fixed later build.
+"""VD60-U / VD61-U / LP134. Compare VD54-R .52 to a pinned synthetic target.
 
 Supply twenty authenticated index digests in af, bf, br, ar order, with
 start, other, stop, control_a and control_b in each arm. The two acquisitions
@@ -24,6 +24,11 @@ TARGETS = {
     "61": dict(
         git="96b0f0c69990ec072072ddc8bed7b7758a06dc02",
         sha256="b3a81ae61537f0e5ba9a066c6505c0e88bf275177e554e86c6fe6a1a8c684aa7",
+    ),
+    # LP134 is an experimental journey binary with the .61 replies.
+    "134": dict(
+        git="609683445f465518d669a9d0d10b3ac6b3207590",
+        sha256="b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd",
     ),
 }
 
@@ -58,7 +63,7 @@ def _analyze61(root, cases, rows, asr):
 
 def run(root: Path, version: str, pins: list[str], verify: str | None = None) -> str:
     require(type(version) is str and version in TARGETS, "vd_release_version")
-    updated = version == "61"
+    updated = version in ("61", "134")
     # The VD54 driver manifest covers voice_design_*.py. Bind these extra
     # analysis dependencies explicitly, without changing the original producer.
     modules = [Path(__file__), Path(outcomes.fj.__file__)]
