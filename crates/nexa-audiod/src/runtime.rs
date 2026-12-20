@@ -3984,6 +3984,62 @@ mod onset_tests {
     }
 
     #[test]
+    fn earlier_voice_cannot_bridge_a_short_lead_missing_frame_echo_or_clock_jump() {
+        let (_, demand) = watch::channel(AmbientDemand::for_test(1));
+        let mut clock = AmbientClock::new(demand);
+        let start = AmbientStamp::now();
+        let at = |index| FrameOrigin {
+            index,
+            bound: later(start, index * 80),
+            channels: None,
+        };
+        clock.frame = 6;
+        let history: VecDeque<_> = (1..=5)
+            .map(|i| ([0.25; FRAME_SAMPLES], true, Some(at(i))))
+            .collect();
+        let read = |h: &VecDeque<_>, run, trigger| {
+            let open = voice_lead(&clock, h, 0, [run >= 2, run >= 1], Some(trigger), 0.0625);
+            earlier_voice(&clock, h, Some(trigger), 0.0625, open, run)
+        };
+        for n in 0..=5 {
+            // Short retained history even with five strict decisions, or
+            // enough PCM but only the last n VAD decisions reach 0.50.
+            let suffix = history.iter().skip(5 - n).copied().collect();
+            let expected = if n >= 3 { 4. } else { 0. };
+            assert_eq!(read(&suffix, 5, at(6)), expected);
+            assert_eq!(read(&history, n as u8, at(6)), expected);
+        }
+        // Missing either open frame vetoes even an older intact triple.
+        for open in [[0., 0.], [0., 4.], [4., 0.]] {
+            assert_eq!(
+                earlier_voice(&clock, &history, Some(at(6)), 0.0625, open, 5),
+                0.
+            );
+        }
+        for i in 0..5 {
+            let mut h = history.clone();
+            h[i].2 = None;
+            assert_eq!(read(&h, 5, at(6)), 0.);
+            h[i] = history[i];
+            h[i].2.as_mut().unwrap().bound.unix_ms += 3;
+            assert_eq!(read(&h, 5, at(6)), 0.);
+        }
+        for skew in [2, 3] {
+            let mut trigger = at(6);
+            trigger.bound.unix_ms += skew;
+            assert_eq!(read(&history, 5, trigger), if skew == 2 { 4. } else { 0. });
+        }
+        // Real echo clears pre-roll completely. Inject a masked frame
+        // while retaining all old VAD bits to test the independent RMS veto.
+        let mut h = history.clone();
+        h[2].0 = *without_echo(&history[2].0, true);
+        assert_eq!(read(&h, 5, at(6)), 0.);
+        h[2] = history[2];
+        h[2].1 = false;
+        assert_eq!(read(&h, 5, at(6)), 0.);
+    }
+
+    #[test]
     fn command_bound_starts_at_retained_interruption_or_extra_onset_and_survives_long_commands() {
         let start = AmbientStamp::now();
         let frame = [0.01; FRAME_SAMPLES];

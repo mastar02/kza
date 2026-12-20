@@ -54,20 +54,43 @@ fn aligned(input: &[Track], shift: [isize; 3]) -> Option<usize> {
     })
 }
 
-// Fix room zero as clock origin, then enumerate a full frame of uncertainty
-// independently on each other microphone. These are sensitivity cases,
-// not estimates of the clock error in any installed device.
-fn robust(input: &[Track]) -> Option<usize> {
-    let reference = aligned(input, [0; 3])?;
-    let n = isize::from(input.len() == 3);
-    for b in -1..=1 {
-        for c in -n..=n {
-            if aligned(input, [0, b, c]) != Some(reference) {
+// Hypothetical lower and upper bounds on the same numbered sample in
+// each room, in ms on a common monotonic clock. Round relative offsets
+// outwards and include the full Cartesian product. This can abstain on
+// combinations that would not be feasible together. It cannot establish
+// any such bound from the queue's arrival stamps alone.
+fn bounded(input: &[Track], clocks: &[Option<[i32; 2]>]) -> Option<usize> {
+    if clocks.len() != input.len() {
+        return None;
+    }
+    let [lo, hi] = clocks[0]?;
+    if lo > hi {
+        return None;
+    }
+    let shifts = |i: usize| {
+        let [left, right] = clocks[i]?;
+        if left > right {
+            return None;
+        }
+        let start = lo.checked_sub(right)?.div_euclid(80);
+        let end = left.checked_sub(hi)?.div_euclid(80).checked_neg()?;
+        if start < -(END as i32) || end > END as i32 {
+            return None;
+        }
+        Some(start as isize..=end as isize)
+    };
+    let mut winner = None;
+    for b in shifts(1)? {
+        let third = if input.len() == 3 { shifts(2)? } else { 0..=0 };
+        for c in third {
+            let selected = aligned(input, [0, b, c])?;
+            if winner.is_some_and(|prior| prior != selected) {
                 return None;
             }
+            winner = Some(selected);
         }
     }
-    Some(reference)
+    winner
 }
 
 #[test]
@@ -79,7 +102,10 @@ fn simultaneous_evidence_can_distinguish_the_voice_but_is_phase_sensitive() {
     // Five false-clear acoustic cases from the original matrix. Count
     // room counts and microphone positions, not repeated endpoint orders.
     let mut exact = 0;
-    let mut stable = 0;
+    let mut stable = [0usize; 4];
+    // Sensitivity only. 241/401 ms use the arithmetic of the 160/320 ms
+    // ALSA buffer examples plus 80 ms and rounding, not hardware bounds.
+    let margins = [0, 80, 241, 401];
     for scene in [
         delayed,
         Scene {
@@ -104,15 +130,26 @@ fn simultaneous_evidence_can_distinguish_the_voice_but_is_phase_sensitive() {
             for near in 0..2 {
                 assert_eq!(aligned(&input, [0; 3]), Some(near));
                 exact += 1;
-                let result = robust(&input);
-                assert_eq!(result, (scene.wakes[0] != 41).then_some(near));
-                stable += usize::from(result.is_some());
+                for (k, ms) in margins.iter().enumerate() {
+                    let result = bounded(&input, &[Some([-ms, 0]); 3][..n]);
+                    assert!(result.is_none_or(|i| i == near));
+                    let retained = match *ms {
+                        0 => true,
+                        80 => scene.wakes[0] != 41,
+                        // With a pair, if 37 becomes the later trigger,
+                        // its adjacent triples both include a quiet syllable
+                        // (34 or 40). A third mic can move that anchor.
+                        _ => n == 2 && scene.wakes[0] == 40,
+                    };
+                    assert_eq!(result, retained.then_some(near), "{scene:?} n={n} ms={ms}");
+                    stable[k] += usize::from(result.is_some());
+                }
                 input.swap(0, 1);
             }
         }
     }
-    eprintln!("HF81-P paired exact={exact} robust={stable}");
-    assert_eq!((exact, stable), (20, 16));
+    eprintln!("HF81-P paired exact={exact} margins_ms={margins:?} robust={stable:?}");
+    assert_eq!((exact, stable), (20, [20, 16, 6, 6]));
 }
 
 #[test]
@@ -147,4 +184,33 @@ fn a_cut_missing_frame_equal_copy_or_change_of_leader_prevents_agreement() {
         a.levels[41..].swap_with_slice(&mut b.levels[41..]);
         assert_eq!(aligned(&input, [0; 3]), None);
     }
+}
+
+#[test]
+fn equal_arrival_times_do_not_prove_equal_sample_times() {
+    let changed = Scene {
+        wakes: [41, 37],
+        ..CONTROL
+    };
+    let input = tracks(changed, 2);
+    // Both can reach the queue together, either aligned or with frame 0
+    // of the first microphone captured 80 ms before its peer's frame 0.
+    let now = Some([0, 0]);
+    let earlier = Some([-80, -80]);
+    assert_eq!(bounded(&input, &[now, now]), Some(0));
+    assert_eq!(bounded(&input, &[earlier, now]), None);
+    assert_eq!(bounded(&input, &[Some([-80, 0]), now]), None);
+    // A sustained contrast can survive broad bounds if enough jointly
+    // voiced frames exist on both sides. Unknown bounds cannot qualify.
+    let plateau = Scene {
+        wakes: [40, 37],
+        prefix: Prefix::Extended,
+        tail: 2048,
+        ..CONTROL
+    };
+    let long = tracks(plateau, 2);
+    assert_eq!(bounded(&long, &[Some([-401, 0]); 2]), Some(0));
+    assert_eq!(bounded(&long, &[now, None]), None);
+    assert_eq!(bounded(&long, &[Some([1, 0]), now]), None);
+    assert_eq!(bounded(&long, &[now, Some([i32::MIN, i32::MAX])]), None);
 }
