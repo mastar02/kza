@@ -6,6 +6,7 @@ mod rw15;
 mod rw16;
 mod rw17;
 mod rw19;
+mod rw21;
 mod rw4;
 pub(in crate::pipeline::review) mod rw5;
 pub(in crate::pipeline::review) mod rw7;
@@ -152,7 +153,8 @@ impl MlClient for Lane {
         let row = matches.next().unwrap().0;
         assert!(matches.next().is_none());
         let start = Instant::now();
-        let due = start + Duration::from_millis(self.cost[stage]);
+        let due = start
+            + Duration::from_millis(rw21::cost(self.cost[stage], stage, self.clips[row].kind));
         let (busy, slot) = {
             let mut calls = self.calls.lock().unwrap();
             let busy = self.residual

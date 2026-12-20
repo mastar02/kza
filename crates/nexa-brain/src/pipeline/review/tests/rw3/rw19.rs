@@ -2,12 +2,12 @@
 //! normal single consumer and its real idle, cancellation and retry rules.
 use super::*;
 
-const CPU_MS: u64 = 4_360;
-const SIGNAL_MS: u64 = 290;
-const COMMAND: usize = 4;
+pub(super) const CPU_MS: u64 = 4_360;
+pub(super) const SIGNAL_MS: u64 = 290;
+pub(super) const COMMAND: usize = 4;
 const SIGNAL: usize = 3;
 
-fn calendar(period: u64, count: usize) -> Vec<Clip> {
+pub(super) fn calendar(period: u64, count: usize) -> Vec<Clip> {
     (0..count)
         .map(|i| Clip {
             // Distinct lengths let Lane attribute every interrupted RPC.
