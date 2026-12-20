@@ -77,7 +77,8 @@ def _arm(root, arm, anchor):
     require(
         encode(report) == encode(data["result"])
         and prior == s.bank._snapshot(proof)
-        and index["counts"] == data["decisions"]
+        and encode(index["counts"]) == encode(data["decisions"])
+        and type(data["identical_wave_positions"]) is int
         and data["identical_wave_positions"] == s._identity(events, rows),
         "ss120_rebuilt",
     )
@@ -109,24 +110,33 @@ def _select(cases, slots, views, events, name):
             and (filtered or event["sha256"] == case["sha256"]),
             "ss120_position",
         )
-        arrivals = event["clips"]
+        arrivals = event.get("clips")
+        require(type(arrivals) is list and len(arrivals) <= 2, "ss120_arrivals")
+        # Keep the first even if a second is longer or clearer. Both must
+        # match the waveform. The 14-frame minimum comes from boundary_trace.
+        for clip in arrivals:
+            require(
+                type(clip) is dict and {"start", "end", "rms"} <= clip.keys(),
+                "ss120_clip",
+            )
+            first, last = clip["start"], clip["end"]
+            require(
+                type(first) is type(last) is int
+                and 0 <= first < last <= samples.size
+                and 14 * 1280 <= last - first <= 112000
+                and first % 1280 == last % 1280 == 0,
+                "ss120_interval",
+            )
+            s.cross.capture._clip_pcm(samples, clip)
         if not arrivals:
             continue
-        if len(arrivals) > 1:
+        if len(arrivals) == 2:
             multiple.append(key)
         clip = arrivals[0]
-        first, last = clip["start"], clip["end"]
-        require(
-            type(first) is type(last) is int
-            and 0 <= first < last <= samples.size
-            and last - first <= 112000
-            and first % 1280 == last % 1280 == 0,
-            "ss120_interval",
+        clips[key] = clip.copy()
+        waves[key] = np.frombuffer(
+            samples[clip["start"] : clip["end"]].tobytes(), dtype="<f4"
         )
-        s.cross.capture._clip_pcm(samples, clip)
-        pcm = np.frombuffer(samples[first:last].tobytes(), dtype="<f4")
-        clips[key] = clip
-        waves[key] = pcm
     return clips, waves, multiple
 
 
@@ -135,15 +145,20 @@ def _groups(root, cases):
     reference = None
     for arm, pin in zip(ARMS[1:], ANCHORS, strict=True):
         slots, events, views, rows = _arm(root, arm, pin)
-        content = s.cross._keys(events)
         if reference is None:
-            reference = content
             native = [x for _, x, _ in slots]
             clips["native"], waves["native"], extra["native"] = _select(
                 cases, slots, native, events, "native"
             )
             del native
-        require(content == reference, "ss120_original")
+            reference = s.cross._keys(events)
+        else:
+            # capture_keys compares by ID and excludes timing. Bind order too.
+            require(
+                [row["id"] for row in events] == list(cases)
+                and s.cross._keys(events) == reference,
+                "ss120_original",
+            )
         clips[arm], waves[arm], extra[arm] = _select(cases, slots, views, rows, arm)
         del slots, events, views, rows
     require(
