@@ -347,7 +347,11 @@ fn lp147_only_whole_voiced_rises_blocked_by_length_mark_a_new_cut() {
             assert_eq!(check_commit(&scene, n * FRAME, false, true), n * FRAME);
             assert_eq!(commit(&scene, n * FRAME, true), n * FRAME);
         }
-        assert_eq!(commit(&scene, 64_001, false), 64_001);
+        // The first and last partial clips also exceed their respective
+        // extension budgets. An ineligible shape must not set a cut.
+        for samples in [63_999, 64_001, 108_801] {
+            assert_eq!(commit(&scene, samples, false), samples);
+        }
     }
     one[24 - 16].0 = PREROLL_VAD_THRESHOLD.next_down();
     let unvoiced = observed(one);
