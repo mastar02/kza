@@ -30,19 +30,16 @@ fn setting(core: &str) -> Option<(Verb, &str)> {
         "poneme" => (Verb::Set, rest.strip_suffix(" el brillo de la luz")?),
         _ => return None,
     };
-    absolute_percent(tail.strip_prefix("al ")?).then_some((verb, tail))
+    absolute_percent(tail.strip_prefix("al ")?)?;
+    Some((verb, tail))
 }
 
-fn absolute_percent(text: &str) -> bool {
+fn absolute_percent(text: &str) -> Option<u8> {
     let amount = if let Some(n) = text.strip_suffix('%') {
         n.strip_suffix(' ').unwrap_or(n)
-    } else if let Some(n) = text
-        .strip_suffix(" por ciento")
-        .or_else(|| text.strip_suffix(" porciento"))
-    {
-        n
     } else {
-        return false;
+        text.strip_suffix(" por ciento")
+            .or_else(|| text.strip_suffix(" porciento"))?
     };
     let value = if amount.len() <= 3 && amount.bytes().all(|b| b.is_ascii_digit()) {
         amount.parse::<u8>().ok()
@@ -54,7 +51,7 @@ fn absolute_percent(text: &str) -> bool {
     } else {
         None
     };
-    matches!(value, Some(1..=100))
+    value.filter(|level| (1..=100).contains(level))
 }
 
 /// Syntax only, for a final withdrawal veto. The caller has already
@@ -68,6 +65,15 @@ pub fn has_explicit_light_setting(body: &str) -> bool {
 pub fn direct_light_setting(text: &str, source: Option<&str>) -> Option<HomeCommand> {
     let core = addressed(text)?;
     let (verb, tail) = setting(core)?;
+    setting_command(core, source, verb, tail)
+}
+
+fn setting_command(
+    core: &str,
+    source: Option<&str>,
+    verb: Verb,
+    tail: &str,
+) -> Option<HomeCommand> {
     if !matches!(super::parse_core(core, source), GrammarMatch::Unclaimed) {
         return None;
     }
@@ -84,6 +90,50 @@ pub fn direct_light_setting(text: &str, source: Option<&str>) -> Option<HomeComm
         room_only: false,
         slots,
     })
+}
+
+/// Check one complete, normalized body after the caller verified its
+/// address and sentence boundaries. This does not strip a name, infer a
+/// destination or enable a setting in the ordinary grammar or suggestions.
+pub fn checked_light_percentage(body: &str, room: &str) -> Option<HomeCommand> {
+    if room.is_empty() || body.ends_with(['.', '!']) {
+        return None;
+    }
+    let source = Some(room);
+    let (amount, command) = if let Some(amount) = [
+        "poné la luz al ",
+        "pone la luz al ",
+        "poneme la luz al ",
+        "poné el brillo de la luz al ",
+        "pone el brillo de la luz al ",
+    ]
+    .into_iter()
+    .find_map(|start| body.strip_prefix(start))
+    {
+        let GrammarMatch::Command(cmd) = super::parse_core(body, source) else {
+            return None;
+        };
+        (amount, cmd)
+    } else {
+        let (verb, tail) = setting(body)?;
+        (
+            tail.strip_prefix("al ")?,
+            setting_command(body, source, verb, tail)?,
+        )
+    };
+    // Require the explicitly delimited number and the independently parsed
+    // typed effect to agree, including the absence of other slots.
+    let expected = super::Slots {
+        brightness_pct: Some(absolute_percent(amount)?),
+        ..Default::default()
+    };
+    (command.domain == Domain::Light
+        && command.operation == Operation::SetLight
+        && command.target.is_empty()
+        && !command.room_only
+        && command.room.as_deref() == source
+        && command.slots == expected)
+        .then_some(command)
 }
 
 /// Independent RGB check on the full normalized transcript. The caller
@@ -204,6 +254,104 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn checked_percentages_equal_the_existing_typed_effect() {
+        let room = "living";
+        for level in 1..=100 {
+            for unit in ["%", " %", " por ciento", " porciento"] {
+                let amount = format!("{level}{unit}");
+                assert_eq!(absolute_percent(&amount), Some(level));
+                let ordinary = format!("poné la luz al {amount}");
+                let GrammarMatch::Command(expected) = parse_core(&ordinary, Some(room)) else {
+                    panic!("missing numeric level {level}");
+                };
+                assert_eq!(expected.slots.brightness_pct, Some(level));
+                for (body, direct_only) in [
+                    (ordinary, false),
+                    (format!("poneme la luz al {amount}"), false),
+                    (format!("pone el brillo de la luz al {amount}"), false),
+                    (format!("bajame el brillo de la luz al {amount}"), true),
+                    (format!("poneme al {amount} el brillo de la luz"), true),
+                ] {
+                    assert_eq!(
+                        checked_light_percentage(&body, room).as_ref(),
+                        Some(&expected)
+                    );
+                    assert_eq!(has_explicit_light_setting(&body), direct_only);
+                    assert_eq!(
+                        direct(&format!("Nexa, {body}."), Some(room)).as_ref(),
+                        direct_only.then_some(&expected)
+                    );
+                }
+            }
+        }
+        for (amount, expected) in [
+            ("uno por ciento", 1),
+            ("veintidós por ciento", 22),
+            ("treinta y nueve por ciento", 39),
+            ("cien por ciento", 100),
+        ] {
+            assert_eq!(absolute_percent(amount), Some(expected));
+            for body in [
+                format!("poné la luz al {amount}"),
+                format!("poneme al {amount} el brillo de la luz"),
+            ] {
+                assert_eq!(
+                    checked_light_percentage(&body, room).and_then(|cmd| cmd.slots.brightness_pct),
+                    Some(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_partial_level_or_adjacent_clause_can_supply_an_absolute_percentage() {
+        for amount in [
+            "",
+            "0%",
+            "101%",
+            "256%",
+            "0001%",
+            "0 por ciento",
+            "40",
+            "cuarenta",
+            "+40%",
+            "-40%",
+            "4,5%",
+            "4.0%",
+            "40% por ciento",
+            "40% menos",
+            "40% o 70%",
+            "mitad por ciento",
+            "cuarenta coma cinco por ciento",
+        ] {
+            assert_eq!(absolute_percent(amount), None);
+            for body in [
+                format!("poné la luz al {amount}"),
+                format!("bajame el brillo de la luz al {amount}"),
+                format!("poneme al {amount} el brillo de la luz"),
+            ] {
+                assert_eq!(checked_light_percentage(&body, "living"), None);
+            }
+        }
+        for body in [
+            "poné la luz al 40%?",
+            "poné la luz al 40%, cancelá",
+            "poné la luz al 40% y apagá la del hall",
+            "poné la luz del hall al 40%",
+            "poné la luz amarilla al 40%",
+            "cambiame la luz a amarillo",
+            "poneme al 40% el brillo de la luz.",
+            "pone la luz al 40%. no",
+            "no pongas la luz al 40%",
+            "nexa, poné la luz al 40%",
+            "poné la luz a la mitad",
+        ] {
+            assert_eq!(checked_light_percentage(body, "living"), None);
+        }
+        assert_eq!(checked_light_percentage("poné la luz al 40%", ""), None);
     }
 
     fn refused(text: &str) {
