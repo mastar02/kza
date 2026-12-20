@@ -193,6 +193,10 @@ def test_no_result_if_review_stops_even_at_completion(stop, expected):
 def test_time_regression_pause_or_sustained_pressure(delta):
     wire = Wire()
     wire.extra = delta
+    if delta == 39_000_000:
+        # Maintain agreement between wall and monotonic time here so
+        # that only the cumulative run budget can end this trial.
+        wire.payload = lambda i: _at(i * 3, 128000 + 278 * i, 0)
     with pytest.raises(ValueError, match="^room_energy_invalid$"):
         wire.run()
     # At 278 ms per poll plus 81 ms initially, 596 end at 165.769 s. The next wait
@@ -276,10 +280,10 @@ def test_invalid_payload_aborts_at_first_bad_rpc_with_only_a_constant_error(bad)
     assert wire.sent == 4 and exc.value.__context__ is None
 
 
-def _dense(i, *, broken=None):
+def _dense(i, *, broken=None, elapsed=None):
     # Idle at the start. Hall then alternates (high raw level, VAD true)
     # with (low raw level, VAD false). Frame n carries the vote for n-1.
-    n, age = divmod((i - 1) * 55, 80)
+    n, age = divmod((i - 1) * 55 if elapsed is None else elapsed, 80)
     stamp = 128000 + 80 * n
 
     def data(room):
@@ -349,9 +353,9 @@ def test_denser_reader_respects_the_one_frame_delay_and_counts_only_once():
 def test_dense_duplicate_must_agree_and_carry_a_known_wire_format(edits):
     wire = Dense()
     wire.payload = lambda i: _dense(i, broken=edits if i == 2 else None)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="^room_energy_invalid$") as exc:
         wire.run()
-    assert wire.sent == 2
+    assert wire.sent == 2 and exc.value.__context__ is None
 
 
 def test_dense_votes_cannot_escape_a_grant_revoked_at_the_end():
@@ -360,3 +364,100 @@ def test_dense_votes_cannot_escape_a_grant_revoked_at_the_end():
     with pytest.raises(ValueError, match="^room_energy_invalid$"):
         wire.run()
     assert wire.sent == 2400
+
+
+@pytest.mark.parametrize("dense", [False, True])
+@pytest.mark.parametrize("slip", [-7, 7])
+def test_individually_valid_polls_cannot_accumulate_slew(dense, slip):
+    wire = Dense() if dense else Wire()
+    if dense:
+        wire.payload = lambda i: _dense(i, elapsed=(i - 1) * (55 + slip))
+    else:
+        wire.payload = lambda i: _at(3 * i, 128000 + (239 + slip) * i, 0)
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
+        wire.run()
+    assert wire.sent == 3
+
+
+def test_clock_windows_must_also_intersect_away_from_the_first_poll():
+    wire = Dense()
+    # Every reading is within 7 ms of the first and its predecessor.
+    # The last is 14 ms off the second.
+    wire.payload = lambda i: _dense(i, elapsed=(i - 1) * 55 + {2: -7, 4: 7}.get(i, 0))
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
+        wire.run()
+    assert wire.sent == 4
+
+
+def test_identical_frame_with_later_snapshot_only_permitted_in_dense_mode():
+    previous, _ = lab._read(watch, _dense(1), None)
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
+        lab._read(watch, _dense(2), previous)
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
+        lab._read(watch, _dense(2), previous, voice=1)
+    lab._read(watch, _dense(2), previous, voice=True)
+
+
+@pytest.mark.parametrize("dense", [False, True])
+def test_rms_reader_rejects_negative_wire_zero(dense):
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
+        lab._read(watch, _dense(1, broken={5: -0.0}), None, voice=dense)
+
+
+@pytest.mark.parametrize("index", [1, 2, 3, 4, 7, 255, 256])
+@pytest.mark.parametrize("denied", [False, 1, None])
+def test_dense_grant_loss_never_leaves_partial_results(index, denied):
+    wire = Dense()
+    wire.before_stop = index
+    with pytest.raises(ValueError, match="^room_energy_invalid$") as error:
+        lab.measure_voice(
+            watch,
+            wire,
+            lambda: wire.guard() or denied,
+            now=lambda: wire.time,
+            wait=wire.wait,
+        )
+    assert wire.sent == (index - 1) // 2
+    assert error.value.__context__ is None
+    tb = error.value.__traceback__
+    while tb:
+        if tb.tb_frame.f_globals is vars(lab):
+            variables = tb.tb_frame.f_locals
+            assert {"raw", "levels", "previous", "stamps", "reports"}.isdisjoint(
+                variables
+            )
+        tb = tb.tb_next
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_dense_guard_cells_survive_wire_parsing(offset):
+    # A normal vote, then one blocked voiced frame, then one voiced
+    # unblocked frame for each of strict and cooldown modes.
+    wire = Dense()
+
+    def mixed(i):
+        n = ((i - 1) * 55) // 80
+        gates = [
+            (9, min(n, 1)),
+            (11, 1279 + max(0, n - 2)),
+            (12 + offset, min(n, 2)),
+            (14 + offset, min(n, 1)),
+            (16 + offset, min(n, 1)),
+            (19 + offset, min(n, 2)),
+        ]
+        return _dense(i, broken={16: b"".join(_field(k, v) for k, v in gates)})
+
+    wire.payload = mixed
+    row = wire.run()["living"]
+    assert row["blocked"] == row["blocked_voice"] == 1
+    assert row["voice_observations"] == 2
+    assert row["aligned_voice"] == 1 and row["aligned"] == 1647
+
+
+def test_dense_reader_charges_sustained_io_even_if_its_clock_is_consistent():
+    wire = Dense()
+    wire.extra = 20_000_000
+    wire.payload = lambda i: _dense(i, elapsed=(i - 1) * 75)
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
+        wire.run()
+    assert wire.sent == 2210

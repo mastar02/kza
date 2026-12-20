@@ -15,6 +15,7 @@ _STEP_NS = 239_000_000
 _FIRST_NS = 320_000_000
 _GAP_NS = 680_000_000
 _BUDGET_NS = 166_000_000_000
+_SLEW_NS = 8_000_000
 
 
 def _require(ok):
@@ -26,14 +27,7 @@ def _read(watch, raw, previous, *, voice=False):
     try:
         _require(type(voice) is bool and type(raw) is bytes and 0 < len(raw) <= 65536)
         return _parse(watch, raw, previous, voice)
-    except (
-        KeyError,
-        ValueError,
-        TypeError,
-        AttributeError,
-        OverflowError,
-        struct.error,
-    ):
+    except (KeyError, ValueError, OverflowError, struct.error):
         pass
     finally:
         del raw
@@ -85,7 +79,9 @@ def _parse(watch, raw, previous, voice):
                 and 0 < clock - prior_clock <= 960
             )
         (value,) = struct.unpack("<f", status.get(5, bytes(4)))
-        _require(math.isfinite(value) and 0 <= value <= 1)
+        _require(
+            math.isfinite(value) and 0 <= value <= 1 and math.copysign(1, value) > 0
+        )
         stamps[room] = frames, last, signature, clock
         if voice:
             # Recheck the wire types and singular tags before interpreting
@@ -111,31 +107,51 @@ def _parse(watch, raw, previous, voice):
 def measure(watch, channel, allowed, *, now=time.monotonic_ns, wait=time.sleep):
     """Sample all rooms at the same poll, abandoning an incomplete run."""
     report = meter.Energy()
-    _collect(watch, channel, allowed, now, wait, voice=False, accept=report.add)
-    return report.report()
+    try:
+        _collect(watch, channel, allowed, now, wait, voice=False, accept=report.add)
+        return report.report()
+    finally:
+        del report
 
 
 def measure_voice(watch, channel, allowed, *, now=time.monotonic_ns, wait=time.sleep):
-    """HF145. Compare VAD and raw RMS. No individual observations leave here."""
+    """Compare VAD and RMS. Return totals only, potentially with sparse bins."""
     from room_voice_level import Alignment, INTERVAL_MS, POLLS
 
     _require(POLLS == 2400 and INTERVAL_MS == 55)
     reports = {room: Alignment() for room in meter.ROOMS}
 
-    def accept(levels):
-        for room, report in reports.items():
+    def accept(levels, readings=reports):
+        for room, report in readings.items():
             report.add(*levels[room])
 
-    _collect(watch, channel, allowed, now, wait, voice=True, accept=accept)
-    return {k: r.report() for k, r in reports.items()}
+    try:
+        _collect(watch, channel, allowed, now, wait, voice=True, accept=accept)
+        return {k: r.report() for k, r in reports.items()}
+    finally:
+        reports.clear()
+        del reports, accept
 
 
 def _collect(watch, channel, allowed, now, wait, *, voice, accept):
+    # Shape, grant and alignment failures have one public error. Discard
+    # the parser and accumulator tracebacks, including their payloads.
+    try:
+        return _sample(watch, channel, allowed, now, wait, voice, accept)
+    except ValueError:
+        pass
+    finally:
+        del accept
+    raise ValueError("room_energy_invalid")
+
+
+def _sample(watch, channel, allowed, now, wait, voice, accept):
     _require(allowed() is True)
     start = now()
     _require(type(start) is int and start >= 0)
     fetch = channel.unary_unary("/nexa.v1.AudioService/GetMicrophones")
-    previous, end, prior_before = None, start, start
+    previous, end = None, start
+    lower = upper = None
     step_ns = 55_000_000 if voice else _STEP_NS
     for index in range(2400 if voice else meter.POLLS):
         # Allow for one frame (80 ms) and the permitted age (<180 ms)
@@ -160,13 +176,12 @@ def _collect(watch, channel, allowed, now, wait, *, voice, accept):
             and before <= tick <= start + _BUDGET_NS
             and tick - end <= _GAP_NS
         )
-        if previous is not None:
-            # The RPC snapshot must lie inside its local monotonic window.
-            # Allow for millisecond truncation and a small clock slew.
-            room = meter.ROOMS[0]
-            elapsed = (stamps[room][3] - previous[room][3]) * 1_000_000
-            _require(
-                before - end - 8_000_000 <= elapsed <= tick - prior_before + 8_000_000
-            )
-        previous, end, prior_before = stamps, tick, before
+        # One offset must fit every RPC bracket throughout the run.
+        # Allow 8 ms in total for truncation and slew, never per hop.
+        remote = stamps[meter.ROOMS[0]][3] * 1_000_000
+        lo, hi = before - remote, tick - remote
+        lower = lo if lower is None else max(lower, lo)
+        upper = hi if upper is None else min(upper, hi)
+        _require(lower <= upper + _SLEW_NS)
+        previous, end = stamps, tick
     _require(allowed() is True)
