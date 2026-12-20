@@ -144,6 +144,7 @@ mod tests {
             |s| s.saved_requests = u32::MAX,
             |s| s.archive_evicted = 99,
             |s| s.rechecked = 3,
+            |s| s.recheck_changed = 3,
             |s| s.recheck_failed = 0,
             |s| s.comparison_changed = 3,
             |s| s.comparison_completed = u32::MAX,
@@ -151,8 +152,14 @@ mod tests {
             let mut s = snapshot();
             edit(&mut s);
             assert!(summary(&s).is_none());
+            let flagged =
+                s.enabled && !s.persistence_failed && s.private_mode && s.archive_work.is_some();
             let js = super::super::review(s);
             assert!(js.get("archive_work").is_none());
+            assert_eq!(
+                js.get("archive_work_unavailable"),
+                flagged.then_some(&Value::Bool(true))
+            );
             assert!(js.get("enabled").is_some());
         }
     }
@@ -165,6 +172,9 @@ mod tests {
             |r| r.any_pending = 1,
             |r| r.any_failed = 0,
             |r| r.completed_with_trials = 2,
+            |r| r.completed = 5,
+            |r| r.any_failed = 4,
+            |r| r.trials_pending = 0,
             |r| r.trials_completed = 4,
             |r| r.trials_eligible = 5,
             |r| r.comparison_pending = u32::MAX,
@@ -174,6 +184,13 @@ mod tests {
             let mut r = snapshot().archive_work.unwrap().retained.unwrap();
             edit(&mut r);
             assert!(rows(&r).is_none());
+            let mut status = snapshot();
+            status.archive_work.as_mut().unwrap().expired = Some(r);
+            assert!(summary(&status).is_none());
+            let rows = status.archive_work.as_mut().unwrap();
+            std::mem::swap(&mut rows.expired, &mut rows.evicted);
+            status.archive_evicted = rows.evicted.as_ref().unwrap().rows;
+            assert!(summary(&status).is_none());
         }
     }
 }

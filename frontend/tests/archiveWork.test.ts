@@ -33,12 +33,21 @@ describe('local review coverage', () => {
       { enabled: false }, { private_mode: false }, { persistence_failed: true },
       { archive_work: undefined }, { archive_work: { ...work, expired: {} } },
       { archive_evicted: 0 }, { comparison_changed: 3 }, { saved_segments: 2 }, { rechecked: '2' },
+      { persistence_failed: undefined }, { recheck_changed: 3 },
+      { archive_work: { ...work, retained: { ...retained, comparison_pending: 0 } } },
     ]) expect(archiveWork({ ...live, ...fields })).toBeNull()
     for (const fields of [
       { any_pending: 1 }, { any_failed: 4 }, { completed: 0.5 }, { trials_failed: -1 },
-      { trials_pending: undefined }, { comparison_pending: 0 }, { rows: 0xffff_ffff },
+      { trials_pending: undefined }, { rows: 0xffff_ffff },
       { trials_eligible: 5 }, { trials_completed: 2 }, { completed_with_trials: 2 },
-    ]) expect(archiveWork({ ...live, archive_work: { ...work, retained: { ...retained, ...fields } } })).toBeNull()
+      { completed: 5 }, { trials_pending: 0 },
+    ]) {
+      const bad = { ...retained, ...fields }
+      for (const group of ['retained', 'expired', 'evicted']) {
+        expect(archiveWork({ ...live, archive_evicted: group === 'evicted' ? bad.rows : 7,
+          archive_work: { ...work, [group]: bad } })).toBeNull()
+      }
+    }
   })
 
   it('accepts disjoint pending and failed series as well as overlapping ones', () => {
@@ -70,9 +79,11 @@ describe('local review coverage', () => {
       clickButton(target, 'Actualizar revisión')
       await vi.waitFor(() => expect(table()).toBeNull())
       await vi.waitFor(() => expect(target.textContent).toContain('Eliminados por espacio · 6'))
+      expect(target.textContent).toContain('No se pudo verificar cuántos tramos')
       clickButton(target, 'Pausar y borrar audios')
       await vi.waitFor(() => expect(target.textContent).toContain('Modo visitas'))
       expect(table()).toBeNull()
+      expect(target.textContent).not.toContain('No se pudo verificar cuántos tramos')
     } finally {
       await unmount(mounted)
       session.dispose()

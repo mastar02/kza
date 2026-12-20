@@ -321,6 +321,8 @@ fn review(v: CommandReviewStatus) -> Value {
     }
     if let Some(work) = archive_work::summary(&v) {
         result["archive_work"] = work;
+    } else if v.enabled && !v.persistence_failed && v.archive_work.is_some() {
+        result["archive_work_unavailable"] = true.into();
     }
     result
 }

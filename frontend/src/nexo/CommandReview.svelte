@@ -21,7 +21,7 @@
   const privateMode = $derived(info?.private_mode === true)
   const rehearsal = $derived(known && info?.voice_evaluation_only === true)
   const comparison = $derived(comparisonTotals(info))
-  const work = $derived(archiveWork(info))
+  const work = $derived(info?.archive_work_unavailable === true ? null : archiveWork(info))
   const incomplete = $derived([info?.archive_skipped, info?.archive_evicted, info?.archive_unreadable]
     .some(n => typeof n === 'number' && n > 0))
   const channels = $derived(channelTotals(info))
@@ -181,6 +181,8 @@
               La revisión completa incluye las dos relecturas y todos los ajustes asignados.
               Para verificar si se entendió bien el pedido hace falta una referencia.</p>
           </details>
+        {:else if info?.archive_work_unavailable === true || info?.archive_work !== undefined}
+          <p class="muted" role="status">No se pudo verificar cuántos tramos completaron la revisión antes del borrado.</p>
         {/if}
         {#if channels}
           <details>
