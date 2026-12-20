@@ -1,5 +1,7 @@
 #[path = "e2e/bright_limits.rs"]
 mod bright_limits;
+#[path = "e2e/ft119.rs"]
+mod ft119;
 #[path = "e2e/light_color.rs"]
 mod light_color;
 #[path = "e2e/light_followup.rs"]
