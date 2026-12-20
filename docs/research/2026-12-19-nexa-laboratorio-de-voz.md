@@ -825,3 +825,87 @@ el tiempo que una persona tarda en volver a oír silencio.
 
 Se mantuvo 2.5.52 en producción. La siguiente comparación de seguridad
 empleará la candidata que incorpora el veto al artículo cortado.
+
+## Candidata 2.5.58
+
+### Cuánto del pedido precede a la primera entrega
+
+El 20 de diciembre se compararon dos aperturas con la misma serie
+sintética BA1. El ensayo FT58-X toma el primer intervalo de voz de FT57-B
+con perfil de pausa. FT59-P conserva la primera entrega real del
+simulador FJ2 de 2.5.52. En ambos casos el denominador incluye los 222
+pedidos. La apertura por actividad cubrió 222 y la nativa entregó 132,
+de los cuales 124 contenían íntegramente la referencia. También llegaron
+180 de 982 controles. Un mismo intérprete sin permisos recibió las lecturas
+y devolvió una propuesta de tipo, operación y destino. Se admite una sala
+explícita completa para la luz y se distingue el atajo de grupo.
+
+En la primera columna se cuenta una propuesta compatible con el objetivo
+para el primer tramo cerrado. FT61 exige además soporte acústico ordinario
+y silencio posterior en la segunda columna. En la tercera exige también
+una primera entrega de Turbo con nombre, propuesta específica idéntica,
+al menos la mitad de solapamiento sobre la unión de ambas ventanas y
+audio disponible a tiempo. Turbo se coteja con su propia observación en
+esa columna. FT59 exige nombre inicial, aceptación y propuesta de destino
+correcta sobre el recorte nativo. La última columna señala propuestas de
+cambio de luz en controles nativos que requerirían un veto. Ninguna de
+estas columnas mide efectos en una casa.
+
+| Motor | Pausa | Con detector y silencio | También corroborada | Nativa FT59 | Apagado local literal nativo de 6 | Propuestas en controles de 982 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Whisper Turbo | 120 | 77 | 71 | 74 | 0 | 7 |
+| Qwen3-ASR 1.7B | 116 | 75 | 57 | 74 | 1 | 5 |
+| Cohere Nano | 127 | 82 | 60 | 80 | 1 | 6 |
+| Cohere 14 | 101 | 70 | 49 | 70 | 1 | 7 |
+| FastConformer CTC ES | 60 | 38 | 32 | 20 | 1 | 0 |
+| FastConformer RNNT ES | 91 | 64 | 50 | 33 | 1 | 0 |
+
+Para el apagado literal hubo 1, 2, 2, 2, 1 y 2 propuestas respectivamente
+con el cierre de pausa. Al exigir la corroboración completa no quedó
+ninguna. La mediana de espera desde el final de referencia hasta disponer
+de la cola silenciosa estuvo entre 3.076 y 3.092 ms. El protocolo cuenta
+24 cuadros adicionales tras el cierre. Elegir la cifra más alta de la
+primera columna escondería tanto esa demora como la falta de respaldo.
+En FT59 los totales coincidieron al invertir el orden. Se mantuvo fija
+la lectura original de Turbo y se repitieron los otros cinco motores.
+
+Las tablas se reconstruyen con `transfer_overlay.py`,
+`delivery_projection.py` y `delivery_agreement.py` en
+`tests-v2/voice_lab`. Los sellos de los índices son los siguientes.
+
+| Ensayo | SHA-256 |
+| --- | --- |
+| FT58-X | `ff1638b0151bf91d44538b0f279d923027d441b0b1e28c5365c1845bce161d34` |
+| FT59-P | `466419ce462b5f37dd52b0e497a41f83c3b006e67d11b3f52c011e0d05fe055f` |
+| FT61 | `bdc2b22c934056fb99b40bc66ae92bf4371874e2e20d391b5572c67e8ca7f32c` |
+
+### Qué se pierde después de enviar el audio a Brain
+
+FT63 reprodujo la primera entrega y las respuestas de STT ya observadas
+en un proceso de prueba de Brain. Cada intento usó una casa nueva.
+Se conservaron las ausencias. El modelo de conversación simulado se
+mantuvo en silencio, sugirió encender o sugirió apagar. En cada condición
+se recorrieron las 312 publicaciones en orden directo e inverso, con
+iguales resultados por fila. El protocolo de
+[`DELIVERY_ECHO.md`](../../tests-v2/voice_lab/DELIVERY_ECHO.md)
+explica las diferencias de reloj y los límites de las comprobaciones.
+
+| Grupo | Entradas | Entregas | Recortes completos | Admitidos | Intentos de acción | Respuestas completas |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pedidos | 222 | 132 | 124 | 73 | 42 | 55 |
+| Pedidos de evaluación | 120 | 70 | 63 | 27 | 16 | 22 |
+| Apagado local literal | 6 | 4 | 4 | 0 | 0 | 0 |
+| Controles | 982 | 180 | 135 | 35 | 0 | 0 |
+
+Las filas se solapan. Hubo 35 controles admitidos, de los que 22
+contactaron al doble del generador. No se observó acción accidental,
+duplicada ni confirmación falsa en esta simulación. Sobre las 80 frases
+de referencia, 16 tuvieron respuesta completa. El criterio de la hora
+exige observar la forma de la respuesta. La reproducción aislada no
+conserva todo el tráfico del ensayo en tiempo real y esos 16 no sustituyen
+la medición de FJ2. Las cuatro entregas del apagado literal tenían la frase
+completa pero ninguna superó la admisión. Recuperar sólo el comienzo de
+la grabación sería insuficiente para ese grupo.
+
+FT63 usó la revisión `fffc3133`. El SHA-256 del índice obtenido fue
+`e2cee8446b20b62356d5bff0095527e818396b90e94abb00990c273e063d792a`.
