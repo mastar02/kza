@@ -238,7 +238,12 @@ def sealed_stream(root: Path, suite: str, pin: str) -> bytes:
     """Authenticate FT97 and the complete wire image before releasing any byte."""
     try:
         slots, events, activities, _ = verified(root, suite, pin)
-        require(_holes(slots) == _HOLES[suite], "lp156_slots")
+        require(
+            type(slots) is list
+            and len(slots) == ft97.COUNTS[suite]
+            and _holes(slots) == _HOLES[suite],
+            "lp156_slots",
+        )
         frozen = blocks(suite, slots, events, activities)
         del slots, events, activities
         wire = b"".join(frozen)

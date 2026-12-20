@@ -2,11 +2,11 @@
 
 Run with the original FT97 libraries first on PYTHONPATH. The current
 worktree supplies only the four sealed_* modules described in SEALED_REPLAY.
-Both worktrees and the native build must be clean. Private recordings are
-never input to this tool.
+Use a separate trusted build receipt. Here we check the clean worktrees and
+the binary hash supplied by the operator, not the origin of an ignored
+build product. Private recordings are never input to this tool.
 """
 
-import argparse
 import os
 from pathlib import Path
 import re
@@ -39,6 +39,11 @@ DRIVER = LAB.parents[1]
 SUMMARY = "summary.json"
 ROWS = "rows.json"
 _SCHEMA = "nexa-synthetic-lp157-v1"
+_LIBRARIES = tuple(
+    "experiment profile_stage hybrid_run journey_identity journey_inputs "
+    "onset_evidence bridge_proof_inputs prefix_geometry sherpa_score "
+    "voice_design_matrix voice_design_mix".split()
+)
 
 
 def _checkout(wt):
@@ -60,7 +65,11 @@ def _sources():
     require(
         exp.ROOT != DRIVER
         and _checkout(exp.ROOT) == ANCHOR
-        and Path(ft97.__file__).resolve().parent == exp.LAB
+        and exp.LAB == exp.ROOT / "tests-v2/voice_lab"
+        and all(
+            Path(sys.modules[name].__file__).resolve() == exp.LAB / (name + ".py")
+            for name in _LIBRARIES
+        )
         and all(
             Path(m.__file__).resolve().parent == LAB for m in (wire, frames, effects)
         ),
@@ -264,7 +273,7 @@ def compare(root, suite, name, left, first, right, second):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(allow_abbrev=False)
+    p = exp.Parser(allow_abbrev=False)
     cmd = p.add_subparsers(dest="mode", required=True)
     for mode in ["capture", "compare"]:
         sub = cmd.add_parser(mode, allow_abbrev=False)

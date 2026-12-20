@@ -31,11 +31,17 @@ def _delta(left, right):
     before, after = left["clips"], right["clips"]
     if len(before) != len(after):
         return "publication"
-    if not before or encode(before[1:]) != encode(after[1:]):
+    if (
+        not before
+        or encode(before[1:]) != encode(after[1:])
+        or encode(left["replies"]) != encode(right["replies"])
+    ):
         return "other"
     a, b = before[0], after[0]
     if any(a[k] != b[k] for k in a if k not in {"start", "leading_speech_cut"}):
         return "other"
+    if a["leading_speech_cut"] != b["leading_speech_cut"] and a["start"] != b["start"]:
+        return "combined"
     if a["leading_speech_cut"] and not b["leading_speech_cut"]:
         return "veto_cleared"
     if a["start"] < b["start"]:
@@ -84,6 +90,8 @@ def _pair(left, right, marks):
     for a, b in zip(old[:1], new[:1]):
         x, y = _geometry(a, marks), _geometry(b, marks)
         delta = y["covered_samples"] - x["covered_samples"]
+        c["moved_earlier"] += b["start"] < a["start"]
+        c["moved_later"] += b["start"] > a["start"]
         c["overlap_gained_samples"] += max(0, delta)
         c["overlap_lost_samples"] += max(0, -delta)
         c["lost_complete"] += x["complete"] and not y["complete"]

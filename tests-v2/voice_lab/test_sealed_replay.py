@@ -262,6 +262,9 @@ def test_control_or_treatment_drift_is_not_averaged(key):
         "shadow",
         "ambiguous",
         "bad_reply",
+        "solo_reply",
+        "ambiguous_reply",
+        "secondary_parented",
         "nonpositive",
     ),
 )
@@ -286,13 +289,25 @@ def test_parent_must_be_an_earlier_eligible_command_used_once(fault):
     if fault == "ambiguous":
         parent["ambiguous"] = True
     if fault == "bad_reply":
-        child["score"] = 0.7
+        child["score"] = 0.5
+    if fault in {"solo_reply", "ambiguous_reply"}:
+        child[fault.split("_")[0]] = True
+    if fault == "secondary_parented":
+        a.update(published=2, selected=2, detected=2, followups=0, replies=[])
+        a["clips"].append(dict(parent, kind=5, parent=0))
     if fault == "nonpositive":
         child["end"] = 0
     if fault == "duplicate":
         a.update(published=2, selected=2, detected=2)
         a["clips"].append(dict(parent, parent=0))
-    with pytest.raises(Invalid, match="lp157_(parent|followup|clip)"):
+    reason = (
+        "followup"
+        if fault.endswith("_reply") or fault == "interrupted"
+        else "clip"
+        if fault == "nonpositive"
+        else "parent"
+    )
+    with pytest.raises(Invalid, match="lp157_" + reason):
         wire.dense(encode(dict(rows=entries)), PLAN)
 
 
@@ -542,8 +557,11 @@ def test_checkout_must_be_clean_even_with_untracked_files(tmp_path, monkeypatch,
 def test_requires_both_sources_and_hashes_driver_modules(monkeypatch, tmp_path):
     original = tmp_path.resolve()
     monkeypatch.setattr(lab.exp, "ROOT", original)
-    monkeypatch.setattr(lab.exp, "LAB", original)
-    monkeypatch.setattr(lab.ft97, "__file__", str(original / "onset_evidence.py"))
+    monkeypatch.setattr(lab.exp, "LAB", original / "tests-v2/voice_lab")
+    for name in lab._LIBRARIES:
+        monkeypatch.setattr(
+            lab.sys.modules[name], "__file__", str(lab.exp.LAB / (name + ".py"))
+        )
     monkeypatch.setattr(
         lab, "_checkout", lambda wt: lab.ANCHOR if wt == original else "b" * 40
     )
@@ -556,6 +574,13 @@ def test_requires_both_sources_and_hashes_driver_modules(monkeypatch, tmp_path):
             for s in ("sealed_replay", "sealed_wire", "sealed_effects", "sealed_frames")
         ]
     }
+    for name in lab._LIBRARIES:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                lab.sys.modules[name], "__file__", str(original / (name + ".py"))
+            )
+            with pytest.raises(Invalid, match="lp157_source"):
+                lab._sources()
     monkeypatch.setattr(lab, "_checkout", lambda wt: "b" * 40)
     with pytest.raises(Invalid, match="lp157_source"):
         lab._sources()
@@ -705,3 +730,23 @@ def test_invalid_pair_does_not_publish_a_score(monkeypatch, tmp_path, fault):
     with pytest.raises(Invalid):
         lab.compare(*args)
     assert not (root / name).exists()
+
+
+def test_overlapping_cut_time_and_reply_changes_stay_visible():
+    left, right = _arm(False), _arm(True)
+    assert effects._delta(left, right) == "earlier"
+    right["clips"][0]["leading_speech_cut"] = True
+    marks = dict(onset=1800, end=50000)
+    d = effects._pair(left, right, marks)
+    assert d["combined"] == d["newly_cut"] == d["moved_earlier"] == 1
+    assert d["earlier"] == 0
+    d = effects._pair(right, left, marks)
+    assert d["combined"] == d["no_longer_cut"] == d["moved_later"] == 1
+    right["clips"][0]["leading_speech_cut"] = False
+    left.update(
+        followups=1,
+        replies=[dict(left["clips"][0], kind=3, parent=0, score=0.0, solo=False)],
+    )
+    d = effects._pair(left, right, marks)
+    assert d["other"] == d["followup_changed"] == d["moved_earlier"] == 1
+    assert d["earlier"] == 0

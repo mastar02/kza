@@ -64,9 +64,15 @@ def test_sealed_replay(tmp_path, monkeypatch, suite, total, available):
         if suite == "vd86":
             with pytest.raises(Invalid, match="lp156_stream"):
                 lab.sealed_stream(root, suite, pin)
-        else:
-            result = lab.sealed_stream(root, suite, pin)
-            assert type(result) is bytes and result == wire
+            # Exercise all seven fixture waves after enforcing the refusal
+            # above. Only the external schedule and stream pin are simulated.
+            mp.setitem(
+                lab._HOLES,
+                suite,
+                tuple(i for i, (_, pcm, _) in enumerate(slots) if pcm is None),
+            )
+        result = lab.sealed_stream(root, suite, pin)
+        assert type(result) is bytes and result == wire
         with pytest.raises(Invalid, match="lp156_stream"):
             lab.sealed_stream(root, suite, "0" * 64)
 
@@ -364,11 +370,18 @@ def test_pcm_zero_and_half_unit_keep_truncated_codes_and_rms(inputs, value, reas
     "column,value,reason",
     [
         (0, False, "ft97_level"),
+        (0, 0, "ft97_level"),
+        (0, 1, "ft97_level"),
         (0, 1.125, "ft97_level"),
         (0, 0.3, "ft97_level"),
         (0, float("nan"), "ft97_level"),
         (0, -0.0, "lp154_score"),
         (1, -0.0, "ft97_level"),
+        (1, 0, "ft97_level"),
+        (1, False, "ft97_level"),
+        (1, float("nan"), "ft97_level"),
+        (1, float("inf"), "ft97_level"),
+        (1, 1e-50, "ft97_level"),
         (1, 0.5, "ft97_level"),
         (2, -0.1, "bad_capture"),
         (2, True, "bad_capture"),
@@ -592,6 +605,13 @@ def test_bank_envelope_checks_exact_positions_before_packing(
     monkeypatch.setattr(lab, "blocks", pack)
     monkeypatch.setitem(lab._STREAMS, suite, (11, sha(b"testfixture")))
     assert lab.sealed_stream(tmp_path, suite, "1" * 64) == b"testfixture"
+    last = schedule.pop()
+    with pytest.raises(Invalid, match="lp156_stream"):
+        lab.sealed_stream(tmp_path, suite, "1" * 64)
+    schedule.extend([last, last])
+    with pytest.raises(Invalid, match="lp156_stream"):
+        lab.sealed_stream(tmp_path, suite, "1" * 64)
+    schedule.pop()
     if holes:
         schedule[0], schedule[holes[-1]] = schedule[holes[-1]], schedule[0]
     else:
@@ -611,6 +631,7 @@ def test_seal_rejects_coherent_score_change_and_wrong_length(
     with pytest.raises(Invalid, match="lp156_stream"):
         lab.sealed_stream(tmp_path, "ba1", "0" * 64)
     monkeypatch.setitem(lab._STREAMS, "ba1", (len(raw), sha(raw)))
+    assert lab.sealed_stream(tmp_path, "ba1", "0" * 64) == raw
     events[-1] = deepcopy(events[-1])
     events[-1]["trace"][-1][0] = events[-1]["peak"] = 0.125
     changed = b"".join(lab.blocks("ba1", slots, events, acts))
