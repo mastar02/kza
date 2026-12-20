@@ -13,6 +13,24 @@ impl Check {
     }
 }
 
+impl Segment {
+    fn completed(&self, trials_done: bool) -> bool {
+        self.check == Check::Done && self.comparison.check == Check::Done && trials_done
+    }
+
+    // Only fully measured conversations can retire during an unrelated
+    // comparison. A failed measurement is not a completed one.
+    pub(super) fn completed_conversation(&self) -> bool {
+        self.session.is_some()
+            && self.kind == super::Source::Published(super::UtteranceKind::Ambient)
+            && self.completed(
+                self.signals
+                    .as_ref()
+                    .is_none_or(|s| s.assigned_checks().all(|check| check == Check::Done)),
+            )
+    }
+}
+
 fn count(total: &mut u32, present: bool) {
     *total = total.saturating_add(u32::from(present));
 }
@@ -33,7 +51,7 @@ pub(super) fn record(totals: &mut ArchiveWorkRows, row: &Segment) {
     }
     let pending = recheck.pending() || comparison.pending() || trials_pending;
     let failed = recheck.failed() || comparison.failed() || trials_failed;
-    let completed = recheck == Check::Done && comparison == Check::Done && trials_done;
+    let completed = row.completed(trials_done);
 
     totals.rows = totals.rows.saturating_add(1);
     count(&mut totals.recheck_pending, recheck.pending());

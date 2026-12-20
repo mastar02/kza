@@ -36,8 +36,8 @@ const IDLE: Duration = Duration::from_secs(5);
 const MIN_GAP: Duration = Duration::from_secs(1);
 const MAX_PCM_BYTES: usize = 16_000 * 4 * 7;
 const ACTIVE_RPC: Duration = crate::clients::ACTIVE_REVIEW_RPC;
-// Includes a lazy, local CPU model load. Only used when every audio
-// retention deadline is farther away than this budget.
+// Includes a lazy, local CPU model load. Only completed conversations
+// can expire during this reservation, under the consumer's own timer.
 const COMPARISON_RPC: Duration = crate::clients::PRIVATE_COMPARISON_RPC;
 
 struct State {
@@ -390,7 +390,9 @@ impl Review {
     }
 
     pub(super) fn activity(&self) {
-        self.lock().last_live = Instant::now();
+        // Publish the interrupt under the same lock as the completion fence.
+        let mut state = self.lock();
+        state.last_live = Instant::now();
         self.change.notify_one();
     }
 
@@ -860,9 +862,7 @@ impl Review {
         arm: impl FnOnce() -> bool,
     ) -> (Duration, Option<(String, Work)>) {
         let mut state = self.lock();
-        if !state.stable() {
-            return (MIN_GAP, None);
-        }
+        let stable = state.stable();
         let generation = state.generation.clone();
         let ready = (state.last_live + IDLE).max(after);
         #[cfg(test)]
@@ -872,22 +872,16 @@ impl Review {
         };
         // No RPC is in flight while the single consumer is choosing work.
         // Notifying here would interrupt the job we are about to select.
+        let clock = Instant::now();
         let _ = window.purge(now);
-        let expiry = window.next_expiry(now);
-        // Recheck the wall-clock ceiling after suspend as well as monotonic time.
-        let wait = expiry.map_or(Duration::from_secs(86_400), |at| {
-            at.saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(15))
-        });
-        // Labels can outlive the last row after eviction.
-        let idle = window
-            .archive
-            .as_ref()
-            .map_or(wait, |a| a.idle_wait(now, wait));
+        let (expiry, wake) = window.next_wake(now, clock);
+        let idle = wake.saturating_duration_since(Instant::now());
         let Some(expiry) = expiry else {
             return (idle, None);
         };
-        if occupied {
+        // A requested pause can be waiting behind a transition. Continue
+        // expiring material while refusing all work, even without a reader.
+        if !stable || occupied {
             return (idle.min(MIN_GAP), None);
         }
         if ready > Instant::now() {
@@ -896,13 +890,20 @@ impl Review {
                 None,
             );
         }
-        // next_work reserves the slot and charges the attempt. Check for
+        // Dispatch reserves the slot and charges the attempt. Check for
         // earlier notifications under this same lock, after purging but
         // before opening audio or changing any queue or retry counters.
-        if wait <= ACTIVE_RPC || !arm() {
+        if expiry <= Instant::now() + ACTIVE_RPC || !arm() {
             return (idle, None);
         }
-        let job = window.next_work(language, now, expiry);
+        // Use the same clock sample for both reservations. A second
+        // scan must not extend the wall-clock deadline.
+        let comparison_expiry = if expiry <= clock + COMPARISON_RPC {
+            window.expiry_for(now, clock, true).unwrap_or(expiry)
+        } else {
+            expiry
+        };
+        let job = window.dispatch(language, now, expiry, comparison_expiry);
         (idle, job.map(|job| (generation, job)))
     }
 
@@ -1004,17 +1005,30 @@ impl Review {
 }
 
 impl Brain {
-    // Keep the exact same RPC and timeout armed while retiring anonymous
-    // speaker centers. They are not inputs to transcription. A new command,
-    // pause, shutdown or removal still preempts this entire future.
+    #[cfg(test)]
     async fn with_label_expiry<F: Future>(&self, generation: &str, rpc: F) -> Option<F::Output> {
+        self.with_review_expiry(generation, None, rpc).await
+    }
+
+    // Keep the same RPC and timeout while retiring speaker centers or
+    // completed conversations. Neither is an input to this comparison.
+    // An external removal still interrupts through the outer waiter.
+    async fn with_review_expiry<F: Future>(
+        &self,
+        generation: &str,
+        comparison: Option<u64>,
+        rpc: F,
+    ) -> Option<F::Output> {
         tokio::pin!(rpc);
         loop {
             let due = {
                 let mut state = self.review.lock();
                 // A revocation between polling the outer waiter and entering
                 // here is not the same as an empty set of speaker labels.
-                if state.generation != generation || !state.stable() || self.shutdown.is_cancelled()
+                if state.generation != generation
+                    || !state.stable()
+                    || self.shutdown.is_cancelled()
+                    || (comparison.is_some() && !state.private)
                 {
                     return None;
                 }
@@ -1022,13 +1036,20 @@ impl Brain {
                 if window.closed.is_cancelled() {
                     return None;
                 }
-                window
-                    .archive
-                    .as_mut()
-                    .and_then(|a| a.retire_labels(self.now()))
+                let clock = Instant::now();
+                let now = self.now();
+                if comparison.is_some() {
+                    if window.purge_for(now, comparison) {
+                        return None;
+                    }
+                    let (audio, wake) = window.next_wake(now, clock);
+                    audio?;
+                    Some(wake)
+                } else {
+                    window.archive.as_mut().and_then(|a| a.retire_labels(now))
+                }
             };
-            // Storing a new conversation wakes the outer change waiter.
-            // Without any existing center there is no timer to arm.
+            // Short reads only need a timer if speaker centers remain.
             let Some(at) = due else {
                 return Some(rpc.await);
             };
@@ -1096,7 +1117,8 @@ impl Brain {
                     continue;
                 }
             }
-            let timeout = if matches!(purpose, Purpose::Comparison) {
+            let comparison = matches!(purpose, Purpose::Comparison).then_some(id);
+            let timeout = if comparison.is_some() {
                 COMPARISON_RPC
             } else {
                 ACTIVE_RPC
@@ -1104,8 +1126,8 @@ impl Brain {
             let response = tokio::select! {
                 biased;
                 _ = self.shutdown.cancelled()=>break,
-                _ = changed => None,
-                result = self.with_label_expiry(&generation,
+                _ = &mut changed => None,
+                result = self.with_review_expiry(&generation, comparison,
                     tokio::time::timeout(timeout,self.ml.transcribe(input)))=>result,
             };
             let Some(mut result) = response else {
@@ -1169,24 +1191,36 @@ impl Brain {
                 }
                 Purpose::Transcript | Purpose::Comparison => {
                     let mut state = self.review.lock();
-                    // A pause can register between RPC completion and this lock.
+                    // A notification can arrive inside the successful poll of
+                    // the RPC, after the biased select polled this same waiter.
                     let allow_literal = state.private_ready() && !self.shutdown.is_cancelled();
+                    let revoked = comparison.is_some() && changed.as_mut().enable();
                     if state.generation == generation
-                        && let Some(archive) =
-                            state.window.as_mut().and_then(|w| w.archive.as_mut())
+                        && let Some(window) = state.window.as_mut()
                     {
-                        // Even if the RPC completed just before a removal,
-                        // neither finish method can recreate the missing row.
-                        let _ = archive.purge(self.now());
-                        if matches!(purpose, Purpose::Transcript) {
-                            archive.finish(id, response);
-                        } else if matches!(response, Err(archive::Failure::Busy)) {
-                            // A canceled native inference can still be winding down.
-                            archive.defer_comparison(id, true);
-                            after = Instant::now() + IDLE;
-                        } else {
-                            archive.finish_review(id, response, allow_literal);
+                        let interrupted = window.purge_for(self.now(), comparison);
+                        if let Some(archive) = window.archive.as_mut() {
+                            if matches!(purpose, Purpose::Transcript) {
+                                archive.finish(id, response);
+                            } else if revoked
+                                || interrupted
+                                || !allow_literal
+                                || window.closed.is_cancelled()
+                            {
+                                archive.defer_comparison(id, false);
+                            } else if matches!(response, Err(archive::Failure::Busy)) {
+                                // A canceled native inference can still be winding down.
+                                archive.defer_comparison(id, true);
+                                after = Instant::now() + IDLE;
+                            } else {
+                                archive.finish_review(id, response, allow_literal);
+                            }
                         }
+                    }
+                    if comparison.is_some()
+                        && let Ok(Ok(output)) = &mut result
+                    {
+                        output.text.zeroize();
                     }
                 }
             }

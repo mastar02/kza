@@ -1,6 +1,7 @@
 //! RW80. Can completed, expiring conversations delay a fresh comparison
 //! and its attached channel, even after live traffic has stopped?
 //! Drive both clocks together. No expiry overrides, real speech or services.
+mod controls;
 use super::*;
 
 const OLD: Clip = Clip {
@@ -78,8 +79,12 @@ struct Measured(Arc<Lane>);
 impl MlClient for Measured {
     async fn transcribe(&self, req: TranscribeRequest) -> Result<TranscribeResponse, Status> {
         let signal = req.mode() == SttMode::SignalTrial;
+        let cpu = req.mode() == SttMode::Review;
         let ambient = req.pcm_f32le.len() == AMBIENT.ms as usize * 64;
         let mut out = self.0.transcribe(req).await?;
+        if cpu {
+            controls::at_return();
+        }
         if signal {
             let neutral = ambient
                 && self
@@ -126,13 +131,13 @@ impl MlClient for Measured {
 
 // A technical attempt that never reached primary recognition. Keep the same
 // private archive path and authenticated peer reply, without a padding job.
-fn attempt(brain: &Brain, session: &mut Session) {
+fn attempt(brain: &Brain, session: &mut Session, index: usize) {
     let now = brain.now();
     let n = REQUEST.ms as usize * 16;
     let energy = [2048u64, 1024].map(|s| s * s * n as u64).to_vec();
     let u = AudioUtterance {
         kind: UtteranceKind::Command.into(),
-        utterance_id: utterance_id(HISTORY),
+        utterance_id: utterance_id(index),
         room_id: ROOMS[REQUEST.room].into(),
         sample_rate: 16_000,
         audio_start_bound_unix_ms: now - REQUEST.ms,
@@ -255,7 +260,7 @@ async fn observe(gap_ms: u64, pressure: bool) -> Result<bool, BrainError> {
         advance(arrival - Instant::now()).await;
         assert_eq!(Instant::now(), arrival);
         let grant = session.renew(&clear, brain.now()).unwrap();
-        attempt(&brain, &mut session);
+        attempt(&brain, &mut session, HISTORY);
         admit(&brain, &mut session, &grant, HISTORY + 1, AMBIENT);
         let budget = {
             let mut state = brain.review.lock();
@@ -277,7 +282,16 @@ async fn observe(gap_ms: u64, pressure: bool) -> Result<bool, BrainError> {
             (0, 2, 2)
         );
 
-        // No intervening live work. Only the idle consumer and timers run.
+        // No intervening live work. The original CPU call must stay in
+        // flight but the unrelated conversation must already be gone.
+        sleep_until(first_due + Duration::from_millis(1)).await;
+        assert_eq!(work().expired.unwrap().completed_with_trials, 1);
+        {
+            let calls = lane.calls.lock().unwrap();
+            let cpu = calls.last().unwrap();
+            assert_eq!((cpu.stage, cpu.row, cpu.result), (CPU, 1, "running"));
+            assert_eq!(cpu.start, arrival + Duration::from_secs(7));
+        }
         sleep_until(first_due + Duration::from_secs(35)).await;
         let now = work();
         let old = now.expired.unwrap();

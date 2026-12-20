@@ -96,10 +96,19 @@ impl Vault {
 
     #[must_use = "interrupt a concurrent read if any audio expired"]
     pub fn purge(&mut self, unix_ms: u64) -> bool {
-        let removed = self
+        self.purge_for(unix_ms, None)
+    }
+
+    // Purge all expired material. Only the worker may continue its own
+    // comparison past a completed conversation, never past a padding clip.
+    #[must_use]
+    pub(super) fn purge_for(&mut self, unix_ms: u64, comparison: Option<u64>) -> bool {
+        let interrupt = self
             .archive
             .as_mut()
-            .is_some_and(|archive| archive.purge(unix_ms));
+            .map_or(comparison.is_some(), |archive| {
+                archive.purge_for(unix_ms, comparison)
+            });
         let before = self.clips.len();
         let now = Instant::now();
         // New admissions already require an age below ten seconds.
@@ -107,7 +116,7 @@ impl Vault {
             .retain(|(at, _)| now.duration_since(*at) < Duration::from_secs(10));
         self.clips
             .retain(|clip| clip.expires > now && clip.expires_unix_ms > unix_ms);
-        removed || self.clips.len() != before
+        interrupt || self.clips.len() != before
     }
 
     pub fn forget(&mut self, id: &str) {
@@ -168,8 +177,28 @@ impl Vault {
     // Audio only. A wall-clock step can move a different clip to the front, even when
     // admission happened in monotonic order. Never start a decode that
     // would delay either kind of expiry in this single-consumer worker.
+    #[cfg(test)]
     pub fn next_expiry(&self, now: u64) -> Option<Instant> {
-        let clock = Instant::now();
+        self.expiry_for(now, Instant::now(), false)
+    }
+
+    // Arm the same unfiltered timer when idle and during a CPU comparison.
+    // A speaker center can outlive the last audio row after eviction.
+    pub(super) fn next_wake(&self, now: u64, clock: Instant) -> (Option<Instant>, Instant) {
+        let expiry = self.expiry_for(now, clock, false);
+        // Recheck the wall-clock ceiling after suspend.
+        let wait = expiry.map_or(Duration::from_secs(86_400), |at| {
+            at.saturating_duration_since(clock)
+                .min(Duration::from_secs(15))
+        });
+        let idle = self
+            .archive
+            .as_ref()
+            .map_or(wait, |a| a.idle_wait(now, wait));
+        (expiry, clock + idle)
+    }
+
+    pub(super) fn expiry_for(&self, now: u64, clock: Instant, comparison: bool) -> Option<Instant> {
         self.clips
             .iter()
             .map(|clip| {
@@ -179,16 +208,31 @@ impl Vault {
             .chain(
                 self.archive
                     .as_ref()
-                    .and_then(|archive| archive.next_deadline(now, clock)),
+                    .and_then(|a| a.deadline_for(now, clock, comparison)),
             )
             .min()
     }
 
+    #[cfg(test)]
+    pub fn next_work(&mut self, language: &str, now: u64, expiry: Instant) -> Option<super::Work> {
+        self.dispatch(language, now, expiry, expiry)
+    }
+
     /// An eligible private job may run after one pair of padding dispatches.
     /// If either queue has no eligible job, give the other the same slot.
-    /// Only the caller can grant idle time or the shared expiry budget.
-    pub fn next_work(&mut self, language: &str, now: u64, expiry: Instant) -> Option<super::Work> {
-        let archive = |v: &mut Self| v.archive.as_mut()?.next_work(language, now, expiry);
+    /// Only the caller can grant idle time or either expiry budget.
+    pub(super) fn dispatch(
+        &mut self,
+        language: &str,
+        now: u64,
+        expiry: Instant,
+        comparison_expiry: Instant,
+    ) -> Option<super::Work> {
+        let archive = |v: &mut Self| {
+            v.archive
+                .as_mut()?
+                .dispatch(language, now, expiry, comparison_expiry)
+        };
         let padding = |v: &mut Self| v.next(language).map(super::Work::from);
         let job = if self.padding_streak >= PADDING.len() {
             archive(self).or_else(|| padding(self))

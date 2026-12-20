@@ -414,13 +414,26 @@ impl Archive {
     /// read if a wall-clock jump removed audio during this operation.
     #[must_use = "interrupt a concurrent read if any audio expired"]
     pub(super) fn purge(&mut self, now: u64) -> bool {
+        self.purge_for(now, None)
+    }
+
+    // Only the single consumer can identify its own open comparison.
+    // All other callers interrupt on any removal, as before.
+    #[must_use]
+    pub(super) fn purge_for(&mut self, now: u64, comparison: Option<u64>) -> bool {
+        let mut running = comparison.is_none();
+        let mut interrupt = false;
+        #[cfg(test)]
         let before = self.rows.len();
         let _ = self.retire_labels(now);
         let clock = Instant::now();
         self.erased.retain(|(until, _)| *until > clock);
         self.rows.retain(|row| {
             let keep = row.deadline > clock && row.until > now;
-            if !keep {
+            if keep {
+                running |= comparison == Some(row.index) && row.comparison.check == Check::Running;
+            } else {
+                interrupt |= comparison.is_none() || !row.completed_conversation();
                 work::record(&mut self.expired, row);
                 self.used = self.used.saturating_sub(row.bytes);
             }
@@ -433,7 +446,7 @@ impl Archive {
                 self.rw29_reconcile();
             }
         }
-        self.rows.len() != before
+        interrupt || !running
     }
 
     pub(super) fn forget(&mut self, id: &str) {
@@ -461,9 +474,20 @@ impl Archive {
 
     // This reservation is strictly for audio. Speaker centers have a
     // separate timer on the consumer even during a long comparison.
+    #[cfg(test)]
     pub(super) fn next_deadline(&self, now: u64, clock: Instant) -> Option<Instant> {
+        self.deadline_for(now, clock, false)
+    }
+
+    pub(super) fn deadline_for(
+        &self,
+        now: u64,
+        clock: Instant,
+        comparison: bool,
+    ) -> Option<Instant> {
         self.rows
             .iter()
+            .filter(|r| !comparison || !r.completed_conversation())
             .map(|r| {
                 let left = Duration::from_millis(r.until.saturating_sub(now));
                 r.deadline.min(clock + left.min(LIFETIME))
@@ -968,18 +992,30 @@ impl Archive {
         }
     }
 
-    /// A missing or unreadable candidate never consumes both opportunities.
-    /// Select one job at most and recheck the longer deadline at use.
+    // Direct archive tests pass a single explicit cutoff.
+    #[cfg(test)]
     pub(super) fn next_work(
         &mut self,
         language: &str,
         now: u64,
         expiry: Instant,
     ) -> Option<super::Work> {
+        self.dispatch(language, now, expiry, expiry)
+    }
+
+    /// A missing or unreadable candidate never consumes both opportunities.
+    /// Select one job at most and recheck the longer deadline at use.
+    pub(super) fn dispatch(
+        &mut self,
+        language: &str,
+        now: u64,
+        expiry: Instant,
+        comparison_expiry: Instant,
+    ) -> Option<super::Work> {
         use super::{COMPARISON_RPC, Purpose, Work};
         let finish_by = now.saturating_add(COMPARISON_RPC.as_millis() as u64);
         let compare = |archive: &mut Self| {
-            if expiry.saturating_duration_since(Instant::now()) <= COMPARISON_RPC {
+            if comparison_expiry.saturating_duration_since(Instant::now()) <= COMPARISON_RPC {
                 return None;
             }
             let (id, input) = archive.comparison(finish_by)?;
@@ -1005,7 +1041,7 @@ impl Archive {
             // Do not wait behind a longer pass that cannot run in this window.
             row.request()
                 && (row.check == Check::Ready
-                    || (expiry > deadline
+                    || (comparison_expiry > deadline
                         && row.comparison_fits(finish_by, deadline)
                         && row.fresh_comparison()))
         };
@@ -1025,7 +1061,7 @@ impl Archive {
             self.order.passes_since_signal = 0;
             return Some(job);
         }
-        let job = if expiry > deadline && self.prefer_comparison(finish_by, deadline) {
+        let job = if comparison_expiry > deadline && self.prefer_comparison(finish_by, deadline) {
             compare(self).or_else(|| read(self))
         } else {
             read(self).or_else(|| compare(self))
