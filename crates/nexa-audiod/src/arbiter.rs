@@ -411,26 +411,36 @@ impl SourceTrace {
 
 impl Claim {
     fn note_earlier(&mut self, other: &Self) {
-        let level = other.earlier_voice;
-        if other.epoch != self.epoch || level <= self.yielded_earlier {
+        if other.epoch == self.epoch {
+            self.note_prefix(OriginVoice {
+                span: other.capture,
+                level: other.earlier_voice,
+                direct_only: false,
+            });
+        }
+    }
+
+    fn note_prefix(&mut self, other: OriginVoice) {
+        let level = other.level;
+        if level <= self.yielded_earlier {
             return;
         }
-        if self.capture.overlaps(other.capture) {
+        if other.overlaps(self.capture) {
             self.yielded_earlier = level;
             return;
         }
         // Both prefixes and the peer's final span are fixed. Only our
         // trigger-to-last interval can still grow. A prefix wholly before
         // our trigger cannot bridge the gap to the peer's trigger.
-        if other.capture.trigger > self.capture.last
+        if other.span.trigger > self.capture.last
             && let Some(pending) = &mut self.pending_earlier
         {
             let first = other
-                .capture
+                .span
                 .prefix
                 .map(|(start, _)| start)
                 .filter(|&start| start > self.capture.last)
-                .unwrap_or(other.capture.trigger);
+                .unwrap_or(other.span.trigger);
             // Same ceiling as replaced voices, independent storage. Keep
             // each date and level together even if microphones retire out
             // of order. Overflow only removes confidence in this claim.
@@ -573,7 +583,8 @@ impl Claim {
         // same advantage when both include complete pre-trigger triples.
         // Only direct contenders count. Never use these levels for ranking,
         // for a reserve or to undo any existing veto.
-        if contested && !source.ambiguous {
+        // A replaced microphone can be the only direct competitor.
+        if !source.alone && !source.ambiguous {
             let earlier = active
                 .filter(|other| other.epoch == self.epoch && self.capture.overlaps(other.capture))
                 .map(|other| other.earlier_voice)
@@ -881,6 +892,8 @@ impl State {
             room: claim.room_id,
             epoch: claim.epoch,
             expires,
+            // Only this microphone's own prefix, never its peers' levels.
+            earlier: claim.earlier_voice,
             voice: OriginVoice {
                 span: claim.capture,
                 level: claim.sustained_voice,
@@ -892,28 +905,41 @@ impl State {
     /// A third room may begin after the first two claims left the list
     /// but before the next standby poll. Keep the evidence available to
     /// the fourth room too, even if the third room drops before it begins.
-    fn supersede(
-        &mut self,
-        room: &str,
-        epoch: u64,
-        now: Instant,
-        capture: CaptureWindow,
-    ) -> Option<Vec<OriginVoice>> {
+    fn supersede(&mut self, now: Instant) {
         self.replaced.retain(|r| now < r.expires);
         if let Some(r) = self.reserve.take() {
             self.remember_voice(r.candidate, r.expires, now, false);
         }
-        if self.overflow_until.is_some_and(|until| now < until) {
-            return None;
+    }
+
+    fn attach_replaced(&self, claim: &mut Claim) {
+        if self
+            .overflow_until
+            .is_some_and(|until| claim.started_at < until)
+        {
+            return; // None preserves the existing overflow veto.
         }
-        Some(
-            self.replaced
-                .iter()
-                .filter(|r| r.epoch == epoch && r.room != room)
-                .map(|r| r.voice)
-                .filter(|voice| capture.trigger <= voice.span.last || voice.overlaps(capture))
-                .collect(),
-        )
+        let mut voices = Vec::new();
+        for prior in &self.replaced {
+            let voice = prior.voice;
+            if prior.epoch == claim.epoch
+                && prior.room != claim.room_id
+                && (claim.capture.trigger <= voice.span.last || voice.overlaps(claim.capture))
+            {
+                voices.push(voice);
+                // Nearby triggers still count for the original standby rule.
+                // An extra prefix veto needs actual contact, possibly only
+                // visible after the new reader drains its queued frames.
+                if prior.earlier > voice.level {
+                    claim.note_prefix(OriginVoice {
+                        level: prior.earlier,
+                        direct_only: true,
+                        ..voice
+                    });
+                }
+            }
+        }
+        claim.replaced = Some(voices);
     }
 
     fn cancel_group(&mut self) {
@@ -935,6 +961,7 @@ struct ReplacedVoice {
     room: String,
     epoch: u64,
     expires: Instant,
+    earlier: f32,
     voice: OriginVoice,
 }
 
@@ -1118,7 +1145,7 @@ impl WakeArbiter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         prune(&mut state.claims, now);
         // A newer activation, in any room, always supersedes a deferred one.
-        let replaced = state.supersede(room_id, epoch, now, capture);
+        state.supersede(now);
         state.next_id = state.next_id.wrapping_add(1).max(1);
         state.note_activity(now);
         let id = state.next_id;
@@ -1144,7 +1171,7 @@ impl WakeArbiter {
         let captured_by = recorded_winner(&state.claims, room_id, capture).map(str::to_owned);
         let transfers = state.deliveries.snapshot(room_id, epoch, now, capture);
         let in_flight = transfers.pending(capture);
-        state.claims.push(Claim {
+        let mut claim = Claim {
             #[cfg(feature = "voice-lab")]
             trial,
             peers,
@@ -1169,7 +1196,7 @@ impl WakeArbiter {
             completed_at: None,
             capture,
             captured_by,
-            replaced,
+            replaced: None,
             blocker_until: None,
             transfers,
             peak_rms: sanitize(initial_rms),
@@ -1181,7 +1208,9 @@ impl WakeArbiter {
             source_scale: sanitize(source_scale).min(1.),
             wake_score: sanitize(wake_score),
             won: false,
-        });
+        };
+        state.attach_replaced(&mut claim);
+        state.claims.push(claim);
         #[cfg(feature = "voice-lab")]
         state.record_rank("begin", id, None);
         if self.simulate_group {
@@ -1716,6 +1745,7 @@ mod tests {
     #[cfg(feature = "voice-lab")]
     mod stable_rank;
     mod trigger_phase;
+    mod withdrawn_prefix;
 
     #[test]
     fn secondary_proof_never_blocks_or_outlives_a_primary_or_its_reserve() {
