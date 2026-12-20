@@ -83,8 +83,6 @@ async fn compare(missing: usize, peer: Peer, peer_first: bool) {
     check_pcm(&command.pcm_f32le, &input[start..end]);
     let solo = peer == Peer::Absent;
     let ambiguous = peer == Peer::NearTie;
-    // LP3 intentionally requires an uncontested winner. A yielded peer
-    // removes that condition even when it cannot make the source ambiguous.
     // A competing microphone changes attribution, never which prefix
     // was discarded on the channel that actually won the election.
     let cut = missing != 0;

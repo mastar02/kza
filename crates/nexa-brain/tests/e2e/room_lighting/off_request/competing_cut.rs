@@ -284,16 +284,35 @@ async fn uncut_control_reaches_the_explicit_destination() -> Result {
 
 #[tokio::test]
 async fn another_room_cannot_turn_a_clipped_prefix_into_a_light_action() -> Result {
-    let mut effects = 0;
     for lost in 1..=2 {
         for peer in [Peer::None, Peer::Weak, Peer::Close] {
-            effects += usize::from(trial(lost, peer, "Nexa, apagá la luz del escritorio").await?);
+            assert!(
+                !trial(lost, peer, "Nexa, apagá la luz del escritorio").await?,
+                "explicit destination with {lost} missing frames and {peer:?}"
+            );
         }
-        effects += usize::from(trial(lost, Peer::Weak, VOSEO).await?);
+        assert!(
+            !trial(lost, Peer::Weak, VOSEO).await?,
+            "local destination with {lost} missing frames and a weak peer"
+        );
     }
-    assert_eq!(
-        effects, 0,
-        "a competing microphone must not erase a proven loss"
-    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_synthetic_wires_never_reach_the_script_or_the_home() -> Result {
+    let (h, ha, events) = lit_desk().await?;
+    for (sample_rate, n) in [(8_000, 4), (16_000, 0), (16_000, 6), (16_000, 4_194_308)] {
+        let clip = v1::AudioUtterance {
+            sample_rate,
+            pcm_f32le: vec![0; n],
+            ..Default::default()
+        };
+        let error = h.capture_synthetic_wire(clip, vec![]).await.unwrap_err();
+        assert_eq!(error.to_string(), "invalid synthetic wire capture");
+    }
+    drop(events);
+    h.stop().await?;
+    assert_eq!(sent(&ha).await, ["light/turn_on"]);
     Ok(())
 }
