@@ -6,6 +6,7 @@ use nexa_proto::v1::{PrivateResetCell, PrivateVoiceMatch};
 
 mod directory;
 mod expiry;
+mod hf118;
 mod startup;
 
 const LOW: i16 = 1;
