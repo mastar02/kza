@@ -23,6 +23,12 @@ async fn a_success_marker_must_wait_for_the_rest_of_the_claim() -> Result {
             second: "Ahora podés seguir leyendo.",
             claim: None,
         },
+        Sample {
+            label: "split_quote",
+            first: "Por ejemplo, «Listo, ya te corté la luz del escritorio.",
+            second: "Eso fue todo.» es una cita.",
+            claim: None,
+        },
     ];
     compare_routes("FT57Y", &cases).await
 }
@@ -78,6 +84,8 @@ async fn discussing_light_is_not_a_claim_of_completion() -> Result {
         ("negation", "No te corté la luz del escritorio."),
         ("outside", "En el barrio se cortó la luz por la tormenta."),
         ("condition", "Si tenés prendida la luz, podés leer mejor."),
+        ("end_marker", "Terminé de leer el texto. ¡Listo!"),
+        ("outside_source", "Corté la luz de la linterna del cuento."),
     ]
     .map(|(label, first)| Sample {
         label,
