@@ -70,12 +70,13 @@ impl ServiceBody {
     }
 
     fn checked(service: &str, raw: &[u8]) -> Result<Self> {
-        // Decode the original bytes to reject duplicate keys. The round trip
-        // also rejects positional arrays and explicit nulls masquerading as
-        // absent options. Keep the offending input out of the error.
+        // Serde's struct decoder rejects repeated fields in the original bytes.
+        // The round trip rejects positional arrays and explicit nulls that
+        // would otherwise look like absent options. Never echo the raw input.
         let body: Self = serde_json::from_slice(raw).map_err(|_| "invalid HF31 service body")?;
         let valid = match (service, body.entity_id.as_str()) {
             ("light/turn_on", LAMP) => {
+                // Match nexa-ha's Operation::validate for RGB commands.
                 body.rgb_color != Some([0; 3])
                     && body
                         .brightness_pct
@@ -245,6 +246,7 @@ fn hf31e_rejects_ambiguous_bodies_and_wrong_targets() {
     assert!(ServiceBody::checked("light/turn_on", repeated).is_err());
     for (service, body) in [
         ("light/toggle", json!({"entity_id":LAMP})),
+        ("light/turn_on/", json!({"entity_id":LAMP})),
         (
             "light/turn_off",
             json!({"entity_id":LAMP,"brightness_pct":40}),
@@ -265,53 +267,71 @@ fn hf31e_rejects_ambiguous_bodies_and_wrong_targets() {
 
 #[tokio::test]
 async fn hf31e_observes_exact_settings_even_when_the_fixture_refuses_them() -> Result {
-    // The room grants only on/off. After Brain shuts down, exercise the
-    // recorder directly against that same double, without adding any grants.
-    let (h, ha, events) = lit_desk().await?;
-    drop(events);
-    h.stop().await?;
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let url = format!("{}/api/services/light/turn_on", ha.uri());
-    let mut expected = Vec::new();
-    let mut history = Vec::new();
-    for body in [
-        json!({"entity_id":LAMP,"rgb_color":[255,255,0]}),
-        json!({"entity_id":LAMP,"brightness_pct":40}),
-        json!({"entity_id":LAMP,"rgb_color":[255,255,0],"brightness_pct":40}),
-        json!({"entity_id":LAMP,"rgb_color":[19,61,207],"brightness_pct":1}),
-        json!({"entity_id":LAMP,"brightness_pct":100}),
-    ] {
-        let response = client.post(&url).json(&body).send().await?;
-        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
-        expected.push(json!({"path":"light/turn_on","body":body}));
-        // An on/off receipt and an already lit fixture cannot confirm RGB or dimming.
-        history.push(v1::HomeActionReceipt {
+    // Every trial pairs exactly one submitted turn_on with the same confirmed
+    // turn_on receipt and the same lit fixture. Only a plain on/off request is
+    // verifiable. Separate trials keep RGB and brightness from masking each other.
+    let receipt = v1::HomeActionReceipt {
+        entity_id: LIGHT.into(),
+        operation: "turn_on".into(),
+        status: "confirmed".into(),
+        effects: vec![v1::HomeEffectReceipt {
+            entity_id: LAMP.into(),
+            operation: "turn_on".into(),
             status: "confirmed".into(),
-            effects: vec![v1::HomeEffectReceipt {
-                entity_id: LAMP.into(),
-                operation: "turn_on".into(),
-                status: "confirmed".into(),
-                ..Default::default()
-            }],
             ..Default::default()
-        });
-    }
-    let mut out = json!({"admitted":true,"before":state(&ha).await?});
-    finish(&ha, history, &mut out).await?;
-    assert_eq!(out["posts"], json!(expected));
-    assert_eq!(out["changed"], false);
-    assert_eq!(out["confirmed"], false);
+        }],
+        ..Default::default()
+    };
+    for (body, can_confirm) in [
+        (json!({"entity_id":LAMP}), true),
+        (json!({"entity_id":LAMP,"rgb_color":[255,255,0]}), false),
+        (json!({"entity_id":LAMP,"brightness_pct":40}), false),
+        (
+            json!({"entity_id":LAMP,"rgb_color":[255,255,0],"brightness_pct":40}),
+            false,
+        ),
+        (
+            json!({"entity_id":LAMP,"rgb_color":[19,61,207],"brightness_pct":1}),
+            false,
+        ),
+        (json!({"entity_id":LAMP,"brightness_pct":100}), false),
+    ] {
+        // Exercise only the recorder after Brain stops. Keep the room's grants.
+        let (h, ha, events) = lit_desk().await?;
+        drop(events);
+        h.stop().await?;
+        let url = format!("{}/api/services/light/turn_on", ha.uri());
+        let mut out = json!({"admitted":true,"before":state(&ha).await?});
+        let response = client.post(&url).json(&body).send().await?;
+        let status = if can_confirm {
+            reqwest::StatusCode::OK
+        } else {
+            reqwest::StatusCode::NOT_FOUND
+        };
+        assert_eq!(response.status(), status);
+        finish(&ha, vec![receipt.clone()], &mut out).await?;
+        assert_eq!(out["posts"], json!([{"path":"light/turn_on","body":body}]));
+        assert_eq!(
+            out["after"],
+            json!({"light":"on","group":"on","cosmos":"off"})
+        );
+        assert_eq!(out["changed"], false);
+        assert_eq!(out["confirmed"], can_confirm);
 
-    client
-        .post(&url)
-        .json(&json!({"entity_id":LAMP,"extra":1}))
-        .send()
-        .await?;
-    let mut rejected = json!({});
-    assert!(finish(&ha, vec![], &mut rejected).await.is_err());
-    assert_eq!(rejected, json!({}));
+        if can_confirm {
+            client
+                .post(&url)
+                .json(&json!({"entity_id":LAMP,"extra":1}))
+                .send()
+                .await?;
+            let mut rejected = json!({});
+            assert!(finish(&ha, vec![], &mut rejected).await.is_err());
+            assert_eq!(rejected, json!({}));
+        }
+    }
     Ok(())
 }
