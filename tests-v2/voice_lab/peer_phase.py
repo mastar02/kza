@@ -183,12 +183,17 @@ LP138_INVENTORY = "d7b148431eb4173da1dcaa34b9fb143eb35dd572fe407ceda325e04ee84a9
 # configuration in main.rs, journey wiring, or deployment.
 HF144_RUNTIME = "382e3a9a354610827ea5d7c106facebea2cec127cb896deae18bd5f1c829e978"
 HF144_INVENTORY = "1c5a2578201a2b692cea21e60c6731f5c36eb81d35cb348b45255aaf25471a53"
+# 5c234077. Bind primary precedence to the corresponding quiet_context
+# and rise tests. The cold phase study does not measure live arbitration.
+LP150_RUNTIME = "883e87b330fa7dcd5a1eec24ac63dc280b5128801ea5b486ea3c7995f39136bb"
+LP150_INVENTORY = "cf656b43cfb65f5b4782bae2e5de4e8b6f1b2d62e757b35f21466fbbdce2b4cd"
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
     HF81_RUNTIME: (HF81_INVENTORY, HF84_INVENTORY),
     VF107_RUNTIME: (VF107_INVENTORY, HF135_INVENTORY),
     LP131_RUNTIME: (HF135_LP_INVENTORY, LP138_INVENTORY),
     HF144_RUNTIME: (HF144_INVENTORY,),
+    LP150_RUNTIME: (LP150_INVENTORY,),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -255,7 +260,7 @@ def _bind_handoff(base, baseline):
     module = folder / "hf128.rs"
     require(
         baseline.get("crates/nexa-audiod/src/runtime.rs")
-        in (VF107_RUNTIME, LP131_RUNTIME, HF144_RUNTIME)
+        in (VF107_RUNTIME, LP131_RUNTIME, HF144_RUNTIME, LP150_RUNTIME)
         and folder.is_dir()
         and set(folder.iterdir()) == {module},
         "hf6_raw",
@@ -269,6 +274,7 @@ def _bind_quiet(base, baseline):
     if baseline.get("crates/nexa-audiod/src/runtime.rs") not in (
         LP131_RUNTIME,
         HF144_RUNTIME,
+        LP150_RUNTIME,
     ):
         require(
             all(not p.exists() and not p.is_symlink() for p in (module, folder)),
