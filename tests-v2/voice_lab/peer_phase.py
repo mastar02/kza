@@ -168,10 +168,15 @@ HF84_INVENTORY = "4f71c0d8bcef4e5ada4556ed1cae9ccae6b42b740dea8b97a3b8a14a71fe14
 # to HF84. The synthetic HF6 windows do not exercise verifier scheduling.
 VF107_RUNTIME = "846e46fc3ae6ebaa2c873e19cecde8b1cf00da200c0da4af734951a28399217d"
 VF107_INVENTORY = "290ebdf3d41d10677a807300051dcf64b1fe2f2544c32bd13be4ae534c99b412"
+# 32cf13f8. Require the arrival-age guard, quiet lead and paired-ticket tests
+# together. The HF6 windows cannot exercise these live capture transitions.
+LP131_RUNTIME = "02af3f1237ffdc7d43b63ef97681efc829869e43299a4935ce9c4a20a33c1560"
+LP131_INVENTORY = "ca56a95ad5fb18ab18712985152a3dad9eb44edd8df98045d5b7d815cd76dcbc"
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
     HF81_RUNTIME: (HF81_INVENTORY, HF84_INVENTORY),
     VF107_RUNTIME: (VF107_INVENTORY,),
+    LP131_RUNTIME: (LP131_INVENTORY,),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -228,6 +233,31 @@ PATTERN = r"hf6-phase-[a-z0-9-]{1,48}"
 def _raw_pin(path):
     require(path.is_file() and not path.is_symlink(), "hf6_raw")
     return exp.digest(path)
+
+
+def _bind_quiet(base, baseline):
+    module = base / "runtime/quiet_context.rs"
+    folder = module.with_suffix("")
+    if baseline.get("crates/nexa-audiod/src/runtime.rs") != LP131_RUNTIME:
+        require(
+            all(not p.exists() and not p.is_symlink() for p in (module, folder)),
+            "hf6_raw",
+        )
+        return
+
+    # A digest of runtime.rs alone would also admit the pre-ticket revision.
+    # Close each level before descending. Do not follow directory links.
+    require(not module.parent.is_symlink(), "hf6_raw")
+    tests = folder / "tests"
+    for path, names in ((folder, {"tests.rs", "tests"}), (tests, {"tickets.rs"})):
+        require(
+            not path.is_symlink()
+            and path.is_dir()
+            and {p.name for p in path.iterdir()} == names,
+            "hf6_raw",
+        )
+    for path in (module, folder / "tests.rs", tests / "tickets.rs"):
+        baseline[path.relative_to(exp.ROOT).as_posix()] = _raw_pin(path)
 
 
 def _bind_capped(base, baseline, after_cut, *, hf65):
@@ -307,14 +337,6 @@ def _source():
         for path, pin in expected.items():
             require(_raw_pin(path) == pin, "hf6_raw")
             baseline[path.relative_to(exp.ROOT).as_posix()] = pin
-        if signature in (CAPPED_BASE, HF65_BASE):
-            _bind_capped(
-                base,
-                baseline,
-                expected[runtime] == AFTER_CUT_RUNTIME
-                or expected[runtime] in AFTER_HF65,
-                hf65=signature == HF65_BASE,
-            )
     elif signature in (SOFT_BASE, SOFT_VOICE_BASE):
         channel = base / "channel_comparison.rs"
         key = channel.relative_to(exp.ROOT).as_posix()
@@ -322,6 +344,15 @@ def _source():
         require(baseline[key] == SOFT_CHANNEL, "hf6_channel")
     else:
         require(signature in BASES, "hf6_hf5")
+    _bind_quiet(base, baseline)
+    if signature in (CAPPED_BASE, HF65_BASE):
+        revision = baseline["crates/nexa-audiod/src/runtime.rs"]
+        _bind_capped(
+            base,
+            baseline,
+            revision == AFTER_CUT_RUNTIME or revision in AFTER_HF65,
+            hf65=signature == HF65_BASE,
+        )
     runners = (
         exp.LAB / n
         for n in (
