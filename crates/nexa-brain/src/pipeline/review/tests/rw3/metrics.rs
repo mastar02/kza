@@ -50,8 +50,16 @@ pub(super) fn verify(
     let archive = window.archive.as_mut().unwrap();
     let mut seen = vec![false; clips.len()];
     let mut failures = vec![None; clips.len()];
+    // A basic page intentionally hides all signal trials for follow-ups.
+    let detail = if clips.iter().any(|clip| clip.kind == FOLLOW) {
+        archive::Detail::TurnSignals
+    } else {
+        archive::Detail::Basic
+    };
     for (room, name) in brain.review.scope.iter().enumerate() {
-        let page = archive.page(room, name, 0, brain.now()).unwrap();
+        let page = archive
+            .private_page(room, name, 0, brain.now(), detail)
+            .unwrap();
         for row in page["rows"].as_array().unwrap() {
             let i = row["index"].as_u64().unwrap() as usize - 1;
             assert!(!std::mem::replace(&mut seen[i], true));
@@ -100,7 +108,7 @@ fn distribution(mut ms: Vec<u64>) -> Value {
     json!({"n":n,"p50_ms":rank(50),"p95_ms":rank(95),"max_ms":ms.last()})
 }
 
-fn stages(run: &Run, include: impl Fn(&Clip) -> bool) -> Value {
+pub(super) fn stages(run: &Run, include: impl Fn(&Clip) -> bool) -> Value {
     let mut out = json!({});
     for (s, label) in STAGES.into_iter().enumerate() {
         let eligible = |i: usize| include(&run.clips[i]) && run.clips[i].jobs(s) > 0;
