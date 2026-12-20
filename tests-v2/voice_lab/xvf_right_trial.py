@@ -209,7 +209,41 @@ def _capture(watch, payload, previous, uptime):
     return active
 
 
-def _probe(watch, audio, room, gaps=None):
+_UNAVAILABLE = object()
+
+
+class _Continuity:
+    """Count missing optional observations strictly within a closed block.
+
+    A missing snapshot is never an authorization or a measured sample.
+    Require the very same closed block on its return. Discard the trial
+    if the absence could have crossed a boundary, even during settling.
+    """
+
+    def __init__(self):
+        self.last = None
+        self.stamp = None
+        self.pending = 0
+        self.total = 0
+
+    def record(self, block, uptime, now):
+        _need(type(uptime) is int and 0 < uptime < 2**64 and math.isfinite(now))
+        if block is None or self.pending:
+            _need(self.last is not None)
+            old, tick = self.stamp
+            _need(0 <= uptime - old <= 12000 and 0 <= now - tick <= 12)
+            if block is None:
+                self.pending += 1
+                self.total += 1
+                _need(self.pending <= 10 and self.total <= 30)
+                return
+            _need(self.last == block)
+        self.pending = 0
+        self.last = block.copy()
+        self.stamp = (uptime, now)
+
+
+def _probe(watch, audio, room, gaps=None, continuity=None):
     _need(type(room) is str and room in _ROOMS)
     health = audio.unary_unary("/nexa.v1.AudioService/GetHealth")
     microphones = audio.unary_unary("/nexa.v1.AudioService/GetMicrophones")
@@ -237,9 +271,19 @@ def _probe(watch, audio, room, gaps=None):
             watch, microphones(b"", timeout=1, wait_for_ready=False), capture, uptime
         )
         rows = watch.coverage_snapshot(audio, raw_pairs=True)
-        _need(rows.keys() == _ROOMS and rows[room] is not None)
+        _need(rows.keys() == _ROOMS)
+        within = (
+            type(continuity) is _Continuity
+            and previous is not None
+            and type(gaps) is dict
+            and gaps.keys() == _ROOMS - {room}
+        )
+        _need(rows[room] is not None or within)
         for name, data in rows.items():
             if data is None:
+                if name == room:
+                    _need(within)
+                    continue
                 # Only while observing. A control room's optional closed
                 # block cannot stand in for signal health, or vice versa.
                 _need(
@@ -252,8 +296,10 @@ def _probe(watch, audio, room, gaps=None):
             else:
                 _need(bool(data))
                 monitor.check(watch, data, True)
-        previous = (uptime, counts)
-        return rows[room]
+        if within:
+            continuity.record(rows[room], uptime, time.monotonic())
+        previous = (uptime, counts.copy())
+        return _UNAVAILABLE if rows[room] is None else rows[room]
 
     return sample
 
@@ -280,6 +326,10 @@ def _observe(
             _need(math.isfinite(elapsed) and 0 <= elapsed)
             if elapsed > 65:
                 break
+            if current is _UNAVAILABLE:
+                # No private block. All hardware, capture, freshness and
+                # permission checks still run on every single poll.
+                continue
             if current != left:
                 _unmuted(dev)
                 _need(guard() is True)
@@ -287,7 +337,9 @@ def _observe(
                 return current, monitor.delta(watch, left, current, True)
         raise ValueError("hf110_timeout")
 
-    left, _ = boundary(fetch(), 0)
+    first = fetch()
+    _need(first is not _UNAVAILABLE)
+    left, _ = boundary(first, 0)
     left, _ = boundary(left, 56)
     totals = {}
     for _ in range(count):
@@ -305,7 +357,8 @@ def _observe(
     return totals
 
 
-def measure(watch, audio, rooms, room, profile, blocks, guard):
+def measure(watch, audio, rooms, room, profile, blocks, guard, *, bracketed=False):
+    _need(type(bracketed) is bool and (not bracketed or blocks == 2))
     _need(type(blocks) is int and blocks in (2, 10, 20))
     _need(
         type(room) is str
@@ -314,7 +367,12 @@ def measure(watch, audio, rooms, room, profile, blocks, guard):
         and profile in _PROFILES
     )
     gaps = {}
-    fetch = _probe(watch, audio, room, gaps)
+    continuity = _Continuity() if bracketed else None
+    fetch = (
+        _probe(watch, audio, room, gaps, continuity)
+        if bracketed
+        else _probe(watch, audio, room, gaps)
+    )
 
     def check():
         _need(guard() is True)
@@ -326,13 +384,15 @@ def measure(watch, audio, rooms, room, profile, blocks, guard):
         with _route(dev, profile, check) as route:
             gaps.update(dict.fromkeys(_ROOMS - {room}, 0))
             counts = _observe(dev, route, watch, fetch, guard, blocks)
+            if bracketed:
+                _need(continuity.last is not None and continuity.pending == 0)
             missing = gaps.copy()
             gaps.clear()
         _confirm(dev, _REF)
         _unmuted(dev)
         check()
-    return dict(
-        schema="xvf-right-hf110-v4",
+    result = dict(
+        schema="xvf-right-hf110-v5" if bracketed else "xvf-right-hf110-v4",
         other_room_unavailable_polls=sum(missing.values()),
         room=room,
         profile=profile,
@@ -342,3 +402,6 @@ def measure(watch, audio, rooms, room, profile, blocks, guard):
         trial_route_written=profile != "reference",
         recognized_speech_measured=False,
     )
+    if bracketed:
+        result["target_bracketed_polls"] = continuity.total
+    return result
