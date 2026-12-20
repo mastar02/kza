@@ -81,6 +81,7 @@ def _grid(suite, slots, pcm, layout):
             "wt102s_wave",
         )
         if suite != "vd86":  # VD86-M already checks the WAV and profile.
+            # _validate already required exact S16 units and rejected -0 and +1.
             units = (wave * np.float32(32768)).astype("<i2")
             require(
                 sha(catalog.ft97.to_wave(units.tobytes())) == marks["sha256"]
@@ -88,7 +89,10 @@ def _grid(suite, slots, pcm, layout):
                 and (
                     encode(case) == encode(marks)
                     if suite == "ba1"
-                    else marks["profile"] == ("near", "far")[i % 2]
+                    else "pcm_sha256" in marks
+                    and marks["profile"] == ("near", "far")[i % 2]
+                    and marks.get("wav")
+                    == f"forward-{case['id']}-{marks['profile']}.wav"
                 ),
                 "wt102s_binding",
             )
@@ -135,6 +139,19 @@ def _cell(slot, ref, part, column, receipts, full, partial):
     read = None if part is None else column[part["key"]]
     scores = lexical._score(ref, read, wave is None)
     flags = route._observation(case, part, column, receipts)
+    # Sparse route flags are intentional only when no words reached the router.
+    routed = read is not None and not scores["empty"]
+    require(
+        all(type(n) is int and n >= 0 for n in scores.values())
+        and all(type(b) is bool for b in flags.values())
+        and (flags.get("read", False) is routed)
+        and flags.get("missing", False) == (part is None)
+        and flags.get("empty", False) == bool(scores["empty"])
+        and type(full) is type(partial) is bool
+        and int(full) + int(partial) == int(part is not None)
+        and not scores["truncated"],
+        "wt102s_flags",
+    )
     # Missing and empty crops have sparse router flags. They still carry the
     # entire reference denominator, including for controls and failed synthesis.
     observed = (
@@ -147,6 +164,22 @@ def _cell(slot, ref, part, column, receipts, full, partial):
             qualified_full=full and flags.get("qualified", False),
         )
     )
+    must = (
+        set(FIELDS) - {"missing", "read"}
+        if routed
+        else {
+            "n",
+            "failed",
+            "unpublished",
+            "reference_words",
+            "word_errors",
+            "named_reference",
+            "initial_nexa_correct",
+            "initial_nexa_without_address",
+            "target_eligible",
+        }
+    )
+    require(must <= observed.keys(), "wt102s_fields")
     return {field: int(observed.get(field, 0)) for field in FIELDS}
 
 

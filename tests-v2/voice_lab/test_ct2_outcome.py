@@ -140,6 +140,20 @@ def test_vd54_holes_without_room_credit(vd54, observations):
     bad[0] = (*slots[0][:2], dict(slots[0][2], pcm_sha256="0" * 64))
     with pytest.raises(Invalid, match="wt102s_binding"):
         lab.observe("vd54", bad, pcm, layout, tapes, receipts)
+    case, wave, marks = slots[0]
+    missing = dict(marks)
+    del missing["pcm_sha256"]
+    for wrong in (missing, dict(marks, wav=slots[2][2]["wav"])):
+        bad[0] = (case, wave, wrong)
+        with pytest.raises(Invalid, match="wt102s_binding"):
+            lab._grid("vd54", bad, pcm, layout)
+    # _validate rejects fractional PCM before conversion back to int16.
+    altered = wave.copy()
+    altered[0] += np.copysign(0.5 / 32768, altered[0])
+    altered.setflags(write=False)
+    bad[0] = (case, altered, marks)
+    with pytest.raises(ValueError, match="ft56v_pcm"):
+        lab._grid("vd54", bad, pcm, [dict(layout[0], key=sha(altered)), *layout[1:]])
     broken = deepcopy(layout)
     broken[90]["pause"] = layout[0]["pause"]
     with pytest.raises(Invalid, match="wt102s_hole"):
@@ -168,6 +182,28 @@ def grid(observations):
     row = next(r for r in tapes["reverse"]["base"] if r["key"] == crop)
     row["text"] = slots[0][0]["text"]
     return slots, pcm, layout, tapes, receipts
+
+
+@pytest.mark.parametrize("bad", ["lost", "float", "wrong_kind", "geometry"])
+def test_no_silent_risk_or_geometry_loss(monkeypatch, bad):
+    flags = {"read": True}
+    if bad == "float":
+        flags["veto_required"] = 0.8
+    if bad == "wrong_kind":
+        flags["missing"] = True
+    monkeypatch.setattr(lab.route, "_observation", lambda *_: flags)
+    with pytest.raises(
+        Invalid, match="wt102s_fields" if bad == "lost" else "wt102s_flags"
+    ):
+        lab._cell(
+            ({}, object(), {}),
+            ["nexa"],
+            {"key": "a"},
+            {"a": ("nexa", True)},
+            {},
+            True,
+            bad == "geometry",
+        )
 
 
 def test_vd86_open_and_partial_crops_disagreement_and_risks(grid):
