@@ -223,11 +223,21 @@ class _Continuity:
     def __init__(self):
         self.last = None
         self.stamp = None
+        self.previous = None
         self.pending = 0
         self.total = 0
 
     def record(self, block, uptime, now):
-        _need(type(uptime) is int and 0 < uptime < 2**64 and math.isfinite(now))
+        _need(
+            type(uptime) is int
+            and 0 < uptime < 2**64
+            and type(now) in (int, float)
+            and 0 <= now < 2**64
+            and math.isfinite(now)
+        )
+        if self.previous is not None:
+            _need(uptime >= self.previous[0] and now >= self.previous[1])
+        self.previous = (uptime, now)
         if block is None or self.pending:
             _need(self.last is not None)
             old, tick = self.stamp
@@ -327,8 +337,8 @@ def _observe(
             if elapsed > 65:
                 break
             if current is _UNAVAILABLE:
-                # No private block. All hardware, capture, freshness and
-                # permission checks still run on every single poll.
+                # A missing private block must not stop capture, freshness,
+                # consent or mute checks, or reset either timing budget.
                 continue
             if current != left:
                 _unmuted(dev)
