@@ -7,6 +7,7 @@
 //! In a fresh archive, even keeping every peer for all 1,200 cycles costs
 //! at most 783,091,200 bytes. The 128 MiB schedule necessarily displaces
 //! rows in both formats. The smaller pilot uses an artificial 640 KiB cap.
+mod identity;
 mod report;
 
 use super::*;
@@ -112,41 +113,76 @@ enum Peer {
     Failed,
 }
 
-// The acoustic cursor returns coverage without decoding a transcript. The
-// opposite signal is slot 1. A missing slot must never count as a success.
-fn peer(brain: &Brain, i: usize, input: &Input) -> Peer {
-    if input.clip.kind != DIRECT {
-        return Peer::Absent;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tick {
+    mono: Instant,
+    wall: u64,
+}
+
+impl Tick {
+    fn now(brain: &Brain) -> Self {
+        Self {
+            mono: Instant::now(),
+            wall: brain.now(),
+        }
     }
-    let state = brain.review.lock();
-    let archive = state.window.as_ref().unwrap().archive.as_ref().unwrap();
-    let name = ROOMS[input.clip.room];
-    let room = brain.review.scope.iter().position(|v| v == name).unwrap();
-    let page = archive
-        .acoustic_page(room, name, i as u64 + 2, brain.now(), false)
-        .unwrap();
-    let row = &page["rows"][0];
-    assert!(row["index"] == i + 1 && row["kind"] == DIRECT);
-    let status = match row["trial_coverage"][1]["trial_state"].as_str().unwrap() {
-        "absent" => Peer::Absent,
-        "pending" => Peer::Pending,
-        "done" => Peer::Done,
-        "unavailable" => Peer::Failed,
-        _ => panic!("unexpected peer state"),
-    };
-    assert_eq!(input.peer, status != Peer::Absent);
-    status
+
+    fn elapsed(self, start: Self) -> u64 {
+        let ms = self
+            .mono
+            .checked_duration_since(start.mono)
+            .unwrap()
+            .as_millis() as u64;
+        assert_eq!(self.wall.checked_sub(start.wall), Some(ms));
+        ms
+    }
+}
+
+// Keep the cursor ordinal, opposite state, RW27 checks and observation
+// clock together even when the same insertion retires several rows.
+struct Retired {
+    ordinal: usize,
+    state: Peer,
+    checks: score::Checks,
+    at: Tick,
 }
 
 #[derive(Default)]
 struct Ledger {
+    start: Option<Tick>,
     inputs: Vec<Input>,
     entries: Vec<Entry>,
-    lost: Vec<(Instant, score::Checks)>,
-    retired: Vec<Peer>,
+    retired: Vec<Retired>,
 }
 
 impl Ledger {
+    // The acoustic cursor needs no transcript. For the oldest absent
+    // prefix the room must have no row at or before this ordinal. Every
+    // present row, including a conversation, must match the exact capture.
+    fn observe(&self, brain: &Brain, i: usize) -> Option<Peer> {
+        let input = &self.inputs[i];
+        let clip = input.clip;
+        let state = brain.review.lock();
+        let archive = state.window.as_ref().unwrap().archive.as_ref().unwrap();
+        let name = ROOMS[clip.room];
+        let room = brain.review.scope.iter().position(|v| v == name).unwrap();
+        let page = archive
+            .acoustic_page(room, name, i as u64 + 2, brain.now(), false)
+            .unwrap();
+        let row = page["rows"].as_array().unwrap().first()?;
+        let at = self.start.unwrap().wall + clip.due * 1000 - clip.ms + 80;
+        assert!(row["index"] == i + 1 && row["kind"] == clip.kind && row["at_ms"] == at);
+        let status = match row["trial_coverage"][1]["trial_state"].as_str().unwrap() {
+            "absent" => Peer::Absent,
+            "pending" => Peer::Pending,
+            "done" => Peer::Done,
+            "unavailable" => Peer::Failed,
+            _ => panic!("unexpected peer state"),
+        };
+        assert_eq!(input.peer, status != Peer::Absent);
+        Some(status)
+    }
+
     fn insert(
         &mut self,
         brain: &Brain,
@@ -156,13 +192,28 @@ impl Ledger {
         original: bool,
         limit: usize,
     ) {
+        assert!(matches!(clip.kind, DIRECT | TALK));
+        let now = Tick::now(brain);
+        assert_eq!(now.elapsed(*self.start.get_or_insert(now)), clip.due * 1000);
         let i = self.inputs.len();
-        let head = self.lost.len();
+        let head = self.retired.len();
         let (count, before) = occupancy(brain);
         assert_eq!(count, i - head);
         let watch = head..(head + WATCH).min(i);
         let checks = score::read(brain, &self.inputs, watch.clone());
-        let prior: Vec<_> = watch.map(|j| peer(brain, j, &self.inputs[j])).collect();
+        assert_eq!(checks.len(), watch.len());
+        let prior: Vec<_> = watch
+            .zip(checks)
+            .map(|(ordinal, (at, checks))| {
+                assert_eq!(at, now.mono);
+                Retired {
+                    ordinal,
+                    state: self.observe(brain, ordinal).unwrap(),
+                    checks,
+                    at: now,
+                }
+            })
+            .collect();
         let (primary, offered, attached) = if clip.kind == DIRECT && !original {
             direct(brain, session, i, clip)
         } else {
@@ -173,23 +224,31 @@ impl Ledger {
         };
         let (kept, used) = occupancy(brain);
         assert!(used <= limit && primary <= used && kept > 0);
-        let removed = count + 1 - kept;
-        assert!(removed <= checks.len());
-        self.lost.extend(checks.into_iter().take(removed));
-        self.retired.extend(prior.into_iter().take(removed));
-        let input = Input {
+        let removed = (count + 1).checked_sub(kept).unwrap();
+        assert!(removed <= prior.len());
+        self.inputs.push(Input {
             clip,
             peer: attached,
+        });
+        let expected = if attached {
+            Peer::Pending
+        } else {
+            Peer::Absent
         };
-        assert!(
-            peer(brain, i, &input)
-                == if attached {
-                    Peer::Pending
-                } else {
-                    Peer::Absent
-                }
-        );
-        self.inputs.push(input);
+        assert!(self.observe(brain, i) == Some(expected));
+        // The count alone cannot prove FIFO. Verify every missing ordinal
+        // before assigning its old checks. A fresh insertion and precisely
+        // this many removals leave no room for any other loss.
+        for old in prior.into_iter().take(removed) {
+            assert_eq!(old.ordinal, self.retired.len());
+            assert!(self.observe(brain, old.ordinal).is_none());
+            self.retired.push(old);
+        }
+        if removed > 0 && self.retired.len() < i {
+            assert!(self.observe(brain, self.retired.len()).is_some());
+        }
+        assert_eq!(kept, self.inputs.len() - self.retired.len());
+        assert_eq!(Tick::now(brain), now);
         self.entries.push(Entry {
             clip,
             before,
@@ -202,29 +261,41 @@ impl Ledger {
     }
 
     fn phase(&self, brain: &Brain, lane: &Lane, start: Instant) -> Phase {
-        let work = score::snapshot(brain, lane, &self.inputs, &self.lost, start);
-        let peers = self
-            .inputs
+        let now = Tick::now(brain);
+        let origin = self.start.unwrap();
+        assert_eq!(start, origin.mono);
+        let lost: Vec<_> = self
+            .retired
             .iter()
             .enumerate()
-            .filter_map(|(i, input)| {
-                if input.clip.kind != DIRECT {
-                    return None;
-                }
-                let (state, at, evicted) = match self.lost.get(i) {
-                    Some((at, _)) => (self.retired[i], *at, true),
-                    None => (peer(brain, i, input), Instant::now(), false),
-                };
-                let age_ms =
-                    (at - (start + Duration::from_secs(input.clip.due))).as_millis() as u64;
-                Some(Standing {
+            .map(|(i, row)| {
+                assert_eq!(row.ordinal, i, "retired capture out of order");
+                (row.at.mono, row.checks)
+            })
+            .collect();
+        // RW27 independently reconciles all retained indices, RPCs and
+        // eviction totals and requires zero expired or skipped rows.
+        let work = score::snapshot(brain, lane, &self.inputs, &lost, start);
+        let mut peers = Vec::new();
+        for (i, input) in self.inputs.iter().enumerate() {
+            let (state, at, evicted) = match self.retired.get(i) {
+                Some(row) => (row.state, row.at, true),
+                None => (self.observe(brain, i).unwrap(), now, false),
+            };
+            let age_ms = at
+                .elapsed(origin)
+                .checked_sub(input.clip.due * 1000)
+                .unwrap();
+            if input.clip.kind == DIRECT {
+                peers.push(Standing {
                     ms: input.clip.ms,
                     state,
                     age_ms,
                     evicted,
-                })
-            })
-            .collect();
+                });
+            }
+        }
+        assert_eq!(Tick::now(brain), now);
         Phase { work, peers }
     }
 }
