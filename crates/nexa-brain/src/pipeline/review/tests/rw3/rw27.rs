@@ -7,6 +7,7 @@
 //! The fixed recovery period is not a drain-until-success. Each latency
 //! distribution counts observed successes, alongside pending/failed rows.
 mod controls;
+mod rw28;
 mod score;
 
 use super::*;
@@ -85,6 +86,7 @@ async fn run(
     cycles: usize,
     bytes: usize,
     setup: Option<Setup>,
+    mut audit: Option<&mut rw28::Audit>,
 ) -> Result<Arm, BrainError> {
     let lane = lane(COST);
     let dir = tempfile::tempdir()?;
@@ -124,6 +126,7 @@ async fn run(
                 // conversation can displace at most a command plus another
                 // conversation. Read their actual checks before the insert.
                 let old = score::read(&brain, &inputs, head..(head + 2).min(i));
+                let before = audit.as_ref().map(|_| occupancy(&brain));
                 let delivered = deliver(&brain, &mut session, &grant, i, clip);
                 let (kept, used) = occupancy(&brain);
                 assert!(used <= bytes && kept > 0);
@@ -139,13 +142,23 @@ async fn run(
                     clip,
                     peer: clip.kind == DIRECT && delivered,
                 });
+                if let (Some(audit), Some(before)) = (&mut audit, before) {
+                    audit.arrival(&brain, before, (kept, used), &inputs, &lost[head..]);
+                }
             }
         }
         let observe = || score::snapshot(&brain, &lane, &inputs, &lost, first);
         sleep_until(first + Duration::from_secs(loading)).await;
         let load = observe();
+        if let Some(audit) = &mut audit {
+            audit.observe(&brain, &lane, first);
+        }
         sleep_until(first + Duration::from_secs(loading + 180)).await;
         let recovery = observe();
+        if let Some(audit) = &mut audit {
+            audit.observe(&brain, &lane, first);
+            audit.stop();
+        }
         brain.shutdown();
         Arm {
             first_bytes,
@@ -161,8 +174,8 @@ async fn run(
 
 async fn compare(cycles: usize, bytes: usize, candidate: Option<Setup>) -> Result<(), BrainError> {
     for rooms in [3, 4] {
-        let a = run(rooms, cycles, bytes, None).await?;
-        let b = run(rooms, cycles, bytes, candidate).await?;
+        let a = run(rooms, cycles, bytes, None, None).await?;
+        let b = run(rooms, cycles, bytes, candidate, None).await?;
         // Calibrate pressure only on the reference pilot. Zero pending
         // losses is a valid outcome for the candidate or the long run.
         if bytes == PILOT_BYTES {

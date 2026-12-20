@@ -35,6 +35,13 @@ impl Checks {
     fn complete(&self) -> bool {
         !self.pending() && !self.failed()
     }
+
+    // RW28 never treats an absent or partial observation as a success.
+    pub(super) fn finished_command(&self, input: &Input) -> bool {
+        input.clip.kind == DIRECT
+            && self.complete()
+            && self.done == [0, 1, 1, 3 + usize::from(input.peer)]
+    }
 }
 
 // Read exactly the requested contiguous range. Before each insertion only
@@ -298,4 +305,37 @@ pub(super) fn snapshot(
         "evicted":group(&rows,true,work.evicted.unwrap()),
     });
     Snapshot { rows, summary }
+}
+
+#[test]
+fn rw28_rejects_a_missing_pending_or_failed_job_at_any_stage() {
+    for peer in [false, true] {
+        let mut input = Input {
+            clip: COMMAND,
+            peer,
+        };
+        let complete = Checks {
+            done: [0, 1, 1, 3 + usize::from(peer)],
+            ..Default::default()
+        };
+        assert!(complete.finished_command(&input));
+        assert!(!Checks::default().finished_command(&input));
+        for stage in [1, CPU, 3] {
+            let mut checks = complete;
+            checks.done[stage] -= 1;
+            assert!(!checks.finished_command(&input));
+            checks.pending[stage] = 1;
+            assert!(!checks.finished_command(&input));
+            checks.pending[stage] = 0;
+            checks.failed[stage] = true;
+            assert!(!checks.finished_command(&input));
+            checks.done = complete.done;
+            assert!(!checks.finished_command(&input));
+            checks.failed[stage] = false;
+            checks.pending[stage] = 1;
+            assert!(!checks.finished_command(&input));
+        }
+        input.clip = TALKING;
+        assert!(!complete.finished_command(&input));
+    }
 }
