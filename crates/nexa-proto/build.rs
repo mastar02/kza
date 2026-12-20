@@ -18,7 +18,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let builder = tonic_build::configure()
         .build_server(true)
-        .build_client(true);
+        .build_client(true)
+        .skip_debug(".nexa.v1.TranscribeRequest")
+        .skip_debug(".nexa.v1.TranscribeResponse")
+        .skip_debug(".nexa.v1.WakeReplay")
+        .skip_debug(".nexa.v1.WakeRates")
+        .skip_debug(".nexa.v1.TrialVoice")
+        .skip_debug(".nexa.v1.LiteralProbe")
+        .skip_debug(".nexa.v1.SpanishPair")
+        .skip_debug(".nexa.v1.SpanishMarks");
     // prost requires Debug on Message. Supply redacted implementations for
     // the dedicated review exchange, including the two oneof bodies.
     #[cfg(feature = "private-pair")]

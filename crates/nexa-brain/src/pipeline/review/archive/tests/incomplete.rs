@@ -239,6 +239,7 @@ fn a_published_request_has_priority_and_only_it_uses_command_hints() {
         let reply = TranscribeResponse {
             wake_replay: Some(nexa_proto::v1::WakeReplay {
                 trial_voice: None,
+                spanish_pair: None,
                 literal_probe: None,
                 rates: None,
                 recipe: "oww-p12-v1".into(),

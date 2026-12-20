@@ -16,11 +16,64 @@ class SttMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     STT_MODE_AMBIENT: _ClassVar[SttMode]
     STT_MODE_REVIEW: _ClassVar[SttMode]
     STT_MODE_SIGNAL_TRIAL: _ClassVar[SttMode]
+
+class SpanishPairRecipe(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    SPANISH_PAIR_RECIPE_OFF: _ClassVar[SpanishPairRecipe]
+    SPANISH_PAIR_RECIPE_ES_RNNT_160_V1: _ClassVar[SpanishPairRecipe]
+
+class SpanishAddress(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    SPANISH_ADDRESS_EMPTY: _ClassVar[SpanishAddress]
+    SPANISH_ADDRESS_OTHER: _ClassVar[SpanishAddress]
+    SPANISH_ADDRESS_INITIAL_NAME: _ClassVar[SpanishAddress]
+
+class SpanishCaution(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    SPANISH_CAUTION_NONE: _ClassVar[SpanishCaution]
+    SPANISH_CAUTION_NEGATION: _ClassVar[SpanishCaution]
+    SPANISH_CAUTION_WITHDRAWAL: _ClassVar[SpanishCaution]
+    SPANISH_CAUTION_BOTH: _ClassVar[SpanishCaution]
+    SPANISH_CAUTION_OTHER: _ClassVar[SpanishCaution]
+
+class SpanishObject(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    SPANISH_OBJECT_UNCLEAR: _ClassVar[SpanishObject]
+    SPANISH_OBJECT_LIGHT: _ClassVar[SpanishObject]
+    SPANISH_OBJECT_DESK_LIGHT: _ClassVar[SpanishObject]
+    SPANISH_OBJECT_DESK: _ClassVar[SpanishObject]
+
+class SpanishFormula(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    SPANISH_FORMULA_NONE: _ClassVar[SpanishFormula]
+    SPANISH_FORMULA_ON: _ClassVar[SpanishFormula]
+    SPANISH_FORMULA_OFF: _ClassVar[SpanishFormula]
+    SPANISH_FORMULA_INFINITIVE_ON: _ClassVar[SpanishFormula]
+    SPANISH_FORMULA_INFINITIVE_OFF: _ClassVar[SpanishFormula]
 STT_MODE_UNSPECIFIED: SttMode
 STT_MODE_COMMAND: SttMode
 STT_MODE_AMBIENT: SttMode
 STT_MODE_REVIEW: SttMode
 STT_MODE_SIGNAL_TRIAL: SttMode
+SPANISH_PAIR_RECIPE_OFF: SpanishPairRecipe
+SPANISH_PAIR_RECIPE_ES_RNNT_160_V1: SpanishPairRecipe
+SPANISH_ADDRESS_EMPTY: SpanishAddress
+SPANISH_ADDRESS_OTHER: SpanishAddress
+SPANISH_ADDRESS_INITIAL_NAME: SpanishAddress
+SPANISH_CAUTION_NONE: SpanishCaution
+SPANISH_CAUTION_NEGATION: SpanishCaution
+SPANISH_CAUTION_WITHDRAWAL: SpanishCaution
+SPANISH_CAUTION_BOTH: SpanishCaution
+SPANISH_CAUTION_OTHER: SpanishCaution
+SPANISH_OBJECT_UNCLEAR: SpanishObject
+SPANISH_OBJECT_LIGHT: SpanishObject
+SPANISH_OBJECT_DESK_LIGHT: SpanishObject
+SPANISH_OBJECT_DESK: SpanishObject
+SPANISH_FORMULA_NONE: SpanishFormula
+SPANISH_FORMULA_ON: SpanishFormula
+SPANISH_FORMULA_OFF: SpanishFormula
+SPANISH_FORMULA_INFINITIVE_ON: SpanishFormula
+SPANISH_FORMULA_INFINITIVE_OFF: SpanishFormula
 
 class ModelSlotHealth(_message.Message):
     __slots__ = ("slot_id", "model_name", "device", "state", "vram_mib", "consecutive_failures")
@@ -47,7 +100,7 @@ class MlHealthResponse(_message.Message):
     def __init__(self, base: _Optional[_Union[_common_pb2.HealthResponse, _Mapping]] = ..., models: _Optional[_Iterable[_Union[ModelSlotHealth, _Mapping]]] = ...) -> None: ...
 
 class TranscribeRequest(_message.Message):
-    __slots__ = ("pcm_f32le", "sample_rate", "language", "mode", "initial_prompt", "hotwords", "beam_size", "include_wake_rates", "include_trial_voice", "include_literal_probe")
+    __slots__ = ("pcm_f32le", "sample_rate", "language", "mode", "initial_prompt", "hotwords", "beam_size", "include_wake_rates", "include_trial_voice", "include_literal_probe", "spanish_pair_recipe")
     PCM_F32LE_FIELD_NUMBER: _ClassVar[int]
     SAMPLE_RATE_FIELD_NUMBER: _ClassVar[int]
     LANGUAGE_FIELD_NUMBER: _ClassVar[int]
@@ -58,6 +111,7 @@ class TranscribeRequest(_message.Message):
     INCLUDE_WAKE_RATES_FIELD_NUMBER: _ClassVar[int]
     INCLUDE_TRIAL_VOICE_FIELD_NUMBER: _ClassVar[int]
     INCLUDE_LITERAL_PROBE_FIELD_NUMBER: _ClassVar[int]
+    SPANISH_PAIR_RECIPE_FIELD_NUMBER: _ClassVar[int]
     pcm_f32le: bytes
     sample_rate: int
     language: str
@@ -68,7 +122,8 @@ class TranscribeRequest(_message.Message):
     include_wake_rates: bool
     include_trial_voice: bool
     include_literal_probe: bool
-    def __init__(self, pcm_f32le: _Optional[bytes] = ..., sample_rate: _Optional[int] = ..., language: _Optional[str] = ..., mode: _Optional[_Union[SttMode, str]] = ..., initial_prompt: _Optional[str] = ..., hotwords: _Optional[str] = ..., beam_size: _Optional[int] = ..., include_wake_rates: _Optional[bool] = ..., include_trial_voice: _Optional[bool] = ..., include_literal_probe: _Optional[bool] = ...) -> None: ...
+    spanish_pair_recipe: SpanishPairRecipe
+    def __init__(self, pcm_f32le: _Optional[bytes] = ..., sample_rate: _Optional[int] = ..., language: _Optional[str] = ..., mode: _Optional[_Union[SttMode, str]] = ..., initial_prompt: _Optional[str] = ..., hotwords: _Optional[str] = ..., beam_size: _Optional[int] = ..., include_wake_rates: _Optional[bool] = ..., include_trial_voice: _Optional[bool] = ..., include_literal_probe: _Optional[bool] = ..., spanish_pair_recipe: _Optional[_Union[SpanishPairRecipe, str]] = ...) -> None: ...
 
 class TranscribeResponse(_message.Message):
     __slots__ = ("text", "compression_ratio", "avg_logprob", "no_speech_prob", "latency_ms", "model_id", "wake_replay")
@@ -89,7 +144,7 @@ class TranscribeResponse(_message.Message):
     def __init__(self, text: _Optional[str] = ..., compression_ratio: _Optional[float] = ..., avg_logprob: _Optional[float] = ..., no_speech_prob: _Optional[float] = ..., latency_ms: _Optional[int] = ..., model_id: _Optional[str] = ..., wake_replay: _Optional[_Union[WakeReplay, _Mapping]] = ...) -> None: ...
 
 class WakeReplay(_message.Message):
-    __slots__ = ("recipe", "primary_peak", "probe_peak", "primary_frame", "probe_frame", "rates", "trial_voice", "literal_probe")
+    __slots__ = ("recipe", "primary_peak", "probe_peak", "primary_frame", "probe_frame", "rates", "trial_voice", "literal_probe", "spanish_pair")
     RECIPE_FIELD_NUMBER: _ClassVar[int]
     PRIMARY_PEAK_FIELD_NUMBER: _ClassVar[int]
     PROBE_PEAK_FIELD_NUMBER: _ClassVar[int]
@@ -98,6 +153,7 @@ class WakeReplay(_message.Message):
     RATES_FIELD_NUMBER: _ClassVar[int]
     TRIAL_VOICE_FIELD_NUMBER: _ClassVar[int]
     LITERAL_PROBE_FIELD_NUMBER: _ClassVar[int]
+    SPANISH_PAIR_FIELD_NUMBER: _ClassVar[int]
     recipe: str
     primary_peak: float
     probe_peak: float
@@ -106,7 +162,32 @@ class WakeReplay(_message.Message):
     rates: WakeRates
     trial_voice: TrialVoice
     literal_probe: LiteralProbe
-    def __init__(self, recipe: _Optional[str] = ..., primary_peak: _Optional[float] = ..., probe_peak: _Optional[float] = ..., primary_frame: _Optional[int] = ..., probe_frame: _Optional[int] = ..., rates: _Optional[_Union[WakeRates, _Mapping]] = ..., trial_voice: _Optional[_Union[TrialVoice, _Mapping]] = ..., literal_probe: _Optional[_Union[LiteralProbe, _Mapping]] = ...) -> None: ...
+    spanish_pair: SpanishPair
+    def __init__(self, recipe: _Optional[str] = ..., primary_peak: _Optional[float] = ..., probe_peak: _Optional[float] = ..., primary_frame: _Optional[int] = ..., probe_frame: _Optional[int] = ..., rates: _Optional[_Union[WakeRates, _Mapping]] = ..., trial_voice: _Optional[_Union[TrialVoice, _Mapping]] = ..., literal_probe: _Optional[_Union[LiteralProbe, _Mapping]] = ..., spanish_pair: _Optional[_Union[SpanishPair, _Mapping]] = ...) -> None: ...
+
+class SpanishPair(_message.Message):
+    __slots__ = ("recipe", "samples", "plain", "lead160")
+    RECIPE_FIELD_NUMBER: _ClassVar[int]
+    SAMPLES_FIELD_NUMBER: _ClassVar[int]
+    PLAIN_FIELD_NUMBER: _ClassVar[int]
+    LEAD160_FIELD_NUMBER: _ClassVar[int]
+    recipe: SpanishPairRecipe
+    samples: int
+    plain: SpanishMarks
+    lead160: SpanishMarks
+    def __init__(self, recipe: _Optional[_Union[SpanishPairRecipe, str]] = ..., samples: _Optional[int] = ..., plain: _Optional[_Union[SpanishMarks, _Mapping]] = ..., lead160: _Optional[_Union[SpanishMarks, _Mapping]] = ...) -> None: ...
+
+class SpanishMarks(_message.Message):
+    __slots__ = ("address", "caution", "target", "action")
+    ADDRESS_FIELD_NUMBER: _ClassVar[int]
+    CAUTION_FIELD_NUMBER: _ClassVar[int]
+    TARGET_FIELD_NUMBER: _ClassVar[int]
+    ACTION_FIELD_NUMBER: _ClassVar[int]
+    address: SpanishAddress
+    caution: SpanishCaution
+    target: SpanishObject
+    action: SpanishFormula
+    def __init__(self, address: _Optional[_Union[SpanishAddress, str]] = ..., caution: _Optional[_Union[SpanishCaution, str]] = ..., target: _Optional[_Union[SpanishObject, str]] = ..., action: _Optional[_Union[SpanishFormula, str]] = ...) -> None: ...
 
 class LiteralProbe(_message.Message):
     __slots__ = ("recipe", "samples", "label", "band")

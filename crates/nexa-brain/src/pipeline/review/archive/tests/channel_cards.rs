@@ -217,6 +217,7 @@ fn full_page_stays_below_two_mib_even_with_six_byte_json_escapes() {
         wake_replay: Some(nexa_proto::v1::WakeReplay {
             trial_voice: None,
             // Unsolicited on a signal view, never the original CPU result.
+            spanish_pair: None,
             literal_probe: Some(nexa_proto::v1::LiteralProbe {
                 recipe: "char-es-wn9-v1".into(),
                 samples: Some(32_000),

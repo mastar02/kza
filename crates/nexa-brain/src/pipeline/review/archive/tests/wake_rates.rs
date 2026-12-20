@@ -1,6 +1,7 @@
 //! RW2. No text, permission or possible-miss label can come from these peaks.
 
 mod literal_probe;
+mod spanish_pair;
 
 use super::*;
 use nexa_proto::v1::{WakeRates, WakeReplay};
@@ -25,6 +26,7 @@ fn answer() -> TranscribeResponse {
             primary_frame: 1,
             probe_frame: 35,
             trial_voice: None,
+            spanish_pair: None,
             literal_probe: None,
             rates: Some(fixture()),
         }),
