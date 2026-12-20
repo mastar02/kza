@@ -211,7 +211,8 @@ def test_exact_projection_inventory_and_tensor_formats(fault):
         source[key] = source[key].reshape(-1)
     else:
         source[key][-1, -1] = float(fault)
-    with pytest.raises(Invalid):
+    code = "names" if fault in ("missing", "extra", "wrong-name") else "weight"
+    with pytest.raises(Invalid, match=f"^wt102m_{code}$"):
         lab.apply(source, "base", b"")
 
 
@@ -229,7 +230,13 @@ def test_exact_projection_inventory_and_tensor_formats(fault):
     ],
 )
 def test_arm_and_raw_types(arm, raw):
-    with pytest.raises(Invalid):
+    if arm not in ("base", "wla1", "wla2"):
+        code = "arm"
+    elif type(raw) is not bytes:
+        code = "bytes"
+    else:
+        code = "base" if arm == "base" else "size"
+    with pytest.raises(Invalid, match=f"^wt102m_{code}$"):
         lab.apply(_weights(), arm, raw)
 
 
@@ -260,3 +267,18 @@ def test_single_thread_precondition_has_no_environment_side_effect(
     with pytest.raises(Invalid, match="^wt102m_threads$"):
         lab.apply(_weights(), "wla1", bytes(SIZE))
     assert os.environ.get("OPENBLAS_NUM_THREADS") == threads
+
+
+@pytest.mark.parametrize("change", [NAMES[::-1], (NAMES[0],) * 16])
+def test_permuted_or_duplicated_projections_are_not_a_recipe(monkeypatch, change):
+    monkeypatch.setattr(lab, "NAMES", change)
+    with pytest.raises(Invalid, match="^wt102m_recipe$"):
+        lab.apply(_weights(), "base", b"")
+
+
+def test_zero_adapter_still_performs_the_signed_float_addition():
+    source = _weights()
+    source[NAMES[0]][0, 0] = -0.0
+    out, proof = lab.apply(source, "wla2", bytes(SIZE))
+    assert proof["changed"] == len(NAMES)
+    assert np.signbit(source[NAMES[0]][0, 0]) and not np.signbit(out[NAMES[0]][0, 0])

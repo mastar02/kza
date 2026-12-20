@@ -61,7 +61,21 @@ def apply(
     weights: dict[str, np.ndarray], arm: str, raw: bytes
 ) -> tuple[dict[str, np.ndarray], dict]:
     """Return independent HF projection arrays and a JSON proof in export order."""
-    require((D, RANK, SCALE, len(NAMES)) == (1280, 8, 2, 16), "wt102m_recipe")
+    require(
+        (D, RANK, SCALE, LAYERS, len(NAMES)) == (1280, 8, 2, 4, 16)
+        and NAMES
+        == tuple(
+            f"model.decoder.layers.{i}.{projection}.weight"
+            for i in range(4)
+            for projection in (
+                "self_attn.q_proj",
+                "self_attn.v_proj",
+                "encoder_attn.q_proj",
+                "encoder_attn.out_proj",
+            )
+        ),
+        "wt102m_recipe",
+    )
     require(
         type(weights) is dict
         and all(type(key) is str for key in weights)

@@ -201,7 +201,15 @@ def _stream(f, offsets, values, adapted, writers):
             raw == values[k].tobytes() == adapted["base"][k].tobytes(), "wt102e_base"
         )
         for a in ARMS:
-            part = adapted[a][k].tobytes()
+            tensor = adapted[a][k]
+            require(
+                type(tensor) is np.ndarray
+                and tensor.dtype.str == "<f2"
+                and tensor.shape == (WIDTH, WIDTH)
+                and np.isfinite(tensor).all(),
+                "wt102e_matrix",
+            )
+            part = tensor.tobytes()
             require(len(part) == BLOCK, "wt102e_length")
             add(a, part)
     copy(LENGTH)
@@ -269,6 +277,10 @@ def _prepare(root, target):
                 "whisper_lowrank",
                 "whisper_edges_run",
                 "profile_stage",
+                "experiment",
+                "fresh_bank",
+                "hybrid_run",
+                "voice_design_bank",
             )
         },
         numpy=np.__version__,
@@ -281,18 +293,35 @@ def _prepare(root, target):
     )
 
 
-def _check(folder, pin):
-    stat = store.private(folder, folder=True)
+def _top(folder):
+    node = store.private(folder, folder=True)
     require({p.name for p in folder.iterdir()} == {INDEX, *ARMS[1:]}, "wt102e_files")
+    index = store.private(folder / INDEX)
+    return (
+        node.st_dev,
+        node.st_ino,
+        index.st_dev,
+        index.st_ino,
+        index.st_mtime_ns,
+        index.st_ctime_ns,
+    )
+
+
+def _check(folder, pin):
+    top = _top(folder)
     body = store.locked(folder / INDEX, pin)
     index = store.record(body, "wt102e_index")
     require(
-        index["schema"] == "nexa-synthetic-wt102-ct2-v1"
-        and index["stock"] == STOCK
+        index.get("schema") == "nexa-synthetic-wt102-ct2-v1"
+        and index.get("stock") == STOCK
+        and type(index.get("binaries")) is dict
         and index["binaries"].keys() == set(ARMS)
         and index["binaries"]["base"] == STOCK["model.bin"]
-        and index["synthetic_only"] is True
-        and index["production_authorized_by_report"] is False,
+        and index.get("synthetic_only") is True
+        and index.get("production_authorized_by_report") is False
+        and index.get("independent_validation") is False
+        and index.get("physical_actions_measured") is False
+        and index.get("bf16_equivalence_claimed") is False,
         "wt102e_index",
     )
     stamps = {}
@@ -307,8 +336,7 @@ def _check(folder, pin):
             "wt102e_output",
         )
     require(
-        os.path.samestat(stat, store.private(folder, folder=True))
-        and {p.name for p in folder.iterdir()} == {INDEX, *ARMS[1:]}
+        top == _top(folder)
         and all(bank._snapshot(folder / a) == stamps[a] for a in ARMS[1:])
         and store.locked(folder / INDEX, pin) == body,
         "wt102e_changed",
@@ -321,10 +349,12 @@ def run(root: Path, verify=None):
     folder = root / OUT
     if verify is not None:
         digest = bank._pin(verify)
+        top = _top(folder)
         before, stamps = _check(folder, digest)
         require(before == encode(_prepare(root, None)), "wt102e_rebuild")
         require(
-            all(bank._snapshot(folder / k) == v for k, v in stamps.items())
+            _top(folder) == top
+            and all(bank._snapshot(folder / k) == v for k, v in stamps.items())
             and store.locked(folder / INDEX, digest) == before,
             "wt102e_changed",
         )
@@ -334,10 +364,12 @@ def run(root: Path, verify=None):
         body = encode(_prepare(root, scratch))
         digest = sha(body)
         publish(scratch / INDEX, body)
+        top = _top(scratch)
         saved, stamps = _check(scratch, digest)
         require(saved == body, "wt102e_saved")
     require(
-        all(bank._snapshot(folder / k) == v for k, v in stamps.items())
+        _top(folder) == top
+        and all(bank._snapshot(folder / k) == v for k, v in stamps.items())
         and store.locked(folder / INDEX, digest) == body,
         "wt102e_publish",
     )
