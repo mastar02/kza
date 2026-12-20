@@ -2,7 +2,7 @@
 
 use crate::normalize::{strip_head, words};
 
-pub use explicit_settings::{direct_light_color, direct_light_setting};
+pub use explicit_settings::{direct_light_color, direct_light_setting, has_explicit_light_setting};
 pub use guards::InferredActionLimit;
 pub(crate) use guards::{
     addressed_modal, has_deferral_time, inferred_action_limit, inferred_home_command,

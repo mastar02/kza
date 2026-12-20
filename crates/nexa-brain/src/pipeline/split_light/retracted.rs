@@ -2,7 +2,7 @@
 //! syntax, never resolved to a physical device. The prefix is never routed
 //! or compared with an earlier switch that might be in flight.
 
-use super::{Brain, beneficiary_question, direct_switch, fold, without_terminal_courtesy};
+use super::{Brain, beneficiary_question, direct_switch, fold, grammar, without_terminal_courtesy};
 
 /// Preserve all punctuation after a single separated name. Only the
 /// withdrawal veto may see this equivalent comma, never an action parser.
@@ -57,10 +57,17 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
         return false;
     };
     let request = request.trim_start();
+    // Look for a single internal courtesy before stripping an outer one.
+    if Brain::names_medial_switch(request) {
+        return true;
+    }
     let body = ["por favor, ", "porfa, ", "por favor ", "porfa "]
         .into_iter()
         .find_map(|lead| request.strip_prefix(lead))
         .unwrap_or_else(|| without_terminal_courtesy(request));
+    if grammar::has_explicit_light_setting(body) || grammar::has_preposed_light_color(&fold(body)) {
+        return true;
+    }
     let Some((verb, target)) = body.split_once(' ') else {
         return false;
     };
@@ -81,6 +88,34 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
 mod tests {
     use super::withdrawn_switch;
     use nexa_nlu::normalize::normalize_utterance;
+
+    #[test]
+    fn veto_only_complete_settings_and_single_interleaved_courtesies() {
+        for text in [
+            "Nexa, cambiame la luz a amarillo. Cancelá.",
+            "Nexa, cambiá el color de la luz a amarillo. Mejor no.",
+            "Nexa… porfa, bajame el brillo de la luz al cuarenta por ciento. Cancelá.",
+            "Nexa, poneme al 40% el brillo de la luz. Mejor no.",
+            "¿Nexa? Apagame, por favor, el escritorio. Cancelá.",
+            "Nexa, prendeme porfa el escritorio, cancela",
+            "Nexa, poneme amarilla la luz del escritorio, por favor. Cancelá.",
+        ] {
+            assert!(withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+        for text in [
+            "Nexa, «cambiame la luz a amarillo». Cancelá.",
+            "Nexa, cambiá el color de la luz a amarillo. ¿Mejor no?",
+            "Nexa, cambiame la luz a amarillo, dijo él. Cancelá.",
+            "Nexa, poneme al 0% el brillo de la luz. Mejor no.",
+            "Nexa, bajame el brillo de la luz un 40%. Cancelá.",
+            "Nexa, prendeme, porfa el escritorio, cancelá",
+            "Nexa, prendeme por favor el escritorio porfa. Cancelá.",
+            "Nexa, poneme amarilla la luz del escritorio si querés. Cancelá.",
+            "Nexa, poneme amarilla la luz de alguien. Mejor no.",
+        ] {
+            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+    }
 
     #[test]
     fn only_whole_named_switches_with_a_clear_final_withdrawal() {
