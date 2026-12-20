@@ -62,11 +62,12 @@ fn fingerprint(digest: Context) -> String {
 
 fn read_bound(mut input: impl Read, header: [u8; 16], receipt: (usize, &str)) -> Checked<Vec<u8>> {
     let (size, expected) = receipt;
-    let mut bytes = Vec::with_capacity(size);
+    let remaining = size.checked_sub(header.len()).ok_or("invalid receipt")?;
+    let mut bytes = Vec::with_capacity(size.min(1 << 20));
     bytes.extend_from_slice(&header);
     input
         .by_ref()
-        .take((size - header.len()) as u64)
+        .take(remaining as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| "input")?;
     if bytes.len() != size {
@@ -77,9 +78,17 @@ fn read_bound(mut input: impl Read, header: [u8; 16], receipt: (usize, &str)) ->
     if fingerprint(digest) != expected {
         return Err("changed bank");
     }
-    match input.read(&mut [0; 1]) {
-        Ok(0) => Ok(bytes),
-        _ => Err("trailing input"),
+    eof(&mut input)?;
+    Ok(bytes)
+}
+
+fn eof(input: &mut impl Read) -> Checked<()> {
+    loop {
+        match input.read(&mut [0; 1]) {
+            Ok(0) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            _ => return Err("trailing input"),
+        }
     }
 }
 
@@ -126,6 +135,32 @@ fn receipt_binds_header_payload_and_eof_before_replay() {
         "trailing input"
     );
     assert_eq!(verified(&header[..]).unwrap_err(), "version");
+    assert_eq!(
+        read_bound(&body[..], header, (14, "")).unwrap_err(),
+        "invalid receipt"
+    );
+    let mut empty = *b"LP154v1\0\0\0\0\0\0\0\0\0";
+    assert_eq!(verified(&empty[..]).unwrap_err(), "unrecognized bank");
+    empty[8..12].copy_from_slice(&240u32.to_le_bytes());
+    empty[12..].copy_from_slice(&236u32.to_le_bytes());
+    assert_eq!(verified(&empty[..]).unwrap_err(), "truncated bank");
+}
+
+#[test]
+fn interrupted_eof_is_retried_and_cannot_hide_an_extra_byte() {
+    struct Once(bool, u8);
+    impl Read for Once {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            if !self.0 {
+                self.0 = true;
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            b[0] = 0;
+            Ok(self.1 as usize)
+        }
+    }
+    assert!(eof(&mut Once(false, 0)).is_ok());
+    assert_eq!(eof(&mut Once(false, 1)), Err("trailing input"));
 }
 
 impl Bank {
@@ -150,10 +185,7 @@ impl Bank {
 
     pub(super) fn next(&mut self, input: &mut impl Read) -> Checked<Option<Arc<Slot>>> {
         if self.left == 0 {
-            return match input.read(&mut [0u8; 1]) {
-                Ok(0) => Ok(None),
-                _ => Err("trailing input"),
-            };
+            return eof(input).map(|()| None);
         }
         let header = read::<8>(input)?;
         let index = u32le(&header[..4]);
@@ -177,7 +209,10 @@ impl Bank {
             digest.update(&raw);
             let row = raw.as_chunks::<4>().0;
             let values = std::array::from_fn::<_, 4, _>(|i| f32::from_le_bytes(row[i]));
-            if !values.iter().all(|x| (0.0..=1.).contains(x)) {
+            if !values
+                .iter()
+                .all(|x| !x.is_sign_negative() && (0.0..=1.).contains(x))
+            {
                 return Err("score bounds");
             }
             scores.push(values);

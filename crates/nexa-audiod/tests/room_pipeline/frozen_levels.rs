@@ -128,22 +128,42 @@ fn interval(slot: &Slot, u: &AudioUtterance) -> (usize, usize) {
     (start, start + samples.len())
 }
 
-fn clip(slot: &Slot, u: AudioUtterance) -> Value {
+fn clip(slot: &Slot, u: AudioUtterance, parent: Option<usize>) -> Value {
     let (start, end) = interval(slot, &u);
     match u.kind() {
         UtteranceKind::Command => assert!(u.parakeet_shadow_text.is_empty()),
+        UtteranceKind::FollowUp => {
+            assert!(parent.is_some() && u.parakeet_shadow_text.is_empty());
+            assert_eq!(u.wake_score, 0.);
+            assert!(!u.uncontested_wake && !u.ambiguous_source);
+        }
         UtteranceKind::MultiRateWake => {
+            assert!(parent.is_none());
             assert!(u.parakeet_shadow_text == format!("synthetic {start} {end}"))
         }
         _ => panic!("unexpected kind"),
     }
-    assert!(u.follow_up_of.is_empty());
+    assert_eq!(u.follow_up_of.is_empty(), parent.is_none());
     json!({
         "start":start, "end":end, "matches":1,
+        "parent":parent,
         "kind":u.kind, "score":u.wake_score, "rms":u.rms,
         "solo":u.uncontested_wake, "ambiguous":u.ambiguous_source,
         "leading_speech_cut":u.leading_speech_cut,
     })
+}
+
+// The worker pool has exactly one thread. After the final additional_score
+// a blocking fence cannot run until that inference job has returned. Poll
+// processing and publication together on this thread, even if no wake
+// counter can reveal a pending FollowUp. The verifier alone is asynchronous.
+fn replay(f: impl std::future::Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(f);
 }
 
 async fn run(slot: Arc<Slot>, enabled: bool) -> Value {
@@ -169,18 +189,34 @@ async fn run(slot: Arc<Slot>, enabled: bool) -> Value {
     } else {
         pipe
     };
-    let worker = tokio::spawn(pipe.run(
+    let worker = tokio::task::unconstrained(pipe.run(
         service.clone(),
         Arc::new(SharedShadow::new(Observer(slot.clone()))),
         shutdown,
     ));
+    tokio::pin!(worker);
+    let mut fenced = false;
     let mut clips = vec![];
     let mut settled = false;
-    let mut followups = 0;
-    let mut parents = std::collections::HashSet::new();
+    let mut replies = vec![];
+    let mut lineage = delivery::Lineage::default();
     let mut disputed_since = None;
     let counts = loop {
-        assert!(!worker.is_finished(), "early shutdown");
+        if !fenced && complete.iter().all(|v| v.load(Ordering::Acquire) == frames) {
+            tokio::task::spawn_blocking(|| {}).await.unwrap();
+            fenced = true;
+            // join! may poll the publisher before the processor. Poll it
+            // again after the last frame can have entered the queue.
+            for _ in 0..2 {
+                assert!(
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(
+                        std::future::Future::poll(worker.as_mut(), cx).is_pending()
+                    ))
+                    .await,
+                    "early shutdown"
+                );
+            }
+        }
         let state = service
             .get_microphones(Request::new(Empty {}))
             .await
@@ -189,16 +225,16 @@ async fn run(slot: Arc<Slot>, enabled: bool) -> Value {
         if let Some(r) = state.microphones.first() {
             assert_eq!(r.recoveries, 0);
             if let Some(w) = r.wake {
-                let complete = r.frames_captured as usize == frames
-                    && complete.iter().all(|v| v.load(Ordering::Acquire) == frames)
+                assert!(w.published <= w.selected);
+                let complete = fenced
+                    && r.frames_captured as usize == frames
                     && w.selected <= w.published + w.dropped
                     && w.published as usize == clips.len();
                 // A drop can precede selection. Allow a final verification
                 // (1.8 s) and quiet proof (1.5 s) to finish when in doubt.
                 // A publication of either kind must have been selected.
                 let done = if complete && w.selected > w.published {
-                    disputed_since.get_or_insert_with(Instant::now).elapsed()
-                        >= Duration::from_millis(3500)
+                    delivery::settled(&mut disputed_since, &w, Instant::now())
                 } else {
                     disputed_since = None;
                     complete && w.selected == w.published
@@ -210,27 +246,25 @@ async fn run(slot: Arc<Slot>, enabled: bool) -> Value {
             }
         }
         tokio::select! {
+            biased;
+            _=&mut worker=>panic!("early shutdown"),
             event=events.next()=>{
                 let u=event.unwrap().unwrap();
+                let parent=lineage.observe(&u,clips.len());
                 if u.kind()==UtteranceKind::FollowUp{
-                    assert!(!u.follow_up_of.is_empty() && parents.remove(&u.follow_up_of));
-                    assert!(u.parakeet_shadow_text.is_empty());
-                    interval(&slot,&u);
-                    followups+=1;
+                    replies.push(clip(&slot,u,parent));
                 }
                 else {
-                    if u.kind()==UtteranceKind::Command{
-                        assert!(!u.utterance_id.is_empty() && parents.insert(u.utterance_id.clone()));
-                    }
-                    clips.push(clip(&slot,u));
+                    clips.push(clip(&slot,u,parent));
                 }
+                disputed_since=None;
                 settled=false;
             }
             _=tokio::time::sleep(Duration::from_millis(2))=>{}
         }
     };
     stop.send_replace(true);
-    worker.await.unwrap().unwrap();
+    worker.await.unwrap();
     assert!(complete.iter().all(|v| v.load(Ordering::Acquire) == frames));
     assert!(events.next().now_or_never().is_none(), "late delivery");
     let after = service
@@ -248,7 +282,7 @@ async fn run(slot: Arc<Slot>, enabled: bool) -> Value {
         w.guard_normal_frames + w.guard_strict_frames + w.guard_cooldown_frames
     };
     assert_eq!(guard_total(closed), frames as u64);
-    assert!(guard_total(closed) - guard_total(counts) <= 1);
+    delivery::check_guard(&counts, &closed);
     let voice = closed.guard_normal_voice_frames
         + closed.guard_strict_voice_frames
         + closed.guard_cooldown_voice_frames;
@@ -268,38 +302,41 @@ async fn run(slot: Arc<Slot>, enabled: bool) -> Value {
         "enabled":enabled,
         "detected":counts.detected, "selected":counts.selected, "published":counts.published,
         "dropped":counts.dropped,"no_speech":counts.no_speech, "incomplete":counts.incomplete,
-        "guard":counts.guard_blocked_frames,"followups":followups,"clips":clips,
+        "guard":counts.guard_blocked_frames,"followups":replies.len(),"clips":clips,"replies":replies,
     })
 }
 
-#[tokio::test]
+#[path = "frozen_levels/delivery.rs"]
+mod delivery;
+
+#[test]
 #[ignore = "LP154: sealed synthetic FT97 stream only"]
-async fn frozen_bank() {
-    let order = match std::env::var("NEXA_LP154_ORDER").as_deref() {
-        Ok("ab") => [false, true],
-        Ok("ba") => [true, false],
+fn frozen_bank() {
+    let name = std::env::var("NEXA_LP154_ORDER").unwrap();
+    let order = match name.as_str() {
+        "ab" => [false, true],
+        "ba" => [true, false],
         _ => panic!("missing LP154 order"),
     };
     let (bytes, receipt) = protocol::verified(std::io::stdin().lock()).unwrap();
     let mut input = bytes.as_slice();
-    println!(
-        "\nLP154 SOURCE {receipt} {}",
-        std::env::var("NEXA_LP154_ORDER").unwrap()
-    );
-    let mut bank = Bank::open(&mut input).unwrap();
-    let mut n = 0;
-    while let Some(slot) = bank.next(&mut input).unwrap() {
-        let mut arms = vec![];
-        for enabled in order {
-            let result = tokio::time::timeout(Duration::from_secs(15), run(slot.clone(), enabled))
-                .await
-                .unwrap();
-            arms.push(result);
+    println!("\nLP154 SOURCE {receipt} {name}");
+    replay(async {
+        let mut bank = Bank::open(&mut input).unwrap();
+        let mut n = 0;
+        while let Some(slot) = bank.next(&mut input).unwrap() {
+            let mut arms = vec![];
+            for enabled in order {
+                let result =
+                    tokio::time::timeout(Duration::from_secs(15), run(slot.clone(), enabled))
+                        .await
+                        .unwrap();
+                arms.push(result);
+            }
+            let row = json!({"i":slot.index,"bytes_sha256":slot.seal,"frames":slot.scores.len(),"arms":arms});
+            println!("\nLP154 {row}");
+            n += 1;
         }
-        let row =
-            json!({"i":slot.index,"bytes_sha256":slot.seal,"frames":slot.scores.len(),"arms":arms});
-        println!("\nLP154 {row}");
-        n += 1;
-    }
-    println!("LP154 END {n}");
+        println!("LP154 END {n}");
+    });
 }
