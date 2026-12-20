@@ -34,6 +34,8 @@ mod late_prefix;
 mod onset_debt;
 #[path = "room_pipeline/playback.rs"]
 mod playback;
+#[path = "room_pipeline/primary_boundary.rs"]
+mod primary_boundary;
 #[path = "room_pipeline/primary_peak.rs"]
 mod primary_peak;
 #[path = "room_pipeline/publication.rs"]
