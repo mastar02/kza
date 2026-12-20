@@ -6,6 +6,8 @@ use super::*;
 mod cut_follow_window;
 #[path = "channels/grant_prefix.rs"]
 mod grant_prefix;
+#[path = "channels/quiet_context.rs"]
+mod quiet_context;
 
 struct StereoSource {
     active: usize,

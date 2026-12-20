@@ -171,10 +171,15 @@ VF107_INVENTORY = "290ebdf3d41d10677a807300051dcf64b1fe2f2544c32bd13be4ae534c99b
 # 539596fa changes only primary_handoff_tests and its new HF128 child in
 # HF6's scope. This binds these inputs, not unrelated tests or the checkout.
 HF135_INVENTORY = "2ca12ef68a6ce083fe59118b5ba0208594197602e732d9a8b7536d35b1e7b01f"
+# Combine 539596fa and 235a100b. LP131 with the old handoff tests, including
+# the interim tree before LP134, is not an accepted standalone inventory.
+LP131_RUNTIME = "02af3f1237ffdc7d43b63ef97681efc829869e43299a4935ce9c4a20a33c1560"
+HF135_LP_INVENTORY = "ea49f06d51bd59a2d109e6cb1ae439a0a86cf75c3661c567f1225e85e148f632"
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
     HF81_RUNTIME: (HF81_INVENTORY, HF84_INVENTORY),
     VF107_RUNTIME: (VF107_INVENTORY, HF135_INVENTORY),
+    LP131_RUNTIME: (HF135_LP_INVENTORY,),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -240,13 +245,39 @@ def _bind_handoff(base, baseline):
         return
     module = folder / "hf128.rs"
     require(
-        baseline.get("crates/nexa-audiod/src/runtime.rs") == VF107_RUNTIME
+        baseline.get("crates/nexa-audiod/src/runtime.rs")
+        in (VF107_RUNTIME, LP131_RUNTIME)
         and not folder.parent.is_symlink()
         and folder.is_dir()
         and set(folder.iterdir()) == {module},
         "hf6_raw",
     )
     baseline[module.relative_to(exp.ROOT).as_posix()] = _raw_pin(module)
+
+
+def _bind_quiet(base, baseline):
+    module = base / "runtime/quiet_context.rs"
+    folder = module.with_suffix("")
+    if baseline.get("crates/nexa-audiod/src/runtime.rs") != LP131_RUNTIME:
+        require(
+            all(not p.exists() and not p.is_symlink() for p in (module, folder)),
+            "hf6_raw",
+        )
+        return
+
+    # A digest of runtime.rs alone would also admit the pre-ticket revision.
+    # Close each level before descending. Do not follow directory links.
+    require(not module.parent.is_symlink(), "hf6_raw")
+    tests = folder / "tests"
+    for path, names in ((folder, {"tests.rs", "tests"}), (tests, {"tickets.rs"})):
+        require(
+            not path.is_symlink()
+            and path.is_dir()
+            and {p.name for p in path.iterdir()} == names,
+            "hf6_raw",
+        )
+    for path in (module, folder / "tests.rs", tests / "tickets.rs"):
+        baseline[path.relative_to(exp.ROOT).as_posix()] = _raw_pin(path)
 
 
 def _bind_capped(base, baseline, after_cut, *, hf65):
@@ -334,6 +365,7 @@ def _source():
     else:
         require(signature in BASES, "hf6_hf5")
     _bind_handoff(base, baseline)
+    _bind_quiet(base, baseline)
     if signature in (CAPPED_BASE, HF65_BASE):
         revision = baseline["crates/nexa-audiod/src/runtime.rs"]
         _bind_capped(

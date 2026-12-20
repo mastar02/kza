@@ -50,6 +50,7 @@ mod primary_continuity;
 mod primary_handoff_tests;
 #[cfg(test)]
 mod probe_queue;
+mod quiet_context;
 pub(crate) mod reset;
 #[cfg(feature = "voice-lab")]
 pub use lab_probe::LabProbeRearm;
@@ -573,6 +574,7 @@ struct RoomProcessor<V, W> {
     room: MicrophoneRoomStatus,
     inference: Arc<Mutex<(V, W)>>,
     wake_threshold: f32,
+    quiet_context: bool,
     #[cfg(feature = "voice-lab")]
     lab_settle_ms: u64,
     #[cfg(feature = "voice-lab")]
@@ -609,6 +611,7 @@ where
                 },
                 inference: Arc::new(Mutex::new((vad, wake))),
                 wake_threshold,
+                quiet_context: false,
                 #[cfg(feature = "voice-lab")]
                 lab_settle_ms: 0,
                 #[cfg(feature = "voice-lab")]
@@ -629,7 +632,18 @@ where
     #[cfg(feature = "voice-lab")]
     #[must_use]
     pub fn with_lab_late_prefix(mut self) -> Self {
+        assert!(!self.processor.quiet_context);
         self.processor.lab_late_prefix = true;
+        self
+    }
+
+    /// LP131. Add a verified quiet lead only to the completed winner.
+    /// The experiment is opt-in. The daemon does not enable it.
+    #[must_use]
+    pub fn with_quiet_context(mut self) -> Self {
+        #[cfg(feature = "voice-lab")]
+        assert!(!self.processor.lab_late_prefix);
+        self.processor.quiet_context = true;
         self
     }
 
@@ -1539,6 +1553,7 @@ struct Recording {
     lab_outstanding: Option<Arc<()>>,
     #[cfg(feature = "voice-lab")]
     lab_margin: Option<Box<late_prefix::Margin>>,
+    quiet_lead: Option<Box<quiet_context::Lead>>,
     time: u64,
     sample_span: Option<(AmbientStamp, FrameOrigin)>,
     channels: Option<channel_comparison::Totals>,
@@ -1573,6 +1588,7 @@ impl Recording {
             lab_outstanding: None,
             #[cfg(feature = "voice-lab")]
             lab_margin: None,
+            quiet_lead: None,
             time: unix_ms(),
             sample_span: None,
             channels: Some(channel_comparison::Totals::default()),
@@ -1589,6 +1605,9 @@ impl Recording {
     // Track the whole capture, including the prefix excluded from RMS. A
     // missing stamp, even on a later trimmed tail, rules out review.
     fn append_stamped(&mut self, samples: &[f32], mut origin: Option<FrameOrigin>) {
+        if let Some(lead) = self.quiet_lead.as_mut() {
+            lead.account(origin, samples.len());
+        }
         #[cfg(feature = "voice-lab")]
         if let Some(margin) = self.lab_margin.as_mut()
             && origin
@@ -2229,6 +2248,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         room,
         inference,
         wake_threshold,
+        quiet_context,
         #[cfg(feature = "voice-lab")]
         lab_settle_ms,
         #[cfg(feature = "voice-lab")]
@@ -2278,6 +2298,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
     let mut incomplete = incomplete::Boundary::default();
     let mut onset = onset_debt::Tracker::default();
+    let mut evidence = quiet_context.then(quiet_context::History::default);
     #[cfg(feature = "voice-lab")]
     let mut margin = lab_late_prefix.then(late_prefix::History::default);
     let mut standby: Option<(PendingWake, Recording)> = None;
@@ -2326,6 +2347,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         stamp.channels = None;
                     }
                     if let Some((_, clip, _)) = &mut current {
+                        if let Some(lead) = &mut clip.quiet_lead {
+                            lead.invalidate_review();
+                        }
                         #[cfg(feature = "voice-lab")]
                         { clip.lab_margin = None; }
                         clip.channels = None;
@@ -2399,6 +2423,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             current = None;
             provisional = None;
             standby = None;
+            if let Some(history) = &mut evidence {
+                *history = quiet_context::History::default();
+            }
             secondary = SecondaryWake::default();
             continuation = None;
             non_wake = None;
@@ -2661,6 +2688,35 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 recording.lab_margin = None;
             }
         }
+        if let Some(history) = &mut evidence {
+            let clear = !speaking
+                && playback.as_ref().is_none_or(|p| p.reference.is_none())
+                && !follow_up_window_open
+                && !follow_up_segment_active
+                && interrupted.stream.is_none()
+                && interrupted.frames.is_empty()
+                && provisional.is_none()
+                && standby.is_none()
+                && secondary.pending.is_none()
+                && delivered.0.load(Ordering::Acquire) == 0
+                && !onset.active();
+            if !history.observe(
+                ambient_clock.frame,
+                // A blocked inference can age an entire batch after W0.
+                // Its arrival is independent of any review subscription.
+                queued_at.filter(|at| {
+                    clear
+                        && now
+                            .checked_duration_since(*at)
+                            .is_some_and(|age| age <= FRAME_TIMEOUT)
+                }),
+                speech,
+                rms,
+            ) && let Some((_, recording, _)) = &mut current
+            {
+                recording.quiet_lead = None;
+            }
+        }
         // Passive LP3 evidence only. Sample exclusions before a new primary
         // can retire a provisional recording or consume a delivery receipt.
         let onset_level = if onset.active() || score >= *wake_threshold {
@@ -2909,6 +2965,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 if let Some(hold) = reserve {
                     // Observe from the original endpoint, not from the later rescue.
                     tails.begin(recording.id);
+                    recording.quiet_lead = None;
                     #[cfg(feature = "voice-lab")]
                     {
                         recording.lab_margin = None;
@@ -2933,6 +2990,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         service.record_wake(&room.room_id, WakeEvent::Selected);
                         guard.record(now, CaptureOutcome::Accepted);
                         onset_debt::mark(&mut recording, cut);
+                        // Arbitration, LP3 and the endpoint used the original
+                        // 15 frames. Both readers now see the same single clip.
+                        if let Some(lead) = recording.quiet_lead.take() {
+                            lead.commit(&mut recording);
+                        }
                         // Brain vetoes a cropped prefix even with two matching
                         // transcripts. It cannot be a parent. Check the final
                         // cut (including a lost onset or a disputed tail)
@@ -3080,6 +3142,22 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 let kept = preroll.len() - start;
                 recording.leading_speech_cut = prefix_guard.clipped_speech(kept);
                 recording.disputed_tail_cut = disputed.clipped_tail(kept);
+                if let Some(history) = evidence.as_ref()
+                    && kept == WAKE_PREROLL_FRAMES
+                    && !recording.clipped_prefix()
+                    && secondary.submitted_through.is_none_or(|end| {
+                        ambient_clock.frame.saturating_sub(preroll.len() as u64) > end
+                    })
+                {
+                    recording.quiet_lead = history.prepare(
+                        &preroll,
+                        &ambient_clock,
+                        origin,
+                        prefix_guard,
+                        disputed,
+                        registration.is_some(),
+                    );
+                }
                 #[cfg(feature = "voice-lab")]
                 if let Some(history) = &margin
                     && !recording.clipped_prefix()
