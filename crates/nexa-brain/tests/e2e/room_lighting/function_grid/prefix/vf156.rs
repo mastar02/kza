@@ -425,3 +425,44 @@ async fn a_spoken_withdrawal_takes_precedence_over_the_percentage() -> Result {
     }
     Ok(())
 }
+
+const REMOVABLE: &[(&str, &str)] = &[
+    ("exclaimed", "¡Nexa! Poné la luz al 40 por ciento."),
+    ("bare", "Nexa! Poné la luz al 40%."),
+    ("inner", "¡Nexa! ¡Poné la luz al 40%!"),
+    ("beneficiary", "Nexa… bajame el brillo de la luz al 40%."),
+    (
+        "preposed",
+        "¿Nexa? Poneme al cuarenta por ciento el brillo de la luz.",
+    ),
+];
+
+#[tokio::test]
+async fn an_explicit_percentage_retraction_never_enters_chat() -> Result {
+    for &(label, prefix) in REMOVABLE {
+        for suffix in ["Cancelá.", "Mejor no."] {
+            check(label, &format!("{prefix} {suffix}"), Primary, Withdrawn).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_final_prohibition_or_report_still_hits_its_earlier_veto() -> Result {
+    for &(label, prefix) in REMOVABLE {
+        check(
+            label,
+            &format!("{prefix} No lo hagas."),
+            Primary,
+            Veto("non_immediate:negation"),
+        )
+        .await?;
+    }
+    check(
+        "reported",
+        "¡Nexa! Me dijo «poné la luz al 40 por ciento». Cancelá.",
+        Primary,
+        Veto("non_immediate:report_of_speech"),
+    )
+    .await
+}
