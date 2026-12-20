@@ -105,7 +105,11 @@ def test_reject_missing_crossed_or_rewritten_inputs_before_routing(study, fault)
     elif fault == "identical":
         t.files[-1].write_bytes(t.files[0].read_bytes())
     elif fault == "swap":
-        t.pins.reverse()
+        a, b = t.files[:2]
+        x, y = a.read_bytes(), b.read_bytes()
+        a.write_bytes(y)
+        b.write_bytes(x)
+        t.pins[:2] = t.pins[:2][::-1]
     elif fault == "forged":
         raw = t.files[-1].read_bytes()
         t.files[-1].write_bytes(raw + b" ")
@@ -127,7 +131,7 @@ def test_reject_missing_crossed_or_rewritten_inputs_before_routing(study, fault)
         t.args = (*t.args[:2], "../vd86", *t.args[3:])
     elif fault == "receipt":
         (t.root / "ft97-vd86" / reader.ft97.SUMMARY).write_bytes(b"other")
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match="^wt102r_binding$" if fault == "swap" else None):
         report.run(*t.args, t.pins)
     assert not t.calls and not t.path.exists()
 
@@ -149,16 +153,14 @@ def test_drift_during_scoring_never_seals_partial_comparison(study, monkeypatch,
             tmp.write_bytes(f.read_bytes())
             tmp.chmod(0o600)
             tmp.replace(f)
-        if fault == "word":
-            args[-1]["forward"]["base"][0]["text"] = "other"
-        if fault == "receipt":
-            rows.clear()
         return rows
 
-    readback = reader.readback
+    readback = report._tapes
+    observe = report.observer.observe
 
     def bind(*args):
-        stamp, rows, telemetry = readback(*args)
+        stamp, rows, samples = readback(*args)
+        telemetry = samples["forward"]["base"]
         if fault in ("vram", "load"):
             real = report.costs.report
 
@@ -170,11 +172,22 @@ def test_drift_during_scoring_never_seals_partial_comparison(study, monkeypatch,
                 return real(*a)
 
             monkeypatch.setattr(report.costs, "report", touched)
-        return stamp, rows, telemetry
+        return stamp, rows, samples
 
-    monkeypatch.setattr(reader, "readback", bind)
+    def after_observation(*args):
+        cells = observe(*args)
+        if fault == "receipt":
+            args[-1].clear()
+        if fault == "word":
+            args[-2]["forward"]["base"][0]["text"] = "other"
+        return cells
+
+    monkeypatch.setattr(report, "_tapes", bind)
+    monkeypatch.setattr(report.observer, "observe", after_observation)
     monkeypatch.setattr(report.link, "inspect", change)
-    with pytest.raises(Invalid):
+    with pytest.raises(
+        Invalid, match="^ac7_seal$" if fault == "tape" else "^wt102u_drift$"
+    ):
         report.run(*t.args, t.pins)
     assert t.calls and not t.path.exists()
 
@@ -183,4 +196,26 @@ def test_bad_pin_cli_silent(study, capsys):
     t = study
     assert report.main([*map(str, t.args), *t.pins, "--verify", "private detail"]) == 1
     assert capsys.readouterr() == ("", "wt102u_invalid\n")
+    assert not t.calls and not t.path.exists()
+
+
+@pytest.mark.parametrize("field", list(reader.FLAGS))
+def test_scope_must_use_real_booleans(study, monkeypatch, field):
+    t = study
+    monkeypatch.setitem(reader.FLAGS, field, int(reader.FLAGS[field]))
+    with pytest.raises(Invalid, match="^wt102u_scope$"):
+        report.run(*t.args, t.pins)
+    assert not t.calls and not t.path.exists()
+
+
+def test_pinned_router_and_tapes_cannot_come_from_different_checkouts(
+    study, monkeypatch
+):
+    t = study
+    target = report.link.route.router._target
+    monkeypatch.setattr(
+        report.link.route.router, "_target", lambda *a: ("c" * 40, target(*a)[1])
+    )
+    with pytest.raises(Invalid, match="^wt102u_target$"):
+        report.run(*t.args, t.pins)
     assert not t.calls and not t.path.exists()

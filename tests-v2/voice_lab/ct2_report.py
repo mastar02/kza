@@ -46,6 +46,19 @@ def _proof(tapes, telemetry, pins):
 
 
 def _restore(root, binary, suite, baseline, exported, pins):
+    require(
+        read.FLAGS["synthetic_only"] is True
+        and all(
+            read.FLAGS[k] is False
+            for k in (
+                "independent_validation",
+                "physical_actions_measured",
+                "production_authorized_by_report",
+                "eos_observed",
+            )
+        ),
+        "wt102u_scope",
+    )
     require(read.export.run(root, verify=exported) == exported, "wt102u_model")
     scope, columns, data = read.inventory(root, suite, baseline, exported)
     slots, pcm, layout, overlap = data
