@@ -31,6 +31,7 @@ import prompt_reference as prompt
 # These pins bind receipts to builds verified outside this reader.
 CANDIDATES = {
     "96b0f0c69990ec072072ddc8bed7b7758a06dc02": "b3a81ae61537f0e5ba9a066c6505c0e88bf275177e554e86c6fe6a1a8c684aa7",
+    "e621f686a1ba7efd2f876273fa87f845d45a4835": "95f11c5a5231aa78f5003fe350aa2be4b48df0c93e91ad87e3e9c35122086a6c",
     # LP150 only changes when the primary can preserve its initial frames.
     # The integrated builds and both capture experiments use PJ87 replies.
     "f0163b1617379464cccf6c6c9e673d3cba31d431": "7442d1ea58f8d0f0214d3fa849f6e75c474424524e73da472280193558b4b26b",
