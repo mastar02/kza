@@ -11,6 +11,7 @@ const BASE: usize = W0 - 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
+    Original,
     Quiet,
     Adjacent,
     Renew,
@@ -106,23 +107,26 @@ async fn kept(active: usize, case: Case, first: usize, body: usize) -> usize {
         resume: wait,
     };
     let (capture, mut observed) = mpsc::unbounded_channel();
-    let worker = tokio::spawn(
-        RoomPipeline::new(
-            &RoomDefinition {
-                mic_channel: active as u8,
-                ..room("escritorio")
-            },
-            StereoSource { active, blocks },
-            Detector,
-            wake,
-            0.4,
-        )
-        .run(
-            service.clone(),
-            Arc::new(SharedShadow::new(Tap(capture))),
-            shutdown,
-        ),
+    let pipe = RoomPipeline::new(
+        &RoomDefinition {
+            mic_channel: active as u8,
+            ..room("escritorio")
+        },
+        StereoSource { active, blocks },
+        Detector,
+        wake,
+        0.4,
     );
+    let pipe = if case == Case::Original {
+        pipe
+    } else {
+        pipe.with_quiet_context()
+    };
+    let worker = tokio::spawn(pipe.run(
+        service.clone(),
+        Arc::new(SharedShadow::new(Tap(capture))),
+        shutdown,
+    ));
     for (i, &pair) in pairs.iter().enumerate().skip(skip) {
         tx.send((pair, 1)).await.unwrap();
         if case == Case::Renew && i == W0 + 4 {
@@ -213,6 +217,7 @@ async fn quiet_prefix_reaches_shadow_and_both_subscribers_at_the_fifty_frame_lim
 async fn ineligible_onsets_and_over_budget_commands_keep_the_original_boundary() {
     tokio::time::timeout(Duration::from_secs(5), async {
         for (case, first, body) in [
+            (Case::Original, BASE, 23),
             (Case::Isolated, BASE, 23),
             (Case::Zero, BASE, 23),
             (Case::BrokenRun, BASE, 23),
