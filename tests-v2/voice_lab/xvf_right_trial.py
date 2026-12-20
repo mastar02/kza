@@ -5,7 +5,7 @@ supply the reviewed room configuration and watch_audio module, monitor the
 permission to review, and verify the original settings again afterwards.
 """
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import math
 import time
 
@@ -82,15 +82,14 @@ def device(rooms, room):
 
     backend = libusb1.get_backend()
     _need(backend is not None)
-    unit = _bind(
-        rooms,
-        room,
-        core.find(idVendor=0x2886, idProduct=0x001A, find_all=True, backend=backend),
-    )
-    try:
-        yield unit
-    finally:
-        util.dispose_resources(unit)
+    with ExitStack() as release:
+        devices = []
+        for candidate in core.find(
+            idVendor=0x2886, idProduct=0x001A, find_all=True, backend=backend
+        ):
+            release.callback(util.dispose_resources, candidate)
+            devices.append(candidate)
+        yield _bind(rooms, room, devices)
 
 
 def _read(dev, key):
@@ -183,8 +182,8 @@ def _capture(watch, payload, previous, uptime):
             name in _ROOMS
             and name not in active
             and metrics["state"] == 2
-            and not metrics["stale"]
-            and not metrics["bad"]
+            and metrics["stale"] is False
+            and metrics["bad"] is False
             and type(age) is int
             and 0 <= age < 2000
             and type(frames) is int
@@ -197,6 +196,7 @@ def _capture(watch, payload, previous, uptime):
             faults["clipping"],
             faults["frozen"],
         )
+        _need(all(type(x) is int and 0 <= x < 2**64 for x in stamp))
         since = uptime
         if previous is not None:
             old, seen, before = previous[name]
@@ -222,7 +222,15 @@ def _probe(watch, audio, room, gaps=None):
         uptime, state, counts, _ = watch.service_info(
             watch.fields(msg), b"nexa-audiod", _HEALTH
         )
-        _need(state == 1 and uptime > 0)
+        _need(
+            type(state) is int
+            and state == 1
+            and type(uptime) is int
+            and 0 < uptime < 2**64
+            and type(counts) is dict
+            and counts.keys() == set(_HEALTH)
+            and all(type(x) is int and 0 <= x < 2**64 for x in counts.values())
+        )
         if previous is not None:
             _need(uptime >= previous[0] and counts == previous[1])
         capture = _capture(
@@ -265,7 +273,8 @@ def _observe(
                     _read(dev, _RIGHT) == route
                     and _read(dev, "AUDIO_MGR_OP_L") == (8, 0)
                 )
-                _unmuted(dev)
+            # Hardware mute is sampled, not latched. Check at every poll.
+            _unmuted(dev)
             current = fetch()
             elapsed = now() - start
             _need(math.isfinite(elapsed) and 0 <= elapsed)
@@ -323,8 +332,8 @@ def measure(watch, audio, rooms, room, profile, blocks, guard):
         _unmuted(dev)
         check()
     return dict(
-        schema="xvf-right-hf110-v3",
-        other_room_unavailable_polls=missing,
+        schema="xvf-right-hf110-v4",
+        other_room_unavailable_polls=sum(missing.values()),
         room=room,
         profile=profile,
         blocks=blocks,

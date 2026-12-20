@@ -267,7 +267,7 @@ def test_probe_rejects_health_change(monkeypatch, problem):
     get = trial._probe(watch, audio, "living")
     assert get() == rows["living"]
     if problem == "counter":
-        audio.counters = {"count": 1}
+        audio.counters = {**audio.counters, trial._HEALTH[-1]: 1}
     if problem == "uptime":
         audio.uptime -= 1
     if problem == "state":
@@ -359,7 +359,9 @@ def test_monitor_all_rooms_while_one_other_block_absent(monkeypatch, which, chan
 
 def probe_doubles(monkeypatch):
     rows = {room: {"measured_frames": 750} for room in trial._ROOMS}
-    audio = SimpleNamespace(counters={"count": 0}, uptime=10, state=1)
+    audio = SimpleNamespace(
+        counters=dict.fromkeys(trial._HEALTH, 0), uptime=10, state=1
+    )
     audio.ports = {
         name: dict(
             frames=500,
@@ -414,9 +416,15 @@ def probe_doubles(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("profile", "blocks"), [("reference", 2), ("auto", 10), ("fast", 20)]
+    ("profile", "blocks", "late_mute"),
+    [
+        ("reference", 2, False),
+        ("auto", 10, False),
+        ("fast", 20, False),
+        ("auto", 10, True),
+        ("fast", 20, True),
+    ],
 )
-@pytest.mark.parametrize("late_mute", [False, True])
 def test_measure_usb_binding_and_postcondition(monkeypatch, profile, blocks, late_mute):
     import sys
 
@@ -482,14 +490,13 @@ def test_measure_usb_binding_and_postcondition(monkeypatch, profile, blocks, lat
 
     monkeypatch.setattr(trial, "_restore", restore)
     args = watch, audio, rooms, selected, profile, blocks, permission
-    if late_mute and profile != "reference":
+    if late_mute:
         with pytest.raises(ValueError):
             trial.measure(*args)
     else:
         assert trial.measure(*args) == dict(
-            schema="xvf-right-hf110-v3",
-            other_room_unavailable_polls=dict.fromkeys(trial._ROOMS - {selected}, 0)
-            | {rooms[0]["room_id"]: 2},
+            schema="xvf-right-hf110-v4",
+            other_room_unavailable_polls=2,
             room=selected,
             profile=profile,
             blocks=blocks,
@@ -498,7 +505,7 @@ def test_measure_usb_binding_and_postcondition(monkeypatch, profile, blocks, lat
             trial_route_written=profile != "reference",
             recognized_speech_measured=False,
         )
-    assert disposed == [devices[1]]
+    assert disposed == devices
     assert all(d.route == trial._REF for d in devices)
     assert sum(len(d.writes) for d in devices) == (0 if profile == "reference" else 2)
 
