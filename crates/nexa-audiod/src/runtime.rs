@@ -429,9 +429,10 @@ impl<S: ShadowStt + 'static> SharedShadow<S> {
         mut gate: CaptureGate,
         epoch: u64,
         recording: Recording,
+        deadline: Option<tokio::time::Instant>,
         submitted: &mut bool,
     ) -> Result<Option<ShadowResult>, ShadowFailure> {
-        let verify = recording.kind == UtteranceKind::MultiRateWake;
+        let verify = deadline.is_some();
         if !self.enabled || (self.additional_only && !verify) {
             if gate.epoch() != Some(epoch) {
                 return Ok(None);
@@ -451,14 +452,30 @@ impl<S: ShadowStt + 'static> SharedShadow<S> {
             permit = Arc::clone(&self.permit).acquire_owned() =>
                 permit.map_err(|_| ShadowFailure::PermitClosed)?,
         };
-        // The worker budget includes dispatch, lock acquisition and inference.
-        // Once spawned it keeps the permit even if the waiter is cancelled.
+        if deadline.is_some_and(|until| tokio::time::Instant::now() >= until) {
+            return Err(ShadowFailure::PermitTimeout);
+        }
+        // Only the waiter owns this ticket. Dropping it (e.g. next turn)
+        // abandons queued verification, but never releases a running worker.
+        let ticket = deadline.map(|_| Arc::new(()));
+        let request = ticket.as_ref().map(Arc::downgrade);
         *submitted = true;
         let model = Arc::clone(&self.model);
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let pending = || {
+                if deadline.is_some_and(|until| tokio::time::Instant::now() >= until) {
+                    return Err(ShadowFailure::WorkerTimeout);
+                }
+                Ok(request
+                    .as_ref()
+                    .is_none_or(|ticket| ticket.upgrade().is_some()))
+            };
+            if !pending()? {
+                return Ok(None);
+            }
             let mut model = model.lock().map_err(|_| ShadowFailure::ModelLock)?;
-            if gate.epoch() != Some(epoch) {
+            if gate.epoch() != Some(epoch) || !pending()? {
                 return Ok(None);
             }
             let started = Instant::now();
@@ -468,7 +485,16 @@ impl<S: ShadowStt + 'static> SharedShadow<S> {
                 const PAD: usize = 4 * FRAME_SAMPLES;
                 let mut padded = vec![0.; recording.samples.len() + 2 * PAD];
                 padded[PAD..PAD + recording.samples.len()].copy_from_slice(&recording.samples);
-                model.transcribe(&padded)
+                // Commit to running only after the model lock and padding.
+                if gate.epoch() != Some(epoch) || !pending()? {
+                    return Ok(None);
+                }
+                let reply = model.transcribe(&padded);
+                // The worker dates the receipt, independent of the next poll.
+                if !pending()? {
+                    return Ok(None);
+                }
+                reply
             } else {
                 model.transcribe(&recording.samples)
             };
@@ -479,8 +505,9 @@ impl<S: ShadowStt + 'static> SharedShadow<S> {
                 latency_ms,
             }))
         })
-        .await
-        .map_err(|_| ShadowFailure::WorkerJoin)?
+        .await;
+        drop(ticket);
+        result.map_err(|_| ShadowFailure::WorkerJoin)?
     }
 
     async fn resolve(
@@ -489,15 +516,16 @@ impl<S: ShadowStt + 'static> SharedShadow<S> {
         epoch: u64,
         recording: Recording,
     ) -> Result<Option<ShadowResult>, ShadowFailure> {
-        let verify = recording.kind == UtteranceKind::MultiRateWake;
+        let deadline = (recording.kind == UtteranceKind::MultiRateWake)
+            .then(|| tokio::time::Instant::now() + Duration::from_millis(1800));
         let mut submitted = false;
-        let job = self.transcribe(gate, epoch, recording, &mut submitted);
-        if !verify {
+        let job = self.transcribe(gate, epoch, recording, deadline, &mut submitted);
+        let Some(until) = deadline else {
             return job.await;
-        }
+        };
         // A single budget covers both phases. Waiting for the quiet proof
         // remains outside the timeout and inside the priority select.
-        let outcome = tokio::time::timeout(Duration::from_millis(1800), job).await;
+        let outcome = tokio::time::timeout_at(until, job).await;
         let Some(result) = outcome.map_err(|_| {
             if submitted {
                 ShadowFailure::WorkerTimeout

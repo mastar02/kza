@@ -196,7 +196,14 @@ async fn simulate(ms: u64, delay: Delay, poll: Poll, rival: Rival, expected: Out
     if cancelled {
         assert_eq!(early, (1, u64::from(expected == Outcome::NextTurn)));
         assert_eq!(calls.load(Ordering::SeqCst), before);
-        assert_eq!(shadow.permit.available_permits(), 0);
+        // The lock holder is external. An expired worker may already have
+        // exited before attempting that lock. In the other two cases the
+        // caller cannot release a permit held by an outstanding job.
+        if delay == Delay::ModelLock {
+            assert!(shadow.model.try_lock().is_err());
+        } else {
+            assert_eq!(shadow.permit.available_permits(), 0);
+        }
         // Lab::replay can finish the room before the blocked job starts.
         if poll != Poll::BeforeReleaseKeepOpen {
             stop.send_replace(true);
