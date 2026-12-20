@@ -1489,7 +1489,21 @@ impl InterruptedSpeech {
         } else {
             self.frames.clear();
         }
-        if self.stopped_at.is_some() && self.paused.len() + self.consecutive == 4 {
+        self.join_pause(self.consecutive);
+    }
+
+    fn on_wake(&mut self, stopped: bool, rms: f32, evidence: Evidence) {
+        // Only a real stop on this stream can complete the three-of-four
+        // proof. The wake itself is not voice. Its PCM is appended once by
+        // the command path, so count the VAD evidence without buffering W0.
+        if stopped && !self.paused.is_empty() && evidence.voiced(rms, frame_duration(FRAME_SAMPLES))
+        {
+            self.join_pause(self.consecutive + 1);
+        }
+    }
+
+    fn join_pause(&mut self, voiced_after_gap: usize) {
+        if self.stopped_at.is_some() && self.paused.len() + voiced_after_gap == 4 {
             self.paused.append(&mut self.frames);
             std::mem::swap(&mut self.frames, &mut self.paused);
         }
@@ -2888,7 +2902,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 }
             }
             interrupted.track(Some(&view.identity), stopped, now);
-            if current.is_none() && !wake {
+            if wake {
+                interrupted.on_wake(stopped, rms, evidence);
+            } else if current.is_none() {
                 interrupted.observe(frame, origin, rms, evidence);
             }
         } else {
@@ -4633,6 +4649,131 @@ mod onset_tests {
         assert!(!held.permits_wake(Some(&first), 0.5747, 0.11));
         held.track(Some(&other), false, now);
         assert!(held.paused.is_empty());
+    }
+
+    #[test]
+    fn coincident_wake_needs_three_voices_one_gap_and_a_matching_stop() {
+        let now = Instant::now();
+        let stream = Arc::new(());
+        let other = Arc::new(());
+        let voice = Evidence {
+            speech: 0.85,
+            floor: 0.002,
+            ..Default::default()
+        };
+        let trigger = Evidence {
+            wake: true,
+            ..voice
+        };
+        let weak = Evidence {
+            speech: 0.85_f32.next_down(),
+            ..trigger
+        };
+        let absent = Evidence {
+            speech: 0.,
+            ..trigger
+        };
+        let echo = Evidence {
+            echo: true,
+            ..trigger
+        };
+        // A loud wake can be admitted without enough VAD for onset recovery.
+        // Conversely, neither the pending run nor its silent placeholder
+        // may lend voice to a marginal wake.
+        for (prior, gaps, observed, stopped, proof, rms, expected) in [
+            (2, 1, &stream, true, trigger, 0.004, 3),
+            (2, 1, &stream, true, weak, 0.004, 0),
+            (2, 1, &stream, true, absent, 0.004, 0),
+            (2, 1, &stream, true, echo, 0.004, 0),
+            (2, 1, &stream, true, trigger, 0.004_f32.next_down(), 0),
+            (1, 1, &stream, true, trigger, 0.004, 0),
+            (2, 2, &stream, true, trigger, 0.004, 0),
+            (2, 1, &other, true, trigger, 0.004, 0),
+            (2, 1, &stream, false, trigger, 0.004, 0),
+        ] {
+            let mut held = InterruptedSpeech::default();
+            held.track(Some(&stream), false, now);
+            for _ in 0..prior {
+                held.observe(&[0.015; FRAME_SAMPLES], None, 0.015, voice);
+            }
+            for _ in 0..gaps {
+                held.observe(&[-0.008; FRAME_SAMPLES], None, 0.008, Evidence::default());
+            }
+            assert!(!held.permits_wake(Some(observed), 0.75, 0.));
+            assert!(held.permits_wake(Some(observed), 0.85, 0.));
+            held.track(Some(observed), stopped, now);
+            held.on_wake(stopped, rms, proof);
+            assert_eq!(held.frames.len(), expected);
+            let mut rec = Recording::new(UtteranceKind::Command, 0.85);
+            assert_eq!(held.prepend(&mut rec, 0), expected);
+            assert_eq!(held.prepend(&mut rec, 0), 0);
+            rec.append_stamped(&[rms; FRAME_SAMPLES], None);
+            assert_eq!(rec.samples.len(), (expected + 1) * FRAME_SAMPLES);
+            if expected != 0 {
+                assert!(rec.samples[..2 * FRAME_SAMPLES].iter().all(|&x| x == 0.015));
+                assert!(
+                    rec.samples[2 * FRAME_SAMPLES..3 * FRAME_SAMPLES]
+                        .iter()
+                        .all(|&x| x == 0.)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coincident_wake_keeps_the_actual_start_and_cannot_repair_a_missing_stamp() {
+        let start = AmbientStamp::now();
+        let stream = Arc::new(());
+        let voice = Evidence {
+            speech: 0.86,
+            floor: 0.002,
+            ..Default::default()
+        };
+        for missing in [None, Some(0), Some(1), Some(2), Some(3)] {
+            let origin = |index| {
+                (missing != Some(index)).then_some(FrameOrigin {
+                    index,
+                    bound: later(start, index * 80),
+                    channels: None,
+                })
+            };
+            let mut held = InterruptedSpeech::default();
+            held.track(Some(&stream), false, start.at);
+            held.observe(&[0.015; FRAME_SAMPLES], origin(0), 0.015, voice);
+            held.observe(
+                &[-0.008; FRAME_SAMPLES],
+                origin(1),
+                0.008,
+                Evidence::default(),
+            );
+            held.observe(&[0.016; FRAME_SAMPLES], origin(2), 0.016, voice);
+            let wake = later(start, 240);
+            held.track(Some(&stream), true, wake.at);
+            held.on_wake(
+                true,
+                0.017,
+                Evidence {
+                    wake: true,
+                    ..voice
+                },
+            );
+            let mut rec = Recording::new(UtteranceKind::Command, 0.75);
+            rec.time = wake.unix_ms;
+            assert_eq!(held.prepend(&mut rec, 0), 3);
+            rec.onset_samples = 3 * FRAME_SAMPLES;
+            rec.append_stamped(&[0.017; FRAME_SAMPLES], origin(3));
+            assert_eq!(
+                rec.audio_start_bound(later(start, 320)),
+                if missing.is_some() {
+                    0
+                } else {
+                    start.source_bound_ms
+                }
+            );
+            assert_eq!(rec.decision_rms(), 0.017);
+            assert!(rec.channels.is_none());
+            assert!(!rec.uncontested_wake);
+        }
     }
 
     #[test]
