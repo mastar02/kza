@@ -7,6 +7,9 @@ use futures_util::FutureExt;
 use nexa_audiod::traits::DisabledShadow;
 use nexa_proto::v1::{AudioUtterance, CommandTailState, WaitForCommandTailRequest};
 
+#[path = "grant_prefix/leader.rs"]
+mod leader;
+
 const W0: usize = 24;
 const END: usize = W0 + 1 + 13; // three voiced frames + ten quiet after W0
 const PERIOD: usize = 320;

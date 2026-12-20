@@ -45,6 +45,8 @@ mod onset_debt;
 mod prefix_time;
 mod primary_continuity;
 #[cfg(test)]
+mod primary_handoff_tests;
+#[cfg(test)]
 mod probe_queue;
 pub(crate) mod reset;
 #[cfg(feature = "voice-lab")]
@@ -1137,6 +1139,7 @@ fn primary_preroll_start(
 /// Seed only the still-open, contiguous portion of a 240 ms voice window.
 /// Different microphone triggers can straddle the same stressed syllable.
 fn voice_lead(
+    clock: &AmbientClock,
     history: &VecDeque<PrerollFrame>,
     start: usize,
     strong: [bool; 2],
@@ -1144,17 +1147,17 @@ fn voice_lead(
     threshold: f32,
 ) -> [f32; 2] {
     let mut result = [0.; 2];
-    let Some(mut next) = at else { return result };
-    for ((pcm, voiced, older), (slot, confirmed)) in history
+    for (offset, ((pcm, voiced, _), (slot, confirmed))) in history
         .range(start..)
         .rev()
         .zip(result.iter_mut().zip(strong).rev())
+        .enumerate()
     {
-        let Some(prev) = older else { break };
         if !voiced
             || !confirmed
-            || prev.index.checked_add(1) != Some(next.index)
-            || !next.bound.accepts(prev.bound)
+            || !clock
+                .primary
+                .through_trigger(history, history.len() - 1 - offset, clock.frame, at)
         {
             break;
         }
@@ -1163,16 +1166,24 @@ fn voice_lead(
             break;
         }
         *slot = rms / threshold;
-        next = *prev;
     }
     result
 }
 
+// Keep the original stamp-only computation as a negative control. Neither
+// channel analysis nor a secondary activation can use the primary clock.
+#[cfg(test)]
 fn late_voice_level(history: &VecDeque<PrerollFrame>, start: usize, quiet: bool) -> f32 {
-    if !quiet
-        || start >= history.len().saturating_sub(WAKE_PREROLL_FRAMES)
-        || !continuous_prefix(history, start)
-    {
+    late_primary_level(history, start, quiet, || continuous_prefix(history, start))
+}
+
+fn late_primary_level(
+    history: &VecDeque<PrerollFrame>,
+    start: usize,
+    quiet: bool,
+    through_trigger: impl FnOnce() -> bool,
+) -> f32 {
+    if !quiet || start >= history.len().saturating_sub(WAKE_PREROLL_FRAMES) || !through_trigger() {
         return 0.;
     }
     recent_voice_level(history)
@@ -2825,11 +2836,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         recording.ambiguous_source = source.ambiguous;
                         service.record_wake(&room.room_id, WakeEvent::Selected);
                         guard.record(now, CaptureOutcome::Accepted);
-                        // A tie can still carry an explicit destination.
-                        // It cannot open a room-local listening window.
-                        continuation =
-                            (!source.ambiguous).then_some((now + *follow_up_window, recording.id));
                         onset_debt::mark(&mut recording, cut);
+                        // Brain vetoes a cropped prefix even with two matching
+                        // transcripts. It cannot be a parent. Check the final
+                        // cut (including a lost onset or a disputed tail)
+                        // before arming a room-local listening window.
+                        continuation = (!source.ambiguous && !recording.clipped_prefix())
+                            .then_some((now + *follow_up_window, recording.id));
                         tokio::select! {
                             biased;
                             _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),
@@ -2926,14 +2939,23 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             });
             // Only a proved late trigger, already past the loud syllable,
             // may bring earlier energy to a normal multi-room election.
-            let voiced_level = late_voice_level(
+            // This can rank the PCM. It does not seed any of the three
+            // strong voice frames required to localize a contested source.
+            let voiced_level = late_primary_level(
                 &preroll,
                 start,
                 !speaking
                     && interrupted.frames.is_empty()
-                    && origin.is_some()
                     && rms < (floor * 1.8).max(0.006)
                     && speech < PREROLL_VAD_THRESHOLD,
+                || {
+                    ambient_clock.primary.through_trigger(
+                        &preroll,
+                        start,
+                        ambient_clock.frame,
+                        origin,
+                    )
+                },
             );
             let preroll_voiced_frames = preroll
                 .range(boundary..)
@@ -3015,6 +3037,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             recording.onset_samples = (interruption_frames + boundary - start) * FRAME_SAMPLES;
             let lead = if !speaking && interruption_frames == 0 && !recording.leading_speech_cut {
                 voice_lead(
+                    &ambient_clock,
                     &preroll,
                     start,
                     strong_lead,
@@ -3809,6 +3832,12 @@ mod onset_tests {
             ([0.125; FRAME_SAMPLES], true, at(2)),
             ([0.25; FRAME_SAMPLES], true, at(3)),
         ]);
+        let (_, demand) = watch::channel(AmbientDemand::for_test(1));
+        let mut clock = AmbientClock::new(demand);
+        clock.frame = 4;
+        let voice_lead = |history: &VecDeque<_>, start, strong, at, threshold| {
+            super::voice_lead(&clock, history, start, strong, at, threshold)
+        };
         let lead = |h: &VecDeque<_>| voice_lead(h, 0, [true; 2], at(4), 0.0625);
         assert_eq!(lead(&history), [2., 4.]);
         assert_eq!(voice_lead(&history, 3, [true; 2], at(4), 0.0625), [0.; 2]);

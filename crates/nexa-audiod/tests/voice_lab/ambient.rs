@@ -20,6 +20,9 @@ use super::{
     init_cpu, probe_input,
 };
 
+#[path = "after_cut.rs"]
+pub(super) mod after_cut;
+
 const WAVES: usize = 360;
 const MANIFEST: &str = "5930dbdbfdc5f50a59f46c4714118ee02ec8456f81a00785e71203ab90fa0dfb";
 const SCORES: &str = "8d3c6d722fb28a0cbff61ab7c48af5078a4dff10f26a8e16cc813a24dc4d89bb";
@@ -89,6 +92,7 @@ pub(super) struct Capture {
     seen: HashMap<String, Option<usize>>,
     clips: Vec<Value>,
     published: Option<usize>,
+    after_cut: bool,
 }
 
 impl Capture {
@@ -132,6 +136,11 @@ impl Capture {
             "ambiguous_source":u.ambiguous_source, "uncontested_wake":u.uncontested_wake,
             "interrupted":null, "capped":null,
         }));
+        if self.after_cut {
+            let clip = self.clips.last_mut().unwrap();
+            clip["wake_score"] = json!(u.wake_score);
+            clip["shadow_nonempty"] = json!(!u.parakeet_shadow_text.trim().is_empty());
+        }
     }
 
     /// The worker has stopped. Count publications before closing the sender

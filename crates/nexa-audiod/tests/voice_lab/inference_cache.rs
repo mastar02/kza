@@ -32,7 +32,7 @@ const PAIRS: (&str, usize) = (
     360,
 );
 const PAIRS_CACHE: &str = "5993dd541b13ab696db18cf366fa00f1ccc54da513bf1bc412b5fdf6af87217c";
-const ADDRESSED: (&str, usize) = (
+pub(super) const ADDRESSED: (&str, usize) = (
     "44f21b682cc3f2bfa4d59a0a6354276092737caab9b622905e32c32f369e5dcf",
     1152,
 );
@@ -998,7 +998,8 @@ const SCREEN_CACHES: [(&str, &str); 3] = [
 
 // BA15 is a separate, newly synthesized set with one native acquisition.
 // Do not extend the BA14 bit-equivalence claim or the rearm inventory to it.
-const ADDRESSED_CACHE: &str = "ff3e79cdf014ed208e81896783df4c7ebf6ea6348c5d4f80a8b106b095084167";
+pub(super) const ADDRESSED_CACHE: &str =
+    "ff3e79cdf014ed208e81896783df4c7ebf6ea6348c5d4f80a8b106b095084167";
 
 fn require_screen(subordinate: bool, key: &Key, loaded: Option<&str>) {
     assert!(
