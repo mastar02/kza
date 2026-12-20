@@ -1,7 +1,10 @@
-//! HF142-S. Hold the final 25 idle frames and the entire probe fixed.
-//! Changing one earlier frame moves the rolling p20 across a quiet utterance.
-//! The probabilities are scripted. This tests capture, not intelligibility.
+//! HF142-S / HF144-S. Exercise the ambient floor with scripted VAD and wake
+//! scores. A separate tracker estimates p20 from the levels received by VAD.
+//! Only the published clips and counters are observations of the room loop.
+use std::ops::Range;
+
 use super::*;
+use Mode::{CommandsOnly, Primary, Review};
 use futures_util::FutureExt;
 use nexa_audiod::dsp::{NoiseFloorTracker, frame_rms};
 
@@ -11,13 +14,13 @@ const S16: f32 = 32768.;
 
 struct Votes {
     frames: usize,
-    until: usize,
+    voiced: Range<usize>,
     seen: mpsc::UnboundedSender<f32>,
 }
 
 impl VadEngine for Votes {
     fn speech_probability(&mut self, frame: &[f32]) -> Result<f32, AudioError> {
-        let voice = (HISTORY..self.until).contains(&self.frames);
+        let voice = self.voiced.contains(&self.frames);
         self.frames += 1;
         self.seen.send(frame_rms(frame)).unwrap();
         Ok(if voice { 0.9 } else { 0.1 })
@@ -25,14 +28,14 @@ impl VadEngine for Votes {
 }
 
 struct Pulse {
-    enabled: bool,
+    at: Option<usize>,
     frames: usize,
 }
 
 impl WakeEngine for Pulse {
     fn wake_score(&mut self, _: &[f32]) -> Result<f32, AudioError> {
         self.frames += 1;
-        Ok(if self.enabled && self.frames == HISTORY {
+        Ok(if self.at == Some(self.frames) {
             0.9
         } else {
             0.
@@ -40,18 +43,38 @@ impl WakeEngine for Pulse {
     }
 }
 
+enum Mode {
+    Review,
+    Primary,
+    CommandsOnly,
+}
+
+fn idle(low: usize) -> [i16; HISTORY] {
+    let mut levels = [100; HISTORY];
+    levels[HISTORY - low..].fill(40);
+    levels
+}
+
 // Return the published length in frames, including any retained prefix.
 // Guard VAD counts the *entire* probe, even when none of it is published.
-async fn replay(low: usize, body: &[i16], primary: bool) -> Option<usize> {
+async fn replay(history: &[i16], body: &[i16], mode: Mode) -> Option<usize> {
+    let start = history.len();
+    let primary = matches!(mode, Primary);
     let n = body.len();
     let (_, service) = services();
-    let mut stream = service
-        .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
-            include_ambient: true,
-        }))
-        .await
-        .unwrap()
-        .into_inner();
+    let mut review = if matches!(mode, CommandsOnly) {
+        None
+    } else {
+        Some(
+            service
+                .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
+                    include_ambient: true,
+                }))
+                .await
+                .unwrap()
+                .into_inner(),
+        )
+    };
     let mut commands = service
         .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
         .await
@@ -67,11 +90,11 @@ async fn replay(low: usize, body: &[i16], primary: bool) -> Option<usize> {
             FrameSource(rx),
             Votes {
                 frames: 0,
-                until: HISTORY + n,
+                voiced: start..start + n,
                 seen,
             },
             Pulse {
-                enabled: primary,
+                at: primary.then_some(start),
                 frames: 0,
             },
             0.4,
@@ -85,10 +108,8 @@ async fn replay(low: usize, body: &[i16], primary: bool) -> Option<usize> {
 
     // The last quiet frame is a fence. Its entry into inference proves the
     // eighth quiet frame has finished synchronous ambient publication.
-    let end = HISTORY + n + QUIET;
-    let mut pcm = vec![40_i16; end + 1];
-    pcm[..HISTORY - low].fill(100);
-    pcm[HISTORY..HISTORY + n].copy_from_slice(body);
+    let end = start + n + QUIET;
+    let mut pcm = [history, body, &[40; QUIET + 1]].concat();
     let mut floor = NoiseFloorTracker::default();
     for (i, unit) in pcm.iter_mut().enumerate() {
         if i % 2 == 1 {
@@ -98,13 +119,14 @@ async fn replay(low: usize, body: &[i16], primary: bool) -> Option<usize> {
         tx.send(Ok(sample)).await.unwrap();
         let rms = levels.recv().await.unwrap();
         assert_eq!(rms, sample.abs());
-        if i < HISTORY {
+        if i < start {
             floor.observe(rms);
         }
     }
     // A separate tracker sees the actual idle levels. The room's threshold
     // is checked independently through publication at adjacent S16 units.
-    let expected = match low {
+    let window = &history[start - HISTORY..];
+    let expected = match window.iter().filter(|&&level| level == 40).count() {
         25 => 88., // sorted ranks 24 and 25 are 40 and 100, interpolated at 24.8
         26 => 40.,
         _ => unreachable!(),
@@ -113,10 +135,13 @@ async fn replay(low: usize, body: &[i16], primary: bool) -> Option<usize> {
 
     let clip = if primary {
         let u = commands.next().await.unwrap().unwrap();
-        assert!(stream.next().await.unwrap().unwrap() == u);
+        assert!(review.as_mut().unwrap().next().await.unwrap().unwrap() == u);
         Some(u)
     } else {
-        stream
+        // With no opt-in stream inspect the sole subscriber directly.
+        review
+            .as_mut()
+            .unwrap_or(&mut commands)
             .next()
             .now_or_never()
             .map(|item| item.unwrap().unwrap())
@@ -126,7 +151,9 @@ async fn replay(low: usize, body: &[i16], primary: bool) -> Option<usize> {
         .await
         .unwrap()
         .into_inner();
+    assert_eq!(snapshot.microphones.len(), 1);
     let mic = &snapshot.microphones[0];
+    assert_eq!(mic.room_id, "living");
     assert_eq!(mic.frames_captured, pcm.len() as u64);
     let w = mic.wake.as_ref().unwrap();
     assert_eq!(w.guard_normal_frames, end as u64);
@@ -140,7 +167,9 @@ async fn replay(low: usize, body: &[i16], primary: bool) -> Option<usize> {
     stop.send_replace(true);
     worker.await.unwrap().unwrap();
     assert!(commands.next().now_or_never().is_none());
-    assert!(stream.next().now_or_never().is_none());
+    if let Some(mut stream) = review {
+        assert!(stream.next().now_or_never().is_none());
+    }
     assert_eq!(calls.load(Ordering::Relaxed), usize::from(primary));
     let health = service
         .get_health(Request::new(Empty {}))
@@ -154,23 +183,30 @@ async fn replay(low: usize, body: &[i16], primary: bool) -> Option<usize> {
     clip.map(|u| {
         let (frames, rest) = u.pcm_f32le.as_chunks::<{ FRAME_SAMPLES * 4 }>();
         assert!(rest.is_empty());
+        assert_eq!(u.room_id, "living");
         assert_eq!(u.sample_rate, 16_000);
+        assert!((1..=u.captured_at_unix_ms).contains(&u.audio_start_bound_unix_ms));
+        assert!(!u.ambiguous_source && !u.continues_segment && !u.has_doa);
         assert_eq!(u.capture_epoch, 0);
         assert!(u.follow_up_of.is_empty());
         let retained = if primary {
             assert_eq!(u.kind(), UtteranceKind::Command);
             assert!(u.uncontested_wake);
+            assert_eq!(u.wake_score, 0.9);
             // 15 frames before the pulse, the pulse itself, body and tail.
-            &pcm[HISTORY - 16..end]
+            &pcm[start - 16..end]
         } else {
             assert_eq!(u.kind(), UtteranceKind::Ambient);
+            assert!(!u.uncontested_wake);
+            assert_eq!(u.wake_score, 0.);
             // Only the six leading frames may be present without a vote.
             // The eight quiet frames count in the ratio but are trimmed.
             let votes = frames.len().checked_sub(6).unwrap();
             assert!((10..=n).contains(&votes));
             assert_eq!(u.speech_ratio, votes as f32 / (votes + QUIET) as f32);
             assert!(u.parakeet_shadow_text.is_empty());
-            &pcm[HISTORY + n - votes - 6..HISTORY + n]
+            assert_eq!(u.parakeet_latency_ms, 0);
+            &pcm[start + n - votes - 6..start + n]
         };
         assert_eq!(frames.len(), retained.len());
         for (frame, &unit) in frames.iter().zip(retained) {
@@ -191,16 +227,21 @@ async fn replay(low: usize, body: &[i16], primary: bool) -> Option<usize> {
 async fn one_older_idle_frame_changes_ambient_capture_at_ten_votes() {
     tokio::time::timeout(Duration::from_secs(10), async {
         for low in [25, 26] {
-            assert_eq!(replay(low, &[150; 9], false).await, None);
+            assert_eq!(replay(&idle(low), &[150; 9], Review).await, None);
         }
-        assert_eq!(replay(25, &[150; 10], false).await, None);
-        assert_eq!(replay(26, &[150; 10], false).await, Some(6 + 10));
+        assert_eq!(replay(&idle(25), &[150; 10], Review).await, None);
+        assert_eq!(replay(&idle(26), &[150; 10], Review).await, Some(6 + 10));
 
-        // The louder suffix opens either room. With the higher floor,
-        // six weak frames survive as prefix but none count toward the ratio.
+        // The low floor permits opening on the weak frames. At the high
+        // floor the loud suffix opens a segment and needs all ten votes.
+        // Six weak frames survive as prefix only on successful publication.
+        let short = [&[150; 10][..], &[159; 9]].concat();
+        assert_eq!(replay(&idle(25), &short, Review).await, None);
+        assert_eq!(replay(&idle(26), &short, Review).await, Some(6 + 19));
+
         let probe = [[150; 10], [159; 10]].concat();
-        assert_eq!(replay(25, &probe, false).await, Some(6 + 10));
-        assert_eq!(replay(26, &probe, false).await, Some(6 + 20));
+        assert_eq!(replay(&idle(25), &probe, Review).await, Some(6 + 10));
+        assert_eq!(replay(&idle(26), &probe, Review).await, Some(6 + 20));
     })
     .await
     .unwrap();
@@ -210,8 +251,8 @@ async fn one_older_idle_frame_changes_ambient_capture_at_ten_votes() {
 async fn adjacent_s16_levels_bracket_both_ambient_thresholds() {
     tokio::time::timeout(Duration::from_secs(10), async {
         for (low, first) in [(25, 159), (26, 72)] {
-            assert_eq!(replay(low, &[first - 1; 10], false).await, None);
-            assert_eq!(replay(low, &[first; 10], false).await, Some(6 + 10));
+            assert_eq!(replay(&idle(low), &[first - 1; 10], Review).await, None);
+            assert_eq!(replay(&idle(low), &[first; 10], Review).await, Some(6 + 10));
         }
     })
     .await
@@ -221,7 +262,46 @@ async fn adjacent_s16_levels_bracket_both_ambient_thresholds() {
 #[tokio::test]
 async fn primary_retains_the_same_quiet_probe_below_the_ambient_threshold() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        assert_eq!(replay(25, &[150; 10], true).await, Some(16 + 10 + QUIET));
+        assert_eq!(
+            replay(&idle(25), &[150; 10], Primary).await,
+            Some(16 + 10 + QUIET)
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn frame_126_evicts_the_oldest_idle_observation() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // Same multiset, swapped first two levels. Both prefixes have 26
+        // low observations. Frame 126 is high in both histories.
+        let mut low_first = [100; HISTORY + 1];
+        low_first[0] = 40;
+        low_first[100..HISTORY].fill(40);
+        let mut high_first = low_first;
+        high_first.swap(0, 1);
+        for history in [&low_first, &high_first] {
+            assert_eq!(
+                replay(&history[..HISTORY], &[150; 10], Review).await,
+                Some(6 + 10)
+            );
+        }
+        // Evicting 40 leaves 25 lows (p20 = 88). Evicting 100 leaves
+        // 26 lows (p20 = 40). Keeping both would erase this distinction.
+        assert_eq!(replay(&low_first, &[150; 10], Review).await, None);
+        assert_eq!(replay(&high_first, &[150; 10], Review).await, Some(6 + 10));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn eligible_ambient_probe_stays_out_of_a_commands_only_subscription() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let history = idle(26);
+        assert_eq!(replay(&history, &[150; 10], Review).await, Some(6 + 10));
+        assert_eq!(replay(&history, &[150; 10], CommandsOnly).await, None);
     })
     .await
     .unwrap();
