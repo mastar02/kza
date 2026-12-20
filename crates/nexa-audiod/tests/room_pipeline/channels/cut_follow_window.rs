@@ -337,3 +337,6 @@ async fn hf31_secondary_returns_after_the_default_window_expires() {
     .await
     .unwrap();
 }
+
+#[path = "cut_follow_window/handoff.rs"]
+mod handoff;
