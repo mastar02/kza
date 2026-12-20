@@ -143,6 +143,12 @@ def test_disjoint_risks_and_nearest_rank_do_not_override_the_label(monkeypatch):
     assert timing._ms([])["p50"] is None
     with pytest.raises(Invalid):
         timing.align(cases, views, dict(reversed(list(waves.items()))))
+    with monkeypatch.context() as change:
+        change.setattr(
+            timing.transcripts, "_cases", lambda cases: list(reversed(cases.values()))
+        )
+        with pytest.raises(Invalid):
+            timing.report(cases, views, waves)
     views["pause"].pop()
     with pytest.raises(Invalid):
         timing.align(cases, views, waves)

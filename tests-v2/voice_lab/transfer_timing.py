@@ -122,7 +122,7 @@ def align(cases, views, frames):
         rows = transcripts._cases(cases)
         require(
             type(frames) is dict
-            and list(cases) == list(frames)
+            and [row["id"] for row in rows] == list(cases) == list(frames)
             and type(views) is dict
             and views.keys() == PRESETS.keys(),
             "ft58t_identity",
