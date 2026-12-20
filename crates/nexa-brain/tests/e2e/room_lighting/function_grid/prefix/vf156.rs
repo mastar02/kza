@@ -10,7 +10,7 @@ const REPLY: &str = "En el escritorio, la luz está al 40 por ciento.";
 #[derive(Clone, Copy)]
 enum Input<'a> {
     Primary,
-    AfterClock { private: bool, strong: bool },
+    AfterClock { review: bool, strong: bool },
     Recovered { uncontested: bool },
     Shadow(&'a str),
     Additional(&'a str),
@@ -40,8 +40,9 @@ enum Expect {
 use Expect::*;
 use Input::*;
 
-// This stream belongs to a ConversationsRead operator. Only admitted,
-// non-private turns carry a preview, even with review enabled.
+// The fixture opts in to local review independently of per-turn redaction.
+// This ConversationsRead operator may see the clock and ordinary setting.
+// check() asserts null fields on withdrawn, refused and direct-only turns.
 fn preview(turn: &Value, text: &str, label: &str) {
     let normalized = nexa_nlu::normalize::normalize_utterance(text);
     assert!(
@@ -75,8 +76,8 @@ async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> R
             verifier_model: "stt/verifier".into(),
         });
     };
-    let private = !matches!(input, AfterClock { private: false, .. });
-    let (mut h, ha, state) = house::setup_with_mode(Dim, setup, private).await?;
+    let review = !matches!(input, AfterClock { review: false, .. });
+    let (mut h, ha, state) = house::setup_with_mode(Dim, setup, review).await?;
     assert_eq!(
         h.config.ha_controls.allows(LIVING, "brightness"),
         !matches!(input, NoGrant)
@@ -102,7 +103,7 @@ async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> R
             let first = decision(&mut events, PRIME, Kind::Command).await?;
             assert_eq!(first["admitted"], true);
             assert_eq!(first["path"], Time.path());
-            preview(&first, CLOCK, PRIME);
+            preview(&first, CLOCK, label);
             playback(&mut h, &mut events, PRIME, Time.reply()).await?;
             h.clock.advance(3);
             clip.kind = Kind::FollowUp.into();
@@ -542,12 +543,12 @@ async fn vf159_a_general_followup_cannot_recover_a_paused_setting_as_chat() -> R
         ("preposed", "¿Nexa? Poneme al 40% el brillo de la luz."),
         ("lower", "Nexa… bajame el brillo de la luz al 40%."),
     ] {
-        for private in [false, true] {
+        for review in [false, true] {
             for strong in [false, true] {
                 check(
-                    &format!("{tag}.private={private}.strong={strong}"),
+                    &format!("{tag}.review={review}.strong={strong}"),
                     text,
-                    AfterClock { private, strong },
+                    AfterClock { review, strong },
                     Veto("unverified_light_setting"),
                 )
                 .await?;
@@ -561,7 +562,7 @@ async fn vf159_a_general_followup_cannot_recover_a_paused_setting_as_chat() -> R
 async fn vf159_recovered_audio_keeps_its_own_gate() -> Result {
     for uncontested in [false, true] {
         check(
-            "recovery",
+            &format!("recovery.uncontested={uncontested}"),
             "¡Nexa! Poné la luz al 40%.",
             Recovered { uncontested },
             Veto("unverified_recovery"),
@@ -660,4 +661,17 @@ async fn vf159_courtesy_before_the_withdrawal_never_turns_into_chat() -> Result 
         Withdrawn,
     )
     .await
+}
+
+#[tokio::test]
+async fn vf161_retracted_level_never_queries_the_model_or_the_lamp() -> Result {
+    for (tag, text) in [
+        ("mixed-inner", "¡Nexa! ¡Poné la luz al 40%., cancelá!"),
+        ("outer-courtesy", "¡Nexa! Por favor, ¡poné la luz al 40%!, cancelá."),
+        ("last-sign", "Nexa… Porfa, ¡poneme al 40% el brillo de la luz, mejor no!"),
+    ] {
+        check(tag, text, Primary, Withdrawn).await?;
+        check(&format!("{tag}.without-grant"), text, NoGrant, Withdrawn).await?;
+    }
+    Ok(())
 }

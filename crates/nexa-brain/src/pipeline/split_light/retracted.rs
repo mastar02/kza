@@ -289,6 +289,39 @@ mod tests {
     }
 
     #[test]
+    fn vf161_courtesy_and_bang_can_nest_but_not_hide_incomplete_syntax() {
+        for text in [
+            "¡Nexa! ¡Poné la luz al 40%., cancelá!",
+            "¡Nexa! ¡Poné la luz al 40%., cancelá, por favor!",
+            "¡Nexa! ¡Poné la luz al 40%!., cancelá.",
+            "¡Nexa! Por favor, ¡poné la luz al 40%!, cancelá.",
+            "Nexa… Porfa, ¡poneme al 40% el brillo de la luz, mejor no!",
+            "Nexa, ¡por favor, poné la luz al 40%! Cancelá.",
+        ] {
+            let normalized = normalize_utterance(text);
+            assert!(withdrawn_switch(&normalized), "{text}");
+            assert!(super::super::paused_percentage(&normalized, "living").is_none());
+        }
+    }
+
+    #[test]
+    fn vf161_incomplete_or_multiply_quoted_levels_are_not_complete_withdrawals() {
+        for text in [
+            "¡Nexa! Por favor, ¡poné la luz al 40%, cancelá.",
+            "¡Nexa! ¡Poné la luz al 40%, cancelá, por favor.",
+            "¡Nexa! Por favor, poné la luz al 40%, por favor. Cancelá.",
+            "¡Nexa! Por favor, ¡porfa, poné la luz al 40%! Cancelá.",
+            "¡Nexa! ¡¡Poné la luz al 40%!! Cancelá.",
+            "¡Nexa! Por favor, «¡poné la luz al 40%!», cancelá.",
+            "Nexa, por favor, ¡poné la luz al 40%?, cancelá!",
+            "Nexa, poné la luz al 40% y encendé el aire. Cancelá.",
+            "Nexa, porfa, ¡poné la luz al 40%!, ¿cancelá?",
+        ] {
+            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+    }
+
+    #[test]
     fn veto_only_complete_settings_and_single_interleaved_courtesies() {
         for text in [
             "Nexa, me podés apagar la luz. Mejor no.",
