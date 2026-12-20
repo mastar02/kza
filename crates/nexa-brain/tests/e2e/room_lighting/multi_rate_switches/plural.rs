@@ -101,7 +101,6 @@ async fn vf148_a_subject_correction_or_question_never_confirms_a_plural_switch()
 async fn vf148_a_pause_keeps_verified_plural_state_questions_read_only() -> Result {
     const SCOPED: &str = "¿Cómo están las luces del escritorio?";
     const POLAR: &str = "¿Están apagadas las luces del escritorio?";
-    let mut missed = Vec::new();
     for (i, question) in [
         "¿Cómo están las luces?",
         POLAR,
@@ -125,6 +124,8 @@ async fn vf148_a_pause_keeps_verified_plural_state_questions_read_only() -> Resu
         ];
         if matches!(question, SCOPED | POLAR) {
             pairs.extend([
+                ("plain-floor", &plain, &plain, 0.60),
+                ("plain-above", &plain, &plain, 0.60_f32.next_up()),
                 ("floor", &marked, &marked, 0.60),
                 ("above", &marked, &marked, 0.60_f32.next_up()),
             ]);
@@ -139,13 +140,6 @@ async fn vf148_a_pause_keeps_verified_plural_state_questions_read_only() -> Resu
                 serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
             assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
             assert!(turn["executed_entity"].is_null() && turn["executed_status"].is_null());
-            if turn["admitted"] == false {
-                // Only the new scoped form also fails on the ordinary pair.
-                assert!(side != "plain" || question == SCOPED, "{id}");
-                assert_eq!(turn["multi_rate_gate"], "outside_pattern", "{id}");
-                missed.push(id);
-                continue;
-            }
             assert_eq!(turn["admitted"], true, "{id}");
             assert_eq!(turn["reason"], "verified_multi_rate_query", "{id}");
             assert_eq!(turn["multi_rate_gate"], "matched", "{id}");
@@ -155,7 +149,6 @@ async fn vf148_a_pause_keeps_verified_plural_state_questions_read_only() -> Resu
         }
         finish_read_only(h, ha).await?;
     }
-    assert!(missed.is_empty(), "{} denied: {missed:?}", missed.len());
     Ok(())
 }
 
@@ -203,8 +196,35 @@ async fn vf149_a_paused_state_question_cannot_borrow_marks_or_its_meaning() -> R
     ]);
     // Agreement on malformed wording or an unresolved room is not enough.
     let invalid = [foreign, ambiguous, no_open, no_close, inverted, quoted];
+    let outer = "¿Nexa, están apagadas las luces del escritorio?";
+    let opposite = "¿Nexa, están prendidas las luces del escritorio?";
+    let malformed = [
+        "Nexa, están apagadas las luces del escritorio?",
+        "¿Nexa, están apagadas las luces del escritorio",
+        "¡Nexa, están apagadas las luces del escritorio!",
+        "¿Nexa, están apagadas las luces del escritorio!",
+        "¿Nexa, ¿están apagadas las luces del escritorio??",
+        "Nexa, están apagadas las luces del escritorio.",
+        "¿Nexa, están apagadas las luces del living?",
+        "¿Nexa, apagá las luces del escritorio?",
+        "¿Nexa, prendé las luces del escritorio?",
+        "¿Nexa? ¿Prendé las luces del escritorio?",
+        "Nexa, ¿Apagá las luces del escritorio?",
+        "Nexa, ¿Prendé las luces del escritorio?",
+        "Nexa… ¿Apagá las luces del escritorio?",
+        "Nexa… ¿Prendé las luces del escritorio?",
+        "Nexa... ¿Apagá las luces en el escritorio?",
+        "¿Nexa? ¿Apagá las luces del escritorio?",
+        "Nexa? ¿Prendé las luces?",
+    ];
     let denied = crossed
         .flat_map(|(a, b)| [(a, b), (b, a)])
+        .chain([(outer, opposite), (opposite, outer)])
+        .chain(
+            malformed
+                .into_iter()
+                .flat_map(|s| [(outer, s), (s, outer), (s, s)]),
+        )
         .chain(invalid.map(|s| (s, s)));
     for (i, (a, b)) in denied.enumerate() {
         let id = format!("state-conflict-{i}");
@@ -222,6 +242,9 @@ async fn vf149_matched_plural_queries_still_need_a_unique_source_and_wake_floor(
     for (i, text) in [
         "Nexa… ¿Cómo están las luces del escritorio?",
         "Nexa… ¿Están apagadas las luces del escritorio?",
+        "Nexa, ¿Cómo están las luces del escritorio?",
+        "Nexa, ¿Están apagadas las luces del escritorio?",
+        "¿Nexa, están apagadas las luces del escritorio?",
     ]
     .into_iter()
     .enumerate()
@@ -241,4 +264,82 @@ async fn vf149_matched_plural_queries_still_need_a_unique_source_and_wake_floor(
         }
     }
     finish_read_only(h, ha).await
+}
+
+#[tokio::test]
+async fn vf151_even_unpaused_scoped_questions_reject_conflicting_words() -> Result {
+    let (mut h, ha) = setup_fixture(Mode::Healthy, true, 60, true).await?;
+    let mut events = room_events(&mut h).await?;
+    verify_lamp(&mut h, false).await?;
+    let plain = "Nexa, ¿Cómo están las luces del escritorio?";
+    for (i, (a, b)) in [
+        "Nexa, ¿Cómo están las luces del living?",
+        "Nexa, ¿Cómo está la luz del escritorio?",
+        "Nexa, ¿Cómo están las luces del escritorio y del hall?",
+        "Nexa, ¿Cómo están las luces? Del escritorio.",
+        "Nexa, «¿Cómo están las luces del escritorio?»",
+        "Nexa, ¿Cómo están las luces del escritorio? Apagalas.",
+    ]
+    .into_iter()
+    .flat_map(|s| [(plain, s), (s, plain)])
+    .enumerate()
+    {
+        let id = format!("bad-scope-{i}");
+        h.capture_clip(a, multi_rate_clip(&h, &id, b)).await?;
+        verify_turn(&mut events, &id, false).await?;
+    }
+    finish_read_only(h, ha).await
+}
+
+#[tokio::test]
+async fn vf151_alternate_stops_preserve_local_status_reads_in_both_orders() -> Result {
+    let (mut h, ha) = setup_fixture(Mode::Healthy, true, 60, true).await?;
+    let mut events = room_events(&mut h).await?;
+    verify_lamp(&mut h, false).await?;
+    let inside = "Nexa, ¿Están apagadas las luces del escritorio?";
+    let outside = "¿Nexa, están apagadas las luces del escritorio?";
+    for (i, (primary, shadow)) in [
+        (
+            "Nexa... ¿Cómo están las luces en el escritorio?",
+            "Nexa, ¿Cómo están las luces en el escritorio?",
+        ),
+        (
+            "Nexa? Decime cómo están las luces.",
+            "Nexa, decime cómo están las luces.",
+        ),
+        (
+            "¿Nexa? Dime cómo está la luz.",
+            "Nexa, dime cómo está la luz.",
+        ),
+        (
+            "¿Nexa? ¿Me decís cómo está la luz?",
+            "Nexa, ¿me decís cómo está la luz?",
+        ),
+        (
+            "Nexa, ¿Cómo están las luces del escritorio, por favor?",
+            "Nexa, cómo están las luces del escritorio por favor",
+        ),
+        (outside, inside),
+    ]
+    .into_iter()
+    .flat_map(|(a, b)| [(a, b), (b, a), (a, a)])
+    .enumerate()
+    {
+        h.clock.advance(12);
+        let id = format!("state-form-{i}");
+        h.capture_clip(primary, multi_rate_clip(&h, &id, shadow))
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], true, "{id}");
+        assert_eq!(turn["reason"], "verified_multi_rate_query", "{id}");
+        assert_eq!(turn["multi_rate_gate"], "matched", "{id}");
+        assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS", "{id}");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        assert!(turn["executed_entity"].is_null() && turn["executed_status"].is_null());
+        assert_eq!(receive(&mut h.spoken).await?, "La luz está apagada.");
+        h.playback().await?;
+    }
+    finish_read_only(h, ha).await?;
+    Ok(())
 }
