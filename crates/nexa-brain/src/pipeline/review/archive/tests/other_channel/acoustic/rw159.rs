@@ -59,6 +59,17 @@ fn prepare(a: &mut Archive, n: u64, second: Result<&TranscribeResponse, Failure>
     assert!(matches!(short.purpose, Purpose::Transcript));
     assert_eq!(short.id, n);
     assert!(short.input.mode() == SttMode::Ambient && !short.input.hotwords.is_empty());
+    let pending = a.read_coverage_page(0, "living", 0, NOW).unwrap();
+    let latest = &pending["rows"][0];
+    assert_eq!(latest["index"], n);
+    assert_eq!(
+        latest["read_coverage"],
+        json!({"second":"pending","third":"pending"})
+    );
+    assert_eq!(
+        latest["trial_coverage"][0],
+        trial("pending", "none", "unknown")
+    );
     a.finish(n, second);
     let cpu = a.next_work("es", NOW, expiry).unwrap();
     assert!(matches!(cpu.purpose, Purpose::Comparison));
@@ -110,7 +121,24 @@ fn filtered() -> TranscribeResponse {
     }
 }
 
-fn four_rows(reject_first_two: bool) -> (CommandReviewStatus, Value, Overlap) {
+// RW161. Only the projected job and trial labels enter this count.
+// They cannot establish a rejection reason or admission state.
+fn peer_when_both_unavailable(page: &Value) -> (usize, usize) {
+    let mut both = 0;
+    let mut other_only = 0;
+    for row in page["rows"].as_array().unwrap() {
+        if row["read_coverage"] == json!({"second":"unavailable","third":"unavailable"}) {
+            both += 1;
+            let views = &row["trial_coverage"];
+            other_only += usize::from(
+                views[0]["trial_state"] == "unavailable" && views[1]["trial_state"] == "done",
+            );
+        }
+    }
+    (other_only, both)
+}
+
+fn four_rows(reject_first_two: bool) -> (CommandReviewStatus, Value, Overlap, Value) {
     let mut a = Archive::new().unwrap();
     for n in 1..=4 {
         // Change only the location of the two RC1 failures. Keep the
@@ -141,13 +169,26 @@ fn four_rows(reject_first_two: bool) -> (CommandReviewStatus, Value, Overlap) {
         };
         assert_eq!(views[1], trial(state, "brief", "rail"));
     }
-    (status, page, overlap(&a.rows, NOW))
+    // No previously stored text is openable during the new projection.
+    a.cipher = Cipher::new().unwrap();
+    let reads = a.read_coverage_page(0, "living", 0, NOW).unwrap();
+    let mut prior = reads.clone();
+    for row in prior["rows"].as_array_mut().unwrap() {
+        let unavailable = (row["index"].as_u64().unwrap() <= 2) == reject_first_two;
+        let second = if unavailable { "unavailable" } else { "done" };
+        assert_eq!(
+            row.as_object_mut().unwrap().remove("read_coverage"),
+            Some(json!({"second":second,"third":"unavailable"}))
+        );
+    }
+    assert_eq!(prior, page);
+    (status, page, overlap(&a.rows, NOW), reads)
 }
 
 #[tokio::test(start_paused = true)]
 async fn identical_totals_and_acoustic_pages_hide_opposite_channel_coverage() {
-    let (left, a, hit) = four_rows(true);
-    let (right, b, miss) = four_rows(false);
+    let (left, a, hit, a_reads) = four_rows(true);
+    let (right, b, miss, b_reads) = four_rows(false);
     assert_eq!(
         (
             left.saved_requests,
@@ -158,6 +199,9 @@ async fn identical_totals_and_acoustic_pages_hide_opposite_channel_coverage() {
     );
     assert_eq!(left, right);
     assert_eq!(a, b);
+    // This fixture fixes first-read availability, admission and failure causes.
+    assert_eq!(peer_when_both_unavailable(&a_reads), (2, 2));
+    assert_eq!(peer_when_both_unavailable(&b_reads), (0, 2));
     assert_eq!(
         hit,
         Overlap {
@@ -193,6 +237,9 @@ async fn no_credit_for_absent_pending_operational_or_expiring_rows() {
     assert_eq!(overlap(&a.rows, NOW), one);
     trial_read(&mut a, 2, true, FIRST);
     assert_eq!(overlap(&a.rows, NOW), one);
+    // The second row timed out. It contributes to unavailable but not RC1.
+    let reads = a.read_coverage_page(0, "living", 0, NOW).unwrap();
+    assert_eq!(peer_when_both_unavailable(&reads), (1, 2));
     trial_read(&mut a, 2, false, "");
     trial_read(&mut a, 2, false, "");
 
@@ -205,7 +252,15 @@ async fn no_credit_for_absent_pending_operational_or_expiring_rows() {
             ..Default::default()
         }
     );
+    let pending = a.read_coverage_page(0, "living", 0, NOW).unwrap();
+    assert_eq!(
+        pending["rows"][0]["trial_coverage"][1],
+        trial("pending", "none", "unknown")
+    );
+    assert_eq!(peer_when_both_unavailable(&pending), (1, 3));
     trial_read(&mut a, 3, true, FIRST);
+    let complete = a.read_coverage_page(0, "living", 0, NOW).unwrap();
+    assert_eq!(peer_when_both_unavailable(&complete), (2, 3));
     let visible = Overlap {
         rejected: 2,
         paired: 1,
@@ -240,4 +295,42 @@ async fn an_optional_pair_scan_is_not_a_precondition_for_a_peer_reading() {
             other_only: 1
         }
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_coverage_keeps_the_page_when_a_trial_lacks_valid_voice_counts() {
+    let mut a = Archive::new().unwrap();
+    prepare(&mut a, 1, Ok(&filtered()), true);
+    let (id, mut ticket, mut input) = take(&mut a);
+    assert!(ticket.prepare(&mut input));
+    let mut reply = voiced("", 3, 3, 3);
+    // Five frames cannot describe this four-frame view. The checked replay
+    // and levels are still valid and the missing voice is not called quiet.
+    reply
+        .wake_replay
+        .as_mut()
+        .unwrap()
+        .trial_voice
+        .as_mut()
+        .unwrap()
+        .frames = Some(5);
+    a.finish_signal(id, ticket, Ok(&reply));
+    let reads = a.read_coverage_page(0, "living", 0, NOW).unwrap();
+    assert_eq!(peer_when_both_unavailable(&reads), (0, 1));
+    assert_eq!(
+        reads["rows"][0]["trial_coverage"][0],
+        trial("unavailable", "levels", "four")
+    );
+}
+
+impl Archive {
+    // Fault injection only. Public insertion derives both values from the
+    // same turn and cannot pair a follow-up series with a direct origin.
+    pub(in crate::pipeline::review) fn rw161_mismatch_oldest_turn(&mut self) {
+        let row = self.rows.front_mut().unwrap();
+        assert_eq!(row.page_kind(), Some("follow_up"));
+        assert!(row.signals.is_some() && row.show_trials("follow_up", Detail::SignalBands));
+        row.origin = "direct";
+        assert!(!row.show_trials("follow_up", Detail::SignalBands));
+    }
 }

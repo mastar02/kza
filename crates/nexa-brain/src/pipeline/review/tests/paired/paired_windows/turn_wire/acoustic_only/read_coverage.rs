@@ -236,3 +236,28 @@ async fn read_coverage_stays_scoped_to_the_cursor_revision_and_private_window() 
     tokio::time::advance(Duration::from_millis(edge - AT)).await;
     assert_eq!(page(&r, &current), json!({"rows":[]}));
 }
+
+#[tokio::test(start_paused = true)]
+async fn read_coverage_returns_data_loss_for_an_internally_inconsistent_last_row() {
+    let (_dir, r) = opened(true).await;
+    stage_turn(&r, UtteranceKind::FollowUp, true);
+    stage_turn(&r, UtteranceKind::RecoveredCommand, true);
+    let status = r.status(AT).await;
+    let q = request(&status.revision);
+    let good = page(&r, &q);
+    assert_eq!(good["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(good["rows"][1]["kind"], "follow_up");
+    {
+        let mut state = r.lock();
+        let a = state.window.as_mut().unwrap().archive.as_mut().unwrap();
+        a.rw161_mismatch_oldest_turn();
+        // Even without the origin label, the existing trial guard rejects
+        // this synthetic inconsistency. No partial page can be returned.
+        assert!(a.acoustic_page(0, "living", 0, AT, false).is_none());
+        assert!(a.read_coverage_page(0, "living", 0, AT).is_none());
+    }
+    let error = r.transcript_page(&q.to_string(), AT).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::DataLoss);
+    assert_eq!(error.message(), "private review unavailable");
+    assert_eq!(r.status(AT).await, status);
+}

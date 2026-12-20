@@ -1285,8 +1285,9 @@ impl Archive {
         })
     }
 
-    /// The saved state of both jobs, independent of the optional trials.
-    /// A done reading was stored. This view never tries to reopen it.
+    /// Both labels come from stored job states alone. Done means stored,
+    /// and unavailable conveys no cause. Neither reading is reopened.
+    /// The page still requires consistent acoustic trials and origins.
     pub(super) fn read_coverage_page(
         &self,
         room: usize,
