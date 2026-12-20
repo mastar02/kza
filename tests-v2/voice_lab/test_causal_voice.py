@@ -161,3 +161,68 @@ def test_bad_scores_after_closed_clip_invalidate_the_entire_sequence():
     ):
         with pytest.raises(ValueError, match="ft56v_score"):
             cv.intervals(bad)
+
+
+def test_policy_strict_including_on_empty_scores():
+    for key, invalid in {
+        "lead": (-1, 13, False, 3.0, np.int64(4)),
+        "quiet_frames": (3, 21, 6.0, True, None),
+        "keep": (-1, 7, True, 2.0, "1"),
+    }.items():
+        for value in invalid:
+            with pytest.raises(ValueError, match="ft56v_policy"):
+                cv.intervals([], **{key: value})
+    with pytest.raises(TypeError):
+        cv.intervals([], 0, 4, 0)
+
+
+def test_prefix_and_retained_quiet_cannot_overlap():
+    bits = [0] * 15 + [1, 1] + [0] * 4 + [1, 1] + [0] * 4
+    assert cv.intervals(bits, lead=0, quiet_frames=4, keep=0) == (
+        (15 * F, 17 * F, True),
+        (21 * F, 23 * F, True),
+    )
+    assert cv.intervals(bits, lead=12, quiet_frames=4, keep=4) == (
+        (3 * F, 21 * F, True),
+        (21 * F, 27 * F, True),
+    )
+    assert cv.intervals(bits, lead=12, quiet_frames=20, keep=0) == (
+        (3 * F, 27 * F, False),
+    )
+
+
+def _scan(bits, lead, quiet, keep):
+    """Independent reference using string searches for witnesses and gaps."""
+    floor = cursor = 0
+    spans = []
+    while cursor < len(bits):
+        openings = [bits.find(pattern, cursor) for pattern in ("11", "101")]
+        hits = [p for p in openings if p >= 0]
+        if not hits:
+            break
+        hit = min(hits)
+        start = max(floor, hit - lead)
+        limit = min(len(bits), start + 80)
+        gap = bits.find("0" * quiet, hit, limit)
+        if gap < 0:
+            floor = cursor = limit
+        else:
+            floor, cursor = gap + keep, gap + quiet
+        spans.append((start * F, floor * F, gap >= 0))
+    return tuple(spans)
+
+
+def test_generated_policies_match_independent_search():
+    rng = np.random.default_rng(56)
+    for _ in range(300):
+        lead = int(rng.integers(13))
+        quiet = int(rng.integers(4, 21))
+        keep = int(rng.integers(quiet + 1))
+        bits = "".join(
+            str(i % 2) * int(n) for i, n in enumerate(rng.integers(1, 26, size=16))
+        )
+        scores = [0.5 if b == "1" else 0.4999 for b in bits]
+        assert cv.intervals(scores, lead=lead, quiet_frames=quiet, keep=keep) == _scan(
+            bits, lead, quiet, keep
+        )
+        assert cv.intervals(scores) == _scan(bits, 3, 6, 2)
