@@ -7,7 +7,7 @@ deliberately incompatible with the historical FJ2 identity.
 
 import asyncio
 import concurrent.futures
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 import threading
 import time
@@ -97,16 +97,23 @@ def _open(root, arm, stamps):
 
 
 async def _drain(job):
-    """Defer caller cancellation until a native load or release has finished."""
-    cancelled = False
+    """Finish the protected transition before propagating a caller interruption."""
+    interrupted = None
     while not job.done():
         try:
             await asyncio.shield(job)
-        except asyncio.CancelledError:
-            cancelled = True
-    result = job.result()
-    if cancelled:
-        raise asyncio.CancelledError
+        except BaseException as exc:
+            if interrupted is None:
+                interrupted = exc
+    try:
+        result = job.result()
+    except BaseException as exc:
+        # Preserve an earlier interruption even if the native job later fails.
+        if interrupted is not None and interrupted is not exc:
+            raise interrupted from exc
+        raise
+    if interrupted is not None:
+        raise interrupted
     return result
 
 
@@ -125,7 +132,13 @@ async def _command(root, arm):
         and settings.max_audio_seconds == identity["max_audio_seconds"],
         "wt136w_config",
     )
+    opened = threading.Event()
     released = concurrent.futures.Future()
+
+    def load():
+        model = _open(root, arm, stamps)
+        opened.set()
+        return model
 
     def unload(model):
         try:
@@ -139,7 +152,7 @@ async def _command(root, arm):
         whisper_slot.COMMAND_SLOT_ID,
         settings.command_stt_model,
         settings.command_stt_device,
-        lambda: _open(root, arm, stamps),
+        load,
         max_pending=settings.max_pending,
         unloader=unload,
     )
@@ -150,6 +163,15 @@ async def _command(root, arm):
         default_language=settings.stt_language,
         gate=whisper_slot.WhisperPriorityGate(lane, max_pending=settings.max_pending),
     )
+
+    async def close():
+        # Cancelling load() cannot stop a running _swap. Use the slot's own
+        # native completion barrier before close() captures the installed model.
+        await lane._idle_event().wait()
+        lane.close()
+        if opened.is_set():
+            require(await asyncio.wrap_future(released), "wt136w_unload")
+
     start = time.perf_counter_ns()
     loading = asyncio.create_task(lane.load())
     try:
@@ -157,11 +179,8 @@ async def _command(root, arm):
         elapsed = time.perf_counter_ns() - start
         yield SimpleNamespace(command=command, config=settings), identity, elapsed
     finally:
-        # close queues release behind outstanding decodes, even cancelled RPCs.
-        lane.close()
         try:
-            if not loading.cancelled() and loading.exception() is None:
-                require(await _drain(asyncio.wrap_future(released)), "wt136w_unload")
+            await _drain(asyncio.create_task(close()))
         finally:
             require(attest(root, arm) == (identity, stamps), "wt136w_changed")
             _environment()
@@ -175,8 +194,16 @@ async def serve(root: Path, runtime: Path, arm: str):
         try:
             async with _command(root, arm) as (target, identity, elapsed):
                 service = asr.Service(runtime / "asr.sock", target, identity, elapsed)
-                async with asr.endpoint(service, fd, target.config):
+                # Register stop even if the owner is interrupted while binding.
+                stack = AsyncExitStack()
+                try:
+                    endpoint = asr.endpoint(service, fd, target.config)
+                    await _drain(
+                        asyncio.create_task(stack.enter_async_context(endpoint))
+                    )
                     await service._warm()
                     yield service
+                finally:
+                    await _drain(asyncio.create_task(stack.aclose()))
         finally:
             _ACTIVE.release()

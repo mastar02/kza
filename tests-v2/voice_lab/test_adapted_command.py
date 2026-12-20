@@ -1,6 +1,7 @@
 """WT136-W. Tiny synthetic CT2 exports, a real slot and a local Unix socket."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
 import json
@@ -207,6 +208,7 @@ async def test_warm_native_command_only_and_load_only_one_bundle(setup, runtime,
             (sha(bytes(64000)), decode.OPTIONS),
             (sha(request.pcm_f32le), decode.OPTIONS),
         ]
+    assert service.snapshot() == snapshot
     assert [name for name, _ in h.events] == ["load", "warm", "decode", "unload"]
     lanes = {tid for _, tid in h.events}
     assert len(lanes) == 1 and threading.get_ident() not in lanes
@@ -371,3 +373,154 @@ async def test_transient_config_change_cannot_be_hidden_by_the_final_snapshot(
         async with lab.serve(setup.root, runtime, "base"):
             pytest.fail("served unrecorded queue limits")
     assert not setup.events and not list(runtime.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["cancel_load", "interruption"])
+@pytest.mark.parametrize("fails", [False, True], ids=["success", "fails"])
+async def test_native_load_outlives_its_waiter_without_losing_unload(
+    setup, runtime, monkeypatch, fault, fails
+):
+    from nexa_ml.slot import ModelSlot, SlotUnavailableError
+
+    class Stop(BaseException):
+        pass
+
+    h = setup
+    h.block = "load"
+    if fails:
+        h.fail = "load"
+    loading = None
+    native_load = ModelSlot.load
+    interrupted = asyncio.Event()
+
+    async def track(lane):
+        nonlocal loading
+        loading = asyncio.current_task()
+        await native_load(lane)
+
+    class InterruptOnce:
+        def __getattr__(self, key):
+            return getattr(asyncio, key)
+
+        async def shield(self, job):
+            if not interrupted.is_set():
+                assert await asyncio.to_thread(h.started.wait, 2)
+                assert job is loading
+                interrupted.set()
+                raise Stop
+            return await asyncio.shield(job)
+
+    monkeypatch.setattr(ModelSlot, "load", track)
+    if fault == "interruption":
+        monkeypatch.setattr(lab, "asyncio", InterruptOnce())
+
+    async def run():
+        async with lab.serve(h.root, runtime, "wla2"):
+            pytest.fail("served after interruption")
+
+    owner = asyncio.create_task(run())
+    try:
+        if fault != "interruption":
+            assert await asyncio.to_thread(h.started.wait, 2)
+            assert loading is not owner and loading.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await loading
+        else:
+            async with asyncio.timeout(2):
+                await interrupted.wait()
+        await asyncio.sleep(0)
+        held = lab._ACTIVE.locked() and not owner.done()
+    finally:
+        h.release.set()
+    done, _ = await asyncio.wait({owner}, timeout=2)
+    assert done
+    with pytest.raises(
+        Stop if fault == "interruption" else asyncio.CancelledError
+    ) as err:
+        await owner
+    if fails and fault == "interruption":
+        assert isinstance(err.value.__cause__, SlotUnavailableError)
+    expected = ["load"] if fails else ["load", "unload"]
+    assert [kind for kind, _ in h.events] == expected
+    assert held and not lab._ACTIVE.locked() and not list(runtime.iterdir())
+    assert len({tid for _, tid in h.events}) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancellation_while_stopping_rpc_does_not_interrupt_close(
+    setup, runtime, monkeypatch
+):
+    from nexa_ml.server import BoundServer
+
+    stopping, release = asyncio.Event(), asyncio.Event()
+    stopped = False
+    stop = BoundServer.stop
+
+    async def delayed(bound, grace):
+        nonlocal stopped
+        stopping.set()
+        try:
+            await release.wait()
+            stopped = True
+        finally:
+            await stop(bound, grace)
+
+    async def run():
+        async with lab.serve(setup.root, runtime, "base"):
+            pass
+
+    monkeypatch.setattr(BoundServer, "stop", delayed)
+    task = asyncio.create_task(run())
+    try:
+        async with asyncio.timeout(2):
+            await stopping.wait()
+        task.cancel("shutdown")
+        await asyncio.sleep(0)
+        assert lab._ACTIVE.locked() and not task.done()
+        assert [kind for kind, _ in setup.events] == ["load", "warm"]
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError, match="^shutdown$"):
+        await task
+    assert stopped and not list(runtime.iterdir()) and not lab._ACTIVE.locked()
+    assert [kind for kind, _ in setup.events] == ["load", "warm", "unload"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_bind_registers_stop_before_releasing_slot(
+    setup, runtime, monkeypatch
+):
+    opening, release = asyncio.Event(), asyncio.Event()
+    endpoint = lab.asr.endpoint
+    phases = []
+
+    @asynccontextmanager
+    async def delayed(*args):
+        async with endpoint(*args):
+            opening.set()
+            await release.wait()
+            phases.append("bound")
+            yield
+        assert lab._ACTIVE.locked() and not list(runtime.iterdir())
+        assert [kind for kind, _ in setup.events] == ["load"]
+        phases.append("stopped")
+
+    async def run():
+        async with lab.serve(setup.root, runtime, "base"):
+            pytest.fail("entered after cancellation")
+
+    monkeypatch.setattr(lab.asr, "endpoint", delayed)
+    task = asyncio.create_task(run())
+    try:
+        async with asyncio.timeout(2):
+            await opening.wait()
+        task.cancel("shutdown")
+        await asyncio.sleep(0)
+        assert lab._ACTIVE.locked() and not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError, match="^shutdown$"):
+        await task
+    assert phases == ["bound", "stopped"] and not lab._ACTIVE.locked()
+    assert [kind for kind, _ in setup.events] == ["load", "unload"]
