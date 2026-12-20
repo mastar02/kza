@@ -139,7 +139,7 @@ async fn check_all_parts_before_a_named_light_or_a_reviewed_scene_can_run() -> R
         .await?;
     assert_eq!(
         receive(&mut h.spoken).await?,
-        "¿Qué escena querés activar? Repetí mi nombre y decime la escena y la habitación."
+        "¿Qué escena querés activar? Decí mi nombre y después pedime activar la escena con su nombre y la habitación."
     );
     h.playback().await?;
     assert!(posts(&ha).await?.is_empty());

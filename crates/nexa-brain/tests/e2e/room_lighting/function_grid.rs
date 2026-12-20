@@ -217,9 +217,9 @@ impl Goal {
             // Harness clock 1_800_000_000 UTC seconds + 10 s, Montevideo.
             Time => "Son las 5:00.",
             Weather => "Hay 21 grados, soleado, 55 por ciento de humedad.",
-            AskMode => "¿En qué modo? Podés decir «prendé el aire en frío».",
+            AskMode => "¿En qué modo? Decí mi nombre y después «prendé el aire en frío».",
             AskScene => {
-                "¿Qué escena querés activar? Repetí mi nombre y decime la escena y la habitación."
+                "¿Qué escena querés activar? Decí mi nombre y después pedime activar la escena con su nombre y la habitación."
             }
             Cool => "El aire del living está en modo frío.",
             Reading => "Escena confirmada.",
@@ -572,3 +572,6 @@ mod setting_turns;
 
 #[path = "function_grid/doors.rs"]
 mod doors;
+
+#[path = "function_grid/prompt_handoff.rs"]
+mod prompt_handoff;

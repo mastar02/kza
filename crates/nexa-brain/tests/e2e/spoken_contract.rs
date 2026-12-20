@@ -545,7 +545,7 @@ async fn climate_asks_for_a_mode_then_confirms_only_an_explicit_setting() -> Res
             DESK,
             "Nexa, prendé el aire.",
             HOME,
-            "¿En qué modo? Podés decir «prendé el aire en frío».",
+            "¿En qué modo? Decí mi nombre y después «prendé el aire en frío».",
             None,
         ),
         (

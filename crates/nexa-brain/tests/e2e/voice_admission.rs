@@ -782,7 +782,7 @@ async fn a_denied_compound_target_cannot_leave_an_earlier_effect_or_followup() -
 #[tokio::test]
 async fn an_unnamed_scene_gets_a_local_prompt_but_never_the_only_reviewed_scene() -> Result {
     let (mut h, ha, mut events) = setup().await?;
-    let prompt = "¿Qué escena querés activar? Repetí mi nombre y decime la escena y la habitación.";
+    let prompt = "¿Qué escena querés activar? Decí mi nombre y después pedime activar la escena con su nombre y la habitación.";
     for (i, text) in [
         "Nexa, activá una escena.",
         "Nexa, activá la escena.",

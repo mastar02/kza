@@ -22,8 +22,7 @@ pub(crate) const REPEAT_PROMPT: &str = "No entendí bien. Repetí mi nombre y el
 pub(crate) const NO_CHANGE_PROMPT: &str = "No hice cambios en la casa.";
 pub(crate) const ROOM_VERB_PROMPT: &str =
     "No hice cambios. Repetí mi nombre, decí «encendé» y nombrá la habitación.";
-pub(crate) const SCENE_NAME_PROMPT: &str =
-    "¿Qué escena querés activar? Repetí mi nombre y decime la escena y la habitación.";
+pub(crate) const SCENE_NAME_PROMPT: &str = "¿Qué escena querés activar? Decí mi nombre y después pedime activar la escena con su nombre y la habitación.";
 
 #[derive(Debug, Clone)]
 pub struct Events {

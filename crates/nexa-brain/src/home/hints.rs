@@ -62,6 +62,33 @@ impl Brain {
         catalog
     }
 
+    /// Reuse the reviewed Casa example for this one room and device. No
+    /// display name, entity id, arbitrary transcript or wake word is spoken.
+    pub(crate) fn climate_mode_example(
+        &self,
+        command: &grammar::HomeCommand,
+        source: &str,
+        entity_id: &str,
+    ) -> Option<String> {
+        let room = command.room.as_deref()?;
+        let catalog = self.catalog();
+        if catalog.stale {
+            return None;
+        }
+        let entity = catalog.entities.iter().find(|e| {
+            e.available && e.entity_id == entity_id && e.domain == "climate" && e.room_id == room
+        })?;
+        // voice_example requires cooling support, a matching resolved
+        // entity and the grant. Only shorten a truly local bare request.
+        let phrase = self.voice_example(entity)?;
+        let example = phrase.strip_prefix("Nexa, ")?;
+        Some(if command.target.is_empty() && room == source {
+            "prendé el aire en frío".to_owned()
+        } else {
+            example.to_owned()
+        })
+    }
+
     fn voice_example(&self, entity: &HomeEntity) -> Option<String> {
         let phrase = match entity.domain.as_str() {
             "nexa_room" => {
