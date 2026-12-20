@@ -69,3 +69,41 @@ del aporte directo ni se estima inteligibilidad. Se devuelven sólo
 agregados, sin muestras, series, nombres, transcripciones ni identificadores
 de onda. El informe no altera puntuaciones ni permisos, no mide acciones
 físicas y no autoriza promoción.
+
+## LP6-W · Corrección del modelo de cuantización del 20 de diciembre de 2026 UTC
+
+El análisis completo bajo LP6-R se rechazó. En el control
+`guard-0-001-0`, la muestra 10.086 anterior a la voz da −31 con el
+piso indicado arriba y −30 en el WAV sellado. También se rechazaron
+los informes dependientes de LP7 y WN15. No se rescatan filas parciales
+ni se vuelve a etiquetar una ejecución anterior.
+
+El control separado de escritura con `soundfile 0.14.0` y
+`libsndfile 1.2.2` identifica la causa. En la pista float32, para esa
+muestra, el valor escalado por 2³¹ es −1.966.080,5. El empate se redondea al
+entero par −1.966.080. La conversión a S16 conserva los 16 bits altos.
+El piso directo de la receta de LP6-R omite el primer redondeo. Falló
+en 323 de 44.988.160 muestras previas al habla y al fondo superpuesto
+en 287 de 1.204 pistas.
+
+Para la nueva medición se fija una sola regla en todos los perfiles.
+Partir de la mezcla float32 en la misma escala que recibió el escritor.
+Multiplicar por 2³¹ en float64, redondear al entero más próximo con
+empates al par y desplazar 16 bits a la derecha con signo. Sólo usar
+esta reconstrucción lejos de los límites de saturación en la pista
+de ruido. Para señales de referencia se conserva la lectura del WAV
+auténtico. La cota conservadora de dos unidades ya contempla la diferencia
+de dos errores de truncamiento, el redondeo adicional por menos de una
+unidad S16 y la precisión float32 de la suma lejos de la saturación.
+
+Antes de medir de nuevo se comprobó esta fórmula contra la escritura y
+lectura en memoria de 200.912.640 muestras de ruido puro de los 1.204
+casos. Cero diferencias de códigos. En cada prefijo anterior a la voz y
+a cualquier fondo superpuesto se exigió también la igualdad exacta con
+los WAV originales. Cero diferencias. No se buscó un desplazamiento ni
+se ajustó una tolerancia.
+
+Se repiten LP5, LP7 y WN15 desde las dieciséis adquisiciones originales
+selladas. La versión de residuo pasa a v2. Se conserva el inventario, la
+primera entrega, los controles negativos, la regla de rechazo y la cota.
+Si cambia un solo código previo a la mezcla, la ejecución vuelve a fallar.
