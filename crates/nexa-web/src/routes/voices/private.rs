@@ -5,6 +5,7 @@ mod acoustic;
 mod channel_cards;
 mod channels;
 mod signal_trials;
+mod spanish;
 
 use super::{
     BAD_UPSTREAM, INVALID, Result, Value, exact_fields, json, request_id, string, unsigned,
@@ -37,6 +38,7 @@ pub(super) enum Panel {
     CapLevels,
     AcousticOnly,
     CommandOrigin,
+    SpanishPair,
 }
 
 impl Panel {
@@ -65,7 +67,9 @@ impl Panel {
     }
 
     fn supports_signal_bands(self) -> bool {
-        self.acoustic() || self == Self::SignalBands || self.supports_literal_probe()
+        self.acoustic()
+            || matches!(self, Self::SignalBands | Self::SpanishPair)
+            || self.supports_literal_probe()
     }
 
     fn supports_literal_probe(self) -> bool {
@@ -94,6 +98,9 @@ impl Panel {
         }
         if self.supports_signal_bands() {
             body["signal_bands"] = json!(true);
+        }
+        if self == Self::SpanishPair {
+            body["spanish_pair"] = json!(true);
         }
         if self.supports_literal_probe() {
             body["literal_probe"] = json!(true);
@@ -136,9 +143,10 @@ pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
             _ => return Err(INVALID),
         }
     }
-    // The transcription branch starts at SignalBands, never on either
-    // acoustic-only panel. Each extension requires its immediate predecessor.
+    // Both branches require SignalBands. Neither can combine with the
+    // other branch or with either acoustic panel.
     for (name, required, panel) in [
+        ("spanish_pair", Panel::SignalBands, Panel::SpanishPair),
         ("literal_probe", Panel::SignalBands, Panel::LiteralProbe),
         ("cap_levels", Panel::LiteralProbe, Panel::CapLevels),
     ] {
@@ -645,7 +653,7 @@ fn page(doc: Value, room: &str, before: u64, now: u64) -> Result<Value> {
     page_for_panel(doc, room, before, now, Panel::Rates)
 }
 
-/// The two disjoint projections have the same scope, lifetime and cursor.
+/// Disjoint projections share the same scope, lifetime and cursor.
 /// Count every row before projecting anything, including the final page.
 struct PageCursor<'a> {
     room: &'a str,
@@ -694,7 +702,7 @@ pub(super) fn page_for_panel(
     panel: Panel,
 ) -> Result<Value> {
     let fields = doc.as_object().ok_or(BAD_UPSTREAM)?;
-    if panel.acoustic() && fields.len() != 1 {
+    if (panel.acoustic() || panel == Panel::SpanishPair) && fields.len() != 1 {
         return Err(BAD_UPSTREAM);
     }
     if fields.iter().any(|(key, value)| {
@@ -714,6 +722,9 @@ pub(super) fn page_for_panel(
         before: if before == 0 { SAFE_INTEGER } else { before },
         count: 0,
     };
+    if panel == Panel::SpanishPair {
+        return spanish::page(raw, cursor);
+    }
     if panel.acoustic() {
         return acoustic::page(raw, cursor, panel == Panel::CommandOrigin);
     }
@@ -903,6 +914,10 @@ mod tests {
         bounds["voice_bounds"] = json!(true);
         let mut bands = bounds.clone();
         bands["signal_bands"] = json!(true);
+        let mut pair = bands.clone();
+        pair["spanish_pair"] = json!(true);
+        assert!(authorize_query(&actor, false, &pair).is_err());
+        assert_eq!(take_panel(&mut pair).ok(), Some(Panel::SpanishPair));
         let mut literal = bands.clone();
         literal["literal_probe"] = json!(true);
         let mut capped = literal.clone();
@@ -933,7 +948,8 @@ mod tests {
         assert_eq!(take_panel(&mut req).ok(), Some(Panel::Paired));
         // Identical base query, with the same permission and lease checks.
         assert_eq!(full, req);
-        for normalized in [&req, &capped] {
+        assert_eq!(pair, req);
+        for normalized in [&req, &capped, &pair] {
             assert!(authorize_query(&actor, false, normalized).is_ok());
             assert_eq!(
                 authorize_query(&actor, true, normalized).err().map(|e| e.0),

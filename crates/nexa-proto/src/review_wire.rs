@@ -109,6 +109,18 @@ mod tests {
     }
 }
 
+/// RT55, plain and then 160 ms of leading silence. Check the same
+/// closed set after decryption and again at the private panel boundary.
+/// A surface form never proves a command, even when both halves match.
+pub fn valid_spanish_pair(codes: &[u8; 8]) -> bool {
+    codes.as_chunks::<4>().0.iter().all(|marks| {
+        matches!(
+            marks,
+            [0, 0, 0, 0] | [1..=2, 0..=4, 0..=3, 0] | [2, 0, 1..=3, 1..=4]
+        )
+    })
+}
+
 #[cfg(test)]
 mod recognition {
     use crate::v1::{

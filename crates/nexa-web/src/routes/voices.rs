@@ -330,6 +330,7 @@ async fn validate_analysis_lease(state: &AppState, proof: &Presented, lease: &Le
 // Protect the measurements as well as their enclosing keys. Ordinary
 // projections may include arbitrary nested fields from an upstream service.
 const PRIVATE_KEYS: &[&str] = &[
+    "spanish_pair",
     "cap_levels",
     "ch0_dbfs",
     "ch1_dbfs",
@@ -511,6 +512,7 @@ fn signal_windows_never_enters_an_ordinary_capture_query() {
     let analysis = json!({"view":"analysis","room_id":"fixture","turn_signals":true});
     assert!(analysis::query(&analysis).is_err());
     for key in [
+        "spanish_pair",
         "literal_probe",
         "command_origin",
         "acoustic_only",
@@ -554,6 +556,7 @@ fn only_private_capture_pages_can_project_signal_levels() {
         );
     }
     for field in [
+        "spanish_pair",
         "literal_probe",
         "command_origin",
         "acoustic_only",

@@ -48,6 +48,13 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
         }
         // The literal branch has exactly one admissible prefix. Exercise it
         // against all subsets, including both incompatible acoustic options.
+        let mut spanish = body.clone();
+        spanish["spanish_pair"] = json!(true);
+        for key in ["literal_probe", "cap_levels"] {
+            let mut mixed = spanish.clone();
+            mixed[key] = json!(true);
+            assert!(take_panel(&mut mixed).is_err());
+        }
         let mut literal = body.clone();
         literal["literal_probe"] = json!(true);
         let mut gap = body.clone();
@@ -64,6 +71,9 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
                 json!({}),
                 json!([true]),
             ] {
+                let mut invalid = spanish.clone();
+                invalid["spanish_pair"] = bad.clone();
+                assert!(take_panel(&mut invalid).is_err());
                 let mut invalid = literal.clone();
                 invalid["literal_probe"] = bad.clone();
                 assert!(take_panel(&mut invalid).is_err());
@@ -80,6 +90,11 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
             for key in &CAPABILITIES[4..10] {
                 expected[*key] = json!(true);
             }
+            assert_eq!(take_panel(&mut spanish).ok(), Some(Panel::SpanishPair));
+            assert_eq!(spanish, bare);
+            let mut closed = expected.clone();
+            closed["spanish_pair"] = json!(true);
+            assert_eq!(Panel::SpanishPair.rpc(&spanish), closed.to_string());
             expected["literal_probe"] = json!(true);
             assert_eq!(Panel::LiteralProbe.rpc(&literal), expected.to_string());
             assert_eq!(take_panel(&mut capped).ok(), Some(Panel::CapLevels));
@@ -87,6 +102,7 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
             expected["cap_levels"] = json!(true);
             assert_eq!(Panel::CapLevels.rpc(&capped), expected.to_string());
         } else {
+            assert!(take_panel(&mut spanish).is_err());
             assert!(take_panel(&mut literal).is_err());
             assert!(take_panel(&mut capped).is_err());
         }

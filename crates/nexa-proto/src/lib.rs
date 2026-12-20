@@ -13,6 +13,7 @@ pub mod v1 {
 #[cfg(feature = "private-pair")]
 pub mod pair;
 mod review_wire;
+pub use review_wire::valid_spanish_pair;
 
 /// Canonical socket file names under `$XDG_RUNTIME_DIR/nexa/`.
 pub mod sockets {
