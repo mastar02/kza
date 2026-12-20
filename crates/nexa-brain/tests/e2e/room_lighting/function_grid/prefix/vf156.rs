@@ -10,6 +10,8 @@ const REPLY: &str = "En el escritorio, la luz está al 40 por ciento.";
 #[derive(Clone, Copy)]
 enum Input<'a> {
     Primary,
+    AfterClock,
+    Recovered,
     Shadow(&'a str),
     Additional(&'a str),
     Tie,
@@ -22,7 +24,7 @@ enum Input<'a> {
     Weak,
     NoEnergy,
     Contested,
-    Onset(Option<u64>),
+    Onset(Option<i32>),
     Hold(Tail, i64),
 }
 
@@ -39,7 +41,7 @@ use Expect::*;
 use Input::*;
 
 async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> Result {
-    let (mut h, ha, state) = house::setup_with(Dim, |cfg| {
+    let setup = |cfg: &mut nexa_config::LoadedBundle| {
         configure(cfg, Dim, matches!(input, Shadow(_) | MissingVerifier));
         if matches!(input, NoGrant) {
             cfg.ha_controls.scenes.remove(SCENE);
@@ -58,8 +60,9 @@ async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> R
             room_id: DESK.into(),
             verifier_model: "stt/verifier".into(),
         });
-    })
-    .await?;
+    };
+    let (mut h, ha, state) =
+        house::setup_with_mode(Dim, setup, !matches!(input, AfterClock)).await?;
     assert_eq!(
         h.config.ha_controls.allows(LIVING, "brightness"),
         !matches!(input, NoGrant)
@@ -69,6 +72,25 @@ async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> R
     let mut clip = command(TEST, 0.80);
     match input {
         Primary | NoGrant | Shared | MissingVerifier | Hold(..) => (),
+        AfterClock => {
+            // A real general follow-up in legacy mode, with no acoustic wake.
+            const PRIME: &str = "vf159-clock";
+            h.capture_clip("Nexa, ¿qué hora es?", command(PRIME, 0.80))
+                .await?;
+            let first = decision(&mut events, PRIME, Kind::Command).await?;
+            assert_eq!(first["admitted"], true);
+            assert_eq!(first["path"], Time.path());
+            playback(&mut h, &mut events, PRIME, Time.reply()).await?;
+            h.clock.advance(3);
+            clip.kind = Kind::FollowUp.into();
+            clip.wake_score = 0.0;
+            clip.uncontested_wake = false;
+            clip.follow_up_of = PRIME.into();
+        }
+        Recovered => {
+            clip.kind = Kind::RecoveredCommand.into();
+            clip.uncontested_wake = false;
+        }
         Cut => clip.leading_speech_cut = true,
         Continued => clip.continues_segment = true,
         Parent => clip.follow_up_of = "prior".into(),
@@ -88,6 +110,13 @@ async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> R
             clip.uncontested_wake = false;
         }
     }
+    let full_reads = |log: &[wiremock::Request]| {
+        log.iter()
+            .filter(|r| r.method.as_str() == "GET" && r.url.path() == "/api/states")
+            .count()
+    };
+    let initial_reads = full_reads(&ha.received_requests().await.ok_or("missing traffic")?);
+    assert!(initial_reads > 0);
     let start = Instant::now();
     let turn = if matches!(input, Hold(..) | Onset(_)) {
         timed(&mut h, &ha, &mut events, clip, text, input).await?
@@ -95,6 +124,26 @@ async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> R
         inject(&h, &mut events, clip, text).await?
     };
     let turn_us = start.elapsed().as_micros();
+    // The operator stream includes the ordinary preview only for admitted
+    // non-private turns. A missing field is distinct from a redacted one.
+    if matches!(expected, Set) {
+        let normalized = nexa_nlu::normalize::normalize_utterance(text);
+        assert!(
+            turn.get("transcript").and_then(Value::as_str) == Some(text),
+            "{label}"
+        );
+        assert!(
+            turn.get("normalized").and_then(Value::as_str) == Some(normalized.as_str()),
+            "{label}"
+        );
+    }
+    if matches!(expected, Veto(_) | SecondaryVeto(_)) {
+        assert_eq!(
+            turn["admitted"], false,
+            "{label}: {} {}",
+            turn["path"], turn["reason"]
+        );
+    }
     let applied = matches!(expected, Set | DirectOnly);
     let preflight = applied || matches!(expected, AskRoom) || matches!(input, Hold(..));
     let spoken = match expected {
@@ -125,15 +174,21 @@ async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> R
         assert_eq!(turn["admitted"], true, "{label}");
         if let Some(reason) = reason {
             assert_eq!(turn["reason"], reason, "{label}");
-            assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
         }
         playback(&mut h, &mut events, TEST, reply).await?;
+    }
+    if !matches!(expected, Set) {
+        for key in ["transcript", "normalized"] {
+            assert!(turn.get(key) == Some(&Value::Null), "{label}: {key}");
+        }
     }
     let done_us = start.elapsed().as_micros();
     house::check_with(&catalog(&mut h).await?, &state, Dim, applied, false)?;
     // The only per-entity read allowed is the observation of our own
-    // confirmed write. Both model URLs point at this same mock.
+    // confirmed write. The initial catalog must not be fetched again.
+    // finish() checks all POSTs, including the two model endpoints.
     let calls = ha.received_requests().await.ok_or("missing transport")?;
+    assert_eq!(full_reads(&calls), initial_reads, "{label}");
     let point_reads: Vec<_> = calls
         .iter()
         .filter(|r| r.method.as_str() == "GET")
@@ -150,7 +205,14 @@ async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> R
     drop(events);
     let actions: &[Goal] = if applied { &[Dim] } else { &[] };
     let tails: &[&str] = if preflight { &[TEST] } else { &[] };
-    finish(h, ha, actions, tails, 1).await?;
+    finish(
+        h,
+        ha,
+        actions,
+        tails,
+        if matches!(input, AfterClock) { 2 } else { 1 },
+    )
+    .await?;
     eprintln!(
         "VF156 {label} kind={} path={} reason={} gate={} turn_us={turn_us} done_us={done_us} posts={} tails={}",
         turn["kind"],
@@ -188,7 +250,13 @@ async fn timed(
         Onset(bound) => {
             // A 5,120 ms capture with 1,120 ms after the trigger.
             clip.captured_at_unix_ms = now - 1_120;
-            clip.audio_start_bound_unix_ms = bound.map_or(0, |ms| clip.captured_at_unix_ms - ms);
+            clip.audio_start_bound_unix_ms = match bound {
+                Some(ms) => clip
+                    .captured_at_unix_ms
+                    .checked_add_signed(-i64::from(ms))
+                    .ok_or("bad fixture time")?,
+                None => 0,
+            };
             h.tail.answer(TEST, Tail::Quiet).await;
             h.capture_scripted_at(clip, 81_920, vec![read]).await?;
         }
@@ -366,6 +434,7 @@ async fn no_recovery_from_missing_support_or_a_secondary_reading() -> Result {
             ("contested", Contested),
             ("wide", Onset(Some(4_001))),
             ("unknown", Onset(None)),
+            ("inverted", Onset(Some(-1))),
         ] {
             check(
                 &format!("{form}.{tag}"),
@@ -450,6 +519,83 @@ async fn a_final_prohibition_or_report_still_hits_its_earlier_veto() -> Result {
         "¡Nexa! Me dijo «poné la luz al 40 por ciento». Cancelá.",
         Primary,
         Veto("non_immediate:report_of_speech"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn vf159_a_general_followup_cannot_recover_a_paused_setting_as_chat() -> Result {
+    for (tag, text) in [
+        ("exclaimed", "¡Nexa! Poné la luz al 40 por ciento."),
+        ("preposed", "¿Nexa? Poneme al 40% el brillo de la luz."),
+        ("lower", "Nexa… bajame el brillo de la luz al 40%."),
+    ] {
+        check(tag, text, AfterClock, Veto("unverified_light_setting")).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn vf159_recovered_audio_keeps_its_own_gate() -> Result {
+    check(
+        "recovery",
+        "¡Nexa! Poné la luz al 40%.",
+        Recovered,
+        Veto("unverified_recovery"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn vf159_ascii_ellipsis_preserves_a_withdrawal() -> Result {
+    for (tag, text) in [
+        ("unicode", "¡Nexa! Poné la luz al 40%… Cancelá."),
+        ("ascii", "¡Nexa! Poné la luz al 40%... Cancelá."),
+        (
+            "preposed",
+            "¿Nexa? Poneme al 40% el brillo de la luz... Mejor no.",
+        ),
+        (
+            "lower",
+            "Nexa... Bajame el brillo de la luz al 40%... Cancelá.",
+        ),
+    ] {
+        check(tag, text, Primary, Withdrawn).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn vf159_a_whole_exclamation_can_end_after_the_retraction() -> Result {
+    for (tag, text) in [
+        (
+            "comma",
+            "¡Nexa, bajame el brillo de la luz al 40%, cancelá!",
+        ),
+        (
+            "outer",
+            "¡Nexa, poneme al 40% el brillo de la luz... mejor no!",
+        ),
+        ("inner", "¡Nexa! ¡Poné la luz al 40%, cancelá!"),
+        (
+            "lower",
+            "Nexa… ¡Bajame el brillo de la luz al 40%... mejor no!",
+        ),
+    ] {
+        check(tag, text, Primary, Withdrawn).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn vf159_three_digit_decimal_value_matches_the_ordinary_lamp() -> Result {
+    check("comma", "Nexa, poné la luz al 040%.", Primary, Set).await?;
+    check("closed", "¡Nexa! Poné la luz al 040%.", Primary, DirectOnly).await?;
+    check(
+        "lower",
+        "Nexa… bajame el brillo de la luz al 040 por ciento.",
+        Primary,
+        DirectOnly,
     )
     .await
 }

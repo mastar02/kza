@@ -183,6 +183,34 @@ mod tests {
     }
 
     #[test]
+    fn vf159_no_withdrawal_from_a_query_quote_or_undelimited_suffix() {
+        for text in [
+            "¡Nexa! Poné la luz al 40%... ¿Mejor no?",
+            "¡Nexa! ¿Está la luz al 40%?... Cancelá.",
+            "¡Nexa! «Poné la luz al 40%»... Cancelá.",
+            "¡Nexa! Poné la luz al 40%.... Cancelá.",
+            "¡Nexa! ¡Poné la luz al 40%, cancelá.",
+            "¡Nexa, bajame el brillo de la luz al 40%... cancelá el timer!",
+            "¡Nexa! Poné la luz al 40%... Después, cancelá.",
+        ] {
+            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn vf159_complete_level_with_a_punctuated_retraction_only_vetoes() {
+        for text in [
+            "¡Nexa, bajame el brillo de la luz al 40%, cancelá!",
+            "¡Nexa! Poné la luz al 40%... Cancelá.",
+            "Nexa! Poné la luz al 40%...Mejor no.",
+            "¡Nexa, bajame el brillo de la luz al 40%... mejor no!",
+            "¡Nexa! ¡Poné la luz al 40%, cancelá!",
+        ] {
+            assert!(withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+    }
+
+    #[test]
     fn veto_only_complete_settings_and_single_interleaved_courtesies() {
         for text in [
             "Nexa, me podés apagar la luz. Mejor no.",

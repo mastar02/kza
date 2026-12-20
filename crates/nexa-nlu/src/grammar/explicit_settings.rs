@@ -319,6 +319,36 @@ mod tests {
     }
 
     #[test]
+    fn vf159_padded_decimals_have_the_same_value_on_both_parsing_paths() {
+        // The existing direct grammar limits the digit count to three
+        // and checks 1..=100. Leading zeroes do not imply a fraction.
+        let room = Some("living");
+        for (raw, value) in [("01%", 1), ("001%", 1), ("040 por ciento", 40)] {
+            let literal = format!("poné la luz al {raw}");
+            let GrammarMatch::Command(expected) = parse_core(&literal, room) else {
+                panic!("ordinary percentage not recognized");
+            };
+            assert_eq!(expected.slots.brightness_pct, Some(value));
+            for body in [
+                literal,
+                format!("bajame el brillo de la luz al {raw}"),
+                format!("poneme al {raw} el brillo de la luz"),
+            ] {
+                assert_eq!(
+                    checked_light_percentage(&body, "living").as_ref(),
+                    Some(&expected)
+                );
+                if has_explicit_light_setting(&body) {
+                    assert_eq!(
+                        direct(&format!("Nexa, {body}."), room).as_ref(),
+                        Some(&expected)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn no_partial_level_or_adjacent_clause_can_supply_an_absolute_percentage() {
         for amount in [
             "",
@@ -326,6 +356,8 @@ mod tests {
             "101%",
             "256%",
             "0001%",
+            "000%",
+            "00,1%",
             "0 por ciento",
             "40",
             "cuarenta",
