@@ -245,3 +245,5 @@ fn an_earlier_clause_or_an_unresolved_secondary_invalidates_the_extra_edge() {
         );
     }
 }
+
+mod rise;
