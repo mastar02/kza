@@ -6,6 +6,8 @@ use super::*;
 
 #[path = "unsafe_fallback/ba30.rs"]
 mod ba30;
+#[path = "unsafe_fallback/paused_limits.rs"]
+mod paused_limits;
 #[path = "unsafe_fallback/withdrawn.rs"]
 mod withdrawn;
 
