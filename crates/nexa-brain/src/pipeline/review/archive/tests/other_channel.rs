@@ -73,8 +73,9 @@ fn with_replay(text: &str, frame: u32) -> TranscribeResponse {
     }
 }
 
-#[test]
-fn signal_replay_stays_on_the_right_view_and_never_supplies_a_missing_intent() {
+// Compare the entire projection at one instant, including the remaining TTL.
+#[tokio::test(start_paused = true)]
+async fn signal_replay_stays_on_the_right_view_and_never_supplies_a_missing_intent() {
     let (mut a, u, other, index) = requested();
     assert!(a.attach_other(0, index, &other, NOW));
     a.annotate(0, &u, "Nexa, la luz", false);

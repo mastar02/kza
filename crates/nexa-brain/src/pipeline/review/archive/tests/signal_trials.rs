@@ -201,8 +201,9 @@ fn pending_signal_trials_give_way_to_fresh_requests_but_share_ambient_slots() {
     assert_eq!(id, 9);
 }
 
-#[test]
-fn views_are_of_one_original_and_cannot_change_the_live_record() {
+// Compare the entire projection at one instant, including the remaining TTL.
+#[tokio::test(start_paused = true)]
+async fn views_are_of_one_original_and_cannot_change_the_live_record() {
     let mut a = Archive::new().unwrap();
     let u = paired(1, K::Command);
     insert(&mut a, &u);
