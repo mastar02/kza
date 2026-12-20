@@ -44,7 +44,7 @@ async fn lighting(h: &mut Harness, lamp: bool, cosmos: bool) -> Result {
     Ok(())
 }
 
-async fn script(ha: &MockServer, op: &str) {
+pub(super) async fn script(ha: &MockServer, op: &str) {
     let claim = if op == "turn_on" {
         "Listo, encendí la luz."
     } else {

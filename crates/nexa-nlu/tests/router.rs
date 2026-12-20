@@ -2191,3 +2191,48 @@ fn yellow_is_a_color_and_warm_is_a_temperature() {
         assert_eq!(cmd.slots.color_temp_kelvin, Some(2700));
     }
 }
+
+#[test]
+fn punctuation_can_close_only_the_address_it_opens() {
+    let router = RouterEngine::default();
+    let base = router.route("Nexa, apagá la luz.", clear_wake());
+    assert!(matches!(&base.route,Route::Domotics(c) if c.operation==Operation::Off));
+    for word in ["¿Nexa?", "¿NEXA?"] {
+        for (tail, expected) in [
+            ("Apagá la luz.", &base.route),
+            (
+                "Prendé la luz.",
+                &router.route("Nexa, prendé la luz.", clear_wake()).route,
+            ),
+            (
+                "¿Cómo está la luz?",
+                &router.route("Nexa, ¿cómo está la luz?", clear_wake()).route,
+            ),
+        ] {
+            let raw = format!("{word} {tail}");
+            let turn = router.route(&raw, clear_wake());
+            assert_eq!(&turn.route, expected, "{raw}");
+            assert_eq!(turn.decision.normalized_text, normalize_utterance(&raw));
+        }
+    }
+    for raw in [
+        "¿Nexa? ¿Apaga la luz?",
+        "¿Nexa? Apaga la luz?",
+        "¿Nexa? No apagues la luz.",
+        "¿Nexa? Apagá la luz, mejor no.",
+        "¿Nexa? Dijo que apaga la luz.",
+        "¿Nexa? Si apaga la luz.",
+        "¿Nexa? «Apagá la luz».",
+        "¿Nexa? ¿Prende el escritorio?",
+        "¿Nexa? ¿Pone la luz amarilla?",
+        "¿Nexa apaga la luz?",
+        "¿Nexa, apaga la luz?",
+        "¿Nexa, apaga la luz",
+    ] {
+        let turn = router.route(raw, clear_wake());
+        assert!(
+            !matches!(turn.route, Route::Domotics(_) | Route::Compound(_)),
+            "{raw}"
+        );
+    }
+}

@@ -110,7 +110,9 @@ pub(crate) fn strip_normalized_head(mut text: &str, wakes: &[String]) -> String 
     // A pause after the exact initial name can be transcribed as a dash,
     // ellipsis or a question addressed to Nexa, with or without a space.
     // Do not change alias matching, exclamations or punctuation in the body.
-    if let Some(tail) = text
+    if let Some(body) = text.strip_prefix("¿nexa? ") {
+        text = body;
+    } else if let Some(tail) = text
         .strip_prefix("nexa")
         .and_then(|tail| tail.trim_start().strip_prefix(['…', '—', '–', '?']))
         .map(str::trim_start)
@@ -118,6 +120,7 @@ pub(crate) fn strip_normalized_head(mut text: &str, wakes: &[String]) -> String 
     {
         text = tail;
     }
+    let mut removed_question_mark = false;
     for _ in 0..6 {
         let core = text.trim_start_matches(['¿', '¡', ' ']);
         let next = wakes
@@ -135,7 +138,12 @@ pub(crate) fn strip_normalized_head(mut text: &str, wakes: &[String]) -> String 
                 .then(|| tail.trim_start_matches([' ', ',', '.', ':', ';', '-']))
             });
         match next {
-            Some(tail) => text = tail,
+            Some(tail) => {
+                // Preserve an opening mark lost with the name or a filler.
+                // ASR may not supply a matching final question mark.
+                removed_question_mark |= text[..text.len() - core.len()].contains('¿');
+                text = tail;
+            }
             None => break,
         }
     }
@@ -159,6 +167,9 @@ pub(crate) fn strip_normalized_head(mut text: &str, wakes: &[String]) -> String 
                 text = trimmed;
             }
         }
+    }
+    if removed_question_mark && !text.contains(['¿', '?']) {
+        return format!("¿{text}");
     }
     text.to_owned()
 }
