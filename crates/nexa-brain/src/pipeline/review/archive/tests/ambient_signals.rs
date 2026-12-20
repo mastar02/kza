@@ -136,7 +136,7 @@ fn the_first_sealed_text_and_all_trials_must_fit_the_original_reservation() {
         assert!(row["admitted"].is_null());
         assert!(row["evaluation"].get("primary_status").is_none());
         assert!(a.insert(0, 1000, &segment(2, 10), NOW, Some(speech(&[]))));
-        assert_eq!((a.used, a.evicted, a.rows.len()), (2 * budget, 0, 2));
+        assert_eq!((a.used, a.evicted.rows, a.rows.len()), (2 * budget, 0, 2));
     }
 }
 
@@ -207,6 +207,9 @@ fn only_the_active_crop_reaches_the_trials_and_the_results_stay_private() {
         assert_eq!(row, reference);
         let mut after = CommandReviewStatus::default();
         a.summarize(&mut after);
+        if profile == signal_dsp::Profile::Hp100 {
+            rw23::expect_finished_trials(&mut before, true);
+        }
         assert_eq!(after, before);
         assert_eq!(a.used, bytes);
     }

@@ -8,6 +8,7 @@ mod seal;
 mod signal_dsp;
 mod signal_levels;
 mod signal_trials;
+mod work;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -15,8 +16,8 @@ use std::{
 };
 
 use nexa_proto::v1::{
-    AudioUtterance, CommandReviewStatus, SttMode, TranscribeRequest, TranscribeResponse,
-    UtteranceKind,
+    ArchiveWork, ArchiveWorkRows, AudioUtterance, CommandReviewStatus, SttMode, TranscribeRequest,
+    TranscribeResponse, UtteranceKind,
 };
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
@@ -272,7 +273,8 @@ pub(super) struct Archive {
     unverified: u32,
     boundary: u32,
     unreadable: u32,
-    evicted: u32,
+    evicted: ArchiveWorkRows,
+    expired: ArchiveWorkRows,
     erased: VecDeque<(Instant, [u8; 32])>,
 }
 
@@ -301,7 +303,8 @@ impl Archive {
             unverified: 0,
             boundary: 0,
             unreadable: 0,
-            evicted: 0,
+            evicted: ArchiveWorkRows::default(),
+            expired: ArchiveWorkRows::default(),
             erased: VecDeque::new(),
         })
     }
@@ -362,6 +365,7 @@ impl Archive {
         self.rows.retain(|row| {
             let keep = row.deadline > clock && row.until > now;
             if !keep {
+                work::record(&mut self.expired, row);
                 self.used = self.used.saturating_sub(row.bytes);
             }
             keep
@@ -664,7 +668,7 @@ impl Archive {
             let victim = self.rows.iter().position(Segment::incomplete).unwrap_or(0);
             let removed = self.rows.remove(victim)?;
             self.used = self.used.saturating_sub(removed.bytes);
-            self.evicted = self.evicted.saturating_add(1);
+            work::record(&mut self.evicted, &removed);
         }
         // Reserve optional turn trials only from the space left after
         // ordinary admission. Never evict another row to enable them.
@@ -1033,7 +1037,9 @@ impl Archive {
         out.channel_totals = None;
         let mut sessions = HashSet::new();
         let mut duration = 0_u64;
+        let mut retained = ArchiveWorkRows::default();
         for row in &self.rows {
+            work::record(&mut retained, row);
             if let Some(pair) = &row.channels {
                 pair.add(out);
             }
@@ -1053,7 +1059,12 @@ impl Archive {
             out.comparison_changed += u32::from(row.comparison.changed);
             out.possible_wake_misses += u32::from(row.possible_miss());
         }
-        out.archive_evicted = self.evicted;
+        out.archive_evicted = self.evicted.rows;
+        out.archive_work = Some(ArchiveWork {
+            retained: Some(retained),
+            evicted: Some(self.evicted),
+            expired: Some(self.expired),
+        });
         out.archive_skipped = self.skipped;
         out.archive_unverified = self.unverified;
         out.archive_boundary = self.boundary;

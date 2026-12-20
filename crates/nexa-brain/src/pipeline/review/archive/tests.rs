@@ -6,6 +6,7 @@ mod other_channel;
 mod rw10;
 mod rw12;
 mod rw20;
+mod rw23;
 mod rw9;
 mod signal_trials;
 mod wake_rates;
@@ -306,7 +307,7 @@ fn only_a_bounded_page_and_an_encrypted_sliding_window_are_available() {
     a.max_bytes = a.rows[0].bytes * 2;
     let u = clip(31, 20_000, K::Command);
     assert!(a.insert(0, 2_000, &u, 22_000, None));
-    assert_eq!((a.rows.len(), a.evicted), (2, 29));
+    assert_eq!((a.rows.len(), a.evicted.rows), (2, 29));
     assert_eq!(a.used, a.max_bytes);
     let (id, _) = a.next("es").unwrap();
     a.interrupted(id);
@@ -345,6 +346,7 @@ fn late_first_pass_is_compared_and_a_bad_tag_only_retires_its_own_row() {
     );
     assert!(a.used < used);
     assert_eq!((a.unreadable, a.rows.len()), (1, 2));
+    assert_eq!((a.evicted.rows, a.expired.rows), (0, 0));
 }
 
 #[test]

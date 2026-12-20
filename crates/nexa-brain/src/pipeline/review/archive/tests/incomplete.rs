@@ -16,7 +16,7 @@ fn cap_levels_are_bound_to_the_row_and_cannot_change_the_audio_or_quota() {
     assert!(a.insert_capped(0, SINCE, &meta(1), &pcm, Some(&sample), NOW));
     assert_eq!(a.used, size);
     assert!(!a.insert_capped(0, SINCE, &meta(2), &pcm, Some(&sample), NOW));
-    assert_eq!((a.skipped, a.evicted), (1, 0));
+    assert_eq!((a.skipped, a.evicted.rows), (1, 0));
     let row = &a.rows[0];
     let raw = row.cap_levels.as_ref().unwrap();
     assert!(raw.reserved_bytes() <= CAP_BYTES);
@@ -273,11 +273,11 @@ fn bounded_storage_drops_rejections_before_other_audio_and_never_evades_forget()
         8 * (bytes().len() + 3 * MAX_TEXT + 1024 + super::super::signal_trials::RESERVATION);
     assert!(a.insert_incomplete(0, SINCE, &meta(1), &bytes(), NOW));
     assert!(!a.insert_incomplete(0, SINCE, &meta(2), &bytes(), NOW));
-    assert_eq!(a.evicted, 0);
+    assert_eq!(a.evicted.rows, 0);
     assert_eq!(a.skipped, 1);
     a.max_bytes = a.used;
     assert!(a.insert(0, SINCE, &clip(2, 13_000, K::Command), NOW, None));
-    assert_eq!(a.evicted, 1);
+    assert_eq!(a.evicted.rows, 1);
     assert_eq!(a.used, base * 2);
     assert!(a.rows.iter().all(Segment::request));
     a.max_bytes = LIMIT_MIB as usize * 1024 * 1024;

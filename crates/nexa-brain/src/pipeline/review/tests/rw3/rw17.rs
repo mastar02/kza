@@ -150,6 +150,14 @@ async fn rotation(rooms: usize, cycles: usize) -> Result<(), BrainError> {
             inserted as u32
         );
         assert_eq!(snapshot.saved_requests as usize, ids.len());
+        let work = snapshot.archive_work.unwrap();
+        assert_eq!(work.expired.unwrap().rows, 0);
+        assert_eq!(work.evicted.unwrap().rows, snapshot.archive_evicted);
+        assert_eq!(work.retained.unwrap().rows, snapshot.rechecked);
+        for group in [work.retained.unwrap(), work.evicted.unwrap()] {
+            assert_eq!(group.completed_with_trials, group.rows);
+            assert_eq!((group.any_pending, group.any_failed), (0, 0));
+        }
         assert_eq!(counts[0], [0, cycles, cycles, 3 * cycles]);
         assert_eq!(counts[1], [orders * 2, orders, orders, 4 * orders]);
         if cycles == FULL {
