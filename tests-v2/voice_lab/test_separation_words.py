@@ -1,5 +1,6 @@
 """SS120-W. Synthetic PCM only. Real local socket and two irregular schedules."""
 
+import asyncio
 from pathlib import Path
 
 import numpy as np
@@ -44,8 +45,9 @@ def _set(h, patch, sizes):
     data = h.samples = _data(sizes)
     patch.setattr(lab.src, "load", lambda root: data)
     patch.setattr(lab.src, "_stamps", lambda root: h.samples[0])
-    patch.setattr(lab.src, "SIZES", sizes)
-    patch.setattr(lab, "WIDTH", sum(sizes) // 2)
+    if sizes != lab.src.SIZES:
+        patch.setattr(lab.src, "SIZES", sizes)
+        patch.setattr(lab, "WIDTH", sum(sizes) // 2)
     patch.setattr(lab, "GRID", sha(encode(data[-1])))
     return h
 
@@ -64,7 +66,13 @@ def test_sockets_bind_irregular_clips_and_replay_without_gpu(small, capfd):
     with pytest.raises(Invalid, match="ss120w_preflight"):
         lab.run(h.root, acquire=sha(b"wrong"))
     assert h.loads == 0
-    seal = lab.run(h.root, acquire=plan)
+    assert lab.main([str(h.root), "--acquire", plan]) == 0
+    seal = capfd.readouterr().out.strip()
+    assert lab.main([str(h.root), "--verify", seal]) == 0
+    assert capfd.readouterr().out.strip() == seal
+    assert lab.run(h.root, verify=seal) == seal
+    assert lab.main([str(h.root), "--verify", plan]) == 1
+    assert capfd.readouterr().err == "ss120w_failed\n"
     assert h.loads == h.unloads == 4
     assert all(options["beam_size"] == 5 for _, options in h.decodes)
     assert len(h.decodes) == 24
@@ -76,6 +84,7 @@ def test_sockets_bind_irregular_clips_and_replay_without_gpu(small, capfd):
     assert sha(encode(index)) == plan
     assert index["synthetic_only"] is index["diagnostic_only"] is True
     for name in (
+        "pilot",
         "independent_validation",
         "initial_trial_eligible",
         "production_authorized_by_report",
@@ -132,6 +141,7 @@ def test_whole_matrix_two_passes_every_reply_is_in_its_original_arm(setup, monke
         "dtype",
         "meta",
         "slice",
+        "contiguous",
         "unfrozen",
         "grid",
         "long",
@@ -158,6 +168,8 @@ def test_plan_rejects_ambiguous_slots_before_capture(fault):
         pcm = np.frombuffer(pcm.base, dtype=np.dtype("<f4", metadata={"k": 1}))
     if fault == "slice":
         pcm = _pcm(2560)[::2]
+    if fault == "contiguous":
+        pcm = _pcm(2560)[:1280]
     if fault == "byte":
         pcm = np.frombuffer(memoryview(pcm.base), dtype="<f4")
     if fault == "shape":
@@ -210,7 +222,16 @@ def test_resigned_files_still_have_to_join_the_verified_shards(small, fault):
     manifest["outputs"][name] = sha(encode(body))
     (folder / name).write_bytes(encode(body))
     (folder / lab.INDEX).write_bytes(encode(manifest))
-    with pytest.raises(Invalid):
+    why = {
+        "other": "ft64_files",
+        "manifest": "ss120w_manifest",
+        "read": "ft64v_result",
+        "timing": "ft64v_result",
+        "duplicate": "ft64v_request",
+        "missing": "ft64v_schedule",
+        "metric": "ss120w_replay",
+    }
+    with pytest.raises(Invalid, match=why[fault]):
         lab.load(h.root, sha(encode(manifest)))
     assert h.loads == 4
 
@@ -224,13 +245,10 @@ def test_resigned_files_still_have_to_join_the_verified_shards(small, fault):
         "cross_shard_duplicate",
         "head",
         "identity",
-        "cancel",
         "order",
     ],
 )
-def test_fail_closed_on_interrupted_or_changed_inputs(
-    small, monkeypatch, fault, capsys
-):
+def test_fail_closed_on_changed_inputs(small, monkeypatch, fault):
     h = small
     plan = lab.run(h.root)
     jobs = h.samples[4]
@@ -239,8 +257,6 @@ def test_fail_closed_on_interrupted_or_changed_inputs(
     async def change(root, chunk, planner):
         turns.append(1)
         if len(turns) == 3:
-            if fault == "cancel":
-                raise RuntimeError("sensitive argument")
             if fault == "head":
                 h.source[0]["git"] = "b" * 40
             if fault == "identity":
@@ -259,9 +275,17 @@ def test_fail_closed_on_interrupted_or_changed_inputs(
     if fault == "cross_shard_duplicate":
         jobs[-1] = jobs[0]
     monkeypatch.setattr(lab.runs.probe, "_capture_jobs", change)
-    assert lab.main([str(h.root), "--acquire", plan]) == 1
-    output = capsys.readouterr()
-    assert not output.out and output.err == "ss120w_failed\n"
+    why = {
+        "stamps": "ss120w_changed",
+        "head": "ss120w_changed",
+        "identity": "ss120w_changed",
+        "wave": "ss120w_grid",
+        "cases": "ss120w_grid",
+        "order": "ss120w_plan",
+        "cross_shard_duplicate": "ss120w_position",
+    }
+    with pytest.raises(Invalid, match=why[fault]):
+        lab.run(h.root, acquire=plan)
     assert len(turns) == 0 if fault == "cross_shard_duplicate" else len(turns) >= 3
     assert not (h.root / lab.src.OUT).exists()
 
@@ -272,3 +296,69 @@ def test_modes_never_switch_to_acquire_on_invalid_pin(tmp_path):
             lab.load(tmp_path, value)
     with pytest.raises(Invalid, match="ss120w_mode"):
         lab.run(tmp_path, verify="0" * 64, acquire="0" * 64)
+    for name in ("verify", "acquire"):
+        with pytest.raises(Invalid, match="ss120w_mode"):
+            lab.run(tmp_path, **{name: True})
+    for root in (str(tmp_path), Path("relative")):
+        with pytest.raises(Invalid, match="ss120w_root"):
+            lab.run(root)
+    with pytest.raises(Invalid, match="ss120w_jobs"):
+        lab._jobs([], 1)
+
+
+@pytest.mark.parametrize(
+    "error", [KeyboardInterrupt, asyncio.CancelledError, RuntimeError]
+)
+def test_interrupt_discloses_no_context_or_partial_results(
+    small, monkeypatch, error, capsys
+):
+    h = small
+    plan = lab.run(h.root)
+    calls = []
+
+    async def stop(root, chunk, planner):
+        calls.append(1)
+        if len(calls) == 3:
+            raise error("sensitive context")
+        planner(chunk)
+        return transport._mock(chunk, lab.runs._identity(root, h.source[0])[0])
+
+    monkeypatch.setattr(lab.runs.probe, "_capture_jobs", stop)
+    assert lab.main([str(h.root), "--acquire", plan]) == (
+        1 if error is RuntimeError else 130
+    )
+    out, err = capsys.readouterr()
+    assert not out and err == ("ss120w_failed\n" if error is RuntimeError else "")
+    assert len(calls) == 3 and not (h.root / lab.src.OUT).exists()
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "absent"])
+def test_checked_replies_are_joined_across_shards_exactly_once(
+    small, monkeypatch, fault
+):
+    h = small
+    seen = []
+    verify = lab.runs.judge._verify
+
+    def alter(*args):
+        reads, metrics = verify(*args)
+        if not seen:
+            seen.append(reads)
+        elif fault == "duplicate":
+            reads = seen[0]
+        else:
+            reads = {}
+        return reads, metrics
+
+    monkeypatch.setattr(lab.runs.judge, "_verify", alter)
+    with pytest.raises(
+        Invalid, match="ss120w_repeat" if fault == "duplicate" else "ss120w_reads"
+    ):
+        lab.run(h.root, acquire=lab.run(h.root))
+    assert h.loads == 2 and not (h.root / lab.src.OUT).exists()
+
+
+def test_unpinned_inventory_does_not_start_a_service():
+    assert lab.WIDTH == 703
+    with pytest.raises(Invalid, match="ss120w_grid"):
+        lab._inventory(_data(lab.src.SIZES))

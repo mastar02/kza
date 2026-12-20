@@ -159,6 +159,7 @@ async def _series(root, header, data, cached):
 
 
 async def _process(root, *, verify=None, acquire=None):
+    require(isinstance(root, Path) and root.is_absolute(), "ss120w_root")
     require(
         verify is None or (acquire is None and runs.provenance.digest(verify)),
         "ss120w_mode",
@@ -218,7 +219,7 @@ def main(argv=None):
         logging.disable(logging.CRITICAL)
         print(run(args.root, acquire=args.acquire, verify=args.verify))
         return 0
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
         return 130
     except Exception:
         print("ss120w_failed", file=sys.stderr)
