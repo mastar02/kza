@@ -3,6 +3,8 @@
 mod channels;
 mod comparison;
 mod incomplete;
+#[cfg(test)]
+mod pcm_storage;
 mod preview;
 mod seal;
 mod signal_dsp;
