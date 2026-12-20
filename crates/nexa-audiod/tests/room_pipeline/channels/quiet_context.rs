@@ -1,6 +1,9 @@
 //! LP131. Synthetic stereo command with a known onset, trigger and endpoint.
 //! Both the primary shadow and the two streams must see the same mono clip.
 
+#[path = "quiet_context/barriers.rs"]
+mod barriers;
+
 use super::*;
 use futures_util::FutureExt;
 use nexa_audiod::dsp::frame_rms;
