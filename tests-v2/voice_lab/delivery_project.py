@@ -124,11 +124,30 @@ def _validate(tables, primary):
                 and all(len(row["off_literal"]) == 6 for row in cut.values()),
                 "ft59_fence",
             )
+            # The acoustic report follows only the *native* aligned light
+            # proposals in request/control. Its literal audit keeps all six
+            # scheduled references, including missing deliveries.
+            for row in cut.values():
+                groups = row["groups"]
+                require(
+                    groups["off_literal"]["n"] == 6
+                    and groups["light"]["n"]
+                    == sum(groups[k]["n"] for k in ("request", "control"))
+                    and all(
+                        groups[k]["n"]
+                        == metrics[k]["aligned_light"]
+                        == groups[k + "_cut"]["n"] + groups[k + "_no_cut_flag"]["n"]
+                        and 0
+                        <= groups[k]["n"]
+                        <= metrics[k]["n"] - metrics[k]["absent"]
+                        for k in ("request", "control")
+                    ),
+                    "ft59_light_population",
+                )
             for k, n in (("request", 222), ("control", 982), ("off_literal", 6)):
                 counts = lexical[k]["native"]["status"]
                 require(
                     metrics[k]["n"] == lexical[k]["n"] == sum(counts.values()) == n
-                    and all(row["groups"][k]["n"] == n for row in cut.values())
                     and all(
                         metrics[k][v] == counts[v]
                         for v in ("absent", "empty", "truncated")

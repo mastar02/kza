@@ -32,7 +32,13 @@ def synthetic(root):
 def make(native):
     def groups():
         return {
-            k: dict(n=n, absent=u, empty=1, truncated=0)
+            k: dict(
+                n=n,
+                absent=u,
+                empty=1,
+                truncated=0,
+                aligned_light=13 if k == "request" else 0,
+            )
             for k, n, u in (
                 ("request", 222, 90),
                 ("control", 982, 802),
@@ -56,6 +62,21 @@ def make(native):
             for k, g in groups().items()
         }
 
+    def light():
+        return {
+            k: dict(n=n)
+            for k, n in (
+                ("request", 13),
+                ("control", 0),
+                ("request_cut", 3),
+                ("control_cut", 0),
+                ("request_no_cut_flag", 10),
+                ("control_no_cut_flag", 0),
+                ("off_literal", 6),
+                ("light", 13),
+            )
+        }
+
     sides = ("forward", "reverse")
     return dict(
         fence=dict(
@@ -69,7 +90,7 @@ def make(native):
             arms={
                 name: {
                     side: {
-                        k: dict(groups=groups(), off_literal=[None] * 6)
+                        k: dict(groups=light(), off_literal=[None] * 6)
                         for k in ("short", "pause")
                     }
                     for side in sides
@@ -214,7 +235,7 @@ def test_dynamic_mismatch_aborts_atomically(fixed, monkeypatch, error):
         t = iter([0, 1])
         monkeypatch.setattr(d.p, "_source", lambda: next(t))
     if error == "inventory":
-        val = d._schedule()
+        val = d._schedule(fixed[0], {}, fixed[3])
         t = iter([val, ([2], val[1])])
         monkeypatch.setattr(d, "_schedule", lambda *_: next(t))
 
@@ -321,6 +342,30 @@ def test_timing_table_fails_closed(change):
         panel["off_literal"].pop()
     with pytest.raises(Invalid):
         d._validate(tables, names)
+
+
+def test_native_aligned_light_cannot_count_all_requests_or_only_non_cut():
+    native = dict.fromkeys(d.p.readers.NAMES, 0)
+    tables = make(native)
+    d._validate(tables, native)
+    arm = tables["fence"]["arms"]["nano"]["reverse"]["short"]["groups"]
+    for k, n in (
+        ("request", 222),
+        ("request_cut", 0),
+        ("request_no_cut_flag", 11),
+        ("off_literal", 4),
+        ("light", 12),
+    ):
+        old = arm[k]["n"]
+        arm[k]["n"] = n
+        with pytest.raises(Invalid, match="ft59_light_population"):
+            d._validate(tables, native)
+        arm[k]["n"] = old
+    # Changing the partition and table together still cannot contradict the router.
+    arm["request_cut"]["n"] = 4
+    arm["request"]["n"] = arm["light"]["n"] = 14
+    with pytest.raises(Invalid, match="ft59_light_population"):
+        d._validate(tables, native)
 
 
 def test_failed_report_never_prints_input(fixed, capsys):
