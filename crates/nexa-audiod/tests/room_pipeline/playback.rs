@@ -15,6 +15,8 @@ use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::{Channel, Endpoint, Server};
 use tower::service_fn;
 
+#[path = "playback/coincident.rs"]
+mod coincident;
 #[path = "playback/in_flight.rs"]
 mod in_flight;
 
