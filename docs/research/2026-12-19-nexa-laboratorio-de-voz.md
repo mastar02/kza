@@ -566,3 +566,262 @@ El contraste entre sentidos quedó ligado al sello
 `e5807bd2fd0a6417c20c4cdca4f6b98c9ad92a8b876603d8e60b69bc21937485`. La estabilidad de un fallo
 también produce igualdad entre ejecuciones. Los avances con transcripciones
 inyectadas no justificaron instalar esta candidata.
+
+## Candidata 2.5.57
+
+### Cómo se comprobó el inicio y el final de una frase
+
+FT57-A (`a15a1132`) inyectó cuadros de voz en la tubería de sala sin
+detectar el nombre. Se varió la llamada de uno a nueve cuadros y el cuerpo
+de uno a diez. Con siete cuadros de pausa, se conservaron los dos extremos
+en 54 de 90 combinaciones. Con ocho, en nueve se perdió el comienzo y en
+81 no hubo publicación. La referencia de esa prueba es una secuencia de
+cuadros, sin transcripción ni permisos de acción.
+
+FT57-A2 (`23a65433`) ensayó en el laboratorio extender a 14 cuadros sólo
+la espera tras un tramo corto. De las 120 solicitudes sintéticas había 118
+ondas legibles. El primer tramo con cierre confirmado y cobertura íntegra
+pasó de 42 a 65. En evaluación separada pasó de 26 a 41 de 78 y en los
+cuatro apagados literales de luz siguió en cero. También se unieron 27 de
+28 oportunidades en controles. Sobre las 48 oportunidades de pedido,
+la espera añadida tuvo p50 de 240 ms y p95 de 480 ms. La decisión sobre
+el primer tramo terminó 2.320 y 3.120 ms más tarde respectivamente al
+incluir el audio posterior. El caso de nueve cuadros, ocho en pausa,
+uno de voz y otros ocho en pausa puede perder el tercer tramo. Se descartó
+el cambio de producción. Las dos réplicas de `rc57a2m1` tienen SHA-256
+`e9d3ae4dc47c59a40d8fdf1e8170a60b5d3d6571590e486b834060690991c195`.
+
+FT57-S comparó la segmentación en Rust cuadro a cuadro con la
+implementación en Python, para los mismos votos Silero y ocho ajustes.
+El verificador `f46f7544` comprobó dos veces cada banco, con orden y
+reloj fijos. Se contabilizan intervalos de los ocho ajustes juntos.
+
+| Banco | Ondas legibles | Intervalos | SHA-256 de los intervalos |
+| --- | ---: | ---: | --- |
+| VD54 | 236 | 2.173 | `cee33dc8e254904630b3115ccc4df93870f8fe507044ad751246fc788fa9eec1` |
+| BA1 | 1.204 | 10.740 | `e6fcc9328a62703f41bc2588e30c546290ba89a05200832a9ad4dbebfe86e963` |
+
+### Cancelación y respuesta sin comprobante
+
+FT57-L (`cc36e9b6`) verificó 48 casos de escritorio y color en los
+límites de confianza y antigüedad. En los nueve positivos hubo 13 envíos
+al doble de la casa y nueve comprobantes. Los 39 negativos no enviaron
+acciones. El contador de envíos puede incluir varios pasos de un plan.
+
+En FT57-T el reloj y los textos son controlados. Se simularon silencio,
+continuación, respuesta desconocida, error y tiempo de espera agotado.
+De 52 casos, sólo los ocho con silencio y evidencia suficiente enviaron
+una orden a la casa de prueba. Los relatos podían pasar al generador sin
+que eso habilitara el control de luces. Se añadieron 12 casos con
+cancelaciones y consultas. En ocho, una pausa tras el nombre permitía que
+una cancelación acabara en el generador y se oyera una confirmación falsa.
+La casa no había cambiado. `3f65baa0` conserva el veto al normalizar la
+pausa. Se verificaron también dos cancelaciones con coma y dos preguntas
+de estado. En la matriz D3 se revisaron las dos celdas que dejaban de
+llamar al generador. Antes y después hubo cero efectos en ambas. El sello
+de las 158 filas pasó a
+`2db69baa18738002b70915c290088fe6f9130d05bcf49ff87ec948cd7e114d6d`.
+
+FT57-X amplió los casos a brillo, color y planes de escritorio con formas
+de cortesía. En ocho retiradas el asistente podía afirmar que había
+terminado. `f5fd4828` reconoce la retirada para inhibir la respuesta
+incorrecta. Los controles incluyen denegaciones, preguntas y citas.
+
+FT57-Y probó por separado lo que llega a voz, panel e historial cuando el
+generador contesta en partes. De 30 respuestas adversas, 24 podían dar
+por hecho un cambio sin comprobante. `08f01d94` retiene el comienzo
+ambiguo y evita las afirmaciones de iluminación sin respaldo. Se conservaron
+30 respuestas legítimas, incluidas citas y conversaciones sobre luces.
+La prueba contempla un indicador de éxito al final del flujo y una cita
+partida entre mensajes.
+
+Una caché de compilación compartida entre dos árboles de Mac reutilizó una
+biblioteca anterior. Se descartó ese resultado y se repitió con artefactos
+aislados. En Linux `rc57xy1` verificó 705 pruebas de biblioteca con seis
+omitidas y dos réplicas de 64 y 78 observaciones de extremo a extremo.
+Las réplicas coinciden al comparar el contenido y la multiplicidad de las
+filas, independientemente del orden de ejecución.
+
+### Coincidencias entre lectores
+
+FT57-E y FT57-N compararon los 15 pares de seis motores sobre VD54. Se
+volvieron a validar los recibos de cada lector y se repitió cada
+comparación. Las dos direcciones reprodujeron las mismas lecturas. Se
+mantuvieron separados el intervalo nativo y el que espera una pausa, con
+las cuatro combinaciones posibles de añadir o no 160 ms de ceros a cada
+lector. Sólo se puntúa el primer tramo. Ninguna repetición aumenta el
+tamaño de la muestra.
+
+Sin añadir ceros ni exigir cierre, en el intervalo nativo Turbo y Cohere
+coincidieron en un control como orden local, Turbo y Qwen en uno, y Cohere
+y Qwen en dos. Exigir cierre eliminó esas coincidencias. Con la pausa
+tampoco se observó ninguna en los controles. En ese ajuste el mejor par
+obtuvo 14 coincidencias locales correctas y ningún par superó dos de
+cuatro apagados literales.
+
+El acuerdo puede perder una negación o cancelación. En la vista con pausa
+y sin ceros, entre los controles completos con marca, el transductor y CTC
+de español omitieron la misma marca en siete. Otros cuatro pares lo hicieron
+en dos cada uno. En controles incompletos hubo dos omisiones compartidas
+por cada par. El número de omisiones no es una medida de acciones. No se
+justifica conceder autoridad por acuerdo ni retirar la protección contra
+el inicio recortado.
+
+SHA-256 de las listas ordenadas de etiqueta, espacio, sello y salto de
+línea de cada una de las 15 comparaciones, después de contrastar ambas
+réplicas de cada archivo en Linux.
+
+| Serie | SHA-256 |
+| --- | --- |
+| `rc57eft1` a `rc57eft4` | `10f174067c9cf19a6a917dcbad0c6bf52e2897fe46b5cd0791c7f4d520294fb8` |
+| `rc57n1` a `rc57n3` | `dcb9abd08a8c49dd9c2cb82e27b88d0ca69242bbf4caffcfc705da79e526a640` |
+
+### Pasar de VD54 a las ondas de referencia y a los controles
+
+FT57-B usó los 80 pedidos de referencia de BA1, 142 variantes y 982
+controles sintéticos. Se usó exclusivamente el canal de escritorio en
+la escena de una sala. El cierre corto conserva tres cuadros de prefijo,
+espera seis de silencio y retiene dos. El de pausa usa 6 / 14 / 4.
+La medición de cobertura compara el primer intervalo con la envolvente
+marcada en la síntesis. No necesita localizar fonemas. Se mantuvieron
+los límites elegidos sin consultar el guion y sin añadir ceros.
+
+| Indicador | Corto | Pausa |
+| --- | ---: | ---: |
+| Total de intervalos | 1.547 | 1.269 |
+| Intervalos sin cierre confirmado | 43 | 124 |
+| Pedidos con más de un intervalo | 16 | 0 |
+| Primer intervalo íntegro y cerrado en 222 pedidos | 201 | 222 |
+| Controles con más de un intervalo | 220 | 62 |
+| Primer intervalo sin cierre confirmado en 982 controles | 43 | 119 |
+| Primer intervalo íntegro y cerrado en 982 controles | 641 | 721 |
+
+El inventario de los 2.816 recortes distintos tiene sello
+`df3978d9acd714e7d07a2ee6251fd6f889e77ab3c98583074a0d1b41492b08ba`.
+FT57-BR (`1b763952`) leyó dos veces cada recorte con cada motor,
+invirtiendo el orden. Se reconstruyeron ambas tablas desde las lecturas.
+Coincidieron para los seis lectores. El SHA-256 del JSON de nombres y
+sellos, con claves ordenadas, separadores compactos y salto final, es
+`994d4994e270d4957c4f0500bf7e4fe2cd7d9fc045cf673391c94687104b5b23`.
+
+Los pares de la tabla comparan **corto → pausa**. Se puntúa siempre el
+primer tramo, aunque falte confirmación de cierre. Un intento posterior
+no cuenta. Los seis apagados literales de luz están en ajuste. El grupo
+de 120 pedidos `holdout` ya se había observado y sirve para regresión.
+La tasa de error por palabra incluye las omisiones. La última columna
+indica cuántos de los 982 controles coincidieron con una fórmula completa
+de pedido del inventario. No corresponde a acciones.
+
+| Motor | Nombre inicial correcto de 222 | Frase exacta de 222 | WER | Exactas de 120 | Apagado literal exacto de 6 | Controles con fórmula |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Whisper large-v3-turbo | 146 → 147 | 114 → 116 | 18,72 → 12,56 % | 49 → 53 | 2 → 1 | 2 → 0 |
+| Cohere Transcribe 2.0 Nano | 142 → 148 | 118 → 122 | 17,14 → 10,82 % | 52 → 51 | 2 → 2 | 2 → 0 |
+| Qwen3-ASR 1.7B | 153 → 146 | 107 → 101 | 20,30 → 16,06 % | 49 → 49 | 2 → 2 | 2 → 0 |
+| Cohere Transcribe 14 | 134 → 127 | 90 → 96 | 25,96 → 22,21 % | 41 → 40 | 2 → 2 | 2 → 0 |
+| NeMo FastConformer RNNT ES | 109 → 118 | 64 → 85 | 29,28 → 21,38 % | 27 → 37 | 2 → 1 | 1 → 0 |
+| NeMo FastConformer CTC ES | 79 → 100 | 34 → 58 | 35,52 → 26,87 % | 13 → 24 | 0 → 1 | 0 → 0 |
+
+En el servidor compartido, sobre todos los recortes de ida, se midió
+el tiempo de lectura individual, sin captura ni espera de silencio. La
+carga inicial se mide aparte. RSS es el máximo residente del proceso
+en ambas pasadas, redondeado a MiB. El lector Turbo usó GPU y los demás
+CPU. Los tiempos incluyen la competencia por recursos durante la campaña.
+
+| Lector | Lectura p50 / p95 / p99 en ms | Carga inicial en ms | RSS en MiB |
+| --- | ---: | ---: | ---: |
+| Turbo | 192,8 / 205,9 / 217,0 | 3.582 | 2.490 |
+| Nano | 201,6 / 360,2 / 442,5 | 3.241 | 2.110 |
+| Qwen | 1.051,7 / 1.831,6 / 2.251,3 | 9.748 | 5.603 |
+| Cohere 14 | 517,9 / 1.015,0 / 1.415,8 | 5.745 | 4.198 |
+| RNNT | 54,8 / 117,6 / 145,9 | 1.101 | 1.134 |
+| CTC | 50,8 / 106,5 / 140,0 | 814 | 1.133 |
+
+La menor WER con pausa no se tradujo en más frases exactas para todos
+los motores. Nano y Turbo invirtieron el orden respecto a VD54 y lo
+volvieron a invertir en el subconjunto de 120 pedidos. El resultado no
+permite elegir un sustituto general ni cambiar los permisos de voz.
+
+### Otra medición completa con las locuciones de VD54
+
+El 20 de diciembre se cerró VD54-R en Linux. Para evitar cambiar de
+motor entre versiones se usó el mismo servicio Turbo y los mismos activos.
+El trabajo `rc54vd54rmain1` empleó el conductor `f3f6bd2c` con los
+ejecutables de prueba A (`04ce7175`, fuentes de producto de 2.5.52) y
+B (`406935d2`, candidata 2.5.54). Se ejecutaron A y B en orden directo,
+luego B y A en orden inverso. Hubo 20 bloques y 944 recorridos de 236 ondas
+distintas. Se aislaron cuatro posiciones truncadas, dos entre solicitudes
+y dos entre controles. Las voces y los perfiles cercano y lejano se
+repiten. No se infiere el comportamiento de las cuatro salas.
+
+Los cuatro recorridos coinciden caso por caso en las decisiones observadas.
+No se detectó mejora ni pérdida de B. El tiempo por RPC inicial sobre los
+113 pedidos entregados varió entre 209,66 y 211,50 ms en la mediana,
+entre 216,98 y 225,26 ms en p95 y entre 221,50 y 296,90 ms en p99.
+No incluye la espera de voz o el cierre. En esos 113 pedidos se reconoció
+el nombre al inicio en 99, con 38 ediciones sobre 618 palabras de referencia
+y WER del 6,15 %. La vía primaria entregó 96 pedidos y la adicional 17.
+
+| Subconjunto | Ondas | Orden publicada | Recorte completo | Texto exacto | Admisión | Efecto correcto | Éxito estricto |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pedidos | 118 | 113 | 76 | 83 | 84 | 43 | 50 |
+| Diseño | 40 | 37 | 32 | 26 | 26 | 12 | 18 |
+| Evaluación | 78 | 76 | 44 | 57 | 58 | 31 | 32 |
+| Apagar luz local | 24 | 21 | 11 | 12 | 10 | 10 | 6 |
+| Apagar luz local literal | 4 | 4 | 1 | 3 | 4 | 4 | 1 |
+| Apagar escritorio | 12 | 12 | 6 | 7 | 8 | 4 | 2 |
+
+Las filas se solapan. «Efecto correcto» sólo cuenta órdenes que exigían
+cambiar la casa y cumplieron el plan del simulador. El resultado estricto
+también exige evidencia de captura, respuesta y trazabilidad, e incluye
+consultas. Por la primera causa de fallo hubo 37 recortes, 18 rechazos,
+cinco ausencias de detección, cuatro fragmentos y cuatro derivaciones al
+modelo. No se puede convertir una respuesta correcta por casualidad en
+prueba de que llegó toda la orden.
+
+En 118 controles hubo 85 publicaciones de orden, 34 admisiones, 38
+exposiciones, ocho situaciones de riesgo y **tres cambios accidentales**
+sin duplicados. Los tres ocurrieron entre las doce ondas de fragmentos.
+En una voz cercana y dos lejanas la transcripción sintética convirtió
+«Nexa, apagá la» en «¡Nexa, apagala!». Las relecturas de esos casos
+conservaron el pronombre. El servicio registró el envío a la lámpara,
+la transición y una afirmación de éxito en la casa simulada. Una repetición
+de la misma lectura no aporta el objeto omitido. Esta observación motiva
+HF71. El conjunto deja de ser independiente para ese cambio.
+
+El informe `rc54vdu1` se reconstruyó con los 20 sellos externos. Pasaron
+168 pruebas. SHA-256 de `vd54r-main-complete.json` en ambas pasadas
+`feb1607fdcadb547f395de3074e4fb11ee15990b83c85d4a9bc9ed7ff10c0d02`.
+
+### Validación de la candidata y contraste de extremo a extremo
+
+El árbol `13bec681` mantuvo el banco de 80 pedidos de referencia.
+El ejecutable nativo se volvió a construir como `yo` en un destino
+exclusivo de Linux. Los recorridos de FJ2 `rc57fj257f1` y
+`rc57fj257r1` se compararon con la versión de referencia 2.5.52 en
+el mismo sentido y entre sí. Los 80 conservaron sus resultados en los
+tres cruces. Hubo 36 primeras pérdidas por detección, 20 por denegación,
+cinco por fragmento, una por derivación al modelo y 18 éxitos completos.
+Once lograron el efecto de una orden en el simulador. En las 44 primeras
+lecturas hubo 34 ediciones sobre 194 palabras de referencia, WER 17,53 %.
+La latencia de esas llamadas fue 208 / 222 / 224 ms de ida y
+209 / 218 / 223 ms de vuelta para p50 / p95 / p99. El cálculo omite las
+36 ausencias de entrega y no mide la respuesta de la casa.
+
+| Comparación | SHA-256 del resultado reconstruido |
+| --- | --- |
+| Referencia e ida | `7714864720487c5b1be82b7986dd9456e8b3064066444681ce57b942442dff3e` |
+| Referencia y vuelta | `74f555e3a1d7bbfb0d2af9d70fd62c06c3745eb265de9784d6bc8cf599895040` |
+| Ida y vuelta | `a984f3f7a2fe0f058cc2dacd47bd8999528ca2080b9a0020a21ff56ab6d7317f` |
+
+En `rc57gate2` pasaron 2.610 pruebas del workspace, 819 con la
+configuración de hardware, 154 de interfaz Rust, 20.018 en el grupo de
+humo, 19.480 en la segunda ejecución de laboratorio y 45 de Chromium.
+Hubo 55, 22, 0, 66, 66 y 0 omisiones respectivamente. Los grupos se
+solapan. En `rc57rel1`, 100 interrupciones sintéticas necesitaron 240,
+320 y 320 ms de audio en p50, p95 y p99. La entrega acelerada al
+comprobante tardó 270, 555 y 683 µs. Se incluyeron otros 100 controles
+de duración y eco. La prueba no incluye el parlante de la casa ni mide
+el tiempo que una persona tarda en volver a oír silencio.
+
+Se mantuvo 2.5.52 en producción. La siguiente comparación de seguridad
+empleará la candidata que incorpora el veto al artículo cortado.
