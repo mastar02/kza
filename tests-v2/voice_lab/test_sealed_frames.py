@@ -48,11 +48,27 @@ def test_sealed_replay(tmp_path, monkeypatch, suite, total, available):
     assert sha(encode(summary)) == pin
     assert summary["groups"]["all"]["readable"] == available
     stream = lab.blocks(suite, slots, events, activities)
-    assert next(stream) == struct.pack("<8sII", b"LP154v1\0", total, available)
+    wire = bytearray(next(stream))
+    assert wire == struct.pack("<8sII", b"LP154v1\0", total, available)
     for i, slot in enumerate(slots):
         if slot[1] is not None:
-            _unpack(next(stream), i, slot, events[i], activities[i])
+            block = next(stream)
+            _unpack(block, i, slot, events[i], activities[i])
+            wire.extend(block)
     assert next(stream, None) is None
+
+    # Preserve the actual FT97 reader and LP154 packer. The miniature VD86
+    # fixture is a valid FT97 schedule but lacks the required 1528 waves.
+    with monkeypatch.context() as mp:
+        mp.setitem(lab._STREAMS, suite, (len(wire), sha(wire)))
+        if suite == "vd86":
+            with pytest.raises(Invalid, match="lp156_stream"):
+                lab.sealed_stream(root, suite, pin)
+        else:
+            result = lab.sealed_stream(root, suite, pin)
+            assert type(result) is bytes and result == wire
+        with pytest.raises(Invalid, match="lp156_stream"):
+            lab.sealed_stream(root, suite, "0" * 64)
 
     # The result is authenticated by reconstruction, even if an altered
     # report is supplied with a matching new hash.
@@ -75,6 +91,11 @@ def test_sealed_replay(tmp_path, monkeypatch, suite, total, available):
             _vd54_bounds(slots.copy(), events.copy(), activities.copy())
             events[0]["id"] = activities[0]["id"] = ft97.adapter.label(240)
         else:
+            c, x, m = slots[present]
+            slots[present] = c, x, dict(m, pcm_sha256=m["sha256"])
+            with pytest.raises(Invalid, match="vd86w_pcm"):
+                lab.blocks(suite, slots, events, activities)
+            slots[present] = c, x, m
             slots[hole][2]["slot"] += 1
         with pytest.raises(Invalid):
             lab.blocks(suite, slots, events, activities)
@@ -524,3 +545,87 @@ def test_vd54_real_mark_fields_include_the_replica_diagnostics():
     rows = [dict(id=case["id"], marks=marks.copy()) for _ in range(480)]
     ft97.bank._compare(rows)
     assert rows[0]["marks"].keys() == lab._VD54_MARKS
+
+
+@pytest.mark.parametrize(
+    "suite,slots,holes,frames,digest",
+    [
+        (
+            "ba1",
+            1204,
+            (),
+            156963,
+            "963cf00b5672dbd0e47a41cea7e52a8ebadc775974655cfd945d817c43e95448",
+        ),
+        (
+            "vd54",
+            240,
+            (90, 91, 144, 145),
+            32578,
+            "70333a31d46e4b67fc50f432a95d8419a472d64c5e5fae597381512eacf23386",
+        ),
+        (
+            "vd86",
+            1536,
+            (160, 161, 162, 163, 504, 505, 506, 507),
+            213428,
+            "4fb69b0b271134ca9b92a7253515c9e0b8e6e5ef058e99b03d653b3c490158c9",
+        ),
+    ],
+)
+def test_bank_envelope_checks_exact_positions_before_packing(
+    monkeypatch, tmp_path, suite, slots, holes, frames, digest
+):
+    assert lab.__all__ == ("sealed_stream",)
+    assert lab._STREAMS[suite] == (
+        16 + 8 * (slots - len(holes)) + 2576 * frames,
+        digest,
+    )
+    schedule = [(None, None if i in holes else object(), None) for i in range(slots)]
+    calls = []
+
+    def pack(*args):
+        calls.append(True)
+        return iter((b"test", b"fixture"))
+
+    monkeypatch.setattr(lab, "verified", lambda *_: (schedule, [], [], {}))
+    monkeypatch.setattr(lab, "blocks", pack)
+    monkeypatch.setitem(lab._STREAMS, suite, (11, sha(b"testfixture")))
+    assert lab.sealed_stream(tmp_path, suite, "1" * 64) == b"testfixture"
+    if holes:
+        schedule[0], schedule[holes[-1]] = schedule[holes[-1]], schedule[0]
+    else:
+        schedule[0] = (None, None, None)
+    with pytest.raises(Invalid, match="lp156_stream"):
+        lab.sealed_stream(tmp_path, suite, "1" * 64)
+    assert len(calls) == 1
+
+
+def test_seal_rejects_coherent_score_change_and_wrong_length(
+    monkeypatch, inputs, tmp_path
+):
+    slots, events, acts = inputs
+    raw = b"".join(lab.blocks("ba1", slots, events, acts))
+    monkeypatch.setattr(lab, "verified", lambda *_: (*inputs, {}))
+    monkeypatch.setitem(lab._STREAMS, "ba1", (len(raw) + 1, sha(raw)))
+    with pytest.raises(Invalid, match="lp156_stream"):
+        lab.sealed_stream(tmp_path, "ba1", "0" * 64)
+    monkeypatch.setitem(lab._STREAMS, "ba1", (len(raw), sha(raw)))
+    events[-1] = deepcopy(events[-1])
+    events[-1]["trace"][-1][0] = events[-1]["peak"] = 0.125
+    changed = b"".join(lab.blocks("ba1", slots, events, acts))
+    assert len(raw) == len(changed) and sha(raw) != sha(changed)
+    with pytest.raises(Invalid, match="lp156_stream"):
+        lab.sealed_stream(tmp_path, "ba1", "0" * 64)
+
+
+@pytest.mark.parametrize("failure", [Invalid, ValueError, KeyError, OSError])
+def test_stream_errors_are_opaque(failure, monkeypatch, tmp_path):
+    def fail(*args):
+        raise failure("CANARY")
+
+    monkeypatch.setattr(lab, "verified", fail)
+    with pytest.raises(Invalid) as rejected:
+        lab.sealed_stream(tmp_path, "ba1", "0" * 64)
+    assert rejected.value.args == ("lp156_stream",)
+    assert rejected.value.__context__ is rejected.value.__cause__ is None

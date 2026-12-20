@@ -1,7 +1,8 @@
-"""LP154-I. Replay complete synthetic FT97 frames without inference or text.
+"""LP156-I. Return a complete, pinned LP154 stream for synthetic replay.
 
-Only verified() authenticates provenance. Pass its first three results directly
-to blocks(). The stream carries neither a wake decision nor an authorization.
+Use sealed_stream() for transport. The bytes contain PCM and acoustic scores,
+without labels, identifiers, timings, text, wake decisions or authorization.
+The two lower-level test helpers do not bind a stream to a reference digest.
 """
 
 from collections.abc import Iterator
@@ -13,11 +14,13 @@ import struct
 import numpy as np
 
 from experiment import Invalid, require
-from hybrid_run import encode
+from hybrid_run import encode, sha
 import onset_evidence as ft97
 import sherpa_score
 import voice_design_matrix
 import voice_design_mix as mix
+
+__all__ = ("sealed_stream",)
 
 _HEADER = struct.Struct("<8sII")
 _CASE = struct.Struct("<II")
@@ -28,6 +31,22 @@ _HOLES = {
     "ba1": (),
     "vd54": (90, 91, 144, 145),
     "vd86": (*range(160, 164), *range(504, 508)),
+}
+# Replayed on FT97 d11eea34 with LP154-I at 9a648402. These are pins of
+# complete wire bytes, independent of the caller's external FT97 summary pin.
+_STREAMS = {
+    "ba1": (
+        404_346_336,
+        "963cf00b5672dbd0e47a41cea7e52a8ebadc775974655cfd945d817c43e95448",
+    ),
+    "vd54": (
+        83_922_832,
+        "70333a31d46e4b67fc50f432a95d8419a472d64c5e5fae597381512eacf23386",
+    ),
+    "vd86": (
+        549_802_768,
+        "4fb69b0b271134ca9b92a7253515c9e0b8e6e5ef058e99b03d653b3c490158c9",
+    ),
 }
 # VD54-C marks plus VD54-D's binding and replica diagnostics. FT97
 # reconstructs the values. Reduced synthetic fixtures omit some diagnostics.
@@ -45,7 +64,7 @@ def _holes(slots):
 
 
 def verified(root: Path, suite: str, pin: str):
-    """Authenticate the external FT97 pin before reading any nested seals."""
+    """Reconstruct FT97 against its pin. Returns mutable in-memory test data."""
     require(
         type(suite) is str and suite in _LIMIT and isinstance(root, Path), "lp154_suite"
     )
@@ -174,7 +193,7 @@ def _block(i, key, pcm, marks, event, activity):
 
 
 def blocks(suite: str, slots, events, activities) -> Iterator[bytes]:
-    """Freeze the entire stream before exposing its header, including holes."""
+    """Pack test inputs eagerly. Structural checks cannot establish provenance."""
     require(type(suite) is str and suite in _LIMIT, "lp154_suite")
     try:
         require(
@@ -213,3 +232,21 @@ def blocks(suite: str, slots, events, activities) -> Iterator[bytes]:
         return iter(parts)
     except _BAD:
         raise Invalid("lp154_frames") from None
+
+
+def sealed_stream(root: Path, suite: str, pin: str) -> bytes:
+    """Authenticate FT97 and the complete wire image before releasing any byte."""
+    try:
+        slots, events, activities, _ = verified(root, suite, pin)
+        require(_holes(slots) == _HOLES[suite], "lp156_slots")
+        frozen = blocks(suite, slots, events, activities)
+        del slots, events, activities
+        wire = b"".join(frozen)
+        size, digest = _STREAMS[suite]
+        require(len(wire) == size and sha(wire) == digest, "lp156_digest")
+        return wire
+    except (Invalid, *_BAD):
+        # The consumer only needs a fixed rejection. Do not attach the
+        # original exception, which may contain a path or a malformed value.
+        pass
+    raise Invalid("lp156_stream")
