@@ -7,6 +7,8 @@ mod cancel_off;
 mod ambiguous_source;
 #[path = "room_lighting/direct_wishes.rs"]
 mod direct_wishes;
+#[path = "room_lighting/four_groups.rs"]
+mod four_groups;
 #[path = "room_lighting/function_grid.rs"]
 mod function_grid;
 #[path = "room_lighting/local_off.rs"]
