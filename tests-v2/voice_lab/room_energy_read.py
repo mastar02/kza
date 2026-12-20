@@ -129,7 +129,8 @@ def measure_voice(watch, channel, allowed, *, now=time.monotonic_ns, wait=time.s
         _collect(watch, channel, allowed, now, wait, voice=True, accept=accept)
         return {k: r.report() for k, r in reports.items()}
     finally:
-        reports.clear()
+        while reports:
+            reports.popitem()[1].abort()
         del reports, accept
 
 

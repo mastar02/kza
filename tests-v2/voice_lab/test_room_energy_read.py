@@ -461,3 +461,43 @@ def test_dense_reader_charges_sustained_io_even_if_its_clock_is_consistent():
     with pytest.raises(ValueError, match="^room_energy_invalid$"):
         wire.run()
     assert wire.sent == 2210
+
+
+@pytest.mark.parametrize("event", ["revoke", "payload", "clock", "transport", "finish"])
+def test_dense_reader_releases_all_four_meters_even_on_error(monkeypatch, event):
+    import room_voice_level as levels
+
+    made = []
+
+    class Track(levels.Alignment):
+        def __init__(self):
+            super().__init__()
+            made.append(self)
+
+    monkeypatch.setattr(levels, "Alignment", Track)
+    wire = Dense()
+
+    def sample(i):
+        if i != 32:
+            return _dense(i)
+        if event == "transport":
+            raise OSError("no data")
+        if event == "clock":
+            wire.time -= 1
+        return _dense(i, broken={16: b""} if event == "payload" else None)
+
+    wire.payload = sample
+    if event == "revoke":
+        wire.before_stop = 65
+    if event == "finish":
+        assert wire.run()["hall"]["aligned_voice"] == 824
+    else:
+        with pytest.raises(OSError if event == "transport" else ValueError):
+            wire.run()
+        assert wire.sent == 32
+    assert len(made) == 4
+    for obj in made:
+        assert obj._last is obj._pending is None
+        assert not obj._counts and not obj._states and not obj._runs
+        with pytest.raises(ValueError, match="^alignment$"):
+            obj.report()
