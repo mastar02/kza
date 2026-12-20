@@ -14,7 +14,6 @@ import numpy as np
 
 FRAME = 1280  # 80 ms at 16 kHz
 _LIMIT = 80  # 6.4 s, including the prefix
-_QUIET, _RETAIN = 6, 2
 _WORKER = Path(__file__).resolve().parents[2] / "workers/nexa-ml/src"
 
 
@@ -90,16 +89,7 @@ class Reader:
             rate.fill(0)
 
 
-def intervals(scores: Iterable[float]) -> tuple[tuple[int, int, bool], ...]:
-    """Return disjoint (start, stop, closed) tuples in half-open PCM samples.
-
-    Two scores >= 0.5 in up to three frames open the clip at the first hit
-    minus up to three frames. Six consecutive negatives confirm closure, keeping
-    two of them. Thus a closed clip becomes known four frames after its stop.
-    Confirmation wins a tie with the 80-frame cap or EOF. Otherwise keep all
-    observed frames up to that boundary and mark the clip uncertain. After a cap,
-    require two fresh positives, with no prefix or votes from the previous clip.
-    """
+def _scores(scores):
     if (
         not isinstance(scores, Iterable)
         or isinstance(scores, (str, bytes, bytearray, Mapping))
@@ -109,16 +99,40 @@ def intervals(scores: Iterable[float]) -> tuple[tuple[int, int, bool], ...]:
         )
     ):
         raise ValueError("ft56v_score")
-    clips = []
-    floor = quiet = 0
-    first = start = None
-    for i, score in enumerate(scores):
+    for score in scores:
         if (
             isinstance(score, (bool, np.timedelta64))
             or not isinstance(score, Real)
             or not 0 <= score <= 1
         ):
             raise ValueError("ft56v_score")
+        yield score
+
+
+def intervals(
+    scores: Iterable[float], *, lead: int = 3, quiet_frames: int = 6, keep: int = 2
+) -> tuple[tuple[int, int, bool], ...]:
+    """Return disjoint (start, stop, closed) tuples in half-open PCM samples.
+
+    Two scores >= 0.5 in up to three frames open the clip at the first hit
+    with up to `lead` preceding frames. A run of `quiet_frames` negatives
+    confirms closure. Retain only the first `keep` negatives. A closed clip
+    becomes known `quiet_frames - keep` frames after its stop. Closure wins
+    a tie with the 80-frame cap or EOF. Otherwise retain all observed frames
+    up to that boundary and mark the clip uncertain. A new clip requires
+    two fresh votes and cannot reuse any samples, even retained silence.
+    """
+    if not (
+        type(lead) is type(quiet_frames) is type(keep) is int
+        and 0 <= lead <= 12
+        and 4 <= quiet_frames <= 20
+        and 0 <= keep <= quiet_frames
+    ):
+        raise ValueError("ft56v_policy")
+    clips = []
+    floor = quiet = 0
+    first = start = None
+    for i, score in enumerate(_scores(scores)):
         positive = score >= 0.5
         if start is None:
             if not positive:
@@ -126,13 +140,13 @@ def intervals(scores: Iterable[float]) -> tuple[tuple[int, int, bool], ...]:
             if first is None or i - first > 2:
                 first = i
                 continue
-            start = max(floor, first - 3)
+            start = max(floor, first - lead)
             first = None
         quiet = 0 if positive else quiet + 1
         end = i + 1
-        closed = quiet == _QUIET
+        closed = quiet == quiet_frames
         if closed or end - start == _LIMIT:
-            floor = end - (_QUIET - _RETAIN) if closed else end
+            floor = end - (quiet_frames - keep) if closed else end
             clips.append((start * FRAME, floor * FRAME, closed))
             start = None
     if start is not None:
