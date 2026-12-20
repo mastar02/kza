@@ -213,3 +213,41 @@ def test_multiple_receipts_count_drops_and_waves_separately():
     rows[0][1].pop()
     with pytest.raises(Invalid, match="^ft104_tally$"):
         lab._tally(rows, {0, 1})
+    rows[1][1].append(pair)
+    with pytest.raises(Invalid, match="^ft104_tally$"):
+        lab._tally(rows, {0, 1})
+    rows[0][0]["dropped"] = True
+    with pytest.raises(Invalid, match="^ft104_tally$"):
+        lab._tally(rows, {0})
+
+
+@pytest.mark.parametrize("key", ["RUNS", "SPLITS", "TIMER_FIELDS"])
+def test_positional_pin_contract(monkeypatch, key):
+    target = lab.comparison.capture if key == "TIMER_FIELDS" else lab
+    monkeypatch.setattr(target, key, tuple(reversed(getattr(target, key))))
+    with pytest.raises(Invalid, match="^ft104_contract$"):
+        lab._parts(1, [sha(b"fixture")] * 24)
+
+
+def test_wrong_partition_and_extra_change_fields(monkeypatch):
+    slots = [
+        (
+            dict(split=split, request=True, id=f"{split}-{i}", sha256=sha(b"example")),
+            b"pcm",
+            None,
+        )
+        for split, total in zip(lab.SPLITS, (348, 280, 576), strict=True)
+        for i in range(total)
+    ]
+    parts = lab._partitions(slots)
+    monkeypatch.setattr(lab.onset, "_schedule", lambda *args: [p for _, p in parts])
+    for key, bad in (("split", "guard"), ("id", "not-bound")):
+        badslot = (slots[0][0] | {key: bad}, *slots[0][1:])
+        with pytest.raises(Invalid, match="^ft104_slots$"):
+            lab._partitions([badslot, *slots[1:]])
+    row = slots[0][0]
+    monkeypatch.setattr(
+        lab.drop, "_contrast", lambda *args: {"debug": "synthetic-sentinel"}
+    )
+    with pytest.raises(Invalid, match="^ft104_fields$"):
+        lab._report(slots[:1], [row], dict.fromkeys(lab.RUNS, [(row, [])]))

@@ -31,6 +31,15 @@ bank, store, onset = comparison.bank, comparison.store, comparison.onset
 
 
 def _parts(attempt, seals):
+    # Input pins are positional. A changed launcher contract must be
+    # reviewed before it can consume the same flat list of 24 digests.
+    require(
+        RUNS == ("af", "bf", "br", "ar")
+        and SPLITS == ("tune", "holdout", "guard")
+        and comparison.capture.TIMER_FIELDS
+        == ("max_wake_ms", "trace[*][2]", "clips[*].shadow_ms"),
+        "ft104_contract",
+    )
     require(type(attempt) is int and 1 <= attempt <= 4, "ft104_attempt")
     require(type(seals) is list and len(seals) == len(NAMES), "ft104_seals")
     name = SUITE if attempt == 1 else f"{SUITE}-{attempt}"
@@ -58,6 +67,11 @@ def _partitions(slots):
         and tuple(map(len, orders)) == (348, 280, 576)
         and [i for part in orders for i, _ in part] == list(range(len(slots)))
         and len({key for part in orders for _, key in part}) == len(slots)
+        and all(
+            slots[i][0]["split"] == split and slots[i][0]["id"] == key
+            for split, part in zip(SPLITS, orders, strict=True)
+            for i, key in part
+        )
         and all(
             pcm is not None and type(case["request"]) is bool for case, pcm, _ in slots
         ),
@@ -90,12 +104,16 @@ def _stream(folder, pins, arm, slots, parts):
 
 
 def _tally(rows, positions):
+    require(
+        all(
+            type(rows[i][0]["dropped"]) is int
+            and rows[i][0]["dropped"] == len(rows[i][1])
+            for i in positions
+        ),
+        "ft104_tally",
+    )
     counts = Counter(
         f"{stage}/{cause}" for i in positions for stage, cause in rows[i][1]
-    )
-    require(
-        sum(counts.values()) == sum(rows[i][0]["dropped"] for i in positions),
-        "ft104_tally",
     )
     return dict(
         waves=len(positions),
@@ -133,7 +151,8 @@ def _report(slots, native, runs):
     details = {tag: [] for tag in ("aa", "bb", "native_af", "native_ar")}
     for i, (case, _, _) in enumerate(slots):
         old = native[i], None
-        af, bf, br, ar = (runs[arm][i] for arm in RUNS)
+        af, ar = runs["af"][i], runs["ar"][i]
+        bf, br = runs["bf"][i], runs["br"][i]
         # BA1 has no generation aliases. Never normalize a different identity.
         require(
             all(
@@ -152,6 +171,29 @@ def _report(slots, native, runs):
         ):
             change = drop._contrast(a, b)
             if change is not None:
+                require(
+                    change.keys()
+                    == {
+                        "content_changed",
+                        "detector_changed",
+                        "receipt_changed",
+                        "left",
+                        "right",
+                    }
+                    and all(
+                        change[side].keys()
+                        == {
+                            "dropped",
+                            "reasons",
+                            "selected",
+                            "detected",
+                            "kinds",
+                            "content",
+                        }
+                        for side in ("left", "right")
+                    ),
+                    "ft104_fields",
+                )
                 details[tag].append(
                     dict(
                         position=i,
