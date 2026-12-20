@@ -560,6 +560,9 @@ async def work(*args, **kwargs):
     try:
         signal.raise_signal(signal.SIGTERM)
         await asyncio.sleep(0.1)
+    except asyncio.CancelledError:
+        events.append("cancelled")
+        raise
     finally:
         gate.set()
         await driver.command._drain(job)
@@ -567,7 +570,7 @@ async def work(*args, **kwargs):
     return "unexpected"
 driver.acquire=work
 assert driver.main()==1
-assert events==["done","closed"]
+assert events==["cancelled","done","closed"]
 assert signal.getsignal(signal.SIGTERM) is initial
 """
     env = dict(
@@ -584,6 +587,45 @@ assert signal.getsignal(signal.SIGTERM) is initial
     assert result.returncode == 0
     assert not result.stdout and result.stderr.strip() == b"wt136_failure"
     assert not bench.folder.exists()
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_stop_while_parsing_or_writing_cannot_exit_zero(
+    bench, capsys, monkeypatch, before
+):
+    import signal
+
+    initial = signal.getsignal(signal.SIGTERM)
+    progress = []
+    parse = driver.exp.Parser.parse_args
+
+    def stop():
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler) and handler is not initial
+        handler(signal.SIGTERM, None)
+
+    def parse_args(*args):
+        parsed = parse(*args)
+        progress.append("parsed")
+        if before:
+            stop()
+        return parsed
+
+    def output(value, **kw):
+        if kw.get("file") is None:
+            progress.append("written")
+            stop()
+        print(value, **kw)
+
+    monkeypatch.setattr(driver.exp.Parser, "parse_args", parse_args)
+    monkeypatch.setattr(driver, "print", output, raising=False)
+    assert driver.main(bench.cli + ["--preflight"]) == 1
+    captured = capsys.readouterr()
+    assert signal.getsignal(signal.SIGTERM) is initial
+    assert progress == (["parsed"] if before else ["parsed", "written"])
+    assert captured.err.strip() == "wt136_failure"
+    assert (not captured.out) if before else driver.origin.digest(captured.out.strip())
+    assert not bench.reads and not bench.folder.exists()
 
 
 @pytest.mark.parametrize(

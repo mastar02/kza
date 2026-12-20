@@ -408,7 +408,16 @@ def test_noncanonical_native_receipts_are_compared_as_ordered_values(trial):
     receipts = folder / reader.RECEIPTS
     raw = lab.storage.locked(receipts, index["files"][reader.RECEIPTS])
     # A valid alternate wire encoding, sealed with its own raw digest.
-    raw = b" " + raw
+    lines = []
+    for line in raw.splitlines():
+        row = json.loads(line)
+        obj = dict(reversed(row.items()))
+        lines.append(
+            json.dumps(obj, ensure_ascii=True, separators=(", ", ": ")).encode()
+        )
+    altered = b"\n".join(lines) + b"\n"
+    assert altered != raw
+    raw = altered
     receipts.write_bytes(raw)
     index["files"][reader.RECEIPTS] = sha(raw)
     path.write_bytes(encode(index))

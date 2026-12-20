@@ -281,6 +281,7 @@ def main(argv=None):
     stop = _Stop()
     previous = None
     try:
+        require(signal.getsignal(signal.SIGTERM) is not None, "wt136_signal")
         previous = signal.signal(signal.SIGTERM, stop.signal)
         a = parser.parse_args(argv)
         require(
@@ -301,7 +302,7 @@ def main(argv=None):
         # A committed, complete folder is recoverable via --verify. A stop
         # observed during commit must never report that acquisition as a pass.
         require(not stop.requested, "wt136_stopped")
-        print(pin)
+        print(pin, flush=True)
     except (Exception, KeyboardInterrupt, asyncio.CancelledError):
         print("wt136_failure", file=sys.stderr)
         return 1
@@ -309,6 +310,11 @@ def main(argv=None):
         os.umask(mask)
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
+    # A pipe can block during the write. The digest may already be visible
+    # to its reader, so the launcher must require the exit status too.
+    if stop.requested:
+        print("wt136_failure", file=sys.stderr)
+        return 1
     return 0
 
 
