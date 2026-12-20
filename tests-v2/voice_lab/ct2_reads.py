@@ -53,7 +53,9 @@ def _plan(pcm, order):
 def _scores(item):
     scores = {k: factor._wire(item[k]) for k in factor.SCORES}
     require(
-        item["compression_ratio"] >= 0 and 0 <= item["no_speech_prob"] <= 1,
+        item["compression_ratio"] >= 0
+        and item["avg_logprob"] <= 0
+        and 0 <= item["no_speech_prob"] <= 1,
         "wt102_scores",
     )
     return scores
@@ -112,9 +114,13 @@ def _decoder(model):
     require(nbest.fingerprint(dt.WORKER) == _WORKER, "wt102_options")
     slot = factor._worker()
     timing = {}
+    calls = 0
 
     def timed(*args):
-        require(not timing, "wt102_duplicate")
+        nonlocal calls
+        calls += 1
+        # Count attempts even when the slot fails before returning its clock.
+        require(calls == 1, "wt102_call")
         start = time.perf_counter_ns()
         cpu = time.process_time_ns()
         result = slot.transcribe_blocking(*args)
@@ -129,13 +135,17 @@ def _decoder(model):
     decode = dt.decoders(model, proxy)["A"]
 
     def invoke(x):
+        nonlocal calls
+        calls = 0
         timing.clear()
         try:
             result = decode(x)
         except Exception:
             # Never forward arbitrary model exceptions, paths or decoded text.
             raise Invalid("wt102_call") from None
-        require(timing and result["model_id"] == nbest.MODEL, "wt102_worker")
+        require(
+            calls == 1 and timing and result["model_id"] == nbest.MODEL, "wt102_worker"
+        )
         return dict(
             text=result["text"],
             **_scores(result),

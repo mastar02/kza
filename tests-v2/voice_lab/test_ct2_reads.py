@@ -220,6 +220,29 @@ def test_ordinary_options_and_call_count(monkeypatch, bad):
     )
 
 
+def test_failed_call_cannot_be_retried_on_the_same_signal(monkeypatch):
+    calls = []
+    slot = lab.factor._worker()
+
+    def fail(*args):
+        calls.append(1)
+        raise RuntimeError
+
+    def twice(model, proxy):
+        def decode(x):
+            with pytest.raises(RuntimeError):
+                proxy.transcribe_blocking()
+            proxy.transcribe_blocking()
+
+        return {"A": decode}
+
+    monkeypatch.setattr(slot, "transcribe_blocking", fail)
+    monkeypatch.setattr(lab.dt, "decoders", twice)
+    with pytest.raises(Invalid, match="^wt102_call$"):
+        lab.read(Model(), _pcm(np.zeros(1, dtype="<f4")), "forward")
+    assert calls == [1]
+
+
 @pytest.mark.parametrize("failure", [RuntimeError, Invalid])
 def test_late_iteration_failure_aborts_without_disclosing_exception(failure, capsys):
     model = Model()
@@ -379,6 +402,7 @@ def test_recheck_inputs_and_model_after_work(bad):
         ("cpu_ns", 2**63, "wt102_clock"),
         ("cpu_ns", -1, "wt102_clock"),
         ("avg_logprob", -0.1, "wt102_wire"),
+        ("avg_logprob", 0.5, "wt102_scores"),
         ("compression_ratio", True, "fa1_float"),
         ("no_speech_prob", 1.1, "wt102_scores"),
         ("avg_logprob", float("nan"), "fa1_float"),

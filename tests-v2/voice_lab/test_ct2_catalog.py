@@ -204,6 +204,41 @@ def test_vd86_vn99_byte_parity(vd86):
     assert layout[1]["native"]["end"] == 80000 + F
 
 
+def test_vd86_rejects_changed_pin_and_permissions(vd86, tmp_path):
+    root, _, _ = vd86
+    with pytest.raises(Invalid, match="^ac7_seal$"):
+        lab.load(root, "vd86", PIN)
+    copied = tmp_path.resolve() / "copy"
+    copied.mkdir(mode=0o700)
+    folder = copytree(root / "ft97-vd86", copied / "ft97-vd86")
+    (folder / FT.SUMMARY).chmod(0o644)
+    with pytest.raises(Invalid, match="^ac7_private$"):
+        lab.load(copied, "vd86", vd86[1])
+
+
+def test_ba1_cannot_reorder_guard_and_holdout(tmp_path, monkeypatch, training):
+    root = tmp_path.resolve()
+    _ba1(root, monkeypatch)
+    file = root / "ft97-ba1" / FT.SUMMARY
+    doc = FT.store.record(file.read_bytes(), "test")
+    files = doc["activity"]
+    f, r = "holdout.jsonl", "guard.jsonl"
+    files[f], files[r] = files[r], files[f]
+    file.write_bytes(encode(doc))
+    with pytest.raises(Invalid, match="^ac7_seal$"):
+        lab.load(root, "ba1", sha(file.read_bytes()))
+
+
+def test_source_error_has_no_path_or_exception_text(monkeypatch, tmp_path):
+    def fail(*_):
+        raise OSError("fixture")
+
+    monkeypatch.setattr(lab, "_prefix", fail)
+    with pytest.raises(Invalid, match="^wt102i_inputs$") as error:
+        lab.load(tmp_path.resolve(), "ba1", PIN)
+    assert error.value.__suppress_context__
+
+
 def _parts():
     x = np.frombuffer(np.full(104 * F, 0.625, dtype="<f4").tobytes(), dtype="<f4")
     name = "test"
@@ -327,6 +362,7 @@ def test_schedule_and_provenance(vd54, tmp_path, monkeypatch, fault, reason, tra
         file.chmod(0o644)
     elif fault == "neighbor":
         (folder / "extra").write_bytes(b"x")
+        (folder / "extra").chmod(0o600)
     elif fault == "drift":
 
         def change(path):
