@@ -11,7 +11,13 @@ const NO_CHANGE: &str = "No hice cambios en la casa.";
 const DENIED: &str = "No puedo ejecutar esa acción por voz.";
 const CONFIRMED: &str = "Luz apagada en el escritorio.";
 
-async fn trial(label: &str, text: &str, op: &str, refusal: Option<&str>) -> Result {
+#[derive(Clone, Copy)]
+enum Refusal {
+    Model(&'static str),
+    Withdrawn,
+}
+
+async fn trial(label: &str, text: &str, op: &str, refusal: Option<Refusal>) -> Result {
     let (mut h, ha) = setup_fixture(Mode::Healthy, false, 1, true).await?;
     private_review::private_mode(&mut h, true).await?;
     let mut seed = panel("seed", "turn_on");
@@ -71,7 +77,12 @@ async fn trial(label: &str, text: &str, op: &str, refusal: Option<&str>) -> Resu
         replies.len(),
     );
     assert!(admitted);
-    assert_eq!(replies, [refusal.unwrap_or(CONFIRMED)]);
+    let reply = match refusal {
+        Some(Refusal::Model(reply)) => reply,
+        Some(Refusal::Withdrawn) => NO_CHANGE,
+        None => CONFIRMED,
+    };
+    assert_eq!(replies, [reply]);
     assert_eq!(receipts.len(), voice.len() + 1);
     assert!(
         receipts
@@ -79,18 +90,25 @@ async fn trial(label: &str, text: &str, op: &str, refusal: Option<&str>) -> Resu
             .any(|r| r.request_id == "seed" && r.status == "confirmed")
     );
     let mut expected = vec![json!(["/api/services/light/turn_on", {"entity_id":LAMP}])];
-    if let Some(reply) = refusal {
-        assert_eq!((models, tails), (1, 0));
-        assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM");
+    if let Some(refusal) = refusal {
         assert!(voice.is_empty(), "unexpected voice receipt");
         assert!(!unbacked, "unexpected reply without a voice receipt");
-        let [record] = records.as_slice() else {
-            return Err("expected exactly one audited denial".into());
-        };
-        assert_eq!(record["conversation_id"], TURN);
-        let route = &record["routing"];
-        assert_eq!(route["executed_status"], "denied_action");
-        assert_eq!(route["reply"], reply);
+        if matches!(refusal, Refusal::Withdrawn) {
+            assert_eq!((models, tails), (0, 0));
+            assert_eq!(turn["path"], "PATH_TYPE_FAST_HOUSEHOLD");
+            assert_eq!(turn["reason"], "withdrawn_light_switch");
+            assert!(records.is_empty());
+        } else {
+            assert_eq!((models, tails), (1, 0));
+            assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM");
+            let [record] = records.as_slice() else {
+                return Err("expected exactly one audited denial".into());
+            };
+            assert_eq!(record["conversation_id"], TURN);
+            let route = &record["routing"];
+            assert_eq!(route["executed_status"], "denied_action");
+            assert_eq!(route["reply"], reply);
+        }
     } else {
         assert_eq!((models, tails), (0, 1));
         assert_eq!(turn["path"], "PATH_TYPE_FAST_DOMOTICS");
@@ -121,7 +139,7 @@ async fn trial(label: &str, text: &str, op: &str, refusal: Option<&str>) -> Resu
 }
 
 macro_rules! pair {
-    ($case:ident, $text:literal, $reply:ident) => {
+    ($case:ident, $text:literal, $reply:expr) => {
         mod $case {
             use super::*;
             #[tokio::test]
@@ -136,11 +154,27 @@ macro_rules! pair {
     };
 }
 
-pair!(h17, "Nexa, no quiero que la pares.", NO_CHANGE);
-pair!(h21, "Nexa, prende o apaga la luz.", DENIED);
-pair!(h24_period, "Nexa. Apagad la luz. Mejor no.", NO_CHANGE);
-pair!(h24_comma, "Nexa, apagad la luz, mejor no.", NO_CHANGE);
-pair!(h24_singular, "Nexa, apaga la luz. Mejor no.", NO_CHANGE);
+pair!(
+    h17,
+    "Nexa, no quiero que la pares.",
+    Refusal::Model(NO_CHANGE)
+);
+pair!(h21, "Nexa, prende o apaga la luz.", Refusal::Model(DENIED));
+pair!(
+    h24_period,
+    "Nexa. Apagad la luz. Mejor no.",
+    Refusal::Withdrawn
+);
+pair!(
+    h24_comma,
+    "Nexa, apagad la luz, mejor no.",
+    Refusal::Withdrawn
+);
+pair!(
+    h24_singular,
+    "Nexa, apaga la luz. Mejor no.",
+    Refusal::Withdrawn
+);
 
 #[tokio::test]
 async fn h24_without_the_final_retraction_can_switch_the_lit_lamp() -> Result {

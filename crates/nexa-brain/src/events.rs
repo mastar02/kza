@@ -13,6 +13,7 @@ const CAPACITY: usize = 128;
 pub(crate) const ACOUSTIC_STATE_QUERY: &str = "acoustic_state_query";
 pub(crate) const VERIFIED_MULTI_RATE: &str = "verified_multi_rate_wake";
 pub(crate) const MULTI_RATE_QUERY: &str = "verified_multi_rate_query";
+pub(crate) const WITHDRAWN_LIGHT_SWITCH: &str = "withdrawn_light_switch";
 pub(crate) const ASK_EXPLICIT_ROOM: &str = "ask_explicit_room";
 pub(crate) const WEAK_NAMED_FRAGMENT: &str = HomeClarification::LightVerb.code();
 pub(crate) const MISSING_SCENE_NAME: &str = HomeClarification::SceneName.code();
@@ -165,13 +166,14 @@ impl Events {
                     history.counts.failed = history.counts.failed.saturating_add(1);
                     history.patch(turn, &payload);
                 }
-                // A private status check or local repetition prompt contributes
+                // A private status check or local notice contributes
                 // a count, never a retained turn that could evict an action receipt.
                 LiveEventKind::Turn
                     if matches!(
                         payload["reason"].as_str(),
                         Some(
                             ACOUSTIC_STATE_QUERY
+                                | WITHDRAWN_LIGHT_SWITCH
                                 | WEAK_NAMED_FRAGMENT
                                 | MISSING_SCENE_NAME
                                 | ASK_EXPLICIT_ROOM

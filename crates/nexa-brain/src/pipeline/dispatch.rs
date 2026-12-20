@@ -1411,12 +1411,23 @@ impl Brain {
         }
         // This is still a replacement. Do not reclassify it as a read,
         // salvage an older operation or open another listening window.
-        let withdrawn = admitted_route
-            && !restricted
-            && notice.is_none()
-            && withdrawn_query(&routed.route, &primary, &shadow);
+        let may_withdraw = admitted_route && !restricted && notice.is_none();
+        let withdrawn_switch = may_withdraw
+            && matches!(routed.route, Route::SlowLlm)
+            && name == Address::Nexa
+            && super::split_light::withdrawn_switch(&routed.decision.normalized_text);
+        let withdrawn =
+            withdrawn_switch || (may_withdraw && withdrawn_query(&routed.route, &primary, &shadow));
         let private_turn = private_turn || withdrawn;
-        let notice = if withdrawn {
+        let notice = if withdrawn_switch {
+            // A denied tool offer would be safe, but free text can still
+            // claim an effect. No model, action window or generated reply.
+            model_window = None;
+            routed.route = Route::RefusalOnly;
+            routed.decision.path = nexa_proto::v1::PathType::FastHousehold;
+            routed.decision.reason = Some(crate::events::WITHDRAWN_LIGHT_SWITCH.into());
+            Some(crate::events::NO_CHANGE_PROMPT)
+        } else if withdrawn {
             let reason = if reminder_read(&routed.route) {
                 "withdrawn_reminder_read"
             } else {
