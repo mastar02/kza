@@ -41,8 +41,18 @@ impl Reports {
         self.0.load(Ordering::Relaxed)
     }
 
-    fn listen(&self) -> tracing::subscriber::DefaultGuard {
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+    fn listen(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+        // With a sole dispatch, tracing-core 0.1.36 can cache "never" for
+        // the DEBUG gate when an unobserved thread reaches it first. Keep
+        // an OFF dispatch registered alongside ours so interest is computed
+        // for both and enabled is checked on the emitting thread. Never
+        // install the OFF dispatch as a thread or process default.
+        let off = tracing::Dispatch::new(
+            tracing_subscriber::registry().with(tracing::level_filters::LevelFilter::OFF),
+        );
+        let guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()));
+        (guard, off)
     }
 }
 
@@ -73,6 +83,22 @@ fn feed(watch: &mut SignalWatchdog, input: &[Block], count: usize) {
         assert_eq!(watch.observe(block, false), None);
         assert!(!watch.freeze_started());
     }
+}
+
+#[test]
+fn another_thread_reaches_the_debug_gate_first() {
+    // Running this test alone with --exact guarantees a fresh callsite.
+    // Join before the observed episode so its result cannot depend on timing.
+    let input = microphone(2);
+    let reports = Reports::default();
+    let _listener = reports.listen();
+    let episode = || feed(&mut SignalWatchdog::default(), &input, 2 + RUN_FRAMES);
+    std::thread::scope(|scope| {
+        scope.spawn(episode);
+    });
+    assert_eq!(reports.sum(), 0);
+    episode();
+    assert_eq!(reports.sum(), 2);
 }
 
 #[test]
