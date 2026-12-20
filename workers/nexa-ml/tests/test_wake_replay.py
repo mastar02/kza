@@ -21,6 +21,7 @@ from nexa_ml.observability import InferenceTiming
 from nexa_ml.pb import common_pb2, ml_pb2
 from nexa_ml.review import ReplayRequest
 from nexa_ml.runtime import MlRuntime
+from nexa_ml.slot import SlotUnavailableError
 
 
 class FakeOrt:
@@ -401,12 +402,14 @@ async def test_failed_whisper_or_expired_request_never_loads_replay(harness, ort
     harness.fakes.review.hook = None
     review = harness.runtime.review
     options = review.options(language="es", beam_size=1, initial_prompt="", hotwords="")
-    for remaining in (0.0, 0.01):
-        replay = ReplayRequest(lambda remaining=remaining: remaining)
-        result = await review.transcribe(
-            np.zeros(1280, np.float32), options, timing=InferenceTiming(), replay=replay
-        )
-        assert result.text and replay.result is None
+    audio = np.zeros(1280, np.float32)
+    expired = ReplayRequest(lambda: 0.0)
+    with pytest.raises(SlotUnavailableError, match="review deadline"):
+        await review.transcribe(audio, options, timing=InferenceTiming(), replay=expired)
+    assert expired.result is None and expired.status == "deadline"
+    short = ReplayRequest(lambda: 0.01)
+    result = await review.transcribe(audio, options, timing=InferenceTiming(), replay=short)
+    assert result.text and short.result is None
     assert not ort.loaded
 
 

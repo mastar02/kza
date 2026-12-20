@@ -13,7 +13,7 @@ from conftest import GATE_TIMEOUT_S
 
 from nexa_ml import review
 from nexa_ml.observability import InferenceTiming
-from nexa_ml.slot import ResourceExhaustedError
+from nexa_ml.slot import ResourceExhaustedError, SlotUnavailableError
 from nexa_ml.wake_replay import Peaks, RatePeaks, WakeReplay
 
 ort = wake.ort
@@ -107,6 +107,8 @@ async def test_shrinking_rpc_margin_revocation_and_absolute_budget(
     fakes, clock, budgets, duration, waits, base, rates
 ):
     event_thread = threading.get_ident()
+    # Start and admission to the native decoder precede the replay clock.
+    budgets = [18, 18, *budgets]
     checks, calls = [], []
 
     def remaining():
@@ -244,7 +246,11 @@ async def test_revoked_generation_cannot_resume_or_reuse_the_last_result(fakes, 
             revoked.set()
         else:
             ort.before_run = lambda _: revoked.set()
-        assert (await transcribe(lane, pcm, req)).text == "review hola mundo"
+        if phase == "before":
+            with pytest.raises(SlotUnavailableError, match="revoked"):
+                await transcribe(lane, pcm, req)
+        else:
+            assert (await transcribe(lane, pcm, req)).text == "review hola mundo"
         assert req.result is req.rates is None and req.status == "cancelled"
         await lane.trial_replay(pcm, req)
         assert req.result is req.rates is None and req.status == "cancelled"

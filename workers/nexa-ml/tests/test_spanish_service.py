@@ -97,8 +97,7 @@ async def test_only_the_same_local_request_can_publish_a_complete_pair(
             )
             replay.ClearField("spanish_pair")
         assert replay == plain.wake_replay
-        expected = [] if attempt else ["opened"]
-        expected.append("wn9")
+        expected = ["wn9"] if attempt else ["wn9", "opened"]
         if failed != "spanish":
             expected.extend([0, 2560])
         assert [n for n, _ in calls] == expected

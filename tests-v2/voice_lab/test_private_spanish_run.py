@@ -1,5 +1,6 @@
 """RT55-U synthetic receipts and reconstruction. No model weights required."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -196,3 +197,203 @@ def test_serialized_recheck_fails_if_edited_even_with_a_new_digest(tmp_path):
         run._path(root, False)
     with pytest.raises(Invalid):
         run.run(root, [], 1)
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    state = SimpleNamespace(
+        root=root,
+        paths=[root / name for name in ("a1", "b1", "b2", "a2")],
+        selected=samples(),
+        calls=[],
+        checks=[],
+        version=sha(b"synthetic worker"),
+        variant=0,
+        during=None,
+    )
+
+    def select(base, paths):
+        assert base == root and paths == state.paths
+        state.checks.append("bank")
+        return state.selected, dict(selection="fixture")
+
+    def context(base):
+        assert base == root
+        state.checks.append("context")
+        return dict(sources_sha256=state.version), ("same assets",)
+
+    async def worker(base, selected, replica):
+        assert base == root and selected is state.selected
+        state.calls.append(replica)
+        result = rows(replica)
+        result[0]["A"]["ns"] += state.variant
+        if state.variant and replica == 2:
+            result[-1]["B"]["pair"] = [0] * 8
+        if state.during:
+            state.during()
+        return result
+
+    monkeypatch.setattr(run, "select", select)
+    monkeypatch.setattr(run, "context", context)
+    monkeypatch.setitem(
+        sys.modules, "private_spanish_uds", SimpleNamespace(worker=worker)
+    )
+    return state
+
+
+@pytest.mark.parametrize("series", [None, "ft56b"])
+def test_cli_acquire_verify_compare_without_changing_the_bank(
+    lab, monkeypatch, capsys, series
+):
+    monkeypatch.syspath_prepend(run.exp.ROOT / "workers/nexa-ml/src")
+    for name, value in {
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "CUDA_VISIBLE_DEVICES": "",
+        "OMP_NUM_THREADS": "2",
+        "OPENBLAS_NUM_THREADS": "1",
+    }.items():
+        monkeypatch.setenv(name, value)
+    target = lab.root
+    args = [str(lab.root), "--paths", *map(str, lab.paths)]
+    if series:
+        target = lab.root / "rt55-uds-ft56b"
+        target.mkdir(mode=0o700)
+        args += ["--series", series]
+    pins = []
+    for i in (1, 2):
+        replica = [*args, "--replica", str(i)]
+        assert run.main(replica) == 0
+        pin = capsys.readouterr().out.strip()
+        pins.append(pin)
+        path = target / f"rt55-uds-{i}.json"
+        expected = run._receipt(
+            dict(sources_sha256=lab.version, inputs=dict(selection="fixture")),
+            samples(),
+            rows(i),
+            i,
+        )
+        assert run.store.locked(path, pin) == encode(expected)
+        assert run.main([*replica, "--verify", pin]) == 0
+        assert capsys.readouterr().out.strip() == pin
+        assert run.main(replica) == 2
+        assert capsys.readouterr().err == "rt55u_failed\n"
+        assert path.read_bytes() == encode(expected)
+    assert run.main([*args, "--compare", *pins]) == 0
+    result = dict(both=24, changed=0, only_first=0, only_second=0, absent=0)
+    assert capsys.readouterr().out == encode(result).decode()
+    assert lab.calls == [1, 2]
+
+
+def test_two_series_never_cross_or_touch_original_receipts(lab):
+    root, paths = lab.root, lab.paths
+    original = [run.run(root, paths, i) for i in (1, 2)]
+    pins = {}
+    for variant, series in enumerate(("ft56b", "x" * 24), 1):
+        (root / f"rt55-uds-{series}").mkdir(mode=0o700)
+        lab.variant = variant
+        pins[series] = [run.run(root, paths, i, series=series) for i in (1, 2)]
+    all_pins = {pin for pair in [original, *pins.values()] for pin in pair}
+    assert len(all_pins) == 6
+    contrast = dict(both=24, changed=1, only_first=0, only_second=0, absent=0)
+    for series, (first, second) in pins.items():
+        compared = run.run(root, paths, pins=[first, second], series=series)
+        assert compared == encode(contrast).decode().strip()
+        assert run.run(root, paths, 1, [first], series=series) == first
+        assert run.run(root, paths, 2, [second], series=series) == second
+        with pytest.raises(Invalid, match="ac7_seal"):
+            run.run(root, paths, 1, original[:1], series=series)
+        for other, foreign in pins.items():
+            if series != other:
+                with pytest.raises(Invalid, match="ac7_seal"):
+                    run.run(root, paths, pins=[first, foreign[1]], series=series)
+    baseline = run.run(root, paths, pins=original)
+    assert baseline == encode(dict(contrast, changed=0)).decode().strip()
+    assert lab.calls == [1, 2] * 3
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        ".",
+        "..",
+        "/tmp",
+        "../other",
+        "a/b",
+        "a.b",
+        "FT56",
+        "ft56b\n",
+        "b-2",
+        "1",
+        "x" * 25,
+        "ñ",
+        True,
+        1,
+    ],
+)
+def test_series_is_a_token_and_never_a_path(lab, bad):
+    with pytest.raises(Invalid, match="rt55u_series"):
+        run.run(lab.root, lab.paths, 1, series=bad)
+    assert not lab.checks and not lab.calls and not list(lab.root.iterdir())
+
+
+@pytest.mark.parametrize("kind", ["missing", "public", "file", "link"])
+def test_preexisting_private_directory_before_bank_or_worker(lab, kind):
+    target = lab.root / "rt55-uds-ft56b"
+    if kind == "public":
+        target.mkdir()
+        target.chmod(0o755)
+    elif kind == "file":
+        target.touch(mode=0o600)
+    elif kind == "link":
+        target.symlink_to(lab.root, target_is_directory=True)
+    for options in (
+        dict(replica=1),
+        dict(replica=1, pins=["0" * 64]),
+        dict(pins=["0" * 64] * 2),
+    ):
+        with pytest.raises(Invalid):
+            run.run(lab.root, lab.paths, series="ft56b", **options)
+    assert not lab.checks and not lab.calls
+    assert target.exists() is (kind != "missing")
+
+
+@pytest.mark.parametrize("change", ["source", "directory"])
+def test_no_publication_into_drifted_series(lab, change):
+    target = lab.root / "rt55-uds-ft56b"
+    target.mkdir(mode=0o700)
+
+    def drift():
+        if change == "source":
+            lab.version = sha(b"changed")
+        else:
+            target.rename(lab.root / "moved")
+            target.mkdir(mode=0o700)
+
+    lab.during = drift
+    with pytest.raises(Invalid, match="rt55u_drift|rt55u_directory"):
+        run.run(lab.root, lab.paths, 1, series="ft56b")
+    assert lab.calls == [1] and not list(lab.root.rglob("*.json"))
+
+
+def test_pin_alone_cannot_rebind_an_older_runtime(lab):
+    pin = run.run(lab.root, lab.paths, 1)
+    lab.version = sha(b"another revision")
+    with pytest.raises(Invalid, match="rt55u_reconstruct"):
+        run.run(lab.root, lab.paths, 1, [pin])
+    assert lab.calls == [1] and sha(run._path(lab.root, 1).read_bytes()) == pin
+
+
+def test_missing_series_receipt_never_falls_back_to_matching_root_pin(lab):
+    pins = [run.run(lab.root, lab.paths, i) for i in (1, 2)]
+    target = lab.root / "rt55-uds-ft56b"
+    target.mkdir(mode=0o700)
+    assert run.run(lab.root, lab.paths, 1, series="ft56b") == pins[0]
+    with pytest.raises(Invalid):
+        run.run(lab.root, lab.paths, 2, pins[1:], series="ft56b")
+    with pytest.raises(Invalid):
+        run.run(lab.root, lab.paths, pins=pins, series="ft56b")
+    assert lab.calls == [1, 2, 1] and not run._path(target, 2).exists()
