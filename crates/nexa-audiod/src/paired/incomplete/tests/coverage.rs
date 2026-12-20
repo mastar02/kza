@@ -7,6 +7,7 @@ use nexa_proto::v1::{CaptureControlStatus, CapturePhase};
 
 mod access;
 mod age;
+mod gaps;
 
 fn position(c: &Case, number: u64) -> Position {
     Position {
