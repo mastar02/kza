@@ -48,6 +48,19 @@ async fn same_four_room_coverage_and_inverted_levels_as_serial() {
     let four =
         stats::compare_with::<4>(&Arc::new(data(6)), scoped(&engines), Condition::Levels, 6).await;
     for report in [&levels, &four, &parallel] {
+        // Untimed VAD fixtures can finish before the sibling starts.
+        // Check the handoffs directly, independent of incidental overlap.
+        let scope = &report["with_wake"]["scoped"];
+        let expected = report["rooms"].as_u64().unwrap() * report["windows"].as_u64().unwrap() * 2;
+        assert_eq!(scope["callbacks"], expected);
+        assert_eq!(scope["both_returned"], expected);
+        assert_eq!(scope["vad_checks"], expected * 2);
+        assert_eq!(scope["wake_checks"], expected * 53);
+        assert_eq!(report["with_wake"]["mismatches"], 0);
+        assert_eq!(report["with_wake"]["complete"], expected / 2);
+        if scope["overlapping"] == 0 {
+            assert_eq!(report["with_wake"]["pass"], false);
+        }
         assert_eq!(report["lost_peer"], 0);
         assert_eq!(report["lost_reset"], 0);
         assert_eq!(report["gained_reset"], 0);
@@ -199,6 +212,7 @@ fn readers_really_overlap_and_checks_stay_on_the_borrowing_thread() {
         assert!(read.timing.overlap <= v.min(w));
         assert_eq!(calls.get(), read.timing.checks + 2);
         assert_eq!(read.timing.checks, 6 + 2 * FRAMES);
+        assert_eq!(read.timing.checks_by_reader, [3, 3 + 2 * FRAMES]);
     });
 }
 

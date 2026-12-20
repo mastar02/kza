@@ -20,6 +20,7 @@ pub(super) struct Timing {
     pub wall: Duration,
     pub overlap: Duration,
     pub checks: usize,
+    pub checks_by_reader: [usize; 2],
     pub voice_returned: bool,
     pub scores_returned: bool,
 }
@@ -85,16 +86,29 @@ impl Reader<'_> {
     }
 }
 
+struct AbortOnUnwind<'a>(&'a AtomicBool);
+
+impl Drop for AbortOnUnwind<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(true, SeqCst);
+        }
+    }
+}
+
 fn relay(
     valid: &dyn Fn() -> bool,
     abort: &AtomicBool,
     requests: Receiver<usize>,
     replies: [SyncSender<bool>; 2],
-) -> (bool, usize) {
-    let mut checks = 0;
+) -> (bool, [usize; 2]) {
+    // On unwind, invalidate the other reader's last affirmative answer
+    // before the channels (function parameters) are disconnected.
+    let _cancel = AbortOnUnwind(abort);
+    let mut checks = [0; 2];
     let mut stopped = false;
     for reader in requests {
-        checks += 1;
+        checks[reader] += 1;
         stopped |= !valid();
         if stopped {
             // The sibling might still be returning from a previous
@@ -117,7 +131,7 @@ pub(super) fn measure(
         return None;
     }
     let abort = AtomicBool::new(false);
-    let (voice, wake, mut stopped, checks) = thread::scope(|scope| {
+    let (voice, wake, mut stopped, checks_by_reader) = thread::scope(|scope| {
         // All endpoints live inside this closure. Each child owns exactly
         // one request sender. Normal return or unwind drops it. If the owner
         // unwinds, both requests and replies disconnect before scope joins.
@@ -139,9 +153,21 @@ pub(super) fn measure(
         };
         let voice = scope.spawn(move || voice_reader.timed(pcm, vad));
         let wake = scope.spawn(move || {
+            // Contention costs wall time but never starts a model call.
+            // No sample is handed to the detector before current().
+            let mut locked = match engine.try_lock() {
+                Ok(lock) => lock,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Timed {
+                        result: None,
+                        interval: None,
+                    };
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => panic!("HF123 poisoned wake engine"),
+            };
             wake_reader.timed(pcm, |borrowed, check| {
                 assert!(std::ptr::eq(pcm, borrowed));
-                cold(engine.try_lock().ok()?.as_mut(), borrowed, check)
+                cold(locked.as_mut(), borrowed, check)
             })
         });
         let (stopped, checks) = relay(valid, &abort, requests, replies);
@@ -164,7 +190,8 @@ pub(super) fn measure(
             .map_or(Duration::ZERO, |((a, b), (c, d))| {
                 b.min(d).saturating_duration_since(a.max(c))
             }),
-        checks,
+        checks: checks_by_reader.iter().sum(),
+        checks_by_reader,
         voice_returned: voice.result.is_some(),
         scores_returned: wake.result.is_some(),
     };
@@ -259,7 +286,7 @@ fn hf123_wire_replies_deny_the_request_and_the_other_reader_even_after_a_fresh_y
                 replies[id].recv_timeout(Duration::from_secs(2)).unwrap()
             })
         });
-        assert_eq!(relay(&valid, &abort, requests, [v, w]), (true, 3));
+        assert_eq!(relay(&valid, &abort, requests, [v, w]), (true, [2, 1]));
         assert_eq!(readers.join().unwrap(), [true, false, false]);
     });
     assert_eq!(calls.get(), 3);
@@ -276,9 +303,8 @@ fn hf123_unwinding_owner_revokes_the_sibling_before_disconnect() {
     drop(send);
     let (v, _voice) = sync_channel(0);
     let (w, _wake) = sync_channel(0);
-    let result = std::panic::catch_unwind(|| {
-        relay(&|| panic!("owner lost"), &abort, requests, [v, w])
-    });
+    let result =
+        std::panic::catch_unwind(|| relay(&|| panic!("owner lost"), &abort, requests, [v, w]));
     assert!(result.is_err());
     assert!(abort.load(SeqCst));
 }

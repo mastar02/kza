@@ -200,7 +200,7 @@ pub(super) async fn compare_with<const R: usize>(
 fn finish_scope(extra: &mut Value, calls: &[parallel::Timing], expected: usize, vad_checks: usize) {
     // Both handoffs plus the declared VAD contract and the cold OWW checks
     // before reset, around each frame and after the final reset.
-    let checks = 2 + vad_checks + 2 + 2 * FRAMES;
+    let by_reader = [1 + vad_checks, 1 + 2 + 2 * FRAMES];
     let mut wall: Vec<_> = calls.iter().map(|c| c.wall).collect();
     let mut overlap: Vec<_> = calls.iter().map(|c| c.overlap).collect();
     // Elapsed overlap includes checks and scheduler waits. It does not
@@ -213,7 +213,8 @@ fn finish_scope(extra: &mut Value, calls: &[parallel::Timing], expected: usize, 
         && calls.iter().all(|c| {
             c.voice_returned
                 && c.scores_returned
-                && c.checks == checks
+                && c.checks_by_reader == by_reader
+                && c.checks == by_reader.iter().sum::<usize>()
                 && c.vad
                     .zip(c.wake)
                     .is_some_and(|(v, w)| c.overlap <= v.min(w) && c.wall >= v.max(w))
@@ -226,6 +227,8 @@ fn finish_scope(extra: &mut Value, calls: &[parallel::Timing], expected: usize, 
         "wake_returned":calls.iter().filter(|c| c.scores_returned).count(),
         "both_returned":calls.iter().filter(|c| c.voice_returned && c.scores_returned).count(),
         "relayed_checks":calls.iter().map(|c| c.checks).sum::<usize>(),
+        "vad_checks":calls.iter().map(|c| c.checks_by_reader[0]).sum::<usize>(),
+        "wake_checks":calls.iter().map(|c| c.checks_by_reader[1]).sum::<usize>(),
         "wall_us":percentiles(&mut wall), "overlap_us":percentiles(&mut overlap),
     });
 }
@@ -239,6 +242,7 @@ fn hf123_requires_complete_calls_and_some_measured_overlap() {
         wall: t,
         overlap: t,
         checks: 55,
+        checks_by_reader: [2, 53],
         voice_returned: true,
         scores_returned: true,
     };
@@ -261,6 +265,14 @@ fn hf123_requires_complete_calls_and_some_measured_overlap() {
     for bad in [
         parallel::Timing { checks: 54, ..good },
         parallel::Timing { checks: 56, ..good },
+        parallel::Timing {
+            checks_by_reader: [1, 54],
+            ..good
+        },
+        parallel::Timing {
+            checks_by_reader: [3, 52],
+            ..good
+        },
         parallel::Timing { vad: None, ..good },
         parallel::Timing { wake: None, ..good },
         parallel::Timing {
