@@ -4,6 +4,7 @@ Run without engines or a socket. Retain the order of the readers and verify
 the full FT56 inventory from the original scored frames. Every (0, 160 ms)
 left/right combination is reported, without choosing one on the test set.
 An ASR disagreement between runs stays visible in both directions.
+With --loss, FT57-N also binds the safety metric and reports missing cues.
 """
 
 from itertools import product
@@ -13,6 +14,7 @@ import sys
 import causal_inputs as basis
 import causal_pair as pair
 import causal_reads as reads
+import causal_safety as safety
 import experiment as exp
 from experiment import Invalid, require
 from hybrid_run import encode, sha
@@ -95,18 +97,27 @@ def _spec(value):
     return name, pin
 
 
-def run(root, left, right):
+def run(root, left, right, *, loss=False):
+    require(type(loss) is bool, "ft57n_option")
     a, b = _spec(left), _spec(right)
     require(a[0] != b[0] and a[1] != b[1], "ft57e_duplicate")
     stage.private(root, folder=True)
-    source, consumer = _source()
+
+    def source_files():
+        base, evaluator = _source()
+        if loss:
+            evaluator = dict(evaluator, safety=exp.digest(Path(safety.__file__)))
+        return base, evaluator
+
+    source, consumer = source_files()
     data = _inventory(root, source)
     (lr, ld), (rr, rd) = (_passes(root, source, data, item) for item in (a, b))
     inv, _, columns = data
 
     def series(index):
+        evaluate = safety.report if loss else pair.report
         return [
-            pair.report(
+            evaluate(
                 inv.slots,
                 columns,
                 view,
@@ -126,9 +137,9 @@ def run(root, left, right):
     reverse = series(1)
     if not ld and not rd:
         require(encode(forward) == encode(reverse), "ft57e_repeat")
-    require(_source() == (source, consumer), "ft57e_drift")
+    require(source_files() == (source, consumer), "ft57e_drift")
     return dict(
-        schema="nexa-synthetic-ft57e-v1",
+        schema="nexa-synthetic-ft57n-pair-v1" if loss else "nexa-synthetic-ft57e-v1",
         synthetic_only=True,
         production_authorized_by_report=False,
         physical_actions_measured=False,
@@ -148,9 +159,10 @@ def main(argv=None):
     p.add_argument("root", type=Path)
     p.add_argument("--left", required=True)
     p.add_argument("--right", required=True)
+    p.add_argument("--loss", action="store_true")
     args = p.parse_args(argv)
     try:
-        line = encode(run(args.root, args.left, args.right))
+        line = encode(run(args.root, args.left, args.right, loss=args.loss))
     except (Invalid, OSError, *BAD):
         print('{"error":"ft57e_invalid"}', file=sys.stderr)
         return 2

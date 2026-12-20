@@ -86,6 +86,36 @@ def test_all_presets_without_reopening_models(bound):
     assert all(r["all"]["scheduled"] == 240 for r in report["forward"])
 
 
+def test_loss_report_binds_both_metrics_and_preserves_both_orders(bound):
+    left, right = bound.reader("rnnte"), bound.reader("ctces")
+    result = c.run(bound.root, left, right, loss=True)
+    assert result["schema"] == "nexa-synthetic-ft57n-pair-v1"
+    assert result["forward"] == result["reverse"]
+    assert len(result["forward"]) == 8
+    assert result["evaluator"]["safety"] == c.exp.digest(c.Path(c.safety.__file__))
+    assert result["evaluator"]["metric"] == c.exp.digest(c.Path(c.pair.__file__))
+    for row in result["forward"]:
+        assert row["all"]["scheduled"] == 240
+        assert row["by_marker"]["either"]["scheduled"] == 32
+        assert row["production_authorized_by_report"] is False
+
+
+def test_a_safety_metric_change_cannot_be_silently_accepted(bound, monkeypatch):
+    a, b = bound.reader("rnnte"), bound.reader("ctces")
+    prior, calls = c.exp.digest, []
+
+    def changed(path):
+        if path == c.Path(c.safety.__file__):
+            calls.append(1)
+            return str(len(calls)) * 64
+        return prior(path)
+
+    monkeypatch.setattr(c.exp, "digest", changed)
+    with pytest.raises(Invalid):
+        c.run(bound.root, a, b, loss=True)
+    assert len(calls) == 2
+
+
 def test_first_pass_not_replaced_with_better_repeat(bound, inputs):
     data = c.run(bound.root, bound.reader("rnnte", change=True), bound.reader("ctces"))
     assert data["divergent"] == {"rnnte": 1, "ctces": 0}
