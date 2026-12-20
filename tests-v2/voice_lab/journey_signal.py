@@ -143,13 +143,13 @@ def _words(case, body):
     )
 
 
-def _padded(root, case, cfg, pub, interval, body):
+def _padded(tracks, pub, interval, body):
     # Review::reread prepends the preferred silence to the same clip.
     # Rebuild the bytes from the sealed track, never from a transcript.
     padding = body["samples"] - pub["samples"]
     if padding not in (160 * 16, 320 * 16) or interval["status"] != "unique":
         return False
-    track, _ = _tracks(root, case, cfg["scene"])[pub["room"]]
+    track, _ = tracks()[pub["room"]]
     content = track[interval["begin"] : interval["end"]].tobytes()
     return (
         body["rate"] == pub["rate"]
@@ -158,7 +158,7 @@ def _padded(root, case, cfg, pub, interval, body):
     )
 
 
-def _reading(root, case, row, intervals, js, index, pub, flags):
+def _reading(tracks, case, row, intervals, js, index, pub, flags):
     events = row["events"]
     if not js:
         if pub is not None:
@@ -202,7 +202,7 @@ def _reading(root, case, row, intervals, js, index, pub, flags):
             and attempt > 0
             and pub is not None
             and index < begin
-            and _padded(root, case, row["case"], pub, intervals[index], start["body"])
+            and _padded(tracks, pub, intervals[index], start["body"])
         )
         if padded:
             same = True
@@ -245,11 +245,21 @@ def _reading(root, case, row, intervals, js, index, pub, flags):
 
 def check(root, case, row, joins):
     """Called only after authentication, effects.check and journey_join.join."""
+    return _check(
+        case,
+        row,
+        joins,
+        lambda: locate(root, case, row),
+        lambda: _tracks(root, case, row["case"]["scene"]),
+    )
+
+
+def _check(case, row, joins, positions, tracks):
     try:
         flags = set()
         events = row["events"]
         audio = capture(case, row["audio"], flags)
-        intervals = locate(root, case, row)
+        intervals = positions()
         index, pub = _first(events, intervals, flags)
         published = sum(events[i]["body"]["kind"] in COMMANDS for i in intervals)
         if audio["published_n"] != published:
@@ -261,7 +271,7 @@ def check(root, case, row, joins):
         desk = pub is not None and pub["room"] == case["room"]
         if pub and not desk:
             flags.add("other_mic")
-        read, ok = _reading(root, case, row, intervals, joins, index, pub, flags)
+        read, ok = _reading(tracks, case, row, intervals, joins, index, pub, flags)
         full = bool(pub and intervals[index]["complete"])
         view_ok = bool(full and not pub["leading_speech_cut"])
         stable = audio["frames_ok"] and not flags.intersection(

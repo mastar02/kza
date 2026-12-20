@@ -252,13 +252,17 @@ def check(case: dict, row: dict) -> dict:
     Denial, absence and interrupted calls remain observations. Corrupt wire
     types, inconsistent translations and impossible trace order raise Invalid.
     """
+    return _check(case, row, fj.oracle)
+
+
+def _check(case, row, oracle):
     try:
         require(
             row["schema"] == "nexa-synthetic-journey-r1"
             and row["case"]["id"] == case["id"],
             "fj_clock_case",
         )
-        expected = fj.oracle(case, row["case"]["initial"])
+        expected = oracle(case, row["case"]["initial"])
         session, clock = set(), set()
         _session(row, session)
         records = _events(row, session, clock)

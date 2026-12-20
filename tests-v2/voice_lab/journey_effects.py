@@ -22,7 +22,7 @@ _CLAIMS = {
 _STATES = {fj._REPLIES["state"], "La luz está apagada.", "La luz está encendida."}
 
 
-def _contract(case, row):
+def _contract(case, row, oracle):
     fields(
         row,
         "schema case origin_ms offset_ms end_ms consent_continuous drain_timeout audio events speech chunks history catalog house",
@@ -44,7 +44,7 @@ def _contract(case, row):
         "fj1_condition",
     )
     measure.check_case(case["id"], case)
-    return fj.oracle(case, cfg["initial"])
+    return oracle(case, cfg["initial"])
 
 
 def _turns(row, room, flags):
@@ -253,8 +253,12 @@ def check(case, row):
     reply_ok additionally requires a requested exact, supported local answer.
     Malformed or mixed evidence raises Invalid, distinct from a failed trial.
     """
+    return _check(case, row, fj.oracle)
+
+
+def _check(case, row, oracle):
     try:
-        expected = _contract(case, row)
+        expected = _contract(case, row, oracle)
         flags = set()
         device = inspect(row, expected, flags)
         turn, tts, stops = _turns(row, case["room"], flags)

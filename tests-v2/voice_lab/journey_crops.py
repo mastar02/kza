@@ -37,6 +37,12 @@ def _tracks(root, case, scene):
     # Reopen even on rows without deliveries. Use the same descriptor and SHA
     # checks as function_journey._inputs, decoding only this in-memory snapshot.
     raw = _Files().read(root / split / f"{key}.wav", case["sha256"])
+    return _decode(raw, n, scene)
+
+
+def _decode(raw, n, scene):
+    """Reproduce only the three scheduled views from a verified WAV snapshot."""
+    require(scene in ("solo", "delayed", "tie"), "fj_crop_source")
     header = struct.pack(
         "<4sI8sIHHIIHH4sI",
         b"RIFF",
@@ -131,11 +137,15 @@ def locate(root: Path, case: dict, row: dict) -> dict[int, dict]:
             "fj_crop_binding",
         )
         tracks = _tracks(root, case, row["case"]["scene"])
-        result = {}
-        for index, event in enumerate(row["events"]):
-            require(type(event["event"]) is str, "fj_crop_event")
-            if event["event"] == "publication":
-                result[index] = _match(case, event["body"], tracks)
-        return result
+        return _intervals(case, row, tracks)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, OverflowError):
         raise Invalid("fj_crop_invalid") from None
+
+
+def _intervals(case, row, tracks):
+    result = {}
+    for index, event in enumerate(row["events"]):
+        require(type(event["event"]) is str, "fj_crop_event")
+        if event["event"] == "publication":
+            result[index] = _match(case, event["body"], tracks)
+    return result
