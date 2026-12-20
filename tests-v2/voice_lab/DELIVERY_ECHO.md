@@ -79,7 +79,12 @@ exacto. Con el entorno del laboratorio y rutas absolutas, usar
 `python -B -m delivery_echo_run ROOT BINARY SHA256 --pilot`. Repetir sin
 `--pilot` para la serie completa. Añadir `--verify SELLO` para verificar
 cada entrada y recalcular el informe a partir de las respuestas guardadas,
-sin ejecutar el binario. La verificación no es otra réplica.
+sin ejecutar el binario. Se requieren el mismo commit y el mismo archivo
+ejecutable para comprobar sus huellas. La verificación no es otra réplica.
+El piloto y la campaña completa son ejecuciones independientes. En cada
+una, la falta de un texto consumido deja a cero los bits de reconocimiento
+y coincidencia exacta. Los contadores de lecturas solicitadas y usadas y
+los de descartes permiten distinguirlo de una lectura vacía.
 
 La raíz de evidencias es privada, fuera de Git. Se guardan sólo resultados
 sintéticos, el índice de huellas y el informe. El arnés no hereda el entorno

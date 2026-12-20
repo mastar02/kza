@@ -252,3 +252,18 @@ def test_cli_redacts_errors(monkeypatch, capsys):
     monkeypatch.setattr(run, "run", fail)
     assert run.main([".", "binary", "x"]) == 1
     assert capsys.readouterr() == ("", "")
+
+
+def test_timeout_removes_private_transfer(monkeypatch, tmp_path):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    binary = root / "fake"
+    binary.touch(mode=0o700)
+
+    def timeout(*a, **kw):
+        raise subprocess.TimeoutExpired("synthetic", kw["timeout"])
+
+    monkeypatch.setattr(run.subprocess, "run", timeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        run.execute(root, binary, run.runner._stamp(binary), b"{}\n")
+    assert list(root.iterdir()) == [binary]
