@@ -157,6 +157,11 @@ HF65_INVENTORY = "e3e8c3303df47703a556bb766b6477a6c95ab76317049052a964ffdef22502
 # branch. These cold windows cannot observe listener turnover or arbitration.
 HF76_RUNTIME = "88a9baafb3c0cd10f5cf1ff4e6483bf2e3fe436f90d26903bdc6e4d96abb4627"
 HF76_INVENTORY = "4b1e7719a6bb9c1060df0be28ebf9d542f8d683fae3786d7ea17eb83c052621e"
+# 48f28265. The prefix measurement and the new arbitration logic enter
+# together. Do not admit partial builds of either historical change.
+HF81_RUNTIME = "994c665295fe3c69825a4237741ede872fc488651cfac12c610280f414bc3321"
+HF81_INVENTORY = "9caf9ca9ff4cb5b2dadd054e51eac6d634679f53b0d3897ec92017f71cdadcef"
+AFTER_HF65 = {HF76_RUNTIME: HF76_INVENTORY, HF81_RUNTIME: HF81_INVENTORY}
 TURN_INPUTS = (
     "echo.rs",
     "endpoint.rs",
@@ -227,9 +232,13 @@ def _bind_capped(base, baseline, after_cut, *, hf65):
     ml = {k: _raw_pin(exp.ROOT / k) for k in CAPPED_ML}
     if after_cut and wire == RT55_WIRE:
         extra.update(ml)
-        expected = HF65_INVENTORY if hf65 else RT55_INVENTORY
-        if hf65 and baseline["crates/nexa-audiod/src/runtime.rs"] == HF76_RUNTIME:
-            expected = HF76_INVENTORY
+        expected = (
+            AFTER_HF65.get(
+                baseline["crates/nexa-audiod/src/runtime.rs"], HF65_INVENTORY
+            )
+            if hf65
+            else RT55_INVENTORY
+        )
     else:
         require(not hf65 and wire == CAPPED_WIRE and ml == CAPPED_ML, "hf6_raw")
         expected = AFTER_CUT_INVENTORY if after_cut else CAPPED_INVENTORY
@@ -282,8 +291,8 @@ def _source():
         expected = {base / name: pin for name, pin in files.items()}
         if signature == CAPPED_BASE and _raw_pin(runtime) == AFTER_CUT_RUNTIME:
             expected[runtime] = AFTER_CUT_RUNTIME
-        if signature == HF65_BASE and _raw_pin(runtime) == HF76_RUNTIME:
-            expected[runtime] = HF76_RUNTIME
+        if signature == HF65_BASE and (revision := _raw_pin(runtime)) in AFTER_HF65:
+            expected[runtime] = revision
         for path, pin in expected.items():
             require(_raw_pin(path) == pin, "hf6_raw")
             baseline[path.relative_to(exp.ROOT).as_posix()] = pin
@@ -291,7 +300,8 @@ def _source():
             _bind_capped(
                 base,
                 baseline,
-                expected[runtime] in (AFTER_CUT_RUNTIME, HF76_RUNTIME),
+                expected[runtime] == AFTER_CUT_RUNTIME
+                or expected[runtime] in AFTER_HF65,
                 hf65=signature == HF65_BASE,
             )
     elif signature in (SOFT_BASE, SOFT_VOICE_BASE):
