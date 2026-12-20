@@ -96,6 +96,7 @@ enum Expected {
     Cut,
     Continued,
     Explicit,
+    Denied(&'static str),
 }
 
 async fn cold(text: &str, shadow: &str, expected: Expected) -> Result {
@@ -133,10 +134,12 @@ async fn cold(text: &str, shadow: &str, expected: Expected) -> Result {
         serde_json::from_str(&event(&mut events, Event::Turn, ID).await?.payload_json)?;
     assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
     assert!(h.modes.is_empty());
-    if expected != Expected::Cut {
+    if !matches!(expected, Expected::Cut | Expected::Denied(_)) {
         let tails = h.tail.requests.lock().await;
-        assert_eq!(tails.len(), 1);
+        assert_eq!(tails.len(), 1, "{turn}");
         assert_eq!(tails[0].utterance_id, ID);
+    } else {
+        assert!(h.tail.requests.lock().await.is_empty());
     }
     let mut reply = None;
     if turn["admitted"] == true {
@@ -201,7 +204,11 @@ async fn cold(text: &str, shadow: &str, expected: Expected) -> Result {
         history.len()
     );
     assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
-    if matches!(expected, Expected::Cut | Expected::Continued) {
+    if let Expected::Denied(reason) = expected {
+        assert_eq!(turn["admitted"], false);
+        assert_eq!(turn["reason"], reason);
+        assert!(reply.is_none());
+    } else if matches!(expected, Expected::Cut | Expected::Continued) {
         assert_eq!(turn["admitted"], false);
         let reason = if expected == Expected::Cut {
             "preceding_speech_cut"
@@ -251,4 +258,103 @@ async fn a_missing_verb_already_gets_just_the_local_repeat() -> Result {
 #[tokio::test]
 async fn a_complete_named_switch_still_confirms_and_opens_followup() -> Result {
     cold("Nexa, apagá la luz", "", Expected::Explicit).await
+}
+
+#[tokio::test]
+async fn an_explicit_phrase_cannot_corroborate_a_missing_object_or_vice_versa() -> Result {
+    cold(
+        "Nexa, apagá la luz",
+        OFF,
+        Expected::Denied("conflicting_action_evidence"),
+    )
+    .await?;
+    cold(
+        OFF,
+        "Nexa, apagá la luz",
+        Expected::Denied("fragment_vetoed"),
+    )
+    .await?;
+    cold(OFF, "¿Nexa, apagala?", Expected::Denied("fragment_vetoed")).await
+}
+
+#[tokio::test]
+async fn a_room_or_repeated_name_cannot_supply_an_object() -> Result {
+    for text in [
+        "Nexa, apagala en el escritorio",
+        "Nexa, apagalo, Nexa, apagalo.",
+    ] {
+        cold(text, "", Expected::Repeat).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_unspecified_switch_cannot_authorize_a_partial_plan() -> Result {
+    cold(
+        "Nexa, apagá la luz de la cocina y apagala",
+        "",
+        Expected::Denied("fragment_vetoed"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_inner_courtesy_cannot_let_a_model_guess_a_missing_object() -> Result {
+    cold(
+        "Nexa, ¿podés por favor apagarla?",
+        "",
+        Expected::Denied("fragment_vetoed"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_explicit_light_noun_keeps_its_normal_voice_path() -> Result {
+    for text in ["Nexa, apagame la luz", "Nexa, apagala luz"] {
+        cold(text, "", Expected::Explicit).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_unfused_article_cannot_authorize_a_switch_either() -> Result {
+    for text in [
+        "Nexa, apagá la",
+        "Nexa, apagame la",
+        "Nexa, prendé el",
+        "Nexa, encendeme el",
+    ] {
+        cold(text, "", Expected::Repeat).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_confirmed_switch_does_not_authorize_a_clipped_follow_up() -> Result {
+    for shadow in ["", "Prendela"] {
+        let (mut h, ha, mut events) = setup().await?;
+        prime(&mut h, &mut events, "parent").await?;
+        h.clock.advance(1);
+        h.capture_from("escritorio", ID, "Prendela", Kind::FollowUp, 0.0, shadow)
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, ID).await?.payload_json)?;
+        assert_eq!(turn["admitted"], false, "{turn}");
+        assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        assert!(h.spoken.is_empty() && h.queries.is_empty());
+        h.clock.advance(1);
+        h.capture_from(
+            "escritorio",
+            "spent",
+            "Prendé la luz",
+            Kind::FollowUp,
+            0.0,
+            "",
+        )
+        .await?;
+        wait_for_expired_followup(&mut h).await?;
+        h.stop().await?;
+        assert_eq!(posts(&ha).await, ["/api/services/light/turn_off"]);
+    }
+    Ok(())
 }
