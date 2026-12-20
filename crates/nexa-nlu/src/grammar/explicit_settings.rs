@@ -92,15 +92,8 @@ fn setting_command(
     })
 }
 
-/// Check one complete, normalized body after the caller verified its
-/// address and sentence boundaries. This does not strip a name, infer a
-/// destination or enable a setting in the ordinary grammar or suggestions.
-pub fn checked_light_percentage(body: &str, room: &str) -> Option<HomeCommand> {
-    if room.is_empty() || body.ends_with(['.', '!']) {
-        return None;
-    }
-    let source = Some(room);
-    let (amount, command) = if let Some(amount) = [
+fn ordinary_amount(body: &str) -> Option<&str> {
+    [
         "poné la luz al ",
         "pone la luz al ",
         "poneme la luz al ",
@@ -109,7 +102,25 @@ pub fn checked_light_percentage(body: &str, room: &str) -> Option<HomeCommand> {
     ]
     .into_iter()
     .find_map(|start| body.strip_prefix(start))
-    {
+}
+
+/// Syntax alone for a withdrawal. Do not infer a room or parse an action
+/// from a cancelled request. The caller checks the name and boundaries.
+pub fn has_light_percentage(body: &str) -> bool {
+    !body.ends_with(['.', '!'])
+        && (ordinary_amount(body).and_then(absolute_percent).is_some()
+            || setting(body).is_some_and(|(_, tail)| tail.starts_with("al ")))
+}
+
+/// Check one complete, normalized body after the caller verified its
+/// address and sentence boundaries. This does not strip a name, infer a
+/// destination or enable a setting in the ordinary grammar or suggestions.
+pub fn checked_light_percentage(body: &str, room: &str) -> Option<HomeCommand> {
+    if room.is_empty() || body.ends_with(['.', '!']) {
+        return None;
+    }
+    let source = Some(room);
+    let (amount, command) = if let Some(amount) = ordinary_amount(body) {
         let GrammarMatch::Command(cmd) = super::parse_core(body, source) else {
             return None;
         };
@@ -279,6 +290,7 @@ mod tests {
                         checked_light_percentage(&body, room).as_ref(),
                         Some(&expected)
                     );
+                    assert!(has_light_percentage(&body));
                     assert_eq!(has_explicit_light_setting(&body), direct_only);
                     assert_eq!(
                         direct(&format!("Nexa, {body}."), Some(room)).as_ref(),
@@ -333,6 +345,7 @@ mod tests {
                 format!("bajame el brillo de la luz al {amount}"),
                 format!("poneme al {amount} el brillo de la luz"),
             ] {
+                assert!(!has_light_percentage(&body));
                 assert_eq!(checked_light_percentage(&body, "living"), None);
             }
         }
@@ -349,6 +362,7 @@ mod tests {
             "nexa, poné la luz al 40%",
             "poné la luz a la mitad",
         ] {
+            assert!(!has_light_percentage(body));
             assert_eq!(checked_light_percentage(body, "living"), None);
         }
         assert_eq!(checked_light_percentage("poné la luz al 40%", ""), None);

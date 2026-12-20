@@ -4,6 +4,7 @@ use crate::normalize::{strip_head, words};
 
 pub use explicit_settings::{
     checked_light_percentage, direct_light_color, direct_light_setting, has_explicit_light_setting,
+    has_light_percentage,
 };
 pub use guards::InferredActionLimit;
 pub(crate) use guards::{

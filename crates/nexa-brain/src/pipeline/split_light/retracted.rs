@@ -47,7 +47,13 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
         };
         return beneficiary_question(trimmed, Brain::names_light_location).is_some();
     }
+    // A separately exclaimed clause still needs its closing sign. Keep
+    // that punctuation for the same boundary check as a direct level.
+    let clause = trimmed.strip_suffix([',', ';', '…']).unwrap_or(trimmed);
+    let boundary = clause.len() < head.len() || clause.ends_with(['.', '!']);
     named_light_request(head)
+        || (boundary
+            && super::paused_percentage_body(clause).is_some_and(grammar::has_light_percentage))
 }
 
 /// The speaker started a repair without supplying a replacement. Unlike a
@@ -146,6 +152,33 @@ mod tests {
                 !incomplete_light_correction(&normalize_utterance(text)),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn only_a_complete_level_before_a_separate_withdrawal_prevents_generation() {
+        for text in [
+            "¡Nexa! Poné la luz al 40%, cancelá.",
+            "Nexa! Pone el brillo de la luz al cuarenta por ciento mejor no.",
+            "¡Nexa! ¡Poneme la luz al 40%! Cancelá.",
+            "¿Nexa? ¡Bajame el brillo de la luz al 40%! Mejor no.",
+        ] {
+            assert!(withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+        for text in [
+            "¡Nexa! ¿Está la luz al 40%? Cancelá.",
+            "¡Nexa! Poné la luz al 40%. ¿Mejor no?",
+            "¡Nexa! ¿Poné la luz al 40%? Mejor no.",
+            "¡Nexa! «Poné la luz al 40%». Cancelá.",
+            "¡Nexa! Dijo poné la luz al 40%. Cancelá.",
+            "¡Nexa! Poné la luz al 40%cancelá.",
+            "¡Nexa! ¡Poné la luz al 40%. Cancelá.",
+            "¡Nexa! Poné la luz al 0%. Cancelá.",
+            "¡Nexa! Poné la luz al 40% y encendé el aire. Mejor no.",
+            "¡Nexa! Poné la luz del living al 40%. Cancelá.",
+            "¡Nexia! Poné la luz al 40%. Cancelá.",
+        ] {
+            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
         }
     }
 

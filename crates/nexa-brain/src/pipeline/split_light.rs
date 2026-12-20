@@ -53,7 +53,7 @@ fn switch(text: &str) -> Option<(Operation, Target)> {
 /// Exact boundaries missing from the primary grammar. A closed call can
 /// hide an ordinary level. Other pauses are relevant only to the two
 /// direct-only percentage forms. Never rebuild a wake or discard a tail.
-pub(super) fn paused_percentage(text: &str, room: &str) -> Option<HomeCommand> {
+fn paused_percentage_body(text: &str) -> Option<&str> {
     let exclaimed = text
         .strip_prefix("¡nexa! ")
         .or_else(|| text.strip_prefix("nexa! "));
@@ -74,7 +74,11 @@ pub(super) fn paused_percentage(text: &str, room: &str) -> Option<HomeCommand> {
     if exclaimed.is_none() && !grammar::has_explicit_light_setting(body) {
         return None;
     }
-    grammar::checked_light_percentage(body, room)
+    Some(body)
+}
+
+pub(super) fn paused_percentage(text: &str, room: &str) -> Option<HomeCommand> {
+    grammar::checked_light_percentage(paused_percentage_body(text)?, room)
 }
 
 /// No generic wake alias, inferred noun, implied switch, reported speech or

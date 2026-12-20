@@ -412,25 +412,12 @@ async fn the_first_tail_can_still_cancel_a_direct_setting() -> Result {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_spoken_withdrawal_takes_precedence_over_the_percentage() -> Result {
-    for (tag, text) in [
-        ("lower", "Nexa… bajame el brillo de la luz al 40%. Cancelá."),
-        (
-            "first",
-            "¿Nexa? Poneme al cuarenta por ciento el brillo de la luz. Mejor no.",
-        ),
-    ] {
-        check(tag, text, Primary, Withdrawn).await?;
-    }
-    Ok(())
-}
-
-const REMOVABLE: &[(&str, &str)] = &[
+const LEVEL_REQUESTS: &[(&str, &str)] = &[
     ("exclaimed", "¡Nexa! Poné la luz al 40 por ciento."),
     ("bare", "Nexa! Poné la luz al 40%."),
     ("inner", "¡Nexa! ¡Poné la luz al 40%!"),
     ("beneficiary", "Nexa… bajame el brillo de la luz al 40%."),
+    ("inner_level", "¿Nexa? ¡Bajame el brillo de la luz al 40%!"),
     (
         "preposed",
         "¿Nexa? Poneme al cuarenta por ciento el brillo de la luz.",
@@ -439,7 +426,7 @@ const REMOVABLE: &[(&str, &str)] = &[
 
 #[tokio::test]
 async fn an_explicit_percentage_retraction_never_enters_chat() -> Result {
-    for &(label, prefix) in REMOVABLE {
+    for &(label, prefix) in LEVEL_REQUESTS {
         for suffix in ["Cancelá.", "Mejor no."] {
             check(label, &format!("{prefix} {suffix}"), Primary, Withdrawn).await?;
         }
@@ -449,7 +436,7 @@ async fn an_explicit_percentage_retraction_never_enters_chat() -> Result {
 
 #[tokio::test]
 async fn a_final_prohibition_or_report_still_hits_its_earlier_veto() -> Result {
-    for &(label, prefix) in REMOVABLE {
+    for &(label, prefix) in LEVEL_REQUESTS {
         check(
             label,
             &format!("{prefix} No lo hagas."),
