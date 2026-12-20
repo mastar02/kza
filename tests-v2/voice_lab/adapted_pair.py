@@ -82,6 +82,17 @@ def _snapshot(root, paths, wt, binary):
     )
 
 
+def _bound_rows(cases, folder, index, batch):
+    # Bind the mutable return to the original wire bytes. Rust JSON need
+    # not use our encoding, so compare ordered rows after parsing.
+    digest = index["files"].get(reader.RECEIPTS)
+    require(identity.digest(digest) and type(batch) is list, "wt136_receipts")
+    order = inputs.schedule(cases, index["journey"]["options"])
+    sealed = inputs.rows(storage.locked(folder / reader.RECEIPTS, digest), order)
+    require(encode(batch) == encode(sealed), "wt136_receipts")
+    return sealed
+
+
 def _adapted(root, cases, paths, wt, binary, engine, options, source, target):
     rows, items, records = [], [], []
     basis = None
@@ -103,6 +114,7 @@ def _adapted(root, cases, paths, wt, binary, engine, options, source, target):
             and sha(encode(index)) == pin,
             "wt136_acquisition",
         )
+        batch = _bound_rows(cases, folder, index, batch)
         origin = dict(
             driver=source["git"],
             driver_sha256=sha(encode(source)),
