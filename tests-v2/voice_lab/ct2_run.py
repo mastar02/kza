@@ -16,6 +16,7 @@ import ct2_reads as reads
 import experiment as exp
 from experiment import require
 import factor_reads as factor
+import hybrid_run
 from hybrid_run import encode, sha
 import nbest
 import onset_evidence as ft97
@@ -51,13 +52,16 @@ ENGINE = dict(
 def _source():
     require(
         exp.digest(exp.LAB / "CT2_TRANSFER.md") == PLAN
+        and Path(__file__).resolve().parent == exp.LAB
+        and encode is hybrid_run.encode
+        and sha is hybrid_run.sha
         and words.ORDERS == ORDERS
         and export.ARMS == ARMS == words.ARMS
         and nbest.MODEL == "whisper-v3-turbo"
         and BLOCK == 32
         and nbest.fingerprint(reads.dt.WORKER) == reads._WORKER
         and all(
-            Path(m.__file__).resolve().parent == exp.LAB
+            type(m.__file__) is str and Path(m.__file__).resolve().parent == exp.LAB
             for m in (
                 catalog,
                 export,
@@ -65,6 +69,7 @@ def _source():
                 reads.dt,
                 exp,
                 factor,
+                hybrid_run,
                 nbest,
                 ft97,
                 store,
@@ -120,21 +125,32 @@ def _scope(root, suite, baseline, exported):
     )
 
 
-def inventory(root, suite, baseline, exported):
-    stamp, metadata = _scope(root, suite, baseline, exported)
-    slots, pcm, layout, overlap = catalog.load(root, suite, baseline)
+def _columns(suite, slots, pcm, layout, overlap):
     require(
         len(slots) == len(layout) == ft97.COUNTS[suite] and 1 <= len(pcm) <= 4608,
         "wt102r_grid",
     )
-    columns = dict(
+    return dict(
         unique=len(pcm),
         slots=len(slots),
+        positions=sha(
+            encode(
+                [
+                    (case, None if x is None else sha(x), marks)
+                    for case, x, marks in slots
+                ]
+            )
+        ),
         order_sha=sha(encode(list(pcm))),
         layout=sha(encode(layout)),
         overlap=sha(encode(overlap)),
     )
-    return (stamp, metadata), columns, (slots, pcm, layout, overlap)
+
+
+def inventory(root, suite, baseline, exported):
+    stamp, metadata = _scope(root, suite, baseline, exported)
+    data = catalog.load(root, suite, baseline)
+    return (stamp, metadata), _columns(suite, *data), data
 
 
 def destination(root, suite, order, arm):
@@ -249,7 +265,8 @@ def run(root: Path, suite, baseline, exported, order, arm, verify=None):
         require(not os.path.lexists(folder), "wt102r_exists")
     else:
         bank._pin(verify)
-    context, columns, (_, pcm, _, _) = inventory(root, suite, baseline, exported)
+    context, columns, data = inventory(root, suite, baseline, exported)
+    pcm = data[1]
     metadata = context[1]
     if verify is None:
         rows, telemetry = _acquire(root, pcm, order, arm)
@@ -263,7 +280,11 @@ def run(root: Path, suite, baseline, exported, order, arm, verify=None):
     else:
         seal = verify
         first, _, _ = readback(root, metadata, columns, pcm, order, arm, seal)
-    require(context == _scope(root, suite, baseline, exported), "wt102r_drift")
+    require(
+        columns == _columns(suite, *data)
+        and context == _scope(root, suite, baseline, exported),
+        "wt102r_drift",
+    )
     if verify is None:
         store.store_new(root, folder, {ft97.SUMMARY: raw})
     stamp, _, _ = readback(root, metadata, columns, pcm, order, arm, seal)

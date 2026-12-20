@@ -23,7 +23,9 @@ def setup(trial, monkeypatch):
     t.baseline = sha(b"fixture")
     lab.store.store_new(t.root, t.root / "ft97-ba1", {lab.ft97.SUMMARY: b"fixture"})
     t.pcm = _pcm(*(np.array([i / 128], dtype="<f4") for i in range(1, 70)))
-    t.slots = list(range(69))
+    t.slots = [
+        ({"id": i}, x, {"samples": x.size}) for i, x in enumerate(t.pcm.values())
+    ]
     t.layout = [dict(key=k) for k in t.pcm]
     t.overlap = {"fixture": True}
     t.inputs = (t.slots, t.pcm, t.layout, t.overlap)
@@ -174,6 +176,72 @@ def test_abort_never_publishes_partial_tape(setup, monkeypatch, fault):
     with pytest.raises(Invalid):
         lab.run(*t.args, "reverse", "base")
     assert not t.path("reverse", "base").parent.exists()
+
+
+@pytest.mark.parametrize("fault", ["start", "hot", "environment"])
+def test_live_sampler_stops_before_next_block(setup, monkeypatch, fault):
+    t = setup
+    # Restore FA1's real sampler. Its subprocess is the only simulated part.
+    monkeypatch.setattr(lab.factor, "_sample", SAMPLE)
+    monkeypatch.setattr(lab.factor, "sys", NS(platform="linux", path=sys.path))
+    for key, value in lab.factor.ENV.items():
+        monkeypatch.setenv(key, value)
+
+    def query(cmd, **options):
+        assert "--id=0" in cmd
+        assert fault != "environment"
+        if fault == "start":
+            return "6400,59,30"
+        return "2400,79,10" if len(t.model.calls) == 32 else "6200,55,2"
+
+    monkeypatch.setattr(lab.factor.subprocess, "check_output", query)
+    if fault == "environment":
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    with pytest.raises(Invalid, match="^fa1_(preflight|gpu_budget|environment)$"):
+        lab.run(*t.args, "forward", "wla2")
+    assert len(t.model.calls) == (32 if fault == "hot" else 0)
+    assert len(t.directories) == int(fault == "hot")
+    assert not t.path("forward", "wla2").parent.exists()
+
+
+SAMPLE = lab.factor._sample
+
+
+def test_in_process_metadata_drift_rejected(setup, monkeypatch):
+    t = setup
+    real = lab.reads.read
+
+    def change(*args):
+        rows = real(*args)
+        t.slots[0][0]["id"] = 4
+        return rows
+
+    monkeypatch.setattr(lab.reads, "read", change)
+    with pytest.raises(Invalid, match="wt102r_drift"):
+        lab.run(*t.args, "reverse", "base")
+
+
+def test_source_binds_worker_recipe_and_module_roots(monkeypatch):
+    monkeypatch.setattr(lab.exp, "source", lambda: dict(git="b" * 40))
+    monkeypatch.setattr(lab.project, "_source", lambda: dict(recipe="test"))
+    monkeypatch.setattr(lab.factor, "_packages", lambda: {"versions": {}})
+    item = lab._source()
+    assert item["worker"] == sha((lab.exp.ROOT / lab.nbest.WORKER).read_bytes())
+    assert item["options"] == lab.reads._WORKER
+    assert item["checkout"] == "b" * 40
+    assert item["project"] == sha(encode({"recipe": "test"}))
+    for name, value in [
+        ("PLAN", "1" * 64),
+        ("BLOCK", 0),
+        ("__file__", "/elsewhere/ct2_run.py"),
+    ]:
+        with monkeypatch.context() as patch:
+            patch.setattr(lab, name, value)
+            with pytest.raises(Invalid, match="wt102r_source"):
+                lab._source()
+    monkeypatch.setattr(lab.hybrid_run, "__file__", None)
+    with pytest.raises(Invalid, match="wt102r_source"):
+        lab._source()
 
 
 def test_pinned_offline_environment_only(monkeypatch, tmp_path):
