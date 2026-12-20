@@ -36,7 +36,12 @@ _ID = re.compile(r"(?:tune|guard|holdout)-[0-9]-[0-9]{3}-[0-9]")
 
 
 def _plan(jobs):
-    require(type(jobs) is list and 1 <= len(jobs) <= 3432, "ft64r_jobs")
+    return _plan_views(jobs, NAMES, _EXTRA)
+
+
+def _plan_views(jobs, names, extra):
+    """Freeze a protocol's schedule before an async load can yield."""
+    require(type(jobs) is list and 1 <= len(jobs) <= 312 * len(names), "ft64r_jobs")
     seen, sizes, schedule = set(), {}, []
     for job in jobs:
         require(type(job) is tuple and len(job) == 3, "ft64r_job")
@@ -45,7 +50,7 @@ def _plan(jobs):
             type(key) is str
             and _ID.fullmatch(key)
             and type(view) is str
-            and view in NAMES
+            and view in names
             and (key, view) not in seen,
             "ft64r_position",
         )
@@ -61,7 +66,7 @@ def _plan(jobs):
             and len(pcm.base) == pcm.nbytes,
             "ft64r_format",
         )
-        original = pcm.size - _EXTRA.get(view, 0)
+        original = pcm.size - extra.get(view, 0)
         require(
             0 < original <= 112000
             and original % 1280 == 0
@@ -152,9 +157,13 @@ async def _capture(root, schedule):
 
 async def capture(root: Path, jobs: list[tuple[str, str, np.ndarray]]) -> dict:
     """Return the complete in-memory record or fail without partial results."""
+    return await _capture_jobs(root, jobs, _plan)
+
+
+async def _capture_jobs(root, jobs, plan):
     require(isinstance(root, Path) and root.is_absolute(), "ft64r_root")
     try:
-        return await _capture(root, _plan(jobs))
+        return await _capture(root, plan(jobs))
     except Invalid:
         raise
     except Exception:
