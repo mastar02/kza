@@ -312,11 +312,11 @@ mod delivery;
 #[test]
 #[ignore = "LP154: sealed synthetic FT97 stream only"]
 fn frozen_bank() {
-    let name = std::env::var("NEXA_LP154_ORDER").unwrap();
+    let name = std::env::var("NEXA_LP154_ORDER").unwrap_or_default();
     let order = match name.as_str() {
         "ab" => [false, true],
         "ba" => [true, false],
-        _ => panic!("missing LP154 order"),
+        _ => panic!("invalid LP154 order"),
     };
     let (bytes, receipt) = protocol::verified(std::io::stdin().lock()).unwrap();
     let mut input = bytes.as_slice();

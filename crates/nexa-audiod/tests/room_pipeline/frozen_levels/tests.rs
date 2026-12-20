@@ -110,7 +110,8 @@ fn a_follow_up_keeps_its_parent_without_becoming_a_new_wake() {
                 }
                 assert_eq!(r["followups"], 1);
                 assert_eq!(r["replies"][0]["parent"], 0);
-                assert_eq!(r["replies"][0]["kind"], 3);
+                assert_eq!(r["replies"][0]["kind"], UtteranceKind::FollowUp as i32);
+                assert_eq!(r["replies"][0]["start"], 48 * FRAME_SAMPLES);
                 assert_eq!(r["replies"][0]["end"], 61 * FRAME_SAMPLES);
                 assert_eq!(r["clips"].as_array().unwrap().len(), 1);
             }
@@ -159,11 +160,13 @@ fn framing_binds_each_level_and_fixed_holes_to_their_positions() {
                 assert!(item.pcm.iter().all(|&v| v == -1.));
                 assert_eq!(item.scores[0], [0.5, 1., 0., 0.]);
                 assert_eq!(item.seal.len(), 64);
-                assert!(matches!(
-                    b.next(&mut p.as_slice()),
-                    Err("slot bounds" | "trailing input")
-                ));
                 count += 1;
+                let expected = if count == n {
+                    "trailing input"
+                } else {
+                    "slot bounds"
+                };
+                assert!(matches!(b.next(&mut p.as_slice()), Err(why) if why == expected));
             }
         }
         assert_eq!(count, n);

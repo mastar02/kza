@@ -100,6 +100,10 @@ fn a_guard_cannot_transfer_a_frame_or_voice_to_another_band() {
     );
     for b in [
         WakeCounters {
+            guard_normal_voice_frames: 4,
+            ..a
+        },
+        WakeCounters {
             guard_normal_frames: 2,
             guard_strict_frames: 4,
             ..a
@@ -120,5 +124,59 @@ fn a_guard_cannot_transfer_a_frame_or_voice_to_another_band() {
         },
     ] {
         assert!(std::panic::catch_unwind(|| check_guard(&a, &b)).is_err());
+    }
+    let invalid = WakeCounters {
+        guard_normal_voice_frames: 4,
+        ..a
+    };
+    assert!(std::panic::catch_unwind(|| check_guard(&invalid, &invalid)).is_err());
+}
+
+#[test]
+fn a_continuation_can_claim_only_the_last_available_primary_once() {
+    let event = |id: &str, parent: &str, kind: UtteranceKind| AudioUtterance {
+        utterance_id: id.to_owned(),
+        follow_up_of: parent.to_owned(),
+        kind: kind as i32,
+        ..Default::default()
+    };
+    let primary = event("first", "", UtteranceKind::Command);
+    let next = event("next", "", UtteranceKind::Command);
+    let reply = event("reply", "first", UtteranceKind::FollowUp);
+    let mut lineage = Lineage::default();
+    assert_eq!(lineage.observe(&primary, 0), None);
+    assert_eq!(lineage.observe(&reply, 1), Some(0));
+    assert_eq!(lineage.observe(&next, 1), None);
+    let follow = event("second", "next", UtteranceKind::Command);
+    assert_eq!(lineage.observe(&follow, 2), Some(1));
+    let invalid = |entries: &[&AudioUtterance], last: &AudioUtterance, position| {
+        let mut line = Lineage::default();
+        for (i, e) in entries.iter().enumerate() {
+            line.observe(e, i);
+        }
+        assert!(std::panic::catch_unwind(move || line.observe(last, position)).is_err());
+    };
+    invalid(&[], &event("", "", UtteranceKind::Command), 0);
+    invalid(&[&primary], &primary, 1);
+    invalid(&[], &reply, 1);
+    invalid(&[&primary], &reply, 0);
+    invalid(&[&primary, &next], &reply, 2);
+    invalid(
+        &[&primary, &reply],
+        &event("late", "first", UtteranceKind::FollowUp),
+        1,
+    );
+    for disallowed in [
+        AudioUtterance {
+            leading_speech_cut: true,
+            ..primary.clone()
+        },
+        AudioUtterance {
+            ambiguous_source: true,
+            ..primary.clone()
+        },
+        event("first", "", UtteranceKind::MultiRateWake),
+    ] {
+        invalid(&[&disallowed], &reply, 1);
     }
 }

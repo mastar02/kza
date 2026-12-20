@@ -87,7 +87,8 @@ fn eof(input: &mut impl Read) -> Checked<()> {
         match input.read(&mut [0; 1]) {
             Ok(0) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            _ => return Err("trailing input"),
+            Err(_) => return Err("input"),
+            Ok(_) => return Err("trailing input"),
         }
     }
 }
@@ -161,6 +162,13 @@ fn interrupted_eof_is_retried_and_cannot_hide_an_extra_byte() {
     }
     assert!(eof(&mut Once(false, 0)).is_ok());
     assert_eq!(eof(&mut Once(false, 1)), Err("trailing input"));
+    struct Fault;
+    impl Read for Fault {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    assert_eq!(eof(&mut Fault), Err("input"));
 }
 
 impl Bank {
