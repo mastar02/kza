@@ -25,6 +25,9 @@ V58 = (
 V59 = (
     b'    "c2e41544d5430d587d590a08aedc2d4df4e37d18": "f541ab5e4f29aad5d4472ab93fab171707afe21ac947e7ccd77a7bfea711608b",\n',
 )
+V60 = (
+    b'    "d32e6ea456f6402a0a3a295907f4c492d6e8b526": "3292119c3b14014558b395c7af53079cf8e543f185ef17f805a20f7b6f9599dd",\n',
+)
 
 
 def _without(raw, additions):
@@ -44,12 +47,17 @@ def test_reader_source_accepts_only_the_exact_additions_to_the_fj2_registry(
     monkeypatch.setattr(r.offline.exp, "source", lambda: {"git": "1" * 40})
     current = r.offline._source()
     raw = (r.offline.exp.LAB / "journey_pair.py").read_bytes()
-    previous = _without(raw, V59)
+    with59 = _without(raw, V60)
+    previous = _without(with59, V59)
     earlier = _without(previous, V58)
     producer = _without(earlier, FJ2)
     assert current["modules"]["journey_pair"] == r.sha(raw)
     assert (
-        r.sha(raw) == "b3c9dbd20db6a14a6a4932aa4517d3d981ffeb6ed97a9632cbe541b4b0b09df7"
+        r.sha(raw) == "67126c37b1cd4a2aee0f2121352ffc8c09e86796d3ef8411771769e57c2e0fe3"
+    )
+    assert (
+        r.sha(with59)
+        == "b3c9dbd20db6a14a6a4932aa4517d3d981ffeb6ed97a9632cbe541b4b0b09df7"
     )
     assert (
         r.sha(previous)
@@ -72,6 +80,7 @@ def test_reader_source_accepts_only_the_exact_additions_to_the_fj2_registry(
     assert r._digest(expected) == r.SOURCE
     for inventory in (
         current,
+        _source_with(current, with59),
         _source_with(current, previous),
         _source_with(current, earlier),
         expected,
@@ -90,14 +99,16 @@ def test_reader_source_accepts_only_the_exact_additions_to_the_fj2_registry(
             r._producer_source(mutation)
 
 
+@pytest.mark.parametrize("full", [True, False])
 @pytest.mark.parametrize("added", [FJ2, V58])
-def test_partial_reordered_or_changed_registry_is_rejected(monkeypatch, added):
+def test_partial_reordered_or_changed_registry_is_rejected(monkeypatch, added, full):
     monkeypatch.setattr(r.offline.exp, "source", lambda: {"git": "1" * 40})
     current = r.offline._source()
     raw = (r.offline.exp.LAB / "journey_pair.py").read_bytes()
-    raw = _without(raw, V59)
-    if added == FJ2:
-        raw = _without(raw, V58)
+    if not full:
+        raw = _without(_without(raw, V60), V59)
+        if added == FJ2:
+            raw = _without(raw, V58)
     a, b = added
     wrong_binary = b.replace(b.split(b'"')[3], a.split(b'"')[3])
     for replacement in (a, b, b + a, a + b + a, a + wrong_binary):
@@ -117,12 +128,20 @@ def test_partial_reordered_or_changed_registry_is_rejected(monkeypatch, added):
         "missing_predecessor",
     ],
 )
-def test_last_registry_entry_must_match_the_whole_inventory(monkeypatch, change):
+@pytest.mark.parametrize(
+    "previous,current_entry,full",
+    [(V58, V59, False), (V58, V59, True), (V59, V60, True)],
+)
+def test_last_registry_entry_must_match_the_whole_inventory(
+    monkeypatch, change, previous, current_entry, full
+):
     monkeypatch.setattr(r.offline.exp, "source", lambda: {"git": "1" * 40})
     current = r.offline._source()
     raw = (r.offline.exp.LAB / "journey_pair.py").read_bytes()
-    (entry,) = V59
-    prior = V58[-1]
+    if not full:
+        raw = _without(raw, V60)
+    (entry,) = current_entry
+    prior = previous[-1]
     replacement = {
         "wrong_build": prior
         + entry.replace(entry.split(b'"')[1], prior.split(b'"')[1]),
