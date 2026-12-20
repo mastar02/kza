@@ -7,6 +7,8 @@
 mod authority;
 #[path = "room_on/corrections.rs"]
 mod corrections;
+#[path = "room_on/object.rs"]
+mod object;
 
 use super::*;
 use v1::CommandTailState as Tail;
