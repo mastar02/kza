@@ -131,7 +131,7 @@ impl ReviewIngress for Ingress {
                             Frame::Sealed(sealed) => {
                                 match session.receive(sealed, &current, brain.now()) {
                                     Delivery::Attached => tracing::debug!("private paired reading attached"),
-                                    Delivery::NoSpace => continue,
+                                    Delivery::NoSpace => tracing::debug!("private paired reading skipped for lack of archive space"),
                                     Delivery::Rejected => break,
                                 }
                             }
