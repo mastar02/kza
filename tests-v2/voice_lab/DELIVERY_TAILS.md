@@ -42,7 +42,9 @@ y estabilidad. No agrega observaciones independientes.
    un extremo desconocido. Comparar por separado respuesta histórica,
    etiqueta y estimación, incluyendo denominadores, sentidos de cambio
    y repeticiones por caso. Registrar tiempos de espera y consulta del
-   primer comando aparte del tiempo total de proceso y la memoria máxima.
+   primer comando aparte del tiempo total de proceso. La memoria máxima
+   es la mayor de los hijos observados hasta ese bloque por el proceso
+   de medición (`RUSAGE_CHILDREN`). Se informa para la pasada completa.
 5. Mantener las respuestas del ensayo separadas del historial. Ningún
    estado reconstruido concede permiso para ejecutar, ni sustituye una
    consulta faltante o un veto en otra versión.

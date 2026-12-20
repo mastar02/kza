@@ -187,12 +187,15 @@ def _child(binary, env, runtime, n):
     )
     elapsed = time.perf_counter_ns() - t
     end = resource.getrusage(resource.RUSAGE_CHILDREN)
+    summaries = [
+        line for line in proc.stdout.splitlines() if line.startswith(b"test result:")
+    ]
     require(
         proc.returncode == 0
         and proc.stderr == b""
         and 0 < len(proc.stdout) <= 65536
-        and sum(bool(journey.DONE.fullmatch(line)) for line in proc.stdout.splitlines())
-        == 1,
+        and len(summaries) == 1
+        and journey.DONE.fullmatch(summaries[0]),
         "ft68_process",
     )
     return dict(
@@ -200,6 +203,7 @@ def _child(binary, env, runtime, n):
         clock=journey.CLOCK,
         cpu_user_s=end.ru_utime - start.ru_utime,
         cpu_sys_s=end.ru_stime - start.ru_stime,
+        # RUSAGE_CHILDREN retains the largest child so far in this process.
         child_peak_rss_kib=(end.ru_maxrss + 1023) // 1024
         if sys.platform == "darwin"
         else end.ru_maxrss,

@@ -127,6 +127,10 @@ def harness(tmp_path, monkeypatch, panel):
             summary = summary.replace(b"1 passed", b"0 passed")
         if h.fail == "double":
             summary += summary
+        if h.fail == "mixed":
+            summary += b"test result: ignored\n"
+        if h.fail == "drift":
+            h.data[2]["slot-0"]["condition"]["initial"] = "replaced"
         return Obj(
             returncode=int(h.fail == "rc"),
             stderr=b"problem" if h.fail == "stderr" else b"",
@@ -207,7 +211,7 @@ def test_errors_are_not_absences_and_never_publish(harness, bad, capsys):
     assert run.main(args) == 1
     out, err = capsys.readouterr()
     assert out == ""
-    assert err in ("ft68_timeout\n", "ft68_invalid\n")
+    assert err == ("ft68_timeout\n" if bad == "timeout" else "ft68_invalid\n")
     assert len(h.calls) == 1 and not h.calls[0][0].exists()
     assert not run._folder(h.root, "pilot").exists()
 
@@ -218,3 +222,55 @@ def test_errors_are_not_absences_and_never_publish(harness, bad, capsys):
 def test_framing_is_exact(raw):
     with pytest.raises(Invalid):
         run._read(raw, 1)
+
+
+@pytest.mark.parametrize(
+    "bad,reason",
+    [
+        *((k, "ft68_process") for k in "quiet skip mixed double rc stderr".split()),
+        ("order", "ft68_join"),
+        ("metadata", "ft68_join"),
+        ("short", "ft68_rows"),
+        ("change_code", "ft68_drift"),
+        ("change_input", "ft68_after"),
+        ("extra", "ft68_after"),
+        ("change_executable", "ft68_after"),
+        ("drift", "ft68_input_drift"),
+    ],
+)
+def test_failure_phase(harness, bad, reason):
+    h = harness
+    h.fail = bad
+    with pytest.raises(Invalid, match=reason):
+        run.run(h.root, h.binary, h.pin, "pilot")
+    assert not run._folder(h.root, "pilot").exists()
+
+
+def test_unexpected_failure_never_leaks_details(harness, monkeypatch, capsys):
+    h = harness
+
+    def unexpected(*args):
+        raise OSError("sensitive")
+
+    monkeypatch.setattr(run, "_capture", unexpected)
+    assert run.main([str(h.root), str(h.binary), h.pin, "pilot"]) == 1
+    assert capsys.readouterr() == ("", "ft68_failed\n")
+    assert not run._folder(h.root, "pilot").exists()
+
+
+def test_resealed_invalid_timing(harness):
+    h = harness
+    args = h.root, h.binary, h.pin, "pilot"
+    seal = run.run(*args)
+    folder = run._folder(h.root, "pilot")
+    index = run.stage.record(run.stage.locked(folder / run.INDEX, seal), "meta")
+    p = folder / "timings.json"
+    meta = run.stage.record(run.stage.locked(p), "timing")
+    meta["block0.jsonl"]["wall_ns"] = True
+    raw = encode(meta)
+    p.write_bytes(raw)
+    index["outputs"][p.name] = sha(raw)
+    manifest = encode(index)
+    (folder / run.INDEX).write_bytes(manifest)
+    with pytest.raises(Invalid, match="fj_measurement"):
+        run.run(*args, verify=sha(manifest))
