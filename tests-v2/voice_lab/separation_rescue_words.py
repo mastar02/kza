@@ -22,10 +22,34 @@ ORDERS = ("forward", "reverse")
 ARMS = ("noisy", "clean", "enhance")
 WIDTH = 312  # per service, never above FT64-V's one-view limit
 INDEX = runs.INDEX
+# Fixed upstream captures, published and checked before the ASR comparison.
+# SS132 has no empty/oversize reading or multi-batch FT63 receipts. A new
+# detector run is a new experiment and must register its own denominators.
+REFERENCES = {
+    "noisy": ("bfcd5337b72cc55b35dc65936fbdce3c749dd0e93aece53c60aaaf3602eeb309", 245),
+    "clean": ("2f0790f9ed10b7890ea4bd4fc79d1b1272df08591e3449e80449cab83d9e7a6c", 211),
+    "enhance": ("89f4665aa39e95bc569af8c0d03bca5e954f433c506dc219faf49e172e3027ec", 56),
+}
 
 
 def source(modules):
     identity, files = runs._source()
+    files.update({name + ".py": pin for name, pin in measurement._sources().items()})
+    for name in (
+        "sherpa_score",
+        "fresh_mix",
+        "fresh_matrix",
+        "voice_design_mix",
+        "delivery_signal_words",
+        "separation_rescue_echo",
+        "separation_rescue_score",
+        "separation_rescue_run",
+        "separation_rescue_inputs",
+        "separation_rescue_words",
+    ):
+        path = exp.LAB / (name + ".py")
+        require(path.resolve(strict=True) == path and path.is_file(), "ss132_source")
+        files[path.name] = exp.digest(path)
     for module in modules:
         file = Path(module.__file__)
         require(
@@ -47,7 +71,11 @@ def context(root, arm, anchor):
         "ss132_root",
     )
     require(
-        type(arm) is str and arm in ARMS and runs.provenance.digest(anchor), "ss132_arm"
+        type(arm) is str
+        and arm in ARMS
+        and runs.provenance.digest(anchor)
+        and anchor == REFERENCES[arm][0],
+        "ss132_arm",
     )
     node = store.private(root, folder=True)
     folder = root / ("ss98-vd86-" + arm + "-measure")
@@ -105,6 +133,10 @@ def plan(jobs, keys, arm, waves):
 def header(arm, anchor, data, code, identity):
     cases, clips, jobs, inventory = data
     keys = list(clips)
+    require(
+        (anchor, len(keys)) == REFERENCES[arm] and 0 < len(keys) <= 312,
+        "ss132_population",
+    )
     require(
         len(cases) == 1528
         and inventory["suite"] == "vd86"

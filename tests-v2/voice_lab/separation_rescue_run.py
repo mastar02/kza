@@ -21,13 +21,14 @@ TABLE = "summary.json"
 
 
 def _state(root, arm, anchor):
-    stamps, _, _ = words.context(root, arm, anchor)
+    stamps, acquisition, _ = words.context(root, arm, anchor)
     tape = words.bank._snapshot(root / ("ss132-" + arm + "-asr"))
     code = words.source(
         (
             words,
             words.src,
             words.measurement,
+            words.measurement.cross,
             words.bank,
             words.policy,
             words.store,
@@ -39,6 +40,7 @@ def _state(root, arm, anchor):
             simulate.measure,
             simulate.mix,
             score,
+            score.wire,
             score.tables,
             score.effects,
             score.words,
@@ -49,6 +51,11 @@ def _state(root, arm, anchor):
             echo.runner,
             sys.modules[__name__],
         )
+    )
+    require(
+        acquisition["checkout"] == code["checkout"]
+        and acquisition["files"].items() <= code["files"].items(),
+        "ss132_dependencies",
     )
     return stamps, tape, code
 

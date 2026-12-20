@@ -62,6 +62,7 @@ def data(cases, arm=ARM, n=4):
 def fixture(setup, cases, monkeypatch):
     h = setup
     h.samples = data(deepcopy(cases))
+    monkeypatch.setitem(words.REFERENCES, ARM, (ANCHOR, 4))
     monkeypatch.setattr(words.src, "load", lambda *args: h.samples)
     monkeypatch.setattr(words, "WIDTH", 3)
     words.store.store_new(
@@ -196,3 +197,35 @@ def test_block_edges():
     assert len(seq) == 6
     assert [len(b) for _, _, b in seq] == [312, 312, 1] * 2
     assert [k for _, o, b in seq if o == "reverse" for k in b] == ids[::-1]
+
+
+def test_three_upstream_branches_are_closed_before_reading(tmp_path, cases):
+    assert list(words.REFERENCES) == list(words.ARMS)
+    assert [n for _, n in words.REFERENCES.values()] == [245, 211, 56]
+    assert len({v[0] for v in words.REFERENCES.values()}) == 3
+    for arm, (anchor, n) in words.REFERENCES.items():
+        assert words.runs.provenance.digest(anchor)
+        with pytest.raises(Invalid, match="ss132_arm"):
+            words.context(tmp_path.resolve(), arm, sha(b"substitute"))
+        with pytest.raises(Invalid, match="ss132_population"):
+            words.header(arm, anchor, data(cases, arm), {}, {})
+
+
+def test_acquisition_seals_direct_and_transitive_dependencies(fixture):
+    _, source, _ = words.context(*fixture.args)
+    assert set(source["files"]) >= {
+        "separation_rescue_words.py",
+        "separation_cross.py",
+        "fresh_mix.py",
+        "sherpa_score.py",
+        "delivery_signal_words.py",
+        "voice_design_capture.py",
+        "separation_rescue_run.py",
+        "separation_rescue_inputs.py",
+        "separation_rescue_score.py",
+        "separation_rescue_echo.py",
+        "journey_inputs.py",
+    }
+    for name, digest in source["files"].items():
+        if name != "module.py":
+            assert digest == words.exp.digest(words.exp.LAB / name)
