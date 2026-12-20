@@ -1,4 +1,4 @@
-//! FT58-I. One synthetic UTF-8 text per digest, in caller order. Run the
+//! FT58-I2. One synthetic UTF-8 text per digest, in caller order. Run the
 //! test executable with --exact synthetic_transfer_router --ignored
 //! --nocapture --quiet --test-threads=1. The caller binds these digests back
 //! to the sealed segments (including repeats), and owns truncation policy.
@@ -9,7 +9,7 @@ use std::{
 };
 
 use nexa_nlu::{
-    grammar::{Domain, HomeClarification, HomeCommand, HomeStateQuery, Operation},
+    grammar::{Domain, HomeClarification, HomeCommand, HomeStateQuery, Operation, canonical_room},
     household::{HouseholdIntent, HouseholdOperation},
     normalize::words,
     router_engine::{Route, RouteContext, RouterEngine, RouterSettings},
@@ -18,7 +18,7 @@ use nexa_nlu::{
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 
-const SCHEMA: &str = "nexa-synthetic-ft58i-v1";
+const SCHEMA: &str = "nexa-synthetic-ft58i-v2";
 const SOURCE: &str = "escritorio";
 const MAX_ROWS: usize = 8192;
 const MAX_TEXT: usize = 8192;
@@ -108,10 +108,27 @@ struct Detail {
     object: Option<&'static str>,
     // Includes a nonempty explicit room qualifier, not a device resolution.
     targeted: bool,
+    explicit_room: bool,
     percent: Option<u8>,
     color: Option<&'static str>,
     other_slots: bool,
     reading: bool,
+}
+
+// ROOM_PREPS is crate-private. Mirror grammar/rooms.rs::unqualified_target
+// only on the already parsed target. A fixture can end with a room name:
+// never resolve a suffix or use the microphone room to fill a missing one.
+fn explicit_room(cmd: &HomeCommand) -> bool {
+    if cmd.domain != Domain::Light || cmd.room_only || cmd.target.is_empty() {
+        return false;
+    }
+    let alias = [
+        "de la ", "de el ", "en el ", "en la ", "a la ", "del ", "al ", "de ", "en ",
+    ]
+    .into_iter()
+    .find_map(|prep| cmd.target.strip_prefix(prep))
+    .unwrap_or(&cmd.target);
+    canonical_room(alias).is_some_and(|name| cmd.room.as_deref() == Some(name))
 }
 
 fn device(cmd: &HomeCommand) -> Detail {
@@ -146,6 +163,7 @@ fn device(cmd: &HomeCommand) -> Detail {
             Domain::MediaPlayer => "media_player",
         }),
         targeted: !cmd.target.is_empty(),
+        explicit_room: explicit_room(cmd),
         percent: slot.brightness_pct,
         color: slot.rgb_color.map(|rgb| {
             if rgb == [255, 255, 0] {
@@ -355,7 +373,7 @@ mod tests {
                 "path":"PATH_TYPE_FAST_DOMOTICS","route":"domotics",
                 "named":true,"accepted":true,"requires_veto":true,
                 "intent":"light_off","room":"escritorio","room_only":false,
-                "object":"light","targeted":false,"percent":null,"color":null,
+                "object":"light","targeted":false,"explicit_room":false,"percent":null,"color":null,
                 "other_slots":false,"proposal":true,"reading":false,"abstain":false
             })
         );
@@ -396,10 +414,87 @@ mod tests {
             assert_eq!(row["proposal"], true);
             assert_eq!(row["reading"], false);
         }
+        for (row, qualified) in data
+            .iter()
+            .zip([false, true, false, true, false, false, false, true])
+        {
+            assert_eq!(row["explicit_room"], qualified);
+        }
         assert_eq!(data[1]["targeted"], true);
         assert_eq!(data[4]["color"], "yellow");
         assert_eq!(data[5]["percent"], 40);
         assert_eq!(data[6]["color"], "other");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_complete_resolved_light_qualifier_marks_an_explicit_room() {
+        let mut cmd = HomeCommand {
+            domain: Domain::Light,
+            operation: Operation::Off,
+            room: Some("escritorio".into()),
+            room_only: false,
+            target: String::new(),
+            slots: Default::default(),
+        };
+        for prefix in [
+            "", "de la ", "de el ", "en el ", "en la ", "a la ", "del ", "al ", "de ", "en ",
+        ] {
+            cmd.target = format!("{prefix}oficina");
+            assert!(explicit_room(&cmd));
+        }
+        for target in [
+            "",
+            "del living",
+            "escritorio principal",
+            "de la de oficina",
+            "principal del escritorio",
+            "lampara de pie",
+            "al escritorio y al hall",
+        ] {
+            cmd.target = target.into();
+            assert!(!explicit_room(&cmd));
+        }
+        cmd.target = "escritorio".into();
+        cmd.room_only = true;
+        assert!(!explicit_room(&cmd));
+        cmd.room_only = false;
+        cmd.domain = Domain::Climate;
+        assert!(!explicit_room(&cmd));
+        cmd.domain = Domain::Light;
+        cmd.room = None;
+        assert!(!explicit_room(&cmd));
+        cmd.target = "ignorado".into();
+        assert!(!explicit_room(&cmd));
+    }
+
+    #[test]
+    fn real_targets_separate_room_qualifiers_from_named_fixtures() -> Result<(), &'static str> {
+        let data = rows(&[
+            "Nexa, prendé la luz de la oficina",
+            "Nexa, apagá la luz del escritorio",
+            "Nexa, poné la luz del escritorio de color amarillo",
+            "Nexa, poné la luz del escritorio al 40 por ciento",
+            "Nexa, apagá la luz principal",
+            "Nexa, apagá la lámpara de pie",
+            "Nexa, apagá la lámpara del escritorio",
+        ])?;
+        for (row, intent) in data.iter().zip([
+            "light_on",
+            "light_off",
+            "yellow",
+            "brightness",
+            "light_off",
+            "light_off",
+            "light_off",
+        ]) {
+            assert_eq!(row["intent"], intent);
+            assert_eq!(row["room"], "escritorio");
+            assert_eq!(row["room_only"], false);
+            assert_eq!(row["targeted"], true);
+        }
+        assert!(data[..4].iter().all(|row| row["explicit_room"] == true));
+        assert!(data[4..].iter().all(|row| row["explicit_room"] == false));
         Ok(())
     }
 
@@ -500,6 +595,7 @@ mod tests {
         for bad in [
             valid.clone(),
             correct.replace(SCHEMA, "other"),
+            correct.replace(SCHEMA, "nexa-synthetic-ft58i-v1"),
             correct.replace(&key, &key.to_ascii_uppercase()),
             correct.replace(text, "CANARIOa\u{301}"),
             correct.replace(text, "CANARIOá "),

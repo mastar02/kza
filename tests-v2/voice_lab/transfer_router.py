@@ -1,4 +1,4 @@
-"""FT58-I. Classify already validated synthetic FT57-BR readings over stdin.
+"""FT58-I2. Classify already validated synthetic FT57-BR readings over stdin.
 
 Input text stays in memory. Only fixed categories keyed by the SHA-256 of
 the original UTF-8 bytes leave the adapter. No observations authorize actions.
@@ -20,7 +20,7 @@ import profile_stage as stage
 import voice_design_pass as vd
 
 
-_SCHEMA = "nexa-synthetic-ft58i-v1"
+_SCHEMA = "nexa-synthetic-ft58i-v2"
 _BATCH = 4096
 _RELEASE = re.compile(
     r"target/release/(?:deps|build/nexa-brain/[0-9a-f]{16}/out)/transfer_router-[0-9a-f]{16}"
@@ -30,7 +30,8 @@ _SUMMARY = re.compile(
     rb"; finished in [0-9]+(?:\.[0-9]+)?s"
 )
 _FLAGS = (
-    "named accepted requires_veto room_only targeted other_slots reading proposal abstain"
+    "named accepted requires_veto room_only targeted explicit_room "
+    "other_slots reading proposal abstain"
 ).split()
 # Closed projections in transfer_router.rs. A late state query can retain
 # the weather or slow path, and a forecast or date is outside the four reads.
@@ -173,6 +174,16 @@ def _receipt(raw, expected):
     require(
         (command or not (settings or row["targeted"] or row["other_slots"]))
         and (intent not in _LIGHT or row["object"] == "light")
+        and (
+            not row["explicit_room"]
+            or (
+                route == "domotics"
+                and intent in _LIGHT
+                and not row["room_only"]
+                and row["targeted"]
+                and row["room"] is not None
+            )
+        )
         and (
             intent != "brightness"
             or (row["percent"] is not None and row["color"] is None)

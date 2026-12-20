@@ -1,4 +1,4 @@
-"""FT58-S. Compare verified FJ1 cases and the closed FT58-I projections.
+"""FT58-S. Compare verified FJ1 cases and the closed FT58-I2 projections.
 
 This scores an interpretation, never admission, an answer or a device effect.
 The caller validates the FJ1 matrix and the router receipts independently.
@@ -6,10 +6,10 @@ F03 and F05 share an interpretation. F11 proposes a mode-less climate
 command, while F12 is already a clarification. Neither proves execution.
 
 For a device, targeted only says that HomeCommand.target was nonempty.
-A room qualifier and an individual fixture can yield identical projections.
-Credit only the unqualified device with the right room. This can undercount
-explicitly scoped variants. The room shorthand is distinct and must carry
-both room_only and targeted. No transcript is consulted to break a tie.
+The original match requires an unqualified device. qualified_match also
+credits a complete room qualifier for four light goals, never a named
+fixture. The room shorthand is distinct and must carry both room_only
+and targeted. No transcript is consulted to break a tie.
 """
 
 import transfer_router as router
@@ -49,6 +49,7 @@ def _goal(intent, obj, room="escritorio", *, color=None, percent=None):
         room=room,
         room_only=room_only,
         targeted=room_only,
+        explicit_room=False,
         color=color,
         percent=percent,
         other_slots=False,
@@ -74,8 +75,7 @@ _GOALS = {
 }
 
 
-def match(case: dict, row: dict) -> bool:
-    """Does this projection alone match the complete expected request category?"""
+def _expected(case):
     if not (
         type(case) is dict
         and case.get("request") is True
@@ -85,9 +85,26 @@ def match(case: dict, row: dict) -> bool:
         and type(case.get("goal")) is str
         and type(case.get("expected")) is str
     ):
-        return False
-    expected = _GOALS.get((case["goal"], case["expected"]))
+        return None
+    return _GOALS.get((case["goal"], case["expected"]))
+
+
+def match(case: dict, row: dict) -> bool:
+    """Preserve FT58-S's strict reference, including its original target scope."""
+    expected = _expected(case)
     return expected is not None and _facts(row) == expected
+
+
+def qualified_match(case: dict, row: dict) -> bool:
+    """Also accept only a room-qualified light with all other fields identical."""
+    expected = _expected(case)
+    if expected is None:
+        return False
+    facts = _facts(row)
+    return facts == expected or (
+        case["goal"] in {"f01", "f02", "f06", "f07"}
+        and facts == (expected | dict(targeted=True, explicit_room=True))
+    )
 
 
 def same(a: dict, b: dict) -> bool:

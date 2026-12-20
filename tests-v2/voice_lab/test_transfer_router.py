@@ -1,4 +1,4 @@
-"""FT58-I. Exercise the local wire protocol with synthetic subprocess doubles."""
+"""FT58-I2. Exercise the local wire protocol with synthetic subprocess doubles."""
 
 from copy import deepcopy
 from hashlib import sha256
@@ -44,6 +44,7 @@ def _row(k):
         room_only=False,
         object="light",
         targeted=False,
+        explicit_room=False,
         percent=None,
         color=None,
         other_slots=False,
@@ -128,7 +129,7 @@ def lab(tmp_path, monkeypatch):
         for line, row in zip(lines, packet, strict=True):
             assert _json(row) == line and len(line) + 1 <= 50176
             assert row == dict(
-                schema="nexa-synthetic-ft58i-v1",
+                schema="nexa-synthetic-ft58i-v2",
                 key=_sha(row["text"]),
                 text=row["text"],
             )
@@ -295,6 +296,7 @@ def test_no_diagnostic_or_inconsistent_replay_can_be_scored(lab, change, capsys)
         ("requires_veto", False),
         ("reading", True),
         ("room_only", True),
+        ("explicit_room", True),
         ("accepted", False),
         ("intent", "time"),
         ("intent", "blocked"),
@@ -378,3 +380,34 @@ def test_queries_forecasts_clarifications_and_compounds_keep_their_own_flags(lab
     assert [i for i, r in enumerate(rows) if r["proposal"]] == [4, 6]
     assert rows[5]["accepted"] and rows[5]["abstain"]
     assert rows[6]["percent"] == 80 and rows[6]["color"] == "yellow"
+
+
+def test_only_complete_v2_light_qualifiers_can_carry_explicit_room(lab):
+    def scoped(rows):
+        return _stdout([r | dict(targeted=True, explicit_room=True) for r in rows])
+
+    lab.respond = scoped
+    assert all(r["explicit_room"] for r in lab.inspect().values())
+    # An alias outside the four known rooms still has a canonical room in NLU.
+    key = _sha(TEXT)
+    scoped_row = _row(key) | dict(targeted=True, explicit_room=True)
+    other = scoped_row | dict(room="other")
+    assert t._receipt(_json(other), key) == other
+    for edit in (
+        dict(room=None),
+        dict(targeted=False),
+        dict(intent="room_off", room_only=True),
+        dict(intent="ask_climate", object="climate"),
+        dict(intent="other", object="fan"),
+        dict(explicit_room=1),
+    ):
+        with pytest.raises(Invalid):
+            t._receipt(_json(scoped_row | edit), key)
+
+    def old(rows):
+        rows[-1].pop("explicit_room")
+        return _stdout(rows)
+
+    lab.respond = old
+    with pytest.raises(Invalid):
+        lab.inspect()

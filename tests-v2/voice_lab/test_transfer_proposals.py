@@ -5,7 +5,7 @@ import pytest
 import function_journey as fj
 from test_boundary_trace import _manifest
 from test_transfer_router import _json, _row
-from transfer_proposals import match, same
+from transfer_proposals import match, qualified_match, same
 import transfer_router as router
 
 
@@ -68,6 +68,7 @@ def test_all_references_variants_and_controls_against_all_projections(
         for candidate, row in observations.items():
             equivalent = goal == candidate or {goal, candidate} == {"f03", "f05"}
             assert match(case, row) is equivalent
+            assert qualified_match(case, row) is equivalent
     for goal, a in observations.items():
         for other, b in observations.items():
             assert same(a, b) is (goal == other or {goal, other} == {"f03", "f05"})
@@ -116,6 +117,7 @@ def test_all_destination_and_role_fields_matter(cases, observations):
         room="living",
         room_only=True,
         targeted=True,
+        explicit_room=True,
         percent=0,
         color="other",
         other_slots=True,
@@ -158,6 +160,7 @@ def test_mixed_slot_room_alias_and_reading_never_receive_partial_credit(
         row = observations[goal]
         changed = row | edit
         assert not same(changed, row) and not match(refs[goal], changed)
+        assert not qualified_match(refs[goal], changed)
 
 
 def test_equal_misses_are_not_successes(cases, observations):
@@ -182,3 +185,40 @@ def test_no_coercion_missing_or_extra_semantic_fields(cases, observations):
     ]:
         assert not match(cases["tune-0-001-0"], changed)
         assert not same(row, changed) and not same(changed, changed)
+
+
+def test_explicit_room_extends_only_four_lighting_goals(cases, observations):
+    for goal, base in observations.items():
+        scoped = base | dict(targeted=True, explicit_room=True)
+        fixture = base | dict(targeted=True, explicit_room=False)
+        assert not same(scoped, base) and not same(scoped, fixture)
+        assert same(scoped, scoped.copy())
+        eligible = goal in {"f01", "f02", "f06", "f07"}
+        if eligible:
+            assert router._receipt(_json(scoped), scoped["key"]) == scoped
+        for case in cases.values():
+            assert not match(case, scoped)
+            assert qualified_match(case, scoped) is (eligible and case["goal"] == goal)
+            if eligible:
+                assert not qualified_match(case, fixture)
+
+
+def test_explicit_room_never_repairs_other_slots_or_destination(cases, observations):
+    refs = {c["goal"]: c for c in cases.values() if c["cohort"] == "reference"}
+    for goal in ("f01", "f02", "f06", "f07"):
+        scoped = observations[goal] | dict(targeted=True, explicit_room=True)
+        assert qualified_match(refs[goal], scoped)
+        for edit in (
+            dict(targeted=False),
+            dict(room=None),
+            dict(room="other"),
+            dict(room="living"),
+            dict(room_only=True),
+            dict(object="scene"),
+            dict(other_slots=True),
+            dict(color="other"),
+            dict(percent=41),
+            dict(explicit_room=1),
+            dict(reading=True, proposal=False),
+        ):
+            assert not qualified_match(refs[goal], scoped | edit)
