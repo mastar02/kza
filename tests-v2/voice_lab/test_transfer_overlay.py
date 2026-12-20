@@ -29,8 +29,31 @@ def test_follow_only_the_first_crop_full_tail_and_exact_pcm():
     assert s["wait"] == (10 + TAIL - 5) * F
     assert not x._span(case, parts, e, q, entry | {"end": 4 * F - 1})["matched"]
     assert x._span(case, parts, e, q, entry | dict(key="y", end=7 * F))["identical"]
-    assert not x._span(case, parts, e, q, None)["matched"]
-    assert x._span(case, parts, e._replace(closed_at=None), None, entry) == {}
+    missing = x._span(case, parts, e, q, None)
+    assert not missing["matched"] and not missing["identical"]
+    assert missing["wait"] == s["wait"] and not missing["stronger_veto"]
+    assert (
+        x._span(
+            case,
+            [parts[0] | dict(closed=False)],
+            e._replace(closed_at=None),
+            None,
+            entry,
+        )
+        == {}
+    )
+    with pytest.raises(Invalid):
+        x._span(case, parts, e._replace(closed_at=None), None, entry)
+    for change in ({"end": F}, {"start": 8 * F}, {"start": True}, {"end": 11 * F}):
+        with pytest.raises(Invalid):
+            x._span(case, [parts[0] | change], e, q, entry)
+    for change in ({"end": F}, {"begin": 6 * F}, {"begin": False}, {"begin": -1}):
+        with pytest.raises(Invalid):
+            x._span(case, parts, e, q, entry | change)
+    for left in (7 * F, 9 * F):
+        assert not x._span(case, parts, e, q, entry | dict(begin=left, end=left + F))[
+            "matched"
+        ]
     for bad in (
         None,
         tail(9),

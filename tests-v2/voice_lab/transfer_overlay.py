@@ -62,16 +62,26 @@ def _span(case, parts, event, tail, delivery):
         (event is not None) == bool(parts) and (tail is not None) == closed,
         "ft58x_binding",
     )
+    if parts:
+        require(parts[0]["closed"] is closed, "ft58x_closed")
     if not closed:
         return {}
-    require(tail.closed_at == event.closed_at and parts[0]["closed"], "ft58x_close")
     begin, end = parts[0]["start"], parts[0]["end"]
+    require(
+        type(tail.closed_at) is type(event.closed_at) is int
+        and tail.closed_at == event.closed_at
+        and type(begin) is type(end) is int
+        and 0 <= begin < end <= event.closed_at * timebase.F,
+        "ft58x_close",
+    )
     matched = False
     if delivery is not None:
         left, right = delivery["begin"], delivery["end"]
+        require(type(left) is type(right) is int and 0 <= left < right, "ft58x_span")
         # Intersection divided by union, both measured on the shared wave clock.
         shared = max(0, min(end, right) - max(begin, left))
-        matched = 2 * shared >= max(end, right) - min(begin, left)
+        union = (end - begin) + (right - left) - shared
+        matched = 2 * shared >= union
     verdict = tail.original
     quiet = verdict.state == "quiet"
     if quiet:
@@ -138,7 +148,11 @@ def _summary(rows, selected, vector, spans):
 def report(root, cases, views, frames, readings, outcomes, ledger, baseline):
     """Consume already verified sources only. Never select by the reference."""
     try:
-        require(list(ledger) == list(baseline) == list(cases), "ft58x_cases")
+        require(
+            list(ledger) == list(baseline) == list(cases)
+            and all(k == c["id"] for k, c in cases.items()),
+            "ft58x_cases",
+        )
         rows = list(cases.values())
         require(
             all(

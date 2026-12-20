@@ -147,6 +147,34 @@ def test_after_decode_drift_rejected_even_when_pcm_inventory_does_not_change(dem
     assert not (root / "ft59r-rnnte").exists()
 
 
+@pytest.mark.parametrize(
+    "field", ["engine", "source", "name", "ledger", "baseline", "files"]
+)
+def test_consistent_index_pin_does_not_authorize_changed_inputs(demo, field):
+    root, _ = demo
+    runner.run(root, "rnnte")
+    out = root / "ft59r-rnnte"
+    index = out / "index.json"
+    before = json.loads(index.read_bytes())
+    # Even an internally consistent digest cannot replace the fixed identity.
+    before[field] = (
+        dict(test=False)
+        if field in ("engine", "source")
+        else ({"passes.json": "b" * 64} if field == "files" else "b" * 64)
+    )
+    raw = encode(before)
+    index.write_bytes(raw)
+    with (
+        patch.object(runner.vd, "_infer") as infer,
+        patch.object(runner.vd, "_runtime") as runtime,
+    ):
+        with pytest.raises(Invalid):
+            runner.run(root, "rnnte", sha(raw))
+        infer.assert_not_called()
+        runtime.assert_not_called()
+    assert index.read_bytes() == raw
+
+
 def test_failure_does_not_dump_inputs_or_load_model(demo, capsys):
     root, _ = demo
     with patch.object(runner.vd, "_runtime") as load:
