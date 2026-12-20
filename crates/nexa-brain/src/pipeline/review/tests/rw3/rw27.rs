@@ -9,6 +9,7 @@
 mod controls;
 mod rw28;
 mod rw30;
+mod rw31;
 mod score;
 
 use super::*;

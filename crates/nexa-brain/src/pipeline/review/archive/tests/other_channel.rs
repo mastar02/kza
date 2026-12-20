@@ -472,6 +472,52 @@ fn response_deadlines_erasure_and_capacity_preserve_the_original_limits() {
     assert!(!a.attach_other(0, id, &other, NOW));
 }
 
+#[tokio::test(start_paused = true)]
+async fn rw31_ticket_deadline_precedes_even_an_exhausted_budget() {
+    for full in [false, true] {
+        let (mut a, _, pcm, id) = requested();
+        let original_limit = a.max_bytes;
+        if full {
+            a.cap_at_current_usage();
+        }
+        let used = a.used;
+        // The row and its request are still current. Only transit expired.
+        assert_eq!(
+            a.attach_other_until(0, id, &pcm, NOW, Instant::now()),
+            Delivery::Rejected
+        );
+        assert_eq!(a.used, used);
+        // The expired ticket consumed the row's single opportunity. A valid
+        // deadline and restored space cannot make that same request reusable.
+        a.max_bytes = original_limit;
+        assert_eq!(
+            a.attach_other_until(0, id, &pcm, NOW, Instant::now() + Duration::from_secs(1)),
+            Delivery::Rejected
+        );
+        assert_eq!(a.used, used);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw31_fresh_ticket_with_time_left_distinguishes_capacity() {
+    for expected in [Delivery::Attached, Delivery::NoSpace] {
+        let (mut a, _, pcm, id) = requested();
+        let used = a.used;
+        if expected == Delivery::NoSpace {
+            a.cap_at_current_usage();
+        }
+        assert_eq!(
+            a.attach_other_until(0, id, &pcm, NOW, Instant::now() + Duration::from_secs(1)),
+            expected
+        );
+        let charge = super::super::signal_trials::other_reservation(pcm.len());
+        assert_eq!(
+            a.used,
+            used + usize::from(expected == Delivery::Attached) * charge
+        );
+    }
+}
+
 #[test]
 fn unreadable_attachment_is_terminal_and_does_not_fall_back_to_active_audio() {
     let (mut a, _, pcm, id) = requested();

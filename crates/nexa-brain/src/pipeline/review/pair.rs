@@ -15,7 +15,17 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 const MAX_ROOMS: usize = 4;
 const MAX_EXCHANGES: usize = MAX_ROOMS * pair::IN_FLIGHT_PER_ROOM;
 const ROOMS: [&str; MAX_ROOMS] = ["escritorio", "living", "cocina", "hall"];
-const TRANSIT: Duration = Duration::from_secs(2);
+pub(super) const TRANSIT: Duration = Duration::from_secs(2);
+
+/// NoSpace consumes a valid one-shot reply without retaining it. It must
+/// neither signal new work nor invalidate other tickets on the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum Delivery {
+    Attached,
+    NoSpace,
+    Rejected,
+}
 
 struct Offer {
     room: usize,
@@ -250,45 +260,58 @@ impl Session {
         None
     }
 
-    pub(crate) fn accept(
+    pub(crate) fn receive(
+        &mut self,
+        reply: ReviewSealed,
+        control: &AmbientControlStatus,
+        now: u64,
+    ) -> Delivery {
+        if control != &self.control
+            || now < self.grant.issued_at_unix_ms
+            || !self.current(&self.owner.lock())
+        {
+            return Delivery::Rejected;
+        }
+        let Some(i) = self.pending.iter().position(|p| p.ticket == reply.ticket) else {
+            return Delivery::Rejected;
+        };
+        let receipt = self.pending.swap_remove(i);
+        if receipt.until <= Instant::now() {
+            return Delivery::Rejected;
+        }
+        // Authenticate outside the window lock. Recheck the *same* lease under
+        // that lock before any byte can be added to a still-present row.
+        let Some(pcm) = receipt.key.open(reply) else {
+            return Delivery::Rejected;
+        };
+        let mut state = self.owner.lock();
+        if receipt.until <= Instant::now() || !self.current(&state) {
+            return Delivery::Rejected;
+        }
+        let Some(archive) = state.window.as_mut().and_then(|w| w.archive.as_mut()) else {
+            return Delivery::Rejected;
+        };
+        let retained = archive.retained_rows();
+        let delivery =
+            archive.attach_other_until(receipt.room, receipt.ticket, &pcm, now, receipt.until);
+        match delivery {
+            Delivery::Attached => self.owner.change.notify_one(),
+            Delivery::NoSpace | Delivery::Rejected => self
+                .owner
+                .interrupt_expired(archive.retained_rows() < retained),
+        }
+        delivery
+    }
+
+    // Older fixtures ask only whether a view was actually added.
+    #[cfg(test)]
+    pub(super) fn accept(
         &mut self,
         reply: ReviewSealed,
         control: &AmbientControlStatus,
         now: u64,
     ) -> bool {
-        if control != &self.control
-            || now < self.grant.issued_at_unix_ms
-            || !self.current(&self.owner.lock())
-        {
-            return false;
-        }
-        let Some(i) = self.pending.iter().position(|p| p.ticket == reply.ticket) else {
-            return false;
-        };
-        let receipt = self.pending.swap_remove(i);
-        if receipt.until <= Instant::now() {
-            return false;
-        }
-        // Authenticate outside the window lock. Recheck the *same* lease under
-        // that lock before any byte can be added to a still-present row.
-        let Some(pcm) = receipt.key.open(reply) else {
-            return false;
-        };
-        let mut state = self.owner.lock();
-        if receipt.until <= Instant::now() || !self.current(&state) {
-            return false;
-        }
-        let Some(archive) = state.window.as_mut().and_then(|w| w.archive.as_mut()) else {
-            return false;
-        };
-        let retained = archive.retained_rows();
-        if !archive.attach_other(receipt.room, receipt.ticket, &pcm, now) {
-            self.owner
-                .interrupt_expired(archive.retained_rows() < retained);
-            return false;
-        }
-        self.owner.change.notify_one();
-        true
+        self.receive(reply, control, now) == Delivery::Attached
     }
 }
 
