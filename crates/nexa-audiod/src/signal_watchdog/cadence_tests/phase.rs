@@ -176,14 +176,20 @@ impl Stream {
             }
             assert_eq!(self.frames, before + 1);
             assert_eq!(self.pending_at_frame, phase);
-            assert_eq!(self.filled, phase);
-            assert_eq!(self.rx.pending_samples(), 0);
+            // Recovery leaves the complete, verified tail on the ring.
+            if self.witness.is_some() {
+                assert_eq!(self.filled, 0);
+                assert_eq!(self.rx.pending_samples(), phase);
+            } else {
+                assert_eq!(self.filled, phase);
+                assert_eq!(self.rx.pending_samples(), 0);
+            }
         }
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_persistent_subframe_offset_strands_a_prompt_reply_until_realignment() {
+async fn a_persistent_offset_is_checked_after_two_whole_shifted_periods() {
     assert_eq!((RUN_FRAMES, N, SAMPLE_RATE), (75, 1280, 16_000));
     for (width, offset) in [
         (320, 0),
@@ -203,23 +209,22 @@ async fn a_persistent_subframe_offset_strands_a_prompt_reply_until_realignment()
             s.frames(76, width).await;
             assert_eq!((s.calls.as_slice(), s.witness), (&[75][..], Some(76)));
         } else {
-            s.frames(MINUTE, width).await;
-            assert_eq!(s.frames, MINUTE);
-            assert_eq!((s.totals.frozen, s.totals.near_zero), (676, 676));
-            assert_eq!(s.check.drain, Some(0));
+            s.frames(76, width).await;
+            assert_eq!(s.witness, None);
             assert!(s.check.corroborated.is_none());
-            assert!(s.check.retry.ready());
+            assert!(!s.check.retry.ready());
             assert_eq!(s.check.task.len(), 1);
             assert_eq!(s.calls, [75]);
-            assert_eq!(s.witness, None);
-            // First whole boundary consumes only the old (>250 ms) result.
-            // The next read must be corroborated by another complete frame.
-            s.align(width).await;
+            s.frames(1, width).await;
+            assert_eq!(s.witness, Some(77));
+            assert_eq!(s.frames, 77);
+            assert_eq!((s.totals.frozen, s.totals.near_zero), (3, 3));
             assert!(s.check.task.is_empty());
-            assert_eq!(s.witness, None);
-            s.frames(2, width).await;
-            assert_eq!(s.calls, [75, 752]);
-            assert_eq!(s.witness, Some(753));
+            assert_eq!(s.calls, [75]);
+            assert_eq!(
+                s.read_at - start,
+                Duration::from_millis(6160) + Duration::from_nanos(62_500 * offset as u64)
+            );
         }
         eprintln!(
             "HF65 width={width} offset={offset} checks={:?} witness={} elapsed_ms={}",
@@ -230,11 +235,11 @@ async fn a_persistent_subframe_offset_strands_a_prompt_reply_until_realignment()
     }
 }
 
-// Even a transient one-millisecond slip can consume a five-second retry.
-// All other writes are exactly 320 samples, including after realignment.
+// The previous observer consumed a retry when the 1 ms slip ended at
+// frame 79 instead of 78. Early realignment keeps the aligned fast path.
 #[tokio::test(start_paused = true)]
-async fn restoring_the_phase_one_frame_later_costs_the_first_backoff() {
-    for (aligned, age_ms, first) in [(78, 239, 78), (79, 319, 139)] {
+async fn a_temporary_offset_can_finish_before_the_first_backoff() {
+    for (aligned, age_ms, first) in [(76, 79, 76), (77, 159, 77), (78, 160, 77), (79, 160, 77)] {
         let mut s = Stream::new(false);
         let start = s.read_at;
         s.frames(74, PERIOD).await;
@@ -242,18 +247,15 @@ async fn restoring_the_phase_one_frame_later_costs_the_first_backoff() {
         s.frames(1, PERIOD).await;
         assert_eq!(s.calls, [75]);
         let issued = s.read_at;
-        s.frames(aligned - 76, PERIOD).await;
-        s.align(PERIOD).await;
-        assert_eq!(s.read_at - issued, Duration::from_millis(age_ms));
-        if aligned == 79 {
-            assert_eq!(s.witness, None);
-            assert!(s.check.task.is_empty());
-            s.frames(60, PERIOD).await;
-            assert_eq!(s.calls, [75, 138]);
+        s.frames((aligned - 76).min(2), PERIOD).await;
+        if aligned < 78 {
+            s.align(PERIOD).await;
         }
+        assert_eq!(s.read_at - issued, Duration::from_millis(age_ms));
+        assert_eq!(s.calls, [75]);
         assert_eq!(s.witness, Some(first));
         eprintln!(
-            "HF65 aligned={aligned} age_ms={age_ms} witness={first} elapsed_ms={}",
+            "HF65 planned_alignment={aligned} age_ms={age_ms} witness={first} elapsed_ms={}",
             (s.read_at - start).as_millis()
         );
     }
@@ -287,6 +289,12 @@ async fn mute_and_varying_quiet_input_cannot_turn_diagnostics_into_recovery() {
     assert_eq!(muted.calls, [75, 138, 263, 513]);
     assert_eq!(muted.totals.frozen, 676);
     assert_eq!(muted.witness, None);
+    let mut shifted_mute = Stream::new(true);
+    shifted_mute.push(16, 0).await;
+    shifted_mute.frames(MINUTE, PERIOD).await;
+    assert_eq!(shifted_mute.calls, muted.calls);
+    assert_eq!(shifted_mute.witness, None);
+    assert_eq!(shifted_mute.totals.frozen, 676);
     let mut quiet = Stream::new(false);
     for i in 0..150 {
         quiet.push(N, if i % 2 == 0 { 1 } else { -1 }).await;
