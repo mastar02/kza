@@ -134,6 +134,7 @@ async fn run(options: Options) -> DaemonResult<()> {
                 .with_follow_up_window(Duration::from_secs(
                     bundle.core.household.voice_choice_window_s.into(),
                 ))
+                .with_quiet_context()
                 .with_arbiter(arbiter.clone())
             })
             .collect();
@@ -253,6 +254,7 @@ async fn run(options: Options) -> DaemonResult<()> {
                 .with_follow_up_window(Duration::from_secs(
                     bundle.core.household.voice_choice_window_s.into(),
                 ))
+                .with_quiet_context()
                 .with_arbiter(arbiter.clone()),
             );
         }

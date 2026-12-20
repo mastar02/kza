@@ -638,7 +638,7 @@ where
     }
 
     /// LP131. Add a verified quiet lead only to the completed winner.
-    /// The experiment is opt-in. The daemon does not enable it.
+    /// The daemon and the matching journey opt in explicitly.
     #[must_use]
     pub fn with_quiet_context(mut self) -> Self {
         #[cfg(feature = "voice-lab")]
