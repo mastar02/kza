@@ -4,6 +4,18 @@
 
 use super::{Brain, beneficiary_question, direct_switch, fold, without_terminal_courtesy};
 
+/// Preserve all punctuation after a single separated name. Only the
+/// withdrawal veto may see this equivalent comma, never an action parser.
+fn after_paused_name(text: &str) -> Option<&str> {
+    if let Some(body) = text.strip_prefix("¿nexa? ") {
+        return Some(body);
+    }
+    let tail = text.strip_prefix("nexa")?.trim_start();
+    tail.strip_prefix("...")
+        .or_else(|| tail.strip_prefix(['…', '?', '—', '–', '-', ':', ';']))
+        .map(str::trim_start)
+}
+
 /// Inspect the complete punctuation-preserving normalized primary. In
 /// particular a quoted request, "¿mejor no?" or a bare trailing "no"
 /// is not a withdrawal.
@@ -23,6 +35,13 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
     if trimmed.ends_with('?') {
         // An explicit withdrawal is final even from a different room.
         // Only local_question can turn this frame into a local candidate.
+        let equivalent;
+        let trimmed = if let Some(body) = after_paused_name(trimmed) {
+            equivalent = format!("nexa, {body}");
+            equivalent.as_str()
+        } else {
+            trimmed
+        };
         return beneficiary_question(trimmed, Brain::names_light_location).is_some();
     }
     let named = match trimmed.strip_suffix([',', '.', '!', ';', '…']) {
@@ -30,10 +49,11 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
         None if head.len() != trimmed.len() => trimmed,
         None => return false,
     };
-    let Some(request) = named
-        .strip_prefix("nexa")
-        .and_then(|s| s.strip_prefix([' ', ',', '.', '!']))
-    else {
+    let Some(request) = after_paused_name(named).or_else(|| {
+        named
+            .strip_prefix("nexa")
+            .and_then(|s| s.strip_prefix([' ', ',', '.', '!']))
+    }) else {
         return false;
     };
     let request = request.trim_start();
@@ -77,6 +97,52 @@ mod tests {
             "Nexa, ¿me prendés la luz del living? Mejor no.",
         ] {
             assert!(withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_pause_cannot_turn_a_withdrawal_into_a_claim_of_success() {
+        for name in [
+            "Nexa… ",
+            "Nexa... ",
+            "Nexa? ",
+            "¿Nexa? ",
+            "Nexa — ",
+            "Nexa–",
+            "Nexa: ",
+            "Nexa - ",
+        ] {
+            for clause in [
+                "apagá la luz. Cancelá.",
+                "prendé el escritorio, mejor no.",
+                "por favor, encendé las luces. Cancela.",
+                "¿me podés apagar la luz? Mejor no.",
+                "¿me prendés la luz del living? Cancelá.",
+            ] {
+                let text = normalize_utterance(&format!("{name}{clause}"));
+                assert!(withdrawn_switch(&text), "{text}");
+            }
+            for clause in [
+                "apagá la luz.",
+                "¿cómo está la luz? Mejor no.",
+                "«prendé la luz». Cancelá.",
+                "dijo que apagara la luz. Mejor no.",
+                "apagá la luz, ¿mejor no?",
+                "apagá la luz. Cancelá la alarma.",
+                "apagá la luz. Mejor no, encendela.",
+            ] {
+                let text = normalize_utterance(&format!("{name}{clause}"));
+                assert!(!withdrawn_switch(&text), "{text}");
+            }
+        }
+        for text in [
+            "¿Nexa, apagá la luz. Cancelá.",
+            "¿Alexa? Apagá la luz. Cancelá.",
+            "Nexar… apagá la luz. Cancelá.",
+            "Nexa... «apagá la luz. Cancelá.»",
+            "Nexa.... apagá la luz. Cancelá.",
+        ] {
+            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
         }
     }
 
