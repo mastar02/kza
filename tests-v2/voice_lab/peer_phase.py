@@ -168,10 +168,10 @@ HF84_INVENTORY = "4f71c0d8bcef4e5ada4556ed1cae9ccae6b42b740dea8b97a3b8a14a71fe14
 # to HF84. The synthetic HF6 windows do not exercise verifier scheduling.
 VF107_RUNTIME = "846e46fc3ae6ebaa2c873e19cecde8b1cf00da200c0da4af734951a28399217d"
 VF107_INVENTORY = "290ebdf3d41d10677a807300051dcf64b1fe2f2544c32bd13be4ae534c99b412"
-# 32cf13f8. Require the arrival-age guard, quiet lead and paired-ticket tests
+# ef27784b. Require the arrival-age guard, quiet lead and LP134 ticket tests
 # together. The HF6 windows cannot exercise these live capture transitions.
 LP131_RUNTIME = "02af3f1237ffdc7d43b63ef97681efc829869e43299a4935ce9c4a20a33c1560"
-LP131_INVENTORY = "ca56a95ad5fb18ab18712985152a3dad9eb44edd8df98045d5b7d815cd76dcbc"
+LP131_INVENTORY = "df9340b1a6aa80c4aaac5c8ed91276eec7de8a4f6c8233bc7e01590dffe9103c"
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
     HF81_RUNTIME: (HF81_INVENTORY, HF84_INVENTORY),

@@ -182,7 +182,7 @@ GIT_INVENTORIES = {
     "48f28265": "9caf9ca9ff4cb5b2dadd054e51eac6d634679f53b0d3897ec92017f71cdadcef",
     "55ce9ca6": "4f71c0d8bcef4e5ada4556ed1cae9ccae6b42b740dea8b97a3b8a14a71fe14ad",
     "63c5fcc7": "290ebdf3d41d10677a807300051dcf64b1fe2f2544c32bd13be4ae534c99b412",
-    "32cf13f8": "ca56a95ad5fb18ab18712985152a3dad9eb44edd8df98045d5b7d815cd76dcbc",
+    "ef27784b": "df9340b1a6aa80c4aaac5c8ed91276eec7de8a4f6c8233bc7e01590dffe9103c",
 }
 HF84_ARBITER = "2d16295d2b0407c67b6d8f061abbad05d08fb71fa0972745cc730e2eea41def6"
 VF107_RUNTIME = "846e46fc3ae6ebaa2c873e19cecde8b1cf00da200c0da4af734951a28399217d"
@@ -490,7 +490,7 @@ def _references():
             yield "48f28265", BEFORE_HF84, (*after_cut, *ML_INPUTS)
             yield "55ce9ca6", BEFORE_VF107, (*after_cut, *ML_INPUTS)
             yield "63c5fcc7", BEFORE_LP131, (*after_cut, *ML_INPUTS)
-            yield "32cf13f8", {}, (*after_cut, *ML_INPUTS, *QUIET_MODULES)
+            yield "ef27784b", {}, (*after_cut, *ML_INPUTS, *QUIET_MODULES)
 
 
 def _key(name):
@@ -621,7 +621,7 @@ def test_new_floor_requires_all_the_paired_s16_sources(
             "48f28265",
             "55ce9ca6",
             "63c5fcc7",
-            "32cf13f8",
+            "ef27784b",
         )
         for name in (
             *CORE,
@@ -685,7 +685,7 @@ def test_original_cap_cannot_take_just_one_new_dependency(monkeypatch, name):
         "48f28265",
         "55ce9ca6",
         "63c5fcc7",
-        "32cf13f8",
+        "ef27784b",
     ],
 )
 @pytest.mark.parametrize(
@@ -737,7 +737,7 @@ def test_only_matching_proto_trees_belong_to_each_runtime(
         "48f28265",
         "55ce9ca6",
         "63c5fcc7",
-        "32cf13f8",
+        "ef27784b",
     ],
 )
 @pytest.mark.parametrize(
@@ -901,6 +901,21 @@ def test_pre_ticket_revisions_are_not_lp131(monkeypatch, runtime, signature):
         study._source()
 
 
+def test_lp131_rejects_tickets_before_revocation_coverage(monkeypatch):
+    monkeypatch.setattr(hf, "_source", dict)
+    inventory = study._source()["hf6"]
+    # Git 32cf13f8 has the same runtime and paths, but predates LP134-T.
+    key = _key("runtime/quiet_context/tests/tickets.rs")
+    old = "5ffd38a1c5439e5cad56438f10cdea8e4ba7a67f65fbccd6a3409a1435c758d6"
+    assert _full_signature(inventory | {key: old}) == (
+        "ca56a95ad5fb18ab18712985152a3dad9eb44edd8df98045d5b7d815cd76dcbc"
+    )
+    pins, _ = _view(monkeypatch, {})
+    pins[study.exp.ROOT / key] = old
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+
+
 def test_lp131_rejects_permuted_modules(monkeypatch):
     monkeypatch.setattr(hf, "_source", dict)
     paths = tuple(study.exp.ROOT / _key(name) for name in QUIET_MODULES)
@@ -979,7 +994,7 @@ def test_cap_and_margin_match_independent_git_inventories(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "current,earlier", [("63c5fcc7", "55ce9ca6"), ("32cf13f8", "63c5fcc7")]
+    "current,earlier", [("63c5fcc7", "55ce9ca6"), ("ef27784b", "63c5fcc7")]
 )
 def test_cli_with_doubles_reuse_and_verified_without_engine(
     request, monkeypatch, capsys, current, earlier
@@ -1038,7 +1053,7 @@ def test_cli_with_doubles_reuse_and_verified_without_engine(
     assert (previous / "peaks.f32le").read_bytes() == (out / "peaks.f32le").read_bytes()
     inventory = report["source"]["hf6"]
     assert _full_signature(inventory) == GIT_INVENTORIES[current]
-    if current == "32cf13f8":
+    if current == "ef27784b":
         for name in QUIET_MODULES:
             del inventory[_key(name)]
     inventory[_key("runtime.rs")] = prior_overlay["runtime.rs"]
