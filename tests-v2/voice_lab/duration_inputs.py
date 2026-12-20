@@ -21,7 +21,6 @@ from hybrid_run import encode, sha
 import onset_evidence as ft97
 import prefix_geometry as geometry
 from signal_views import pcm_units
-from voice_design_capture import BAD
 
 MIN_SAMPLES = 5120
 MAX_SAMPLES = 109440
@@ -50,6 +49,8 @@ def _first(i, suite, slot, event, activity):
                 (suite == "vd54" and m is None)
                 or (
                     suite == "vd86"
+                    and type(m) is dict
+                    and {"slot", "samples", "status"} <= m.keys()
                     and type(m["slot"]) is int
                     and m["slot"] == i
                     and m["samples"] is None
@@ -93,6 +94,8 @@ def _first(i, suite, slot, event, activity):
         and start % geometry.FRAME == 0,
         "rt101i_bounds",
     )
+    # FT97._levels has already verified the entire S16 waveform, including
+    # out-of-range clips. Only copy and check the buffers returned to RT101.
     n = end - start
     if n < MIN_SAMPLES:
         return None, "too_short"
@@ -164,15 +167,17 @@ def load(root: Path, suite: str, baseline: str):
         isinstance(root, Path) and type(suite) is str and suite in _SPLITS,
         "rt101i_suite",
     )
+    pin = ft97.bank._pin(baseline)
     try:
         state = ft97.store.private(root, folder=True)
         folder = root / ("ft97-" + suite)
-        before, raw = ft97._sealed(folder, ft97.bank._pin(baseline))
+        before, raw = ft97._sealed(folder, pin)
         index = ft97.store.record(raw, "rt101i_summary")
-        activity = index["activity"]
+        activity = index.get("activity")
         paths = [k + ".jsonl" for k in ft97.SUITES[suite][1]]
         require(
-            index["suite"] == suite
+            index.get("suite") == suite
+            and "seal" in index
             and type(activity) is dict
             and activity.keys() == set(paths),
             "rt101i_schedule",
@@ -183,19 +188,19 @@ def load(root: Path, suite: str, baseline: str):
             suite,
             index["seal"],
             [activity[k] for k in paths],
-            verify=baseline,
+            verify=pin,
         )
         require(
             len(slots) == len(events) == len(activities) == ft97.COUNTS[suite]
             and encode(summary) == raw,
             "rt101i_replay",
         )
-        rows, info = _inventory(suite, baseline, slots, events, activities)
+        rows, info = _inventory(suite, pin, slots, events, activities)
         require(
             os.path.samestat(state, ft97.store.private(root, folder=True))
-            and (before, raw) == ft97._sealed(folder, baseline),
+            and (before, raw) == ft97._sealed(folder, pin),
             "rt101i_changed",
         )
         return rows, info
-    except (OSError, *BAD):
+    except OSError:
         raise Invalid("rt101i_source") from None
