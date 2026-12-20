@@ -96,6 +96,28 @@ def _small(monkeypatch, suite="ba1"):
     return slots, _cells(slots)
 
 
+@pytest.mark.parametrize("suite", ("ba1", "vd54", "vd86"))
+def test_request_flag_is_boolean(suite, monkeypatch):
+    slots, cells = _small(monkeypatch, suite)
+    slots[0][0]["request"] = 1
+    with pytest.raises(Invalid, match="wt102p_target"):
+        lab.report(suite, slots, cells)
+
+
+def test_reverse_only_gain_and_word_error_direction(monkeypatch):
+    slots, cells = _small(monkeypatch)
+    _hit(cells["reverse"]["native"]["base"][1])
+    _risk(cells["reverse"]["native"]["base"][2])
+    delta = lab.report("ba1", slots, cells)["by_order_change"]["native"]["base"]["all"]
+    assert delta["removed_errors"] == 4 and delta["added_errors"] == 0
+    for k in ("exact", "proposal", "named_without_address"):
+        assert delta["gained"][k] == (2 if k == "proposal" else 1)
+        assert delta["lost"][k] == 0
+    del slots[0][0]["request"]
+    with pytest.raises(Invalid, match="wt102p_input"):
+        lab.report("ba1", slots, cells)
+
+
 def test_paired_arms_views_and_orders_preserve_compensated_changes(monkeypatch):
     slots, cells = _small(monkeypatch)
     forward = cells["forward"]

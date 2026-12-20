@@ -36,6 +36,13 @@ _FIELDS = frozenset(FIELDS)
 _BITS = _FIELDS - {"reference_words", "word_errors"}
 _GEOMETRY = ("missing", "full", "partial")
 _CHANGES = (
+    "missing",
+    "full",
+    "partial",
+    "read",
+    "empty",
+    "proposal",
+    "named_without_address",
     "exact",
     "initial_nexa_correct",
     "initial_nexa_without_address",
@@ -82,7 +89,8 @@ def _catalog(suite, slots):
         request = case["request"]
         target = typed._expected(case) is not None
         require(
-            target == (suite == "ba1" and request)
+            type(request) is bool
+            and target == (suite == "ba1" and request)
             and (
                 (case["goal"], case["expected"]) in typed._GOALS
                 if request
