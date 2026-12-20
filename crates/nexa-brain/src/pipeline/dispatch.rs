@@ -365,6 +365,75 @@ fn should_drop_unverified_wake(
         && (!wake_score.is_finite() || wake_score < HIGH_CONFIDENCE_ACOUSTIC_WAKE)
 }
 
+// Only bounded technical fields for the resolved-route trace. The original
+// turn event and the admission decision do not consume this projection.
+struct RouteChecks {
+    corroborated: bool,
+    multi_rate_gate: Option<&'static str>,
+    state_check: Option<&'static str>,
+    wake_evidence_veto: bool,
+    wake_gate: Option<&'static str>,
+}
+
+impl RouteChecks {
+    fn rejected_wake(
+        &self,
+        kind: UtteranceKind,
+        admitted: bool,
+        reason: &str,
+    ) -> (Option<&'static str>, Option<&'static str>) {
+        if admitted
+            || reason != "unverified_wake"
+            || !matches!(
+                kind,
+                UtteranceKind::Command
+                    | UtteranceKind::FollowUp
+                    | UtteranceKind::RecoveredCommand
+                    | UtteranceKind::MultiRateWake
+            )
+        {
+            return (None, None);
+        }
+        // A new gate needs explicit review before exposure. Never report
+        // evidence alone if a second, unrecognized condition also fired.
+        match self.wake_gate {
+            Some(
+                "unverified_ring_stop"
+                | "unverified_split_name"
+                | "unverified_followup"
+                | "missing_initial_name"
+                | "conflicting_address",
+            ) => {
+                let stage = if self.wake_evidence_veto {
+                    "evidence_and_gate"
+                } else {
+                    "gate_only"
+                };
+                (Some(stage), self.wake_gate)
+            }
+            None if self.wake_evidence_veto => (Some("evidence_only"), None),
+            _ => (None, None),
+        }
+    }
+
+    fn trace(&self, utterance: &AudioUtterance, path: &str, admitted: bool, reason: &str) {
+        let (wake_stage, wake_gate) = self.rejected_wake(utterance.kind(), admitted, reason);
+        tracing::info!(
+            room_id = %utterance.room_id,
+            utterance_id = %utterance.utterance_id,
+            path,
+            admitted,
+            reason,
+            corroborated = self.corroborated,
+            multi_rate_gate = self.multi_rate_gate,
+            state_check = self.state_check,
+            wake_stage,
+            wake_gate,
+            "NLU route resolved"
+        );
+    }
+}
+
 fn should_drop_unverified_followup(
     follow_up: bool,
     corroborated: bool,
@@ -1242,6 +1311,9 @@ impl Brain {
         } else {
             None
         };
+        // Count the evidence veto only where it actually applies. A private
+        // exception may have consumed the earlier low-evidence result.
+        let wake_evidence_veto = unverified_wake && !private_turn;
         // A cropped quotation can match a command in both engines. No
         // transcript, confidence, timer, or pending follow-up can restore
         // the missing context. Keep only the existing private evaluation.
@@ -1271,7 +1343,7 @@ impl Brain {
             Some("busy_recovery")
         } else if (light_attempt && !light_followup) || vetoed_light_chat || vetoed_room_chat {
             Some("unverified_light_followup")
-        } else if (unverified_wake && !private_turn) || wake_gate.is_some() {
+        } else if wake_evidence_veto || wake_gate.is_some() {
             Some("unverified_wake")
         } else if let Some(drop_reason) = followup_drop_reason {
             Some(drop_reason)
@@ -1522,17 +1594,14 @@ impl Brain {
             .or(routed.decision.reason.as_deref())
             .or(reminder_veto.then_some("reminder_shadow_veto"));
         let reason = effective_reason.unwrap_or("none");
-        tracing::info!(
-            room_id = %room,
-            utterance_id = %conversation,
-            path,
-            admitted = admitted_route,
-            reason,
+        RouteChecks {
             corroborated,
             multi_rate_gate,
             state_check,
-            "NLU route resolved"
-        );
+            wake_evidence_veto,
+            wake_gate,
+        }
+        .trace(utterance, path, admitted_route, reason);
         let transcript_preview = (admitted_route && !private_turn)
             .then(|| stt.text.chars().take(320).collect::<String>());
         if let Some(preview) = &transcript_preview
@@ -1996,6 +2065,9 @@ impl Brain {
         result
     }
 }
+
+#[cfg(test)]
+mod wake_trace;
 
 #[cfg(test)]
 mod tests {
