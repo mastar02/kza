@@ -12,28 +12,85 @@ import test_delivery_reads as source
 demo = source.demo
 
 
+# Exact appended lines of journey_pair.NATIVES, oldest first. The keys are
+# native build revisions, distinct from the commits registering the pairs.
+FJ2 = (
+    b'    "8f404b413399de6fb5124f2330940f31fba43bae": "477067ff34b96f09ac7e5f7bb60e25aae6db306170517f50a939ae7909ea11c6",\n',
+    b'    "13bec681ae1e19bf023122b3f7160223fdc76ed1": "f66419704da12b00323ae6d3f41de3beac818ce4f0a1cc67ba4cab0e780b9bd9",\n',
+)
+V58 = (
+    b'    "59af7a2c12968b4b7d2fdfb8a8fb9c8954d2773c": "28650b9f4107ebaa3e93a1bbb0682127bf92f80e2f2a3cbbddfeed687e2fc759",\n',
+    b'    "a067488047b99eb1ba7bd7180ad2c27fb72e2d82": "4ecfa53f069107e0b304078836b4f9c63b28efb3d432ea6543af7b50d08f2005",\n',
+)
+
+
+def _without(raw, additions):
+    before, closing, after = raw.partition(b"}\nBATCHES = ")
+    suffix = b"".join(additions)
+    assert closing and before.endswith(suffix)
+    return before.removesuffix(suffix) + closing + after
+
+
+def _source_with(current, raw):
+    return dict(current, modules=dict(current["modules"], journey_pair=r.sha(raw)))
+
+
 def test_reader_source_accepts_only_the_exact_additions_to_the_fj2_registry(
     monkeypatch,
 ):
     monkeypatch.setattr(r.offline.exp, "source", lambda: {"git": "1" * 40})
     current = r.offline._source()
-    original = deepcopy(current)
-    restored = r._producer_source(current)
-    assert current == original
-    assert r._digest(restored) == r.SOURCE
-    assert restored == r._producer_source(restored)
-    assert restored["reader"]["git"] == r.PRODUCER
+    raw = (r.offline.exp.LAB / "journey_pair.py").read_bytes()
+    earlier = _without(raw, V58)
+    producer = _without(earlier, FJ2)
+    assert current["modules"]["journey_pair"] == r.sha(raw)
     assert (
-        current["modules"]["journey_pair"]
+        r.sha(raw) == "c93947db3ead56eaa579d394f5c2d53b49e07e6bb94d3338be13a3a14d9bfa78"
+    )
+    assert (
+        r.sha(earlier)
         == "404db45cddc900f6e5235c8e1147635e697a97a9bce8a59b156dbe2b08dbbce4"
     )
-    assert restored["modules"]["journey_pair"] != current["modules"]["journey_pair"]
-    for inventory in (current, restored):
+    assert (
+        r.sha(producer)
+        == "5dff6cd870544467e4d503b99bb1f046f6f95d02cbf28d828530cbf79d354ae5"
+    )
+    assert (
+        r._digest(r.offline.SPECS)
+        == "3e1997d5745624d320e06dbbe9a227b748f7bebda9521a14eed2a6653d3c7a4d"
+    )
+    expected = _source_with(current, producer)
+    expected["reader"] = dict(current["reader"], git=r.PRODUCER)
+    assert r._digest(expected) == r.SOURCE
+    for inventory in (current, _source_with(current, earlier), expected):
+        original = deepcopy(inventory)
+        assert r._producer_source(inventory) == expected
+        assert inventory == original
         for module in ("journey_pair", "journey_signal", "unlisted"):
             mutation = deepcopy(inventory)
             mutation["modules"][module] = "0" * 64
             with pytest.raises(Invalid, match="ft59i_source"):
                 r._producer_source(mutation)
+        mutation = deepcopy(inventory)
+        del mutation["reader"]["files"]["factor_reads"]
+        with pytest.raises(Invalid, match="ft59i_source"):
+            r._producer_source(mutation)
+
+
+@pytest.mark.parametrize("added", [FJ2, V58])
+def test_partial_reordered_or_changed_registry_is_rejected(monkeypatch, added):
+    monkeypatch.setattr(r.offline.exp, "source", lambda: {"git": "1" * 40})
+    current = r.offline._source()
+    raw = (r.offline.exp.LAB / "journey_pair.py").read_bytes()
+    if added == FJ2:
+        raw = _without(raw, V58)
+    a, b = added
+    wrong_binary = b.replace(b.split(b'"')[3], a.split(b'"')[3])
+    for replacement in (a, b, b + a, a + b + a, a + wrong_binary):
+        altered = raw.replace(a + b, replacement)
+        assert altered != raw
+        with pytest.raises(Invalid, match="ft59i_source"):
+            r._producer_source(_source_with(current, altered))
 
 
 @pytest.fixture
@@ -139,4 +196,6 @@ def test_resealed_or_drifting_inputs_never_rescue_a_read(archive, issue, monkeyp
         (folder / "new").touch()
     with pytest.raises(Invalid) as exc:
         r.load(root, pins)
+    if issue == "version":
+        assert str(exc.value) == "ft59i_version"
     assert "dummy" not in str(exc.value)

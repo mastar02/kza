@@ -45,12 +45,12 @@ def _original(root, cases, pcm, ledger):
 def _producer_source(current):
     """Match the sealed FT59 reader, including its original binary registry."""
     source = dict(current, reader=dict(current["reader"], git=PRODUCER))
-    # FJ2 added two native executables to NATIVES. Neither is used by SPECS.
-    # Only the exact enlarged inventory may read the original receipts. Keep
-    # the live source intact so the end-of-run drift check still covers it.
-    if (
-        _digest(source)
-        == "e7df9925cbf1fce43836edac35ab83bd3f0e6fea5f50f94e9380b3d527f493d6"
+    # The two FJ2 additions, then the two .58 additions, extend only NATIVES.
+    # Pin each complete source, never a registry subset or a module in isolation.
+    # Preserve the live inventory for the final drift check.
+    if _digest(source) in (
+        "e7df9925cbf1fce43836edac35ab83bd3f0e6fea5f50f94e9380b3d527f493d6",
+        "b8249b38aabcd131dafa0f952ea22adadf4e0cd1bf10b666188cf8d625af7fc2",
     ):
         modules = dict(
             source["modules"],
