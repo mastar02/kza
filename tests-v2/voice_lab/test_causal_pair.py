@@ -274,6 +274,17 @@ def test_truncated_decodes_never_supply_agreement_or_marker_evidence(grid):
     assert out["off_literal"]["all"]["agree_local"] == 0
 
 
+@pytest.mark.parametrize("name", ["native", "native_160", "pause", "pause_160"])
+@pytest.mark.parametrize("value", [1, 0, None])
+def test_non_boolean_closure_never_proves_a_boundary(grid, name, value):
+    view = name.removesuffix("_160")
+    add(grid, 82, OFF, view=view)
+    for i in (82, 322):
+        grid[1][name][i][0]["closed"] = value
+    with pytest.raises(Invalid):
+        score(grid, view)
+
+
 def test_native_without_closure_preserves_only_all(grid):
     add(grid, 82, OFF)
     for name in ("native", "native_160"):
