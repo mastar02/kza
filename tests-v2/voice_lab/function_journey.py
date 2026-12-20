@@ -97,12 +97,9 @@ def _annotation(row):
         require(len(groups) == int(row["named"]), "fj1_address")
         control = groups[0] if groups else "unaddressed"
     require(row["expected"] == label, "fj1_label")
-    return dict(cohort=cohort, goal=goal, control=control, initial=_initial(label))
-
-
-def _initial(label):
-    return {"on": "off_off", "room_on": "off_off", "room_off": "on_on"}.get(
-        label, "on_off"
+    initial = {"on": "off_off", "room_on": "off_off", "room_off": "on_on"}
+    return dict(
+        cohort=cohort, goal=goal, control=control, initial=initial.get(label, "on_off")
     )
 
 
@@ -131,17 +128,14 @@ def _receipts(label, posts):
 def oracle(case: Case, initial: Initial | None = None) -> Oracle:
     """Expected evidence for a case from load(). Never use as a router input."""
     require(all(case[k] == v for k, v in _annotation(case).items()), "fj1_annotation")
-    return _expected(case["expected"], case["initial"] if initial is None else initial)
-
-
-def _expected(label: str, initial: Initial) -> Oracle:
-    """Shared house expectations only after the caller has bound its own labels."""
-    require(label in _LABELS or label == "none", "fj1_label")
+    if initial is None:
+        initial = case["initial"]
     require(type(initial) is str and initial in tr.INITIALS, "fj1_initial")
     light, cosmos = initial.split("_")
     before = State(
         light_on=light == "on", cosmos=cosmos == "on", brightness=255, rgb=[0, 0, 255]
     )
+    label = case["expected"]
     posts = measure.expected_posts(label)
     after = tr._target(before, label) if posts else before
     path, reply = "FAST_DOMOTICS", _REPLIES.get(label)

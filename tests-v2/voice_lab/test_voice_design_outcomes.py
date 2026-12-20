@@ -393,3 +393,16 @@ def test_actual_state_not_reference_determines_transition(trial, references):
     assert item["case"]["initial"] == "on_off"
     assert item["kind"] == "idempotent" and not item["effects"]["transition"]
     assert item["bits"]["success"] and item["bits"]["effect"]
+
+
+def test_each_goal_binds_the_unchanged_house_policy_in_every_state(references):
+    assert len(vd._POLICIES) == 13
+    for c in matrix.cases():
+        rule = references[c["goal"]]
+        assert vd._policy(c)["initial"] == rule["initial"]
+        for state in house.INITIALS:
+            assert vd._oracle(c, state) == fj.oracle(rule, state)
+    with pytest.raises(Invalid, match="vd54l_policy"):
+        vd._oracle(dict(matrix.cases()[0], expected="off"), "on_on")
+    with pytest.raises(TypeError):
+        vd._POLICIES["f01"]["expected"] = "off"

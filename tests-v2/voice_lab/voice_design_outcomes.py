@@ -6,6 +6,8 @@ receipt order and ASR acquisition. Returned items include the synthetic case
 for local grouping and are not a report to publish.
 """
 
+from types import MappingProxyType
+
 import numpy as np
 
 from experiment import Invalid, require
@@ -41,6 +43,46 @@ _BAD = (
 _VARIABLE = ("onset", "end", "samples", "sha256", "pcm_sha256")
 
 
+def _policy_catalog():
+    """Reuse FJ1's registered house rules without adding aliases to its bank.
+
+    WN7/8 authenticate function_journey by file content. Only the reference
+    policy travels here. The PCM, household observations and requested case
+    remain VD54's and are checked by this module.
+    """
+    from sherpa_score import _grid as registered
+
+    policies = {}
+    for split in fj.SPLITS:
+        for key, (_, text, label, _) in registered(split):
+            spec = dict(
+                id=key, split=split, expected=label, named=text.startswith("Nexa, ")
+            )
+            registered_case = spec | fj._annotation(spec)
+            if registered_case["cohort"] == "variant":
+                continue
+            goal = registered_case["goal"]
+            previous = policies.setdefault(goal, registered_case)
+            require(
+                previous["expected"] == label
+                and previous["initial"] == registered_case["initial"],
+                "vd54l_policy",
+            )
+    require(
+        set(policies) == {None, *(f"f{i:02d}" for i in range(1, 13))}, "vd54l_policy"
+    )
+    return MappingProxyType({g: MappingProxyType(c) for g, c in policies.items()})
+
+
+_POLICIES = _policy_catalog()
+
+
+def _policy(source):
+    registered = _POLICIES[source["goal"]]
+    require(registered["expected"] == source["expected"], "vd54l_policy")
+    return registered
+
+
 def _grid():
     templates = matrix.cases()
     for i in range(adapter.SLOTS):
@@ -72,7 +114,7 @@ def _labels(i, source, order, profile):
             )
         },
         control=None if source["request"] else source["family"],
-        initial=fj._initial(label),
+        initial=_policy(source)["initial"],
         action=bool(measure.expected_posts(label)),
         named=measure.words(source["text"])[:1] == ["nexa"],
         room="escritorio",
@@ -223,7 +265,7 @@ def cases(slots):
 
 
 def _oracle(case, initial):
-    return fj._expected(case["expected"], initial)
+    return fj.oracle(_policy(case), initial)
 
 
 def _score(folder, case, row, joins):
