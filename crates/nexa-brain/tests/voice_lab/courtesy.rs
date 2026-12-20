@@ -2,6 +2,9 @@
 //! courtesy. Neither a model proposal nor punctuation may supply permission.
 use super::*;
 
+#[path = "courtesy/beneficiary.rs"]
+mod beneficiary;
+
 fn direct(text: &str) -> Clip {
     Clip {
         schema: "nexa-synthetic-v1".into(),
