@@ -219,13 +219,13 @@ def test_whole_blocks_only_and_abort_on_cut(monkeypatch):
         return dict(
             measured_frames=750,
             paired_frames=750,
-            raw_live_unit=right,
-            raw_peer_unit=17 * right,
+            raw_live_unit=int(right),
+            raw_peer_unit=17 * int(right),
         )
 
     monkeypatch.setattr(trial.monitor, "delta", delta)
 
-    def observe(fetch, guard=lambda: None):
+    def observe(fetch, guard=lambda: True):
         clock[0] = 0
         return trial._observe(
             Board(), (7, 3), watch, fetch, guard, 2, lambda: clock[0], inc
@@ -234,13 +234,202 @@ def test_whole_blocks_only_and_abort_on_cut(monkeypatch):
     assert observe(lambda: clock[0] // 60) == dict(
         measured_frames=1500, paired_frames=1500, raw_live_unit=7, raw_peer_unit=119
     )
-    for period in (50, 67):
-        with pytest.raises(ValueError):
+    for period, reason in ((50, "hf110_invalid"), (67, "hf110_timeout")):
+        with pytest.raises(ValueError, match=reason):
             observe(lambda: clock[0] // period)
 
     def stop():
         if clock[0] >= 205:
             raise ValueError
+        return True
 
     with pytest.raises(ValueError):
         observe(lambda: clock[0] // 60, stop)
+
+
+@pytest.mark.parametrize(
+    ("register", "after"),
+    [("GPI_READ_VALUES", (0, 1, 1)), ("GPO_READ_VALUES", (0, 1, 1, 1, 1))],
+)
+def test_mute_at_close_restores_but_aborts(register, after):
+    dev = Board()
+    with pytest.raises(ValueError), trial._route(dev, "auto", lambda: True):
+        dev.registers[register] = after
+    assert dev.route == trial._REF
+    assert dev.writes == [b"\x06\x03", b"\x07\x03"]
+
+
+@pytest.mark.parametrize(
+    "problem", ["counter", "uptime", "state", "empty", "bad_peer", "peer_missing"]
+)
+def test_probe_rejects_health_change(monkeypatch, problem):
+    watch, audio, rows = probe_doubles(monkeypatch)
+    get = trial._probe(watch, audio, "living")
+    assert get() == rows["living"]
+    if problem == "counter":
+        audio.counters = {"count": 1}
+    if problem == "uptime":
+        audio.uptime -= 1
+    if problem == "state":
+        audio.state = 0
+    if problem == "empty":
+        rows["hall"] = {}
+    if problem == "bad_peer":
+        rows["cocina"]["measured_frames"] = 749
+    if problem == "peer_missing":
+        del rows["escritorio"]
+    with pytest.raises(ValueError):
+        get()
+
+
+def probe_doubles(monkeypatch):
+    rows = {room: {"measured_frames": 750} for room in trial._ROOMS}
+    audio = SimpleNamespace(counters={"count": 0}, uptime=10, state=1)
+
+    def unary(path):
+        assert path == "/nexa.v1.AudioService/GetHealth"
+
+        def call(request, *, timeout, wait_for_ready):
+            assert request == b"" and timeout == 1 and wait_for_ready is False
+            return b"health"
+
+        return call
+
+    def service(msg, service, keys):
+        assert (msg, service, keys) == (b"health", b"nexa-audiod", trial._HEALTH)
+        return audio.uptime, audio.state, audio.counters, None
+
+    def coverage(channel, *, raw_pairs):
+        assert raw_pairs and channel is audio
+        return rows
+
+    def check(watch, data, raw):
+        if not raw or data["measured_frames"] != 750:
+            raise ValueError
+
+    audio.unary_unary = unary
+    watch = SimpleNamespace(
+        fields=lambda x: x, service_info=service, coverage_snapshot=coverage
+    )
+    monkeypatch.setattr(trial.monitor, "check", check)
+    return watch, audio, rows
+
+
+@pytest.mark.parametrize(
+    ("profile", "blocks"), [("reference", 2), ("auto", 10), ("fast", 20)]
+)
+@pytest.mark.parametrize("late_mute", [False, True])
+def test_measure_usb_binding_and_postcondition(monkeypatch, profile, blocks, late_mute):
+    import sys
+
+    watch, audio, _ = probe_doubles(monkeypatch)
+    rooms = [
+        dict(room_id=r, mic_usb_port=f"1-{i}.1", mic_channel=0)
+        for i, r in enumerate(sorted(trial._ROOMS), 1)
+    ]
+    selected = rooms[1]["room_id"]
+    devices = [Board(i) for i in range(1, 5)]
+    disposed = []
+    backend = object()
+
+    def find(**kw):
+        assert kw == dict(
+            idVendor=0x2886, idProduct=0x001A, find_all=True, backend=backend
+        )
+        return iter(reversed(devices))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "usb",
+        SimpleNamespace(
+            core=SimpleNamespace(find=find),
+            util=SimpleNamespace(dispose_resources=disposed.append),
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "usb.backend",
+        SimpleNamespace(libusb1=SimpleNamespace(get_backend=lambda: backend)),
+    )
+    totals = {"measured_frames": blocks * 750, "paired_frames": blocks * 750}
+
+    def observe(dev, route, provided, fetch, guard, n):
+        assert (
+            dev is devices[1]
+            and provided is watch
+            and route == dev.route == trial._PROFILES[profile]
+        )
+        assert guard() is True and fetch() and n == blocks
+        return totals
+
+    monkeypatch.setattr(trial, "_observe", observe)
+
+    def permission():
+        if late_mute and len(devices[1].writes) == 2:
+            pytest.fail("mute after restore must precede final permission check")
+        return True
+
+    old = trial._restore
+
+    def restore(dev, route):
+        old(dev, route)
+        if late_mute:
+            dev.registers["GPI_READ_VALUES"] = (0, 1, 1)
+
+    monkeypatch.setattr(trial, "_restore", restore)
+    args = watch, audio, rooms, selected, profile, blocks, permission
+    if late_mute and profile != "reference":
+        with pytest.raises(ValueError):
+            trial.measure(*args)
+    else:
+        assert trial.measure(*args) == dict(
+            schema="xvf-right-hf110-v2",
+            room=selected,
+            profile=profile,
+            blocks=blocks,
+            counts=totals,
+            reference_confirmed=True,
+            trial_route_written=profile != "reference",
+            recognized_speech_measured=False,
+        )
+    assert disposed == [devices[1]]
+    assert all(d.route == trial._REF for d in devices)
+    assert sum(len(d.writes) for d in devices) == (0 if profile == "reference" else 2)
+
+
+@pytest.mark.parametrize(
+    "bad", ["balanced", "negative", "bool", "oversize", "late", "permission"]
+)
+def test_reject_each_bad_block_even_when_totals_balance(monkeypatch, bad):
+    d = Board()
+    clock = [0]
+
+    def wait(t):
+        clock[0] += t
+
+    def fetch():
+        if bad == "late" and clock[0] >= 239:
+            d.registers["GPI_READ_VALUES"] = (0, 1, 1)
+        return int(clock[0] // 60)
+
+    def delta(watch, left, right, raw):
+        n = 750
+        val = 1
+        if bad == "balanced" and right >= 3:
+            n += -1 if right == 3 else 1
+        if right == 3:
+            val = {"negative": -1, "bool": True, "oversize": 3001}.get(bad, 1)
+        return dict(measured_frames=n, paired_frames=n, raw_live_unit=val)
+
+    monkeypatch.setattr(trial.monitor, "delta", delta)
+    with pytest.raises(ValueError):
+        trial._observe(
+            d,
+            (7, 3),
+            SimpleNamespace(_RAW_PAIRS=("live_unit",)),
+            fetch,
+            lambda: bad != "permission" or clock[0] < 222,
+            2,
+            lambda: clock[0],
+            wait,
+        )

@@ -127,19 +127,22 @@ def _write(dev, route):
 def _restore(dev, trial):
     # A lost reply does not imply that the board didn't apply the change.
     # Never undo a competing operator's route or reopen a removed device.
+    cause = None
     for _ in range(3):
         try:
             actual = _read(dev, _RIGHT)
             if actual not in (_REF, trial):
-                break
+                raise UnverifiedRestore("hf110_other_route")
             if actual == trial:
                 _write(dev, _REF)
             _confirm(dev, _REF)
             _need(_read(dev, _RIGHT) == _REF)
             return
-        except Exception:
-            continue
-    raise UnverifiedRestore() from None
+        except UnverifiedRestore:
+            raise
+        except Exception as exc:
+            cause = exc
+    raise UnverifiedRestore("hf110_unverified") from cause
 
 
 @contextmanager
@@ -156,9 +159,11 @@ def _route(dev, profile, guard):
         if changed:
             _write(dev, trial)
         _confirm(dev, trial)
+        _unmuted(dev)
         _need(guard() is True)
         yield trial
         _confirm(dev, trial)
+        _unmuted(dev)
         _need(guard() is True)
     finally:
         if changed:
@@ -181,9 +186,9 @@ def _probe(watch, audio, room):
         previous = (uptime, counts)
         rows = watch.coverage_snapshot(audio, raw_pairs=True)
         _need(rows.keys() == _ROOMS and all(rows.values()))
-        data = rows[room]
-        monitor.check(watch, data, True)
-        return data
+        for data in rows.values():
+            monitor.check(watch, data, True)
+        return rows[room]
 
     return sample
 
@@ -197,7 +202,7 @@ def _observe(
         start = now()
         for i in range(66):
             wait(1.0)
-            guard()
+            _need(guard() is True)
             if i % 10 == 0:
                 _need(
                     _read(dev, _RIGHT) == route
@@ -206,8 +211,12 @@ def _observe(
                 _unmuted(dev)
             current = fetch()
             elapsed = now() - start
-            _need(math.isfinite(elapsed) and 0 <= elapsed <= 65)
+            _need(math.isfinite(elapsed) and 0 <= elapsed)
+            if elapsed > 65:
+                break
             if current != left:
+                _unmuted(dev)
+                _need(guard() is True)
                 _need(elapsed >= minimum)
                 return current, monitor.delta(watch, left, current, True)
         raise ValueError("hf110_timeout")
@@ -217,11 +226,14 @@ def _observe(
     totals = {}
     for _ in range(count):
         left, delta = boundary(left, 56)
+        # Also enforced by monitor.delta with the full HF12 wire contract.
+        _need(delta["measured_frames"] == delta["paired_frames"] == 750)
         for k in (
             "measured_frames",
             "paired_frames",
             *("raw_" + x for x in watch._RAW_PAIRS),
         ):
+            _need(type(delta[k]) is int and 0 <= delta[k] <= 3000)
             totals[k] = totals.get(k, 0) + delta[k]
     _need(totals["measured_frames"] == totals["paired_frames"] == count * 750)
     return totals
@@ -245,17 +257,17 @@ def measure(watch, audio, rooms, room, profile, blocks, guard):
     check()
     with device(rooms, room) as dev:
         with _route(dev, profile, check) as route:
-            counts = _observe(
-                dev, route, watch, fetch, lambda: _need(guard() is True), blocks
-            )
+            counts = _observe(dev, route, watch, fetch, guard, blocks)
         _confirm(dev, _REF)
+        _unmuted(dev)
         check()
     return dict(
-        schema="xvf-right-hf110-v1",
+        schema="xvf-right-hf110-v2",
         room=room,
         profile=profile,
         blocks=blocks,
         counts=counts,
-        restored=True,
+        reference_confirmed=True,
+        trial_route_written=profile != "reference",
         recognized_speech_measured=False,
     )
