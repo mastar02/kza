@@ -1026,15 +1026,25 @@ impl Brain {
         // but lacks evidence, do not ask a model to act in its place.
         let switch = Self::medial_switch(&routed, room);
         let medial = switch.is_some();
-        let setting = if !medial && matches!(routed.route, Route::SlowLlm) {
-            nexa_nlu::grammar::direct_light_setting(&routed.decision.normalized_text, Some(room))
+        let fallback = !medial && matches!(routed.route, Route::SlowLlm);
+        let text = &routed.decision.normalized_text;
+        let setting = if fallback {
+            nexa_nlu::grammar::direct_light_setting(text, Some(room))
         } else {
             None
         };
-        let explicit_setting = medial || setting.is_some();
+        let paused = if fallback && setting.is_none() && utterance.kind() == UtteranceKind::Command
+        {
+            super::split_light::paused_percentage(text, room)
+        } else {
+            None
+        };
+        let explicit_setting = medial || setting.is_some() || paused.is_some();
+        let onset_ok = paused.is_none() || super::multi_rate::bounded_onset(utterance);
         let mut setting_denied = false;
-        if let Some(command) = switch.or(setting) {
+        if let Some(command) = switch.or(setting).or(paused) {
             if independent
+                && onset_ok
                 && addressed
                 && trusted
                 && !ambiguous_source

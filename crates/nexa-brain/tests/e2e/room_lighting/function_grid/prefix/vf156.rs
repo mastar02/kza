@@ -13,10 +13,23 @@ enum Input<'a> {
     Shadow(&'a str),
     Additional(&'a str),
     Tie,
+    MissingVerifier,
+    NoGrant,
+    Shared,
+    Cut,
+    Continued,
+    Parent,
+    Weak,
+    NoEnergy,
+    Contested,
+    Onset(Option<u64>),
+    Hold(Tail, i64),
 }
 
 enum Expect {
     Set,
+    DirectOnly,
+    Withdrawn,
     AskRoom,
     Veto(&'static str),
     SecondaryVeto(&'static str),
@@ -27,19 +40,42 @@ use Input::*;
 
 async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> Result {
     let (mut h, ha, state) = house::setup_with(Dim, |cfg| {
-        configure(cfg, Dim, matches!(input, Shadow(_)));
+        configure(cfg, Dim, matches!(input, Shadow(_) | MissingVerifier));
+        if matches!(input, NoGrant) {
+            cfg.ha_controls.scenes.remove(SCENE);
+            cfg.ha_controls
+                .entities
+                .insert(LIVING.into(), vec!["rgb_color".into()]);
+        }
+        if matches!(input, Shared) {
+            for room in &mut cfg.rooms.rooms {
+                if room.room_id == "living" {
+                    room.default_light = Some(LIVING.into());
+                }
+            }
+        }
         cfg.core.audio.multi_rate_wake = Some(nexa_config::MultiRateWake {
             room_id: DESK.into(),
             verifier_model: "stt/verifier".into(),
         });
     })
     .await?;
-    assert!(h.config.ha_controls.allows(LIVING, "brightness"));
+    assert_eq!(
+        h.config.ha_controls.allows(LIVING, "brightness"),
+        !matches!(input, NoGrant)
+    );
     let mut events = room_events(&mut h).await?;
     h.clock.advance(10);
     let mut clip = command(TEST, 0.80);
     match input {
-        Primary => (),
+        Primary | NoGrant | Shared | MissingVerifier | Hold(..) => (),
+        Cut => clip.leading_speech_cut = true,
+        Continued => clip.continues_segment = true,
+        Parent => clip.follow_up_of = "prior".into(),
+        NoEnergy => clip.rms = 0.0,
+        Contested => clip.uncontested_wake = false,
+        Weak => clip.wake_score = 0.60_f32.next_down(),
+        Onset(_) => clip.wake_score = 0.60,
         Shadow(s) | Additional(s) => {
             if matches!(input, Additional(_)) {
                 clip.kind = Kind::MultiRateWake.into();
@@ -53,29 +89,45 @@ async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> R
         }
     }
     let start = Instant::now();
-    let turn = inject(&h, &mut events, clip, text).await?;
-    let turn_us = start.elapsed().as_micros();
-    let applied = matches!(expected, Set);
-    let audible = applied || matches!(expected, AskRoom);
-    if audible {
-        assert_eq!(turn["path"], Dim.path(), "{label}");
-        assert_eq!(turn["admitted"], true, "{label}");
-        let reply = if applied {
-            REPLY
-        } else {
-            assert_eq!(turn["reason"], "ask_explicit_room");
-            "Repetí mi nombre y el pedido con la habitación."
-        };
-        playback(&mut h, &mut events, TEST, reply).await?;
+    let turn = if matches!(input, Hold(..) | Onset(_)) {
+        timed(&mut h, &ha, &mut events, clip, text, input).await?
     } else {
-        match expected {
-            Veto(reason) => rejected(&turn, reason),
-            SecondaryVeto(gate) => {
-                rejected(&turn, "unverified_multi_rate_wake");
-                assert_eq!(turn["multi_rate_gate"], gate);
-            }
-            _ => unreachable!(),
+        inject(&h, &mut events, clip, text).await?
+    };
+    let turn_us = start.elapsed().as_micros();
+    let applied = matches!(expected, Set | DirectOnly);
+    let preflight = applied || matches!(expected, AskRoom) || matches!(input, Hold(..));
+    let spoken = match expected {
+        Set => Some((Dim.path(), None, REPLY)),
+        DirectOnly => Some((Dim.path(), Some("direct_light_setting"), REPLY)),
+        AskRoom => Some((
+            Dim.path(),
+            Some("ask_explicit_room"),
+            "Repetí mi nombre y el pedido con la habitación.",
+        )),
+        Withdrawn => Some((
+            "PATH_TYPE_FAST_HOUSEHOLD",
+            Some("withdrawn_light_switch"),
+            "No hice cambios en la casa.",
+        )),
+        Veto(reason) => {
+            rejected(&turn, reason);
+            None
         }
+        SecondaryVeto(gate) => {
+            rejected(&turn, "unverified_multi_rate_wake");
+            assert_eq!(turn["multi_rate_gate"], gate);
+            None
+        }
+    };
+    if let Some((path, reason, reply)) = spoken {
+        assert_eq!(turn["path"], path, "{label}");
+        assert_eq!(turn["admitted"], true, "{label}");
+        if let Some(reason) = reason {
+            assert_eq!(turn["reason"], reason, "{label}");
+            assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+        }
+        playback(&mut h, &mut events, TEST, reply).await?;
     }
     let done_us = start.elapsed().as_micros();
     house::check_with(&catalog(&mut h).await?, &state, Dim, applied, false)?;
@@ -92,9 +144,12 @@ async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> R
         if applied { vec![LIVING] } else { vec![] },
         "{label}"
     );
+    if matches!(expected, DirectOnly | Withdrawn) {
+        no_child(&mut h, TEST).await?;
+    }
     drop(events);
     let actions: &[Goal] = if applied { &[Dim] } else { &[] };
-    let tails: &[&str] = if audible { &[TEST] } else { &[] };
+    let tails: &[&str] = if preflight { &[TEST] } else { &[] };
     finish(h, ha, actions, tails, 1).await?;
     eprintln!(
         "VF156 {label} kind={} path={} reason={} gate={} turn_us={turn_us} done_us={done_us} posts={} tails={}",
@@ -106,6 +161,64 @@ async fn check(label: &str, text: &str, input: Input<'_>, expected: Expect) -> R
         tails.len()
     );
     Ok(())
+}
+
+// Hold the real preflight and advance only the synthetic clock. Wall
+// timings include the local harness, never an audio or model benchmark.
+async fn timed(
+    h: &mut Harness,
+    ha: &MockServer,
+    events: &mut Events,
+    mut clip: v1::AudioUtterance,
+    text: &str,
+    input: Input<'_>,
+) -> Result<Value> {
+    use nexa_household::Clock;
+    let now = u64::try_from(h.clock.now())?;
+    clip.captured_at_unix_ms = now;
+    clip.audio_start_bound_unix_ms = now - 2_000;
+    let read = v1::TranscribeResponse {
+        text: text.into(),
+        avg_logprob: -0.10,
+        no_speech_prob: 0.01,
+        compression_ratio: 1.1,
+        ..Default::default()
+    };
+    match input {
+        Onset(bound) => {
+            // A 5,120 ms capture with 1,120 ms after the trigger.
+            clip.captured_at_unix_ms = now - 1_120;
+            clip.audio_start_bound_unix_ms = bound.map_or(0, |ms| clip.captured_at_unix_ms - ms);
+            h.tail.answer(TEST, Tail::Quiet).await;
+            h.capture_scripted_at(clip, 81_920, vec![read]).await?;
+        }
+        Hold(state, delay) => {
+            let reply = h.tail.hold(TEST).await;
+            h.capture_scripted_at(clip, 32_000, vec![read]).await?;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while h.tail.requests.lock().await.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            assert!(
+                !ha.received_requests()
+                    .await
+                    .ok_or("missing traffic")?
+                    .iter()
+                    .any(|r| r.method.as_str() == "POST")
+            );
+            assert!(h.spoken.try_recv().is_err() && h.played.try_recv().is_err());
+            h.clock.advance_ms(delay);
+            reply
+                .send(Ok(v1::CommandTailResult {
+                    state: state.into(),
+                }))
+                .map_err(|_| "abandoned preflight")?;
+        }
+        _ => unreachable!(),
+    }
+    decision(events, TEST, Kind::Command).await
 }
 
 #[tokio::test]
@@ -202,7 +315,7 @@ async fn an_exclaimed_vocative_preserves_the_explicit_local_percentage() -> Resu
         ("beneficiary", "¡Nexa! Poneme la luz al 40%."),
         ("brightness", "Nexa! Poné el brillo de la luz al 40 %."),
     ] {
-        check(tag, text, Primary, Set).await?;
+        check(tag, text, Primary, DirectOnly).await?;
     }
     Ok(())
 }
@@ -223,8 +336,92 @@ async fn the_two_direct_only_levels_survive_a_separated_name() -> Result {
             ("separate", format!("¡Nexa! {core}.")),
             ("bare_close", format!("Nexa! {core}.")),
         ] {
-            check(&format!("{variant}.{style}"), &text, Primary, Set).await?;
+            check(&format!("{variant}.{style}"), &text, Primary, DirectOnly).await?;
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_recovery_from_missing_support_or_a_secondary_reading() -> Result {
+    for (form, text) in [
+        ("exclaimed", "¡Nexa! Poné la luz al 40 por ciento."),
+        ("lower", "Nexa… bajame el brillo de la luz al 40%."),
+    ] {
+        for (tag, input) in [
+            ("agree", Shadow(text)),
+            ("value", Shadow("Nexa, poné la luz al 4%.")),
+            (
+                "withdrawal",
+                Shadow("Nexa, poné la luz al 40%. No, mejor no."),
+            ),
+            ("missing", MissingVerifier),
+            ("grant", NoGrant),
+            ("shared", Shared),
+            ("tie", Tie),
+            ("continued", Continued),
+            ("attached", Parent),
+            ("weak", Weak),
+            ("silent", NoEnergy),
+            ("contested", Contested),
+            ("wide", Onset(Some(4_001))),
+            ("unknown", Onset(None)),
+        ] {
+            check(
+                &format!("{form}.{tag}"),
+                text,
+                input,
+                Veto("unverified_light_setting"),
+            )
+            .await?;
+        }
+        check(form, text, Cut, Veto(CUT)).await?;
+        check(
+            form,
+            text,
+            Additional(text),
+            SecondaryVeto("outside_pattern"),
+        )
+        .await?;
+        check(form, text, Onset(Some(4_000)), DirectOnly).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_first_tail_can_still_cancel_a_direct_setting() -> Result {
+    for (tag, state, age_ms, expected) in [
+        ("continued", Tail::Continued, 0, Veto("speech_continued")),
+        (
+            "unknown",
+            Tail::Unspecified,
+            0,
+            Veto("speech_tail_unavailable"),
+        ),
+        ("expired", Tail::Quiet, 10_000, Veto("speech_tail_expired")),
+        ("just_in_time", Tail::Quiet, 9_999, DirectOnly),
+    ] {
+        check(
+            tag,
+            "¡Nexa! Poné la luz al 40%.",
+            Hold(state, age_ms),
+            expected,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spoken_withdrawal_takes_precedence_over_the_percentage() -> Result {
+    for (tag, text) in [
+        ("lower", "Nexa… bajame el brillo de la luz al 40%. Cancelá."),
+        (
+            "first",
+            "¿Nexa? Poneme al cuarenta por ciento el brillo de la luz. Mejor no.",
+        ),
+    ] {
+        check(tag, text, Primary, Withdrawn).await?;
     }
     Ok(())
 }

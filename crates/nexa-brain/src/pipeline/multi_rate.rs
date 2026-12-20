@@ -16,7 +16,7 @@ mod paused;
 // A new wake boundary must belong to one recorded turn. A zero
 // or inverted bound cannot establish that the name and action belong
 // together. Use the existing multi-rate bound on either path.
-fn bounded_onset(u: &AudioUtterance) -> bool {
+pub(super) fn bounded_onset(u: &AudioUtterance) -> bool {
     u.audio_start_bound_unix_ms != 0
         && u.captured_at_unix_ms
             .checked_sub(u.audio_start_bound_unix_ms)

@@ -50,6 +50,33 @@ fn switch(text: &str) -> Option<(Operation, Target)> {
     Some((op, room))
 }
 
+/// Exact boundaries missing from the primary grammar. A closed call can
+/// hide an ordinary level. Other pauses are relevant only to the two
+/// direct-only percentage forms. Never rebuild a wake or discard a tail.
+pub(super) fn paused_percentage(text: &str, room: &str) -> Option<HomeCommand> {
+    let exclaimed = text
+        .strip_prefix("¡nexa! ")
+        .or_else(|| text.strip_prefix("nexa! "));
+    let body = if let Some(outer) = text.strip_prefix("¡nexa, ") {
+        outer.strip_suffix('!')?
+    } else {
+        let core = exclaimed.or_else(|| {
+            ["nexa. ", "nexa… ", "nexa... ", "nexa? ", "¿nexa? "]
+                .into_iter()
+                .find_map(|prefix| text.strip_prefix(prefix))
+        })?;
+        if let Some(inner) = core.strip_prefix('¡') {
+            inner.strip_suffix('!')?
+        } else {
+            core.strip_suffix(['.', '!']).unwrap_or(core)
+        }
+    };
+    if exclaimed.is_none() && !grammar::has_explicit_light_setting(body) {
+        return None;
+    }
+    grammar::checked_light_percentage(body, room)
+}
+
 /// No generic wake alias, inferred noun, implied switch, reported speech or
 /// second instruction can acquire the new RGB permission. Parse the complete
 /// request independently of punctuation immediately after the exact name.
@@ -694,6 +721,63 @@ mod tests {
             uncontested_wake: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn only_the_exact_call_and_whole_percentage_are_recoverable() {
+        let ordinary = "poné la luz al 40%";
+        let explicit = "bajame el brillo de la luz al cuarenta por ciento";
+        for body in [ordinary, explicit, "poneme al 40% el brillo de la luz"] {
+            let checked = |text: &str| paused_percentage(text, "living");
+            let expected = grammar::checked_light_percentage(body, "living");
+            assert!(expected.is_some());
+            assert_eq!(checked(&format!("¡nexa! {body}.")), expected);
+            for head in [
+                "",
+                "nexia! ",
+                "alexa. ",
+                "next up, ",
+                "¿nexa, ",
+                "nexa!! ",
+                "nexa!?",
+                "¡nexa, ",
+                "nexa, ",
+                "nexa.com ",
+                "nexa.. ",
+                "nexa! él dijo ",
+            ] {
+                assert_eq!(checked(&format!("{head}{body}.")), None);
+            }
+            for suffix in [
+                "?",
+                "!?",
+                "..",
+                "!!",
+                ", cancelá.",
+                ". mejor no.",
+                ". no.",
+                ", digo...",
+                " si podés.",
+                " o al 60%.",
+                " y apagá la luz.",
+                " del escritorio.",
+                ", google.",
+            ] {
+                assert_eq!(checked(&format!("¡nexa! {body}{suffix}")), None);
+            }
+            for around in [
+                format!("nexa! ¿{body}?"),
+                format!("¡nexa! «{body}»"),
+                format!("nexa! ¡{body}."),
+                format!("nexa! no {body}"),
+                format!("nexa! nexa, {body}."),
+                format!("¿nexa, {body}?"),
+            ] {
+                assert_eq!(checked(&around), None);
+            }
+        }
+        assert!(paused_percentage("nexa… cambiame la luz a amarillo.", "living").is_none());
+        assert!(paused_percentage("nexa… poné la luz al 40%.", "living").is_none());
     }
 
     #[test]
