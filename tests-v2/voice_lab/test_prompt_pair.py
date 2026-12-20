@@ -16,9 +16,66 @@ from test_journey_join import server
 from test_journey_onset import _batch
 from test_journey_run import registry, source
 from test_prompt_reference import NEW
+import test_prompt_reference as reference
 
 OLD = "d32e6ea456f6402a0a3a295907f4c492d6e8b526"
 NEW_GIT, NEW_PIN = "f" * 40, "e" * 64
+
+
+def test_only_the_exact_native_pair_can_select_the_new_guides():
+    assert (
+        p._registry()["96b0f0c69990ec072072ddc8bed7b7758a06dc02"]
+        == "b3a81ae61537f0e5ba9a066c6505c0e88bf275177e554e86c6fe6a1a8c684aa7"
+    )
+    assert not p._registry().keys() & p.pair.NATIVES.keys()
+
+
+def test_an_observed_scene_guide_cannot_give_a_control_reply_credit():
+    phrase = NEW["ask_scene"]
+    guides = {phrase: "scene"}
+    row = {"speech": [phrase]}
+    w = dict(
+        eligible_reply=True,
+        reply_ok=False,
+        model=False,
+        attempted=False,
+        transition=False,
+        false_confirmation=False,
+        reasons=["control_playback"],
+    )
+    turn = [dict(admitted=True, path="PATH_TYPE_FAST_DOMOTICS", reason="other")]
+    for kind in ("control", "transition", "clarification"):
+        assert p._response(row, w, dict(session_ok=True), turn, kind, guides) == (
+            "complete",
+            "clarification",
+            "scene",
+        )
+        for change in (
+            dict(attempted=True),
+            dict(transition=True),
+            dict(false_confirmation=True),
+        ):
+            assert p._response(
+                row, {**w, **change}, dict(session_ok=True), turn, kind, guides
+            ) == ("complete", "other", "none")
+
+
+guidance_bank = reference.bank
+
+
+def test_control_with_guidance_keeps_exposure_through_route_classification(
+    guidance_bank,
+):
+    data = guidance_bank
+    text = NEW["ask_scene"]
+    row, asr = reference._row(data, reference.CONTROL, hyp=text)
+    template, _ = reference._row(data, reference.SCENE, text)
+    row["events"].extend(template["events"][-4:])
+    row["speech"], row["chunks"] = template["speech"], template["chunks"]
+    out = reference._item(data, row, asr)
+    result = p._reading(data[1][reference.CONTROL], row, out, {text: "scene"})
+    assert result["bits"]["exposure"]
+    assert not any(result["bits"][k] for k in ("reply", "success", "effect"))
 
 
 def _acquire(root, cases, signals, name, git, guides, order):

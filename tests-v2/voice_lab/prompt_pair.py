@@ -27,7 +27,9 @@ import profile_stage as storage
 import prompt_reference as prompt
 
 # Native Git revision -> executable SHA-256, populated only after verification.
-CANDIDATES = {}
+CANDIDATES = {
+    "96b0f0c69990ec072072ddc8bed7b7758a06dc02": "b3a81ae61537f0e5ba9a066c6505c0e88bf275177e554e86c6fe6a1a8c684aa7",
+}
 
 
 def _registry():
@@ -96,8 +98,9 @@ def _response(row, w, t, decisions, kind, guides):
     if category == "clarification" and label in ("climate", "scene"):
         # These strings belong to the historical oracle, even on a control.
         return playback, "other", "none"
-    # Mirror the FJ2 gates on these two exact new replies. Never rewrite
-    # speech, TTS evidence, an acquisition, or the historical phrase map.
+    # Like FJ2, label what was actually played even on a control. This
+    # observation cannot grant reply credit. The oracle and the control's
+    # exposure bits were checked separately before the labels are attached.
     if (
         playback == "complete"
         and category == "other"
