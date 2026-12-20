@@ -14,19 +14,39 @@ pub(super) fn matches(text: &str, shadow: &str, room: &str, pending: &Operation)
             || (prohibition(shadow, room, pending) && words(text) == words(shadow)))
 }
 
+/// A narrow subset of the NLU head syntax, only after the rejection gate.
+/// Keep the literal name, one pause and at most one courtesy. Stripping the
+/// general wake/alias list here would also erase competing recipients.
+fn addressed_body(text: &str) -> Option<&str> {
+    let tail = text.strip_prefix("nexa")?;
+    let paused = tail.trim_start();
+    let body = paused
+        .strip_prefix("...")
+        .or_else(|| paused.strip_prefix(['.', '…', '—', '–']))
+        .or_else(|| tail.strip_prefix([',', ' ']))?
+        .trim_start();
+    let terminal = without_terminal_courtesy(body);
+    if terminal != body {
+        return Some(terminal);
+    }
+    Some(
+        ["por favor", "porfa"]
+            .into_iter()
+            .find_map(|lead| body.strip_prefix(lead)?.strip_prefix([',', ' ']))
+            .unwrap_or(body)
+            .trim_start(),
+    )
+}
+
 fn prohibition(raw: &str, room: &str, pending: &Operation) -> bool {
     if raw.chars().any(char::is_control) {
         return false;
     }
     let normalized = normalize_utterance(raw);
     let text = normalized.strip_prefix('¡').unwrap_or(&normalized);
-    let Some(tail) = text.strip_prefix("nexa") else {
+    let Some(body) = addressed_body(text) else {
         return false;
     };
-    let Some(body) = tail.strip_prefix([',', ' ']) else {
-        return false;
-    };
-    let body = without_terminal_courtesy(body.trim_start());
     let body = body.strip_suffix(['.', '!']).unwrap_or(body);
     let body = body.strip_prefix('¡').unwrap_or(body);
     // Preserve every other boundary. A second clause or a quoted verb must
@@ -112,6 +132,42 @@ mod tests {
                     assert_eq!(matches(&text, &shadow, source, &op), room == source);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_single_pause_does_not_consume_any_body_punctuation_or_other_name() {
+        let valid = "Nexa. No apagues la luz.";
+        for head in ["Nexa…", "Nexa...", "Nexa —", "Nexa –", "Nexa."] {
+            let text = format!("{head} No apagués la luz");
+            assert!(matches(valid, &text, "living", &TurnOff), "{head}");
+            assert!(!matches(&text, "", "living", &TurnOn), "{head}");
+        }
+        let polite = "Nexa, por favor, no apagues la luz";
+        assert!(matches(
+            polite,
+            "Nexa… por favor no apagues la luz",
+            "living",
+            &TurnOff
+        ));
+        assert!(!matches(polite, valid, "living", &TurnOff));
+        for text in [
+            "Nexa.. No apagues la luz.",
+            "Nexa.... No apagues la luz.",
+            "Nexa. ¿No apagues la luz?",
+            "Nexa. «No apagues la luz»",
+            "Nexa… no apagues. La luz.",
+            "Nexa. No apagues la luz, Alexa.",
+            "Nexa. Por favor, Nexa, no apagues la luz.",
+            "Nexa. Alexa, no apagues la luz.",
+            "Nexa… por favor, no apagues la luz, porfa.",
+            "Nexa. Por favor, no apagues la luz del escritorio.",
+            "Nexa. Por favor, no apagues la luz y prendé el aire.",
+            "Nexa… por favor, no apagues el living.",
+            "Nexa. Por favor, no la apagues.",
+        ] {
+            assert!(!matches(text, "", "living", &TurnOff), "{text}");
+            assert!(!matches(valid, text, "living", &TurnOff), "{text}");
         }
     }
 
