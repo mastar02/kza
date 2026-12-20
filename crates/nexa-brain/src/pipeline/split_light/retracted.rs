@@ -25,6 +25,7 @@ fn after_paused_name(text: &str) -> Option<&str> {
 pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
     let text = text.strip_prefix('¡').unwrap_or(text);
     let body = without_terminal_courtesy(text);
+    let closed = body.ends_with('!');
     let body = body.strip_suffix(['.', '!']).unwrap_or(body);
     let Some(head) = body
         .strip_suffix("mejor no")
@@ -47,13 +48,39 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
         };
         return beneficiary_question(trimmed, Brain::names_light_location).is_some();
     }
-    // A separately exclaimed clause still needs its closing sign. Keep
-    // that punctuation for the same boundary check as a direct level.
-    let clause = trimmed.strip_suffix([',', ';', '…']).unwrap_or(trimmed);
-    let boundary = clause.len() < head.len() || clause.ends_with(['.', '!']);
-    named_light_request(head)
-        || (boundary
-            && super::paused_percentage_body(clause).is_some_and(grammar::has_light_percentage))
+    named_light_request(head) || withdrawn_percentage(head, closed)
+}
+
+// This check sees only the complete clause before the withdrawal. It can
+// suppress a generated answer, never pass the clause to the action parser.
+fn withdrawn_percentage(head: &str, closed: bool) -> bool {
+    let trimmed = head.trim_end();
+    let clause = if let Some(before) = trimmed.strip_suffix("...") {
+        if before.ends_with('.') {
+            return false;
+        }
+        before.trim_end()
+    } else if let Some(before) = trimmed.strip_suffix([',', ';', '…']) {
+        before.trim_end()
+    } else if trimmed.len() < head.len() || trimmed.ends_with(['.', '!']) {
+        trimmed
+    } else {
+        return false;
+    };
+    let Some(request) = after_name(clause) else {
+        return false;
+    };
+    // The closing sign can belong to the level or to the entire sentence,
+    // e.g. "¡Poné la luz al 40%, cancelá!". An opening alone is insufficient.
+    let body = if let Some(inner) = request.strip_prefix('¡') {
+        let Some(inner) = inner.strip_suffix('!').or_else(|| closed.then_some(inner)) else {
+            return false;
+        };
+        inner
+    } else {
+        request.strip_suffix(['.', '!']).unwrap_or(request)
+    };
+    grammar::has_light_percentage(body)
 }
 
 /// The speaker started a repair without supplying a replacement. Unlike a
@@ -71,6 +98,16 @@ pub(in crate::pipeline) fn incomplete_light_correction(text: &str) -> bool {
         .is_some_and(named_light_request)
 }
 
+fn after_name(named: &str) -> Option<&str> {
+    after_paused_name(named)
+        .or_else(|| {
+            named
+                .strip_prefix("nexa")?
+                .strip_prefix([' ', ',', '.', '!'])
+        })
+        .map(str::trim_start)
+}
+
 fn named_light_request(head: &str) -> bool {
     let trimmed = head.trim_end();
     let named = match trimmed.strip_suffix([',', '.', '!', ';', '…']) {
@@ -78,14 +115,9 @@ fn named_light_request(head: &str) -> bool {
         None if head.len() != trimmed.len() => trimmed,
         None => return false,
     };
-    let Some(request) = after_paused_name(named).or_else(|| {
-        named
-            .strip_prefix("nexa")
-            .and_then(|s| s.strip_prefix([' ', ',', '.', '!']))
-    }) else {
+    let Some(request) = after_name(named) else {
         return false;
     };
-    let request = request.trim_start();
     // Look for a single internal courtesy before stripping an outer one.
     if Brain::names_medial_switch(request) || local_beneficiary(request).is_some() {
         return true;

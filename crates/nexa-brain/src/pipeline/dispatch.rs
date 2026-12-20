@@ -1033,8 +1033,14 @@ impl Brain {
         } else {
             None
         };
-        let paused = if fallback && setting.is_none() && utterance.kind() == UtteranceKind::Command
-        {
+        // Recognize the same surface in a continuation for the denial below.
+        // A follow-up cannot supply independent or direct_light_evidence.
+        let paused = if fallback
+            && setting.is_none()
+            && matches!(
+                utterance.kind(),
+                UtteranceKind::Command | UtteranceKind::FollowUp
+            ) {
             super::split_light::paused_percentage(text, room)
         } else {
             None
