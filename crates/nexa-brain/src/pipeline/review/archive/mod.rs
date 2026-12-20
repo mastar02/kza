@@ -250,6 +250,9 @@ struct IdleOrder {
     original_signals: u8,
     ambient_originals: u8,
     variant_position: u8,
+    ambient_variant_position: u8,
+    ambient_variant_room: usize,
+    ambient_variant_at: Option<Instant>,
 }
 
 fn streak(count: u8, continued: bool) -> u8 {

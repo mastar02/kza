@@ -1,5 +1,8 @@
 //! RW23. Isolate the real signal selector with synthetic ambient arrivals
 //! and a fixed number of available slots. No inference or speech access.
+mod guards;
+mod measure;
+
 use super::*;
 use crate::pipeline::review::{COMPARISON_RPC, archive::signal_trials::acoustic_coverage};
 use tokio::time::advance;
@@ -16,6 +19,7 @@ enum Plan {
     Grouped,
     Interrupt,
     Storm,
+    Fixed,
     Wider,
     Spare,
 }
@@ -52,7 +56,7 @@ struct Row {
     room: usize,
     arrived: u64,
     done: [Option<u64>; 3],
-    preempted: [bool; 3],
+    preempted: [usize; 3],
 }
 
 fn stage(a: &mut Archive, id: usize, room: usize, now: u64, kind: K) {
@@ -81,54 +85,7 @@ fn stage(a: &mut Archive, id: usize, room: usize, now: u64, kind: K) {
     assert!(row.signals.is_some());
 }
 
-fn report(plan: Plan, rows: &[Row], a: &Archive, now: u64) {
-    let first_live = a.rows.front().unwrap().index as usize - 1;
-    let stats = [0, 1, 2, 3].map(|room| {
-        let in_room = |r: &&Row| r.room == room;
-        let totals = [0, 1, 2].map(|slot| {
-            let mut waits: Vec<_> = rows
-                .iter()
-                .filter(in_room)
-                .filter_map(|r| r.done[slot].map(|at| (at - r.arrived) / 1000))
-                .collect();
-            waits.sort_unstable();
-            let rank = |p: usize| waits.get((p * waits.len()).div_ceil(100).saturating_sub(1));
-            let live = rows[first_live..].iter().filter(in_room);
-            let served = live.clone().filter(|r| r.done[slot].is_some()).count();
-            let mut pending: Vec<_> = live
-                .filter(|r| r.done[slot].is_none())
-                .map(|r| (now - r.arrived) / 1000)
-                .collect();
-            pending.sort_unstable();
-            let attempts = rows
-                .iter()
-                .filter(in_room)
-                .filter(|r| r.preempted[slot])
-                .count();
-            let recovered = rows
-                .iter()
-                .filter(in_room)
-                .filter(|r| r.preempted[slot] && r.done[slot].is_some())
-                .count();
-            let recent = rows
-                .iter()
-                .filter(in_room)
-                .filter(|r| r.done[slot].is_some_and(|t| now - t < 720 * MIN))
-                .count();
-            json!({"done":waits.len(),"p50_s":rank(50),"p95_s":rank(95),"live_done":served,
-                "oldest_pending_s":pending.last(),"pending_median_s":pending.get(pending.len()/2),
-                "preempted":attempts,"recovered":recovered,"done_last_12h":recent})
-        });
-        json!({"rows":rows.iter().filter(in_room).count(),
-            "live":rows[first_live..].iter().filter(in_room).count(),
-            "neutral":totals[0],"peak":totals[1],"hp100":totals[2]})
-    });
-    let row = json!({"plan":format!("{plan:?}"), "minutes":rows.len(),
-        "expired":first_live, "rooms":stats});
-    eprintln!("RW23={row}");
-}
-
-async fn run(plan: Plan, count: usize) -> Vec<Row> {
+async fn run(plan: Plan, count: usize, reference: bool) -> Vec<Row> {
     let mut a = Archive::new().unwrap();
     let mut rows = Vec::new();
     let mut dropped = 0;
@@ -147,6 +104,11 @@ async fn run(plan: Plan, count: usize) -> Vec<Row> {
         for slot in 0..grants {
             let at = now + 15_000 + slot * 1_000;
             let expiry = a.next_deadline(at, Instant::now()).unwrap();
+            // The first six grants are the original selector. Keep this
+            // test-only control out of the two optional positions.
+            if reference {
+                a.order.ambient_variant_position = 0;
+            }
             let job = a.next_work("es", at, expiry).unwrap();
             let Purpose::Signal(ticket) = job.purpose else {
                 panic!("expected signal")
@@ -154,19 +116,23 @@ async fn run(plan: Plan, count: usize) -> Vec<Row> {
             assert!(a.signal_current(job.id, ticket, at));
             let id = job.id as usize;
             let rec = &mut rows[id - 1];
-            let profile = rec.done.iter().position(Option::is_none).unwrap();
+            let profile = (0..3)
+                .find(|&s| rec.done[s].is_none() && rec.preempted[s] < 3)
+                .unwrap();
             calls += 1;
-            let interrupt = !rec.preempted[profile]
-                && match plan {
-                    Plan::Interrupt => id == RETRY && profile == 1,
-                    // Drop at most one attempt per variant, never the first view.
-                    Plan::Storm => profile > 0 && calls % 5 == 0,
-                    _ => false,
-                };
+            let first = rec.preempted[profile] == 0;
+            let interrupt = match plan {
+                Plan::Interrupt => first && id == RETRY && profile == 1,
+                // Storm protects retries. Fixed interrupts the same 144
+                // grants in both arms, including any retried RPC.
+                Plan::Storm => first && profile > 0 && calls % 5 == 0,
+                Plan::Fixed => calls % 20 == 0,
+                _ => false,
+            };
             if interrupt {
                 dropped += 1;
-                rec.preempted[profile] = true;
-                let cause = if matches!(plan, Plan::Storm) && calls % 10 == 0 {
+                rec.preempted[profile] += 1;
+                let cause = if matches!(plan, Plan::Storm | Plan::Fixed) && calls % 40 == 0 {
                     Failure::Busy
                 } else {
                     Failure::Interrupted
@@ -185,20 +151,26 @@ async fn run(plan: Plan, count: usize) -> Vec<Row> {
             let state = json!(acoustic_coverage(row).unwrap().0);
             assert_eq!(
                 state[[0, 2, 3][profile]]["trial_state"],
-                if interrupt { "pending" } else { "done" }
+                if !interrupt {
+                    "done"
+                } else if rec.preempted[profile] == 3 {
+                    "unavailable"
+                } else {
+                    "pending"
+                }
             );
             advance(Duration::from_secs(1)).await;
         }
         if tick + 1 == FIRST || tick + 1 == count {
-            report(plan, &rows, &a, now + 15_000 + grants * 1_000);
+            measure::report(reference, plan, &rows, &a, now + 15_000 + grants * 1_000);
         }
         advance(Duration::from_secs(45 - grants)).await;
     }
     assert_eq!((a.skipped, a.evicted, a.unreadable), (0, 0, 0));
-    if matches!(plan, Plan::Storm) {
-        assert!(dropped >= 100);
-    } else {
-        assert_eq!(dropped, usize::from(matches!(plan, Plan::Interrupt)));
+    match plan {
+        Plan::Storm => assert!(dropped >= 100),
+        Plan::Fixed => assert_eq!(dropped, 144),
+        _ => assert_eq!(dropped, usize::from(matches!(plan, Plan::Interrupt))),
     }
     assert_eq!(
         rows.iter().flat_map(|r| r.done).flatten().count() + dropped,
@@ -256,13 +228,14 @@ async fn rw23_sparse_rooms_get_a_complete_sample_without_costing_requests_or_fir
     }
     assert!(rows.iter().all(|r| r[0] == 3));
     assert_eq!(neutral, 168);
+    assert_eq!(closed.iter().sum::<usize>(), 28);
     eprintln!("RW23 mixed windows={WINDOWS} neutral={neutral} closed={closed:?}");
     assert!(closed.iter().all(|&n| n > 0));
 }
 
 #[tokio::test(start_paused = true)]
 async fn rw23_without_backlog_the_three_views_still_run_in_order() {
-    let spare = run(Plan::Spare, 80).await;
+    let spare = run(Plan::Spare, 80, false).await;
     for r in spare {
         assert_eq!(
             r.done.map(|t| t.unwrap() - r.arrived),
@@ -276,6 +249,7 @@ async fn rw23_without_backlog_the_three_views_still_run_in_order() {
 async fn rw23_ambient_service_under_unequal_room_pressure() {
     let mut all_rooms = true;
     for plan in [
+        Plan::Fixed,
         Plan::Even,
         Plan::Late,
         Plan::Grouped,
@@ -283,15 +257,20 @@ async fn rw23_ambient_service_under_unequal_room_pressure() {
         Plan::Storm,
         Plan::Wider,
     ] {
-        let rows = run(plan, TOTAL).await;
+        let old = run(plan, TOTAL, true).await;
+        let rows = run(plan, TOTAL, false).await;
+        measure::compare(plan, &old, &rows);
+        if matches!(plan, Plan::Interrupt) {
+            assert!(rows[RETRY - 1].done.iter().all(Option::is_some));
+        }
         let counted =
             [0, 1, 2, 3].map(|room| rows[..FIRST].iter().filter(|r| r.room == room).count());
         assert_eq!(counted, [1_105, 65, 65, 65]);
         let from = rows[TOTAL - 720].arrived;
         for room in 0..4 {
-            all_rooms &= rows
-                .iter()
-                .any(|r| r.room == room && r.done[2].is_some_and(|t| t >= from));
+            all_rooms &= rows.iter().any(|r| {
+                r.room == room && r.done[1].is_some() && r.done[2].is_some_and(|t| t >= from)
+            });
         }
         if matches!(plan, Plan::Even | Plan::Interrupt) {
             let delay = rows[RETRY - 1]

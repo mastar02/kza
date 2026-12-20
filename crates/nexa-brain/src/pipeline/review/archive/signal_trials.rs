@@ -18,6 +18,7 @@ use nexa_proto::v1::{
     AudioUtterance, SttMode, TranscribeRequest, TranscribeResponse, UtteranceKind,
 };
 use serde_json::{Value, json};
+use std::time::Duration;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -26,7 +27,10 @@ const MAX_ATTEMPTS: u8 = 3;
 const MODEL: &str = "whisper-v3-turbo";
 const OTHER: usize = 1;
 const VARIANT_INTERVAL: u8 = 8;
-const RESPONSE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+const ROOM_INTERVAL: u8 = 8;
+const PEAK: usize = 2;
+const HP100: usize = 3;
+const RESPONSE_TTL: Duration = Duration::from_secs(2);
 // Text bytes, three AEAD tags and room for allocator bookkeeping.
 pub(super) const RESERVATION: usize = 3 * (MAX_TEXT + 16) + size_of::<Series>() + 128;
 
@@ -444,6 +448,18 @@ impl Archive {
         let prefer_ambient = self.order.foreground_signals >= 3;
         let prefer_original = self.order.original_signals < 3;
         let prefer_ambient_original = self.order.ambient_originals < 3;
+        let opening = self.order.ambient_variant_position == ROOM_INTERVAL - 2;
+        let closing = self.order.ambient_variant_position == ROOM_INTERVAL - 1;
+        let last_room = self.order.ambient_variant_room;
+        // Estimate one rotation from the last interval between variants.
+        // Use it only to rank candidates, without altering either deadline.
+        let lookahead = self
+            .order
+            .ambient_variant_at
+            .map_or(Duration::ZERO, |at| clock.saturating_duration_since(at))
+            .saturating_mul(u32::from(ROOM_INTERVAL));
+        let mut variants = 0usize;
+        let mut alternate = None;
         let mut waiting_ambient = false;
         let (row, slot, first_retry) = self
             .rows
@@ -467,6 +483,43 @@ impl Archive {
                 })?;
                 let ambient = r.session.is_some();
                 waiting_ambient |= ambient;
+                // Only the last two ambient variant grants in eight may
+                // favor a room. Use the same eligibility scan as FIFO.
+                if ambient && slot != 0 && !prefer_ambient_original && (opening || closing) {
+                    variants += 1;
+                    let finish = slot == HP100
+                        && views[PEAK].as_ref().is_some_and(|p| p.check == Check::Done);
+                    if ((opening && slot == PEAK) || (closing && finish))
+                        && views[0].as_ref().is_some_and(|v| v.check == Check::Done)
+                        && view.attempts <= 1
+                        && r.resume_after <= self.count
+                    {
+                        // Cycle over rooms with a pending peak. Allow one
+                        // yielded retry and favor the oldest row likely to
+                        // survive a rotation. For hp100 prefer the chosen
+                        // room and the greatest remaining visible margin.
+                        let left = (r.deadline - clock).min(Duration::from_millis(r.until - now));
+                        let risk = !finish && left <= margin.saturating_add(lookahead);
+                        let room = if opening {
+                            (r.room <= last_room, r.room)
+                        } else {
+                            (r.room != last_room, 0)
+                        };
+                        let rank = (
+                            room,
+                            risk,
+                            !finish && view.attempts == 0,
+                            if finish || risk {
+                                Duration::MAX - left
+                            } else {
+                                left
+                            },
+                        );
+                        if alternate.is_none_or(|(best, _, _)| rank < best) {
+                            alternate = Some((rank, i, slot));
+                        }
+                    }
+                }
                 let original = if ambient {
                     prefer_ambient_original
                 } else {
@@ -493,6 +546,19 @@ impl Archive {
             })
             .min_by_key(|x| x.0)
             .map(|(_, r, i, retry)| (r, i, retry))?;
+        // Keep the first view, higher-level class, retry slot and a
+        // short queue untouched, even when another room has a candidate.
+        let (row, slot) = match alternate {
+            Some((_, i, s))
+                if variants >= usize::from(ROOM_INTERVAL)
+                    && slot != 0
+                    && !(opening && slot == HP100)
+                    && self.rows[row].session.is_some() =>
+            {
+                (i, s)
+            }
+            _ => (row, slot),
+        };
         Some(SignalSlot {
             row,
             slot,
@@ -521,6 +587,21 @@ impl Archive {
             super::streak(self.order.foreground_signals, waiting_ambient && !ambient);
         if ambient {
             self.order.ambient_originals = super::streak(self.order.ambient_originals, slot == 0);
+            if slot != 0 {
+                // Count actual grants including failed opens. Retain only a
+                // room cursor and the monotonic time of the last grant.
+                let opening = self.order.ambient_variant_position == ROOM_INTERVAL - 2;
+                // An ordinary hp100 can postpone the opening. Six ordinary
+                // grants must still separate any two pairs of preferences.
+                if !opening || slot == PEAK {
+                    if opening {
+                        self.order.ambient_variant_room = row.room;
+                    }
+                    self.order.ambient_variant_position =
+                        (self.order.ambient_variant_position + 1) % ROOM_INTERVAL;
+                }
+                self.order.ambient_variant_at = Some(Instant::now());
+            }
         } else if slot != 0 {
             // Charge failed opens and interruptions too. Unused turns expire.
             self.order.variant_position = (self.order.variant_position + 1) % VARIANT_INTERVAL;
