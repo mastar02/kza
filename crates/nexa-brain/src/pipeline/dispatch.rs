@@ -77,6 +77,7 @@ pub(super) fn recovery_evidence(
         && (0.0..=1.0).contains(&utterance.wake_score)
         && utterance.rms.is_finite()
         && utterance.rms > 0.0
+        && utterance.rms <= 1.0
         && (0.0..=RECOVERY_MAX_SILENCE).contains(&stt.no_speech_prob)
         && (RECOVERY_MIN_LOGPROB..=0.0).contains(&stt.avg_logprob)
         && RECOVERY_COMPRESSION.contains(&stt.compression_ratio)
@@ -2461,6 +2462,29 @@ mod tests {
             ("Ayer Nexa, prendé la luz", Absent),
         ] {
             assert!(address(&normalize_utterance(text)) == expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn recovery_requires_positive_normalized_rms() {
+        let stt = TranscribeResponse {
+            avg_logprob: -0.4,
+            compression_ratio: 1.2,
+            ..Default::default()
+        };
+        for (rms, expected) in [
+            (0.0, false),
+            (1.0 / 32_768.0, true),
+            (1.0, true),
+            (1.0_f32.next_up(), false),
+        ] {
+            let clip = AudioUtterance {
+                captured_at_unix_ms: 11_000,
+                wake_score: 0.6,
+                rms,
+                ..Default::default()
+            };
+            assert_eq!(recovery_evidence(&clip, &stt, 11_100), expected, "{rms:?}");
         }
     }
 

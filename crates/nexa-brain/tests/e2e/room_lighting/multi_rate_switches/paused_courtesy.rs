@@ -38,6 +38,7 @@ enum Boundary {
     Negative,
     NonFinite,
     Infinite,
+    ExcessRms,
 }
 
 async fn at_boundary((primary, second): (&str, &str), boundary: Boundary) -> Result {
@@ -88,6 +89,7 @@ async fn at_boundary((primary, second): (&str, &str), boundary: Boundary) -> Res
         Negative => clip.rms = -0.1,
         NonFinite => clip.rms = f32::NAN,
         Infinite => clip.rms = f32::INFINITY,
+        ExcessRms => clip.rms = 1.0_f32.next_up(),
     }
     h.capture_scripted_at(clip, 5_120 * 16, vec![read]).await?;
     let accepted = matches!(boundary, Inclusive | MinCompression | UpperLimits);
@@ -138,7 +140,7 @@ async fn a_pause_on_either_side_cannot_relax_any_boundary() -> Result {
     use Boundary::*;
     for boundary in [
         Wake, Logprob, Silence, Late, Missing, Inverted, Cut, Contested, Ambiguous, Zero, Negative,
-        NonFinite, Infinite,
+        NonFinite, Infinite, ExcessRms,
     ] {
         at_boundary(CLITIC, boundary).await?;
         at_boundary(POLITE, boundary).await?;
@@ -219,7 +221,7 @@ async fn vf144_ordinary_and_paused_clitics_share_the_same_evidence_limits() -> R
         at_boundary(ordinary, boundary).await?;
         at_boundary(CLITIC, boundary).await?;
     }
-    for boundary in [Zero, Negative, NonFinite, Infinite] {
+    for boundary in [Zero, Negative, NonFinite, Infinite, ExcessRms] {
         at_boundary(ordinary, boundary).await?;
     }
     Ok(())
