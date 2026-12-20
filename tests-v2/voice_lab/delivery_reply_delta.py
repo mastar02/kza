@@ -10,6 +10,8 @@ Only a change confined to reply on F12 can explain the historical discrepancy.
 The two replies then have to meet their own exact contract, including FT63-J
 receipts and FT63-M coverage. No alternative wording, live playback, household
 permission or action is inferred. The sealed FT109-C scores stay unchanged.
+The single-scene claim concerns only the changed position across all six
+comparisons. Unchanged F12 replies are outside that claim.
 """
 
 import os
@@ -32,7 +34,13 @@ HISTORY = dict(
     git="c5671ae1841e13352873c6dcc3811899abfe63e4",
     reader="a4c156b7371eab8b6e1b1c7285c788c7a7e65550bfed9fab9643a6c4f4f76476",
     scorer="502d16ef93a41dbcf5f7a5170d07a986eae67d5d269113762cd812ad82ea3835",
-    driver=compare._DRIVER.copy(),
+    driver={
+        "delivery_repeat": "9f00042ca34c263703431928f38315777e198eeebfa4bf1144379820e2b6571d",
+        "delivery_echo": "1b75df11af1fd2aeebf759ab67d65d3ff6281d8f601160e24e2e8417a1a49777",
+        "delivery_echo_run": "eee6d78146bb55e65c30da199a62444e8449552a1b37c779343985d2e7d89b54",
+        "delivery_echo_tables": "68bbefeab4e791e539d212a6a67c536dabe10a4bda71717e12b739c37e333461",
+        "delivery_echo_receipts": "ec117be02fab21f2e66346c763b5d74d3e429116d94bf226c2cda91171b88a1c",
+    },
 )
 # The same checkout's complete reader inventory excluding only reader.git.
 FILES = "f0366ecaa3d1974932707c285b9c624f2d608d7d8836a62c781b09cc266de84a"
@@ -45,13 +53,22 @@ ORACLES = {
 def _source():
     # Keep both revisions visible. Check consistency of the on-disk sources
     # under trusted imports, without changing a module or a producer identity.
+    require(
+        Path(__file__).resolve() == exp.LAB / "delivery_reply_delta.py"
+        and Path(compare.__file__).resolve() == exp.LAB / "delivery_repeat_score.py"
+        and Path(echo.inputs.offline.__file__).resolve()
+        == exp.LAB / "delivery_reads.py",
+        "ft109s_source",
+    )
     live = compare._source()
     source = echo.inputs.offline._source()
     reader = dict(source["reader"])
+    historical = dict(source, reader=dict(reader, git=HISTORY["git"]))
     require(
         live["scorer"] == HISTORY["scorer"]
         and live["driver"] == HISTORY["driver"]
         and live["reader"] == sha(encode(source))
+        and sha(encode(historical)) == HISTORY["reader"]
         and reader.pop("git") == live["git"]
         and sha(encode(dict(source, reader=reader))) == FILES,
         "ft109s_source",
@@ -86,6 +103,9 @@ def _check_scene(case, item, original, payload, a, b):
     new = pj.oracle(case, payload["initial"])
     require(
         old["kind"] == "clarification"
+        and old["initial"] == payload["initial"]
+        and type(new["reply"]) is str
+        and new["reply"].strip()
         and new["reply"] != old["reply"]
         and encode(new) == encode(dict(old, reply=new["reply"])),
         "ft109s_contract",
@@ -100,6 +120,23 @@ def _check_scene(case, item, original, payload, a, b):
         return bits["success"]
 
     return valid(a, old), valid(b, new)
+
+
+def _lines(raw, n):
+    require(
+        type(raw) is bytes
+        and 0 < n <= echo.BATCH
+        and 0 < len(raw) <= stage.LIMIT
+        and raw.endswith(b"\n")
+        and b"\r" not in raw,
+        "ft109s_row",
+    )
+    rows = raw[:-1].split(b"\n")
+    require(
+        len(rows) == n and all(0 < len(row) <= echo.LINE for row in rows),
+        "ft109s_row",
+    )
+    return rows
 
 
 def _cell(data, original, payloads, left, right):
@@ -141,7 +178,7 @@ def _cell(data, original, payloads, left, right):
     # The exact same immutable byte strings and ordered payloads were bound by
     # compare._rebuild, including counts, keys, terminating LF and input SHA.
     for (k, payload), x, y in zip(
-        payloads.items(), left[:-1].split(b"\n"), right[:-1].split(b"\n"), strict=True
+        payloads.items(), _lines(left, n), _lines(right, n), strict=True
     ):
         if x == y:
             continue
@@ -149,6 +186,11 @@ def _cell(data, original, payloads, left, right):
         case = cases[k]
         cell["changed_controls"] += int(not case["request"])
         a, b = (stage.record(line, "ft109s_row") for line in (x, y))
+        require(
+            type(a) is type(b) is dict
+            and a.keys() == b.keys() == set(echo.receipts._OUTPUT.split()),
+            "ft109s_row",
+        )
         fields = {f for f in cell["other_fields"] if encode(a[f]) != encode(b[f])}
         for field in fields:
             cell["other_fields"][field] += 1
@@ -205,6 +247,25 @@ def _report(data, schedule, left, right):
     )
 
 
+def _inventory_seals(data):
+    # Retain only digests. Dict equality alone misses changes in position and
+    # considers booleans equal to integers. Include unpublished cases too.
+    return tuple(sha(encode(list(column.items()))) for column in data)
+
+
+def _schedule_seal(schedule):
+    original, selected, batches = schedule
+    return sha(
+        encode(
+            [
+                list(original.items()),
+                selected,
+                [(name, list(rows.items())) for name, rows in batches.items()],
+            ]
+        )
+    )
+
+
 def run(root, ft63, left, right, summary, verify=None):
     with echo.inputs.run._evidence():
         bindings = dict(
@@ -236,11 +297,14 @@ def run(root, ft63, left, right, summary, verify=None):
         snapshots = {s: compare._snapshot(p) for s, p in paths.items()}
         files = {s: echo._saved(p, False, bindings[s][0]) for s, p in paths.items()}
         data = echo._load(root)
+        inventory = _inventory_seals(data)
         schedule = compare._schedule(data)
+        schedule_pin = _schedule_seal(schedule)
         panels = {
             s: compare._rebuild(f, *bindings[s], data, schedule)
             for s, f in files.items()
         }
+        require(left[1] != right[1], "ft109s_binary")
         # Rebuild every FT109-C cell under its original source binding, separate
         # from this supplement's reviewed checkout and PJ87 oracle.
         report = compare._report(data, panels, HISTORY)
@@ -264,7 +328,11 @@ def run(root, ft63, left, right, summary, verify=None):
             echo._saved(path, False, bindings[side][0], files[side])
             require(compare._snapshot(path) == snapshots[side], "ft109s_files")
         require(
-            echo.selected(after[0], after[3], False) == schedule[1]
+            _inventory_seals(data) == inventory == _inventory_seals(after)
+            and echo.selected(after[0], after[3], False) == schedule[1]
+            and _schedule_seal(schedule)
+            == schedule_pin
+            == _schedule_seal(compare._schedule(after))
             and compare._summary(folder, summary) == historical
             and os.path.samestat(base, stage.private(root, folder=True))
             and _source() == source,
