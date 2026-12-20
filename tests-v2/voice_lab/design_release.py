@@ -1,0 +1,120 @@
+"""VD60-U / VD61-U. Compare VD54-R historical .52 to one fixed later build.
+
+Supply twenty authenticated index digests in af, bf, br, ar order, with
+start, other, stop, control_a and control_b in each arm. The two acquisitions
+are historical, not concurrent. --verify rebuilds the sealed comparison
+without invoking a binary, model or service.
+"""
+
+from pathlib import Path
+import subprocess
+import sys
+
+import experiment as exp
+from experiment import require
+import prompt_reference
+import voice_design_complete as complete
+import voice_design_outcomes as outcomes
+
+TARGETS = {
+    "60": dict(
+        git="d32e6ea456f6402a0a3a295907f4c492d6e8b526",
+        sha256="3292119c3b14014558b395c7af53079cf8e543f185ef17f805a20f7b6f9599dd",
+    ),
+    "61": dict(
+        git="96b0f0c69990ec072072ddc8bed7b7758a06dc02",
+        sha256="b3a81ae61537f0e5ba9a066c6505c0e88bf275177e554e86c6fe6a1a8c684aa7",
+    ),
+}
+
+
+def _oracle61(case, initial):
+    # Adapt VD54's blind id to the registered FJ1 policy, just as VD54-L
+    # does. VD54-M still uses the original kind, posts and tail contract.
+    prior = outcomes._oracle(case, initial)
+    if case["expected"] not in ("ask_climate", "ask_scene"):
+        return prior
+    current = prompt_reference.oracle(outcomes._policy(case), initial)
+    require(
+        current["reply"] != prior["reply"]
+        and current == dict(prior, reply=current["reply"]),
+        "vd61u_oracle",
+    )
+    return current
+
+
+def _analyze61(root, cases, rows, asr):
+    items = outcomes.analyze(root, cases, rows, asr, oracle=_oracle61)
+    # Preserve FJ1's closed "other" bucket. The .61 incomplete correction
+    # reason is a denial, never an accepted command or a new success code.
+    for row in rows:
+        for event in row["events"]:
+            if event["event"] == "turn":
+                turn = event["body"]["value"]
+                if turn.get("reason") == "incomplete_light_correction":
+                    require(turn.get("admitted") is False, "vd61u_correction")
+    return items
+
+
+def run(root: Path, version: str, pins: list[str], verify: str | None = None) -> str:
+    require(type(version) is str and version in TARGETS, "vd_release_version")
+    updated = version == "61"
+    # The VD54 driver manifest covers voice_design_*.py. Bind these extra
+    # analysis dependencies explicitly, without changing the original producer.
+    modules = [Path(__file__), Path(outcomes.fj.__file__)]
+    if updated:
+        modules.append(Path(prompt_reference.__file__))
+    require(
+        all(p.resolve() == p and p.parent == exp.LAB for p in modules),
+        "vd_release_source",
+    )
+    return complete._sealed(
+        root,
+        dict(a="vd54r-main", b="vd54r-safe" + version),
+        pins,
+        verify,
+        targets=dict(a=complete.TARGETS["a"].copy(), b=TARGETS[version].copy()),
+        schema=f"nexa-synthetic-vd{version}-recheck-v1",
+        comparison=dict(
+            historical=True,
+            concurrent_abba=False,
+            versions=dict(a="52", b=version),
+            oracles=dict(a="FJ1", b="PJ87" if updated else "FJ1"),
+            analyzer={p.name: exp.digest(p) for p in modules},
+        ),
+        analyze_b=_analyze61 if updated else None,
+    )
+
+
+def main(argv=None):
+    parser = exp.Parser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("root", type=Path)
+    parser.add_argument(
+        "--version", required=True, action="append", choices=tuple(TARGETS)
+    )
+    parser.add_argument("--pins", required=True, action="append", nargs=20)
+    parser.add_argument("--verify", action="append")
+    args = parser.parse_args(argv)
+    try:
+        [version], [pins] = args.version, args.pins
+        [verify] = args.verify or [None]
+        digest = run(args.root, version, pins, verify)
+    except (
+        exp.Invalid,
+        OSError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        LookupError,
+        ArithmeticError,
+        AttributeError,
+        subprocess.SubprocessError,
+    ):
+        print("VD60/61-U invalid", file=sys.stderr)
+        return 2
+    print(digest)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
