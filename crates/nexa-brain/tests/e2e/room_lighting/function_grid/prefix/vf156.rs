@@ -206,3 +206,25 @@ async fn an_exclaimed_vocative_preserves_the_explicit_local_percentage() -> Resu
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn the_two_direct_only_levels_survive_a_separated_name() -> Result {
+    for (variant, core) in [
+        ("lower", "bajame el brillo de la luz al 40 por ciento"),
+        ("first", "poneme al cuarenta por ciento el brillo de la luz"),
+    ] {
+        for (style, text) in [
+            ("period", format!("Nexa. {core}.")),
+            ("ellipsis", format!("Nexa… {core}.")),
+            ("dots", format!("Nexa... {core}.")),
+            ("call", format!("Nexa? {core}.")),
+            ("question", format!("¿Nexa? {core}.")),
+            ("outer", format!("¡Nexa, {core}!")),
+            ("separate", format!("¡Nexa! {core}.")),
+            ("bare_close", format!("Nexa! {core}.")),
+        ] {
+            check(&format!("{variant}.{style}"), &text, Primary, Set).await?;
+        }
+    }
+    Ok(())
+}
