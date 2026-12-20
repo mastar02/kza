@@ -1,6 +1,9 @@
 //! LP3. The additional veto must not reinsert a rejected frame or move a claim.
 use super::*;
 
+#[path = "onset_debt/second_room.rs"]
+mod second_room;
+
 const QUIET: f32 = 0.001;
 const PULSE: f32 = -QUIET;
 const OLD: f32 = 0.03125;
@@ -27,6 +30,22 @@ impl VadEngine for Scores {
     }
 }
 
+fn signal(old: &[f32], fresh: &[f32], peak: f32) -> (Vec<f32>, usize, usize) {
+    let mut input = vec![QUIET; 20];
+    input.push(PULSE);
+    input.extend(std::iter::repeat_n(QUIET, 32 - old.len()));
+    input.extend_from_slice(old);
+    let start = input.len();
+    input.extend_from_slice(fresh);
+    input.push(peak);
+    input.extend([BODY; 6]);
+    // The simultaneous VAD and level drop meets the 600 ms AGC rule
+    // after eight frames, earlier than the 650 ms level-only deadline.
+    let end = input.len() + 8;
+    input.extend([QUIET; 36]);
+    (input, start, end)
+}
+
 async fn trial(old: &[f32], fresh: &[f32], peak: f32) -> bool {
     let (_, service) = services();
     let mut events = service
@@ -43,18 +62,7 @@ async fn trial(old: &[f32], fresh: &[f32], peak: f32) -> bool {
             shutdown,
         ),
     );
-    let mut input = vec![QUIET; 20];
-    input.push(PULSE);
-    input.extend(std::iter::repeat_n(QUIET, 32 - old.len()));
-    input.extend_from_slice(old);
-    let start = input.len();
-    input.extend_from_slice(fresh);
-    input.push(peak);
-    input.extend([BODY; 6]);
-    // The simultaneous VAD and level drop meets the 600 ms AGC rule
-    // after eight frames, earlier than the 650 ms level-only deadline.
-    let end = input.len() + 8;
-    input.extend([QUIET; 36]);
+    let (input, start, end) = signal(old, fresh, peak);
     for &sample in &input {
         frames(&tx, 1, sample).await;
     }
