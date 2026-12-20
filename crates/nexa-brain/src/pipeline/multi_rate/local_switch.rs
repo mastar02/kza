@@ -58,6 +58,10 @@ pub(super) fn parse<'a>(input: &'a str, room: &str) -> Option<Switch<'a>> {
             target: "",
         });
     }
+    imperative(input, room)
+}
+
+pub(super) fn imperative<'a>(input: &'a str, room: &str) -> Option<Switch<'a>> {
     let (text, polite) = phrasing(input);
     let (verb, noun) = text.split_once(' ')?;
     let operation = match verb {
