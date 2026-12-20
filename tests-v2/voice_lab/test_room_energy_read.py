@@ -184,17 +184,93 @@ def test_last_writer_may_be_an_older_frame_with_the_same_age_clock():
 def test_no_result_if_review_stops_even_at_completion(stop, expected):
     wire = Wire()
     wire.before_stop = stop
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
         wire.run()
     assert wire.sent == expected
 
 
-@pytest.mark.parametrize("delta", [-1, 441_000_001, 39_000_000])
+@pytest.mark.parametrize("delta", [-1, 360_000_001, 39_000_000])
 def test_time_regression_pause_or_sustained_pressure(delta):
     wire = Wire()
     wire.extra = delta
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
         wire.run()
     # At 278 ms per poll plus 81 ms initially, 596 end at 165.769 s. The next wait
     # crosses the ceiling before a request can go onto the socket.
-    assert wire.sent == (1 if delta <= 0 or delta > 441_000_000 else 596)
+    assert wire.sent == (1 if delta <= 0 or delta > 360_000_000 else 596)
+
+
+def _at(frame, stamp, age):
+    return (
+        _field(1, stamp)
+        + _field(4, 2000)
+        + _field(5, 1)
+        + b"".join(_mic(0, k, {6: frame, 8: stamp, 10: age}) for k in meter.ROOMS)
+    )
+
+
+@pytest.mark.parametrize("age", [0, 179])
+def test_snapshot_age_and_frame_clock_are_checked_independently(age):
+    first, _ = lab._read(watch, _at(100, 128000, age), None)
+    lab._read(watch, _at(112, 128960, age), first)
+    for sample in (
+        _at(101, 128001, 180),
+        _at(101, 128000, age + 1),
+        _at(101, 128961, 0),
+        _at(112, 128959, age + 2),
+    ):
+        with pytest.raises(ValueError, match="^room_energy_invalid$"):
+            lab._read(watch, sample, first)
+
+
+@pytest.mark.parametrize("step", [0, 1, 80, 179])
+def test_polls_require_progress_of_the_rpc_clock(step):
+    first, _ = lab._read(watch, _at(100, 128000, 179), None)
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
+        lab._read(watch, _at(101, 128000 + step, 0), first)
+
+
+@pytest.mark.parametrize("drift", [-15, 15])
+def test_wall_time_cannot_advance_outside_the_local_rpc_bracket(drift):
+    wire = Wire()
+    wire.payload = lambda i: _at(3 * i, 128000 + (239 + drift) * i, 0)
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
+        wire.run()
+    assert wire.sent == 2
+
+
+@pytest.mark.parametrize("difference", [-1, 360_000_001])
+def test_initial_wait_has_bounds_before_rpc(difference):
+    wire = Wire()
+    wire.wait = lambda seconds: setattr(
+        wire, "time", wire.time + round(seconds * 1e9) + difference
+    )
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
+        wire.run()
+    assert wire.sent == 0
+
+
+@pytest.mark.parametrize("now", [True, 1.0, -1])
+def test_bad_local_clock_never_opens_rpc(now):
+    wire = Wire()
+    wire.time = now
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
+        wire.run()
+    assert wire.sent == 0
+
+
+def test_non_boolean_permission_is_not_a_grant():
+    wire = Wire()
+    wire.guard = lambda: 1
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
+        wire.run()
+    assert wire.sent == 0
+
+
+@pytest.mark.parametrize("bad", [None, [], True, b"x" * 65537, bytearray(_snap(0))])
+def test_invalid_payload_aborts_at_first_bad_rpc_with_only_a_constant_error(bad):
+    wire = Wire()
+    wire.payload = lambda i: bad if i == 4 else _snap(i)
+    with pytest.raises(ValueError, match="^room_energy_invalid$") as exc:
+        wire.run()
+    assert wire.sent == 4 and exc.value.__context__ is None

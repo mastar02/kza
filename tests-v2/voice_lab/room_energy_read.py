@@ -24,8 +24,16 @@ def _require(ok):
 
 def _read(watch, raw, previous):
     try:
+        _require(type(raw) is bytes and 0 < len(raw) <= 65536)
         return _parse(watch, raw, previous)
-    except (KeyError, ValueError, struct.error):
+    except (
+        KeyError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+        struct.error,
+    ):
         pass
     finally:
         del raw
@@ -63,15 +71,19 @@ def _parse(watch, raw, previous):
             faults["frozen"],
         )
         _require(0 < frames < 2**64 - 1 and 0 < last < 2**64 - 1)
-        snapshot_times.add(watch.number(last + age))
+        clock = watch.number(last + age)
+        snapshot_times.add(clock)
         if previous is not None:
-            f, stamp, key = previous[room]
+            f, stamp, key, prior_clock = previous[room]
             _require(
-                key == signature and 0 < frames - f <= 12 and 0 < last - stamp <= 960
+                key == signature
+                and 0 < frames - f <= 12
+                and 0 < last - stamp <= 960
+                and 0 < clock - prior_clock <= 960
             )
         (value,) = struct.unpack("<f", status.get(5, bytes(4)))
         _require(math.isfinite(value) and 0 <= value <= 1)
-        stamps[room] = frames, last, signature
+        stamps[room] = frames, last, signature, clock
         levels[room] = value
     _require(
         stamps.keys() == set(meter.ROOMS)
@@ -84,7 +96,6 @@ def _parse(watch, raw, previous):
     # The last writer updates observed_at under the lock. A more recent
     # frame on a peer can have acquired and released that lock first.
     _require(min(ticks) <= other.get(1, 0) <= snapshot_times.pop())
-    _require(max(ticks) - min(ticks) < 180)
     return stamps, levels
 
 
@@ -94,7 +105,7 @@ def measure(watch, channel, allowed, *, now=time.monotonic_ns, wait=time.sleep):
     start = now()
     _require(type(start) is int and start >= 0)
     fetch = channel.unary_unary("/nexa.v1.AudioService/GetMicrophones")
-    previous, end = None, start
+    previous, end, prior_before = None, start, start
     report = meter.Energy()
     for index in range(meter.POLLS):
         # Allow for one frame (80 ms) and the permitted age (<180 ms)
@@ -109,7 +120,7 @@ def measure(watch, channel, allowed, *, now=time.monotonic_ns, wait=time.sleep):
         try:
             raw = fetch(b"", timeout=0.35, wait_for_ready=False)
             _require(allowed() is True)
-            previous, levels = _read(watch, raw, previous)
+            stamps, levels = _read(watch, raw, previous)
             report.add(levels)
         finally:
             del raw, levels
@@ -119,6 +130,14 @@ def measure(watch, channel, allowed, *, now=time.monotonic_ns, wait=time.sleep):
             and before <= tick <= start + _BUDGET_NS
             and tick - end <= _GAP_NS
         )
-        end = tick
+        if previous is not None:
+            # The RPC snapshot must lie inside its local monotonic window.
+            # Allow for millisecond truncation and a small clock slew.
+            room = meter.ROOMS[0]
+            elapsed = (stamps[room][3] - previous[room][3]) * 1_000_000
+            _require(
+                before - end - 8_000_000 <= elapsed <= tick - prior_before + 8_000_000
+            )
+        previous, end, prior_before = stamps, tick, before
     _require(allowed() is True)
     return report.report()
