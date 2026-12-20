@@ -127,11 +127,11 @@ async def test_typed_opt_in_first_load_to_last_comparison_preserves_wire_pcm(lan
     assert q.result == native.BASE and q.rates == native.RATES and q.status == "ok"
     assert result.model_id == review.REVIEW_MODEL_ID and q.elapsed_ms == 0
     assert q.literal == LiteralReading(size, 3, 1) and q.spanish_pair == Pair(size, PLAIN, LEAD)
-    assert events.order == ["load_literal", "prepare", "decode", 10, 11, 12, "literal", "compare"]
+    assert events.order == ["load_literal", "decode", 10, 11, 12, "literal", "prepare", "compare"]
     assert set(checks) == {caller} and len(set(events.threads)) == 1 and caller not in events.threads
     assert not any(events.initial) and all(stop() for stop in events.stops.values())
     assert events.audio == [id(audio)] * 5 and audio.tobytes() == before
-    assert clock.waits == pytest.approx([2, 2, 2, 0.9, 0.21])
+    assert clock.waits == pytest.approx([2, 2, 2, 0.9, 1, 0.21])
     events.order.clear()
     await native.transcribe(worker, audio, grant(2))
     assert events.order == ["decode", 10, 11, 12, "literal", "compare"]
@@ -275,7 +275,7 @@ async def test_only_remaining_window_no_renewal_of_any_stop(lane, clock, base, w
         old_stops.append(events.stops["literal"]())
 
     events.hooks["compare"] = compare
-    times = iter([9, 9, 9, before, after, 9])
+    times = iter([18, 18, 9, 9, 9, before, after, 9])
     q = grant()
     q.remaining = lambda: next(times)
     await native.transcribe(worker, signal(), q)
@@ -318,7 +318,7 @@ async def test_complete_late_model_only_serves_future_requests(lane, clock):
     q = grant()
     await native.transcribe(worker, signal(), q)
     assert old == [True] and q.spanish_pair is None and q.literal == LITERAL
-    assert q.elapsed_ms == 0 and events.reader.ready
+    assert q.elapsed_ms in (1000, 1001) and events.reader.ready
     next_grant = grant(3)
     await native.transcribe(worker, signal(), next_grant)
     assert next_grant.spanish_pair == PAIR and events.order.count("prepare") == 1
@@ -360,20 +360,16 @@ async def test_cancellation_and_revocation_clear_all_pending_outputs_and_drain(l
     finally:
         release.set()
     if action != "cancel":
-        if stage == "prepare":
-            with pytest.raises(SlotUnavailableError):
-                await task
-        else:
-            await task
+        await task
     worker.close()
     await worker.wait_closed()
     assert q.status == ("closing" if action == "close" else "cancelled")
     assert q.result is q.rates is q.literal is q.spanish_pair is None
     assert stops == [True] and not worker._permit.locked() and worker._spanish is None
-    assert events.order.count("decode") == int(stage == "compare")
+    assert events.order.count("decode") == 1
 
 
-@pytest.mark.parametrize("stage", ["literal", "compare"])
+@pytest.mark.parametrize("stage", ["literal", "prepare", "compare"])
 async def test_native_timeout_keeps_permit_and_does_not_queue_or_publish(lane, clock, stage):
     worker, events = lane
     loop = asyncio.get_running_loop()
@@ -393,7 +389,7 @@ async def test_native_timeout_keeps_permit_and_does_not_queue_or_publish(lane, c
         clock.handles[-1].reschedule(loop.time())
         await asyncio.wait_for(task, GATE_TIMEOUT_S / 2)
         assert q.result == native.BASE and q.rates == native.RATES and q.spanish_pair is None
-        assert q.literal == (LITERAL if stage == "compare" else None)
+        assert q.literal == (LITERAL if stage != "literal" else None)
         assert worker._permit.locked()
         with pytest.raises(ResourceExhaustedError):
             await native.transcribe(worker, signal(), grant())
@@ -433,7 +429,7 @@ async def test_cancelled_cold_load_has_no_pcm_or_request_reachable_by_worker(lan
         await asyncio.sleep(0)
         gc.collect()
         assert worker._permit.locked() and all(ref() is None for ref in refs)
-        assert events.order == ["load_literal", "prepare"]
+        assert events.order == ["load_literal", "decode", 10, 11, 12, "literal", "prepare"]
     finally:
         release.set()
 
@@ -475,13 +471,13 @@ async def test_real_reader_wipes_private_copy_even_if_revoked_between_views(lane
         assert q.spanish_pair == Pair(N, PLAIN, PLAIN)
 
 
-@pytest.mark.parametrize("stage", ["load_literal", "prepare", "decode", 10, 11, 12, "literal", "compare"])
+@pytest.mark.parametrize("stage", ["load_literal", "decode", 10, 11, 12, "literal", "prepare", "compare"])
 async def test_replacing_the_grant_cannot_resume_or_publish_previous_generation(lane, stage):
     worker, events = lane
     q = grant()
     first = q.revoked
     events.hooks[stage] = lambda: setattr(q, "revoked", threading.Event())
-    if stage in ("load_literal", "prepare"):
+    if stage == "load_literal":
         with pytest.raises(SlotUnavailableError):
             await native.transcribe(worker, signal(), q)
     else:
@@ -492,3 +488,28 @@ async def test_replacing_the_grant_cannot_resume_or_publish_previous_generation(
     fresh = grant()
     await native.transcribe(worker, signal(), fresh)
     assert fresh.spanish_pair == PAIR and fresh.literal == LITERAL
+
+
+@pytest.mark.parametrize("cause", ["revoked", "expired", "replaced"])
+async def test_no_setup_or_permit_leak_for_an_already_invalid_review(lane, cause):
+    worker, events = lane
+    request = grant()
+    if cause == "revoked":
+        request.revoked.set()
+    elif cause == "expired":
+        request.remaining = lambda: 0.0
+    else:
+
+        def replace():
+            request.revoked = threading.Event()
+            return 18.0
+
+        request.remaining = replace
+    with pytest.raises(review.SlotUnavailableError):
+        await native.transcribe(worker, signal(), request)
+    assert events.order == [] and worker._executor is None and not worker._permit.locked()
+    assert request.status == ("deadline" if cause == "expired" else "cancelled")
+    assert request.result is request.rates is request.literal is request.spanish_pair is None
+    current = grant()
+    await native.transcribe(worker, signal(), current)
+    assert current.literal == LITERAL and current.spanish_pair == PAIR

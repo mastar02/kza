@@ -82,7 +82,8 @@ async def run(fakes, export, patch, *, enabled, stall=0, interrupt=None, literal
     fakes.review.hook = lambda: clock.spend("decode", 9000)
 
     def wake(pcm, rate=10, *, stop):
-        clock.spend(rate, {10: 400, 11: 500, 12: 550}[rate])
+        # Exercise the actual interrupt in the new late-loading order too.
+        clock.spend(rate, 100 if interrupt else {10: 400, 11: 500, 12: 550}[rate])
         return lane.native.BASE if rate == 10 else (0.5, 1)
 
     def wn9(phase, stop, pcm=None):
@@ -148,6 +149,6 @@ async def test_no_new_native_work_when_setup_outlives_rpc(
     clock, result = await run(
         fakes, export, monkeypatch, enabled=enabled, interrupt=(phase, action), literal=literal
     )
+    assert clock.revoked if action == "revoke" else not clock.time_remaining()
     assert not clock.late_starts
-    if clock.revoked or not clock.time_remaining():
-        assert result is None or not result.HasField("wake_replay")
+    assert result is None or not result.HasField("wake_replay")

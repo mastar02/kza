@@ -189,7 +189,7 @@ async def test_only_remaining_margin_after_both_rates(fakes, clock, cost, left, 
     lane = lane_with(fakes, read, after)
     pcm = np.zeros(N, np.float32)
     loop = threading.get_ident()
-    ticks = iter([9, 9, 9, left, left])
+    ticks = iter([18, 18, 9, 9, 9, left, left])
 
     def remaining():
         assert threading.get_ident() == loop
@@ -363,7 +363,7 @@ async def test_revoke_literal_during_native_call_and_isolate_next_grant(harness,
 @pytest.mark.parametrize("left", [0.0, 0.05, 0.1, 0.2])
 async def test_rpc_expiry_after_optional_measurement(fakes, clock, left):
     lane = lane_with(fakes, lambda x, **kw: LiteralReading(N, 2, 3))
-    remaining = iter([9, 9, 9, 9, left])
+    remaining = iter([18, 18, 9, 9, 9, 9, left])
     req = grant(lambda: next(remaining))
     try:
         result = await native.transcribe(lane, np.zeros(N, np.float32), req)

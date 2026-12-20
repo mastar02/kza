@@ -56,7 +56,10 @@ async def test_review_preserves_text_and_bounds_optional_replay(
     lane = review.ReviewWhisper(fakes.review, SimpleNamespace(evaluate=replay))
     runtime = SimpleNamespace(config=SimpleNamespace(max_audio_seconds=12), review=lane)
     context = SimpleNamespace(
-        done=lambda: state == "done", cancelled=lambda: state == "cancelled", time_remaining=lambda: remaining
+        # Cancellation during a completed decode still suppresses replay.
+        done=lambda: clock.ns > start and state == "done",
+        cancelled=lambda: clock.ns > start and state == "cancelled",
+        time_remaining=lambda: remaining,
     )
     request = ml_pb2.TranscribeRequest(pcm_f32le=pcm(0.1), sample_rate=16_000, mode=ml_pb2.STT_MODE_REVIEW)
     caplog.set_level("INFO", logger="nexa_ml.server")
