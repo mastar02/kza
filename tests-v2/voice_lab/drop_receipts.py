@@ -2,7 +2,8 @@
 
 Supply stderr alone or the complete, uncoloured libtest --nocapture stream
 (stdout and stderr merged). The caller binds the log, build and events to the
-same process. Align before reversing or folding twin positions. Ordinals restart
+same process. Only the launcher can establish identity for raw stderr or a
+terse stream without the test name. Align before folding twins. Ordinals restart
 at one per invocation. No ordinal, label or diagnostic can authorize a command.
 """
 
@@ -99,8 +100,8 @@ def _lines(log, n):
             else:
                 require(lines[-2:] == [_START + b"ok", b""], "ft104_runner")
                 lines = lines[:-2]
-            if _SLOW in lines:
-                lines.remove(_SLOW)
+        if _SLOW in lines:
+            lines.remove(_SLOW)
     require(len(lines) == n, "ft104_lines")
     return lines
 

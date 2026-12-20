@@ -56,6 +56,7 @@ def test_native_vocabulary_and_repeated_pairs_keep_order():
     [
         ONE + NEXT,
         SERIAL,
+        SERIAL.replace(NEXT, SLOW + NEXT),
         PARALLEL,
         PARALLEL.replace(NEXT, SLOW + NEXT),
         HEADER + ONE + NEXT + b".\n" + SUMMARY,
@@ -100,6 +101,9 @@ def test_plain_stderr_or_complete_nocapture_output(log):
         SERIAL.replace(SUMMARY, b""),
         SERIAL[:-1],
         SERIAL + b"extra\n",
+        SERIAL.replace(NEXT, SLOW + SLOW + NEXT),
+        HEADER + ONE + SLOW + SLOW + NEXT + b".\n" + SUMMARY,
+        HEADER + ONE + NEXT + b"F\n" + SUMMARY,
         PARALLEL.replace(NEXT, SLOW + SLOW + NEXT),
         PARALLEL.replace(PREFIX, b"test unrelated ... "),
         PARALLEL.replace(NEXT, SLOW.replace(b"60", b"55") + NEXT),
@@ -128,6 +132,20 @@ def test_duplicate_missing_reordered_truncated_or_interleaved(log):
 def test_event_dropped_must_be_bounded_integer(event):
     with pytest.raises(Invalid, match="^ft104_event$"):
         lab.parse(ONE, [event])
+
+
+@pytest.mark.parametrize(
+    "item",
+    [None, {"stage": [], "cause": WORK[1]}, {"stage": WORK[0], "cause": {}}],
+)
+def test_malformed_single_pair_reaches_pair_check(item):
+    log = (
+        b"FT104 "
+        + json.dumps(dict(ordinal=1, dropped=1, drops=[item])).encode()
+        + b"\n"
+    )
+    with pytest.raises(Invalid, match="^ft104_pair$"):
+        lab.parse(log, [{"dropped": 1}])
 
 
 @pytest.mark.parametrize("event", [[], None, tuple(EVENTS), EVENTS * 769])
