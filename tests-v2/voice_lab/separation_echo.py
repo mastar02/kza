@@ -1,11 +1,13 @@
 """SS120-E. Replay the first synthetic BA1 publication per arm in the FT63 double.
 
 The caller authenticates clips (including start, shadow_ms and the fact that
-each is first), CT2 reads and stored files. The FT63 wire binds sample count
-but carries neither offset nor verifier latency. Single-room source and both
-ages are fixed experimental conditions, not evidence of real timing. An
-unpublished position has no trial. A missing retry stays missing. Scores are
-FT63-J observations, without claims of coverage, permission or physical action.
+each is first), CT2 reads and stored files. FT63 binds the ordered case and
+payload bytes within each batch. It omits arm, direction, start and verifier
+latency. Identical payloads need external file seals to distinguish receipts.
+Single-room source and both ages are fixed experimental conditions, not
+evidence of real timing. An unpublished position has no trial. A missing
+retry stays missing. Scores are FT63-J observations, without claims of
+coverage, permission or physical action.
 """
 
 from bridge_proof_inputs import CLIP, FRAME
@@ -25,14 +27,29 @@ _AGE_MS = 240
 
 def _payload(case, clip, read):
     require(type(clip) is dict and clip.keys() == CLIP, "ss120e_clip")
+    # Validate the raw fields before JSON encoding for the FT63 key. The
+    # authenticated BA1 matrix supplies the case. FT63 rechecks the full wire.
+    require(
+        type(clip["kind"]) is int
+        and clip["kind"] in (1, 5)
+        and type(clip["solo"]) is type(clip["leading_speech_cut"]) is bool
+        and type(clip["shadow"]) is type(clip["command_tail"]) is str,
+        "ft63j_input",
+    )
     start, end = clip["start"], clip["end"]
+    # SharedShadow::resolve rejects blank verifier output. Elapsed whole
+    # milliseconds are a u32 clock reading, independent of sample count.
     require(
         type(start) is type(end) is int
         and 0 <= start < end <= case["samples"]
         and start % FRAME == 0
         and type(clip["shadow_ms"]) is int
         and 0 <= clip["shadow_ms"] < 2**32
-        and (clip["kind"] == 5 or (clip["shadow"] == "" and not clip["shadow_ms"])),
+        and (
+            bool(clip["shadow"].strip())
+            if clip["kind"] == 5
+            else clip["shadow"] == "" and clip["shadow_ms"] == 0
+        ),
         "ss120e_capture",
     )
     # boundary_trace._capture allows one partial frame at the 5 s cap.
