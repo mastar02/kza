@@ -20,7 +20,10 @@ pub(super) enum Condition {
 #[derive(Clone, Copy)]
 pub(super) enum Readers<'a> {
     Serial(&'a [Wake]),
-    Scoped(&'a [Wake]),
+    Scoped {
+        readers: &'a [Wake],
+        vad_checks: usize,
+    },
 }
 
 #[derive(Default)]
@@ -68,7 +71,7 @@ impl Trial {
     }
 }
 
-fn observer(
+pub(super) fn observer(
     study: &Study,
     indices: [usize; 2],
     extra: Option<Wake>,
@@ -86,40 +89,57 @@ fn observer(
     let vad = study.vad.clone();
     Arc::new(move |pcm, valid| {
         let mut trace = record.try_lock().unwrap();
-        let index = trace.vad.len();
+        if scoped && (trace.stopped || !valid()) {
+            trace.stopped = true;
+            return None;
+        }
+        let index = if scoped {
+            trace.scoped.len()
+        } else {
+            trace.vad.len()
+        };
         assert!(index < expected.len(), "unexpected third callback");
         let (pin, voice, wake) = &expected[index];
         assert!(digest(&SHA256, pcm).as_ref() == pin.as_ref());
         let busy = load.active.fetch_add(1, SeqCst) + 1;
         load.peak.fetch_max(busy, SeqCst);
-        let decision = if scoped && let Some(lock) = &extra {
-            let read = parallel::measure(pcm, valid, vad.as_ref(), lock);
-            trace.vad.push(read.timing.vad);
-            trace.oww.push(read.timing.wake);
+        if scoped {
+            assert!(busy <= 4, "too many scoped observers");
+            let read = parallel::measure(pcm, valid, vad.as_ref(), extra.as_ref().unwrap());
+            load.active.fetch_sub(1, SeqCst);
+            let Some(read) = read else {
+                trace.stopped = true;
+                return None;
+            };
+            trace.vad.extend(read.timing.vad);
+            trace.oww.extend(read.timing.wake);
             trace.scoped.push(read.timing);
-            trace.stopped |= read.stopped;
+            // Retain timing for attempts, never tentative evidence after
+            // revocation between the scope's check and observer return.
+            if read.stopped || !valid() {
+                trace.stopped = true;
+                return None;
+            }
             trace.voice[index] = read.voice;
             trace.mismatch |= read.voice.is_some_and(|bit| bit != *voice);
             trace.mismatch |= read.scores.as_ref().is_some_and(|v| v != wake);
             trace.wake[index] = read.scores.as_ref().map(crossed);
-            read.voice
-        } else {
+            return read.voice;
+        }
+        let begin = Instant::now();
+        let decision = vad(pcm, valid);
+        trace.vad.push(begin.elapsed());
+        trace.mismatch |= decision.is_some_and(|bit| bit != *voice);
+        trace.voice[index] = decision;
+        // Charge OWW here, before dropping this side's existing plaintext.
+        // This can delay even peer credit. Measure losses against Silero alone.
+        if let Some(lock) = extra.as_ref().filter(|_| decision.is_some() && valid()) {
             let begin = Instant::now();
-            let decision = vad(pcm, valid);
-            trace.vad.push(begin.elapsed());
-            trace.mismatch |= decision.is_some_and(|bit| bit != *voice);
-            trace.voice[index] = decision;
-            // Charge OWW here, before dropping this side's existing plaintext.
-            // This can delay even peer credit. Measure losses against Silero alone.
-            if let Some(lock) = extra.as_ref().filter(|_| decision.is_some() && valid()) {
-                let begin = Instant::now();
-                let result = cold(lock.try_lock().unwrap().as_mut(), pcm, valid);
-                trace.oww.push(begin.elapsed());
-                trace.mismatch |= result.as_ref().is_some_and(|v| v != wake);
-                trace.wake[index] = result.as_ref().map(crossed);
-            }
-            decision
-        };
+            let result = cold(lock.try_lock().unwrap().as_mut(), pcm, valid);
+            trace.oww.push(begin.elapsed());
+            trace.mismatch |= result.as_ref().is_some_and(|v| v != wake);
+            trace.wake[index] = result.as_ref().map(crossed);
+        }
         load.active.fetch_sub(1, SeqCst);
         trace.stopped |= !valid();
         decision
@@ -276,9 +296,9 @@ pub(super) async fn batch<const R: usize>(
     assert!(matches!(R, 1 | 4));
     let n = study.span(case == Condition::Levels);
     assert!(offset < n && n >= R, "invalid batch extent");
-    let scoped = matches!(engines, Some(Readers::Scoped(_)));
+    let scoped = matches!(engines, Some(Readers::Scoped { .. }));
     let engines = engines.map(|pass| match pass {
-        Readers::Serial(readers) | Readers::Scoped(readers) => readers,
+        Readers::Serial(readers) | Readers::Scoped { readers, .. } => readers,
     });
     if let Some(readers) = engines {
         assert!(readers.len() >= R, "missing reader");
@@ -305,6 +325,7 @@ pub(super) async fn batch<const R: usize>(
                 let close = CloseDuringWake {
                     engine,
                     room: input._room.clone(),
+                    scoped,
                     frames: 0,
                 };
                 let reader: Wake = Arc::new(Mutex::new(Box::new(close)));
@@ -351,6 +372,7 @@ pub(super) async fn batch<const R: usize>(
 struct CloseDuringWake {
     engine: Wake,
     room: watch::Sender<bool>,
+    scoped: bool,
     frames: usize,
 }
 
@@ -360,6 +382,9 @@ impl WakeEngine for CloseDuringWake {
     }
 
     fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        if self.scoped {
+            assert!(self.frames < FRAMES + 16, "wake read after withdrawal");
+        }
         self.frames += 1;
         let result = self.engine.try_lock().unwrap().wake_score(samples);
         if self.frames == FRAMES + 16 {
@@ -374,7 +399,7 @@ pub(super) async fn controls(study: &Arc<Study>, engines: &[Wake]) -> serde_json
 }
 
 pub(super) async fn controls_with(study: &Arc<Study>, engines: Readers<'_>) -> serde_json::Value {
-    let scoped = matches!(engines, Readers::Scoped(_));
+    let scoped = matches!(engines, Readers::Scoped { .. });
     let mut rows = serde_json::Map::new();
     for (name, case, calls) in [
         ("no_peer", Condition::NoPeer, 0),
@@ -395,7 +420,15 @@ pub(super) async fn controls_with(study: &Arc<Study>, engines: Readers<'_>) -> s
         assert_eq!(row.trace.stopped, closed);
         assert!(!row.trace.mismatch);
         assert_eq!(row.elapsed >= LIMIT, expired);
-        assert_eq!(row.trace.vad.len(), calls);
+        let mut expected_vad = calls;
+        if scoped && closed {
+            // The active OWW callback closes the real gate in frame 16.
+            // It must abort inside cold, even if Silero already finished.
+            let active = row.trace.scoped[1];
+            assert!(!active.scores_returned);
+            expected_vad -= usize::from(active.vad.is_none());
+        }
+        assert_eq!(row.trace.vad.len(), expected_vad);
         assert_eq!(row.trace.oww.len(), calls);
         // In HF123 the active voice and wake may finish in either order.
         // Revocation inside wake invalidates both tentative active results.

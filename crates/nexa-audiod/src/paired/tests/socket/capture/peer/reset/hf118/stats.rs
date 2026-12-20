@@ -142,7 +142,7 @@ pub(super) async fn compare_with<const R: usize>(
     case: Condition,
     count: usize,
 ) -> Value {
-    let scoped = matches!(engines, Readers::Scoped(_));
+    let scoped = matches!(engines, Readers::Scoped { .. });
     let mut calls = Vec::new();
     assert!(matches!(case, Condition::Identity | Condition::Levels));
     let levels = case == Condition::Levels;
@@ -166,8 +166,6 @@ pub(super) async fn compare_with<const R: usize>(
             for trial in &arms[arm] {
                 stats[arm].add(trial, extra, levels);
                 if scoped && extra {
-                    assert_eq!(trial.trace.scoped.len(), trial.trace.vad.len());
-                    assert_eq!(trial.trace.scoped.len(), trial.trace.oww.len());
                     calls.extend_from_slice(&trial.trace.scoped);
                 }
             }
@@ -184,20 +182,8 @@ pub(super) async fn compare_with<const R: usize>(
     assert!(exposures[count..].iter().all(|&n| n == 0));
     let base = stats[0].report(R, false, levels);
     let mut extra = stats[1].report(R, true, levels);
-    if scoped {
-        let mut wall: Vec<_> = calls.iter().map(|c| c.wall).collect();
-        let mut overlap: Vec<_> = calls.iter().map(|c| c.overlap).collect();
-        // Elapsed overlap includes checks and scheduler waits. It does not
-        // prove simultaneous execution of model kernels on separate cores.
-        extra["scoped"] = json!({
-            "callbacks":calls.len(),
-            "overlapping":overlap.iter().filter(|d| !d.is_zero()).count(),
-            "vad_returned":calls.iter().filter(|c| c.voice_returned).count(),
-            "wake_returned":calls.iter().filter(|c| c.scores_returned).count(),
-            "both_returned":calls.iter().filter(|c| c.voice_returned && c.scores_returned).count(),
-            "relayed_checks":calls.iter().map(|c| c.checks).sum::<usize>(),
-            "wall_us":percentiles(&mut wall), "overlap_us":percentiles(&mut overlap),
-        });
+    if let Readers::Scoped { vad_checks, .. } = engines {
+        finish_scope(&mut extra, &calls, 2 * R * count, vad_checks);
     }
     json!({
         "rooms":R,"windows":count,"asymmetric":levels,
@@ -205,6 +191,93 @@ pub(super) async fn compare_with<const R: usize>(
         "pass":base["pass"]==true && extra["pass"]==true,
         "baseline":base, "with_wake":extra,
     })
+}
+
+// Two sides are scheduled per opportunity. One callback may be lost before
+// its scope opens. Within a scope, count calls only after the reader passes
+// its handoff check, and raw returns even when final validation vetoes them.
+// Keep the timing budget on the joined worker, including both sides.
+fn finish_scope(extra: &mut Value, calls: &[parallel::Timing], expected: usize, vad_checks: usize) {
+    // Both handoffs plus the declared VAD contract and the cold OWW checks
+    // before reset, around each frame and after the final reset.
+    let checks = 2 + vad_checks + 2 + 2 * FRAMES;
+    let mut wall: Vec<_> = calls.iter().map(|c| c.wall).collect();
+    let mut overlap: Vec<_> = calls.iter().map(|c| c.overlap).collect();
+    // Elapsed overlap includes checks and scheduler waits. It does not
+    // prove simultaneous execution of model kernels on separate cores.
+    let overlapping = overlap.iter().filter(|d| !d.is_zero()).count();
+    let complete = calls.len() == expected
+        && overlapping > 0
+        && extra["vad_calls"] == expected
+        && extra["wake_calls"] == expected
+        && calls.iter().all(|c| {
+            c.voice_returned
+                && c.scores_returned
+                && c.checks == checks
+                && c.vad
+                    .zip(c.wake)
+                    .is_some_and(|(v, w)| c.overlap <= v.min(w) && c.wall >= v.max(w))
+        });
+    extra["pass"] = json!(complete && extra["pass"] == true);
+    extra["scoped"] = json!({
+        "callbacks":calls.len(),
+        "overlapping":overlapping,
+        "vad_returned":calls.iter().filter(|c| c.voice_returned).count(),
+        "wake_returned":calls.iter().filter(|c| c.scores_returned).count(),
+        "both_returned":calls.iter().filter(|c| c.voice_returned && c.scores_returned).count(),
+        "relayed_checks":calls.iter().map(|c| c.checks).sum::<usize>(),
+        "wall_us":percentiles(&mut wall), "overlap_us":percentiles(&mut overlap),
+    });
+}
+
+#[test]
+fn hf123_requires_complete_calls_and_some_measured_overlap() {
+    let t = Duration::from_micros(10);
+    let good = parallel::Timing {
+        vad: Some(t),
+        wake: Some(t),
+        wall: t,
+        overlap: t,
+        checks: 55,
+        voice_returned: true,
+        scores_returned: true,
+    };
+    let accepts = |calls: &[parallel::Timing], n: usize, before: bool| {
+        let mut extra = json!({"pass":before,"vad_calls":n,"wake_calls":2});
+        finish_scope(&mut extra, calls, 2, 1);
+        extra["pass"] == true
+    };
+    let serial = parallel::Timing {
+        overlap: Duration::ZERO,
+        wall: t * 2,
+        ..good
+    };
+    assert!(accepts(&[good, serial], 2, true));
+    assert!(!accepts(&[good, good], 1, true));
+    assert!(!accepts(&[good, good], 2, false));
+    assert!(!accepts(&[serial, serial], 2, true));
+    assert!(!accepts(&[], 2, true));
+    assert!(!accepts(&[good], 2, true));
+    for bad in [
+        parallel::Timing { checks: 54, ..good },
+        parallel::Timing { checks: 56, ..good },
+        parallel::Timing { vad: None, ..good },
+        parallel::Timing { wake: None, ..good },
+        parallel::Timing {
+            voice_returned: false,
+            ..good
+        },
+        parallel::Timing {
+            scores_returned: false,
+            ..good
+        },
+        parallel::Timing {
+            overlap: t * 2,
+            ..good
+        },
+    ] {
+        assert!(!accepts(&[good, bad], 2, true));
+    }
 }
 
 fn credited() -> Trial {

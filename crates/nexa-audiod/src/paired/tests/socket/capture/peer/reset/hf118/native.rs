@@ -76,7 +76,12 @@ async fn measure(scoped: bool) -> Result<(), Box<dyn std::error::Error>> {
     }
     assert!(primary() == path);
     let readers = if scoped {
-        Readers::Scoped(&engines)
+        // Assess checks around opening the session and each of the 62
+        // complete Silero chunks, then once at the end of the lease.
+        Readers::Scoped {
+            readers: &engines,
+            vad_checks: 2 + 2 * 62 + 1,
+        }
     } else {
         Readers::Serial(&engines)
     };
