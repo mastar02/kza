@@ -7,6 +7,7 @@ mod rw16;
 mod rw17;
 mod rw19;
 mod rw21;
+mod rw22;
 mod rw4;
 pub(in crate::pipeline::review) mod rw5;
 pub(in crate::pipeline::review) mod rw7;
@@ -32,6 +33,7 @@ const ROOMS: [&str; 4] = ["living", "hall", "cocina", "escritorio"];
 const STAGES: [&str; 4] = ["padding", "second", "cpu", "signal"];
 const CPU: usize = 2;
 const DIRECT: &str = "command";
+const FOLLOW: &str = "follow_up";
 const CUT: &str = "incomplete";
 const TALK: &str = "conversation";
 
@@ -143,6 +145,7 @@ impl MlClient for Lane {
             request.mode() == nexa_proto::v1::SttMode::SignalTrial
         );
         let samples = pcm.len() / 4;
+        let recipe = request.spanish_pair_recipe;
         drop(pcm);
         drop(request);
         let mut matches = self
@@ -153,15 +156,15 @@ impl MlClient for Lane {
         let row = matches.next().unwrap().0;
         assert!(matches.next().is_none());
         let start = Instant::now();
-        let due = start
-            + Duration::from_millis(rw21::cost(self.cost[stage], stage, self.clips[row].kind));
-        let (busy, slot) = {
+        let base = rw21::cost(self.cost[stage], stage, self.clips[row].kind);
+        let (busy, due, slot) = {
             let mut calls = self.calls.lock().unwrap();
             let busy = self.residual
                 && stage == CPU
                 && calls
                     .iter()
                     .any(|c| c.stage == CPU && c.result == "dropped" && c.due > start);
+            let due = start + Duration::from_millis(base + rw22::extra(recipe, busy));
             calls.push(Call {
                 row,
                 stage,
@@ -170,7 +173,7 @@ impl MlClient for Lane {
                 end: start,
                 result: "running",
             });
-            (busy, calls.len() - 1)
+            (busy, due, calls.len() - 1)
         };
         let mut guard = Running {
             lane: self,
@@ -311,12 +314,18 @@ fn admit(brain: &Brain, session: &mut Session, grant: &ReviewGrant, i: usize, cl
         sample_rate: 16_000,
         audio_start_bound_unix_ms: now - clip.ms,
         captured_at_unix_ms: now - clip.ms + 80,
-        kind: if clip.kind == DIRECT {
-            UtteranceKind::Command
-        } else {
-            UtteranceKind::Ambient
+        kind: match clip.kind {
+            DIRECT => UtteranceKind::Command,
+            FOLLOW => UtteranceKind::FollowUp,
+            TALK => UtteranceKind::Ambient,
+            _ => unreachable!(),
         }
         .into(),
+        follow_up_of: if clip.kind == FOLLOW {
+            utterance_id(i - 1)
+        } else {
+            String::new()
+        },
         speech_ratio: 1.0,
         pcm_f32le: 0.0625_f32.to_le_bytes().repeat(samples),
         channels: Some(v1::ChannelComparison {
@@ -331,9 +340,13 @@ fn admit(brain: &Brain, session: &mut Session, grant: &ReviewGrant, i: usize, cl
         }),
         ..Default::default()
     };
-    if clip.kind == DIRECT {
+    if matches!(clip.kind, DIRECT | FOLLOW) {
         review.attempt(&u, now);
         review.activity();
+        if clip.kind == FOLLOW {
+            review.annotate(&u, "ensayo", false, now);
+            return;
+        }
         review.retain(&u, "ensayo", now);
         review.annotate(&u, "ensayo", true, now);
         let fetch = session.next().now_or_never().unwrap().unwrap();
