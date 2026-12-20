@@ -173,7 +173,7 @@ FLOOR = "paired/incomplete/coverage/floor.rs"
 PEER = "paired/incomplete/coverage/peer.rs"
 WATCHDOG = "signal_watchdog.rs"
 RING = "ring.rs"
-# SHA-256 of the 63 path-to-digest entries from each Git tree, independent
+# SHA-256 of the 63 or 64 path-to-digest entries per Git tree, independent
 # of the reader's allowlist. These certify provenance, not verifier timing.
 GIT_INVENTORIES = {
     "c58e75da": "c3aaf42c8d3841ac36ee00632b66bf584a4d49a989a7ca0b105bbbb1f3cd93f4",
@@ -182,9 +182,16 @@ GIT_INVENTORIES = {
     "48f28265": "9caf9ca9ff4cb5b2dadd054e51eac6d634679f53b0d3897ec92017f71cdadcef",
     "55ce9ca6": "4f71c0d8bcef4e5ada4556ed1cae9ccae6b42b740dea8b97a3b8a14a71fe14ad",
     "63c5fcc7": "290ebdf3d41d10677a807300051dcf64b1fe2f2544c32bd13be4ae534c99b412",
+    "539596fa": "2ca12ef68a6ce083fe59118b5ba0208594197602e732d9a8b7536d35b1e7b01f",
 }
 HF84_ARBITER = "2d16295d2b0407c67b6d8f061abbad05d08fb71fa0972745cc730e2eea41def6"
 VF107_RUNTIME = "846e46fc3ae6ebaa2c873e19cecde8b1cf00da200c0da4af734951a28399217d"
+HANDOFF = "runtime/primary_handoff_tests.rs"
+HANDOFF_DIR = "runtime/primary_handoff_tests"
+HF128 = "runtime/primary_handoff_tests/hf128.rs"
+BEFORE_HF135 = {
+    HANDOFF: "def1d5170252a290d40c9e6b198319f217e921f2868a712f5d8b7ff2da9a9dd1",
+}
 # Git 55ce9ca6 through 349cb422 share all 63 inputs before VF107.
 BEFORE_VF107 = {
     "runtime.rs": "994c665295fe3c69825a4237741ede872fc488651cfac12c610280f414bc3321",
@@ -478,7 +485,8 @@ def _references():
             yield "185c6e60", BEFORE_HF81, (*after_cut, *ML_INPUTS)
             yield "48f28265", BEFORE_HF84, (*after_cut, *ML_INPUTS)
             yield "55ce9ca6", BEFORE_VF107, (*after_cut, *ML_INPUTS)
-            yield "63c5fcc7", {}, (*after_cut, *ML_INPUTS)
+            yield "63c5fcc7", BEFORE_HF135, (*after_cut, *ML_INPUTS)
+            yield "539596fa", {}, (*after_cut, *ML_INPUTS, HF128)
 
 
 def _key(name):
@@ -497,7 +505,12 @@ def _view(monkeypatch, overlay):
     absent = set()
     if overlay == HF25:
         absent.update(root / _key(name) for name in NEW_MODULES)
-        exists, regular = Path.exists, Path.is_file
+    if overlay not in ({}, LEGACY_PROTO):
+        pins[root / _key(HANDOFF)] = BEFORE_HF135[HANDOFF]
+        absent.update(root / _key(name) for name in (HANDOFF_DIR, HF128))
+    if absent:
+        exists, regular, directory = Path.exists, Path.is_file, Path.is_dir
+        monkeypatch.setattr(Path, "is_dir", lambda p: p not in absent and directory(p))
         monkeypatch.setattr(Path, "exists", lambda p: p not in absent and exists(p))
         monkeypatch.setattr(Path, "is_file", lambda p: p not in absent and regular(p))
     return pins, absent
@@ -507,7 +520,7 @@ def _full_signature(info):
     inventory = {
         k: v for k, v in info.items() if k.startswith("crates/") or k in HF5_DOCUMENTS
     }
-    assert len(inventory) == 63
+    assert len(inventory) == 63 + int(_key(HF128) in inventory)
     return sha(encode(inventory))
 
 
@@ -598,6 +611,7 @@ def test_new_floor_requires_all_the_paired_s16_sources(
             "48f28265",
             "55ce9ca6",
             "63c5fcc7",
+            "539596fa",
         )
         for name in (
             *CORE,
@@ -650,6 +664,7 @@ def test_original_cap_cannot_take_just_one_new_dependency(monkeypatch, name):
         BEFORE_HF81 | LEGACY_PROTO,
         BEFORE_HF84 | LEGACY_PROTO,
         BEFORE_VF107 | LEGACY_PROTO,
+        BEFORE_HF135 | LEGACY_PROTO,
         LEGACY_PROTO,
     ],
     ids=[
@@ -660,6 +675,7 @@ def test_original_cap_cannot_take_just_one_new_dependency(monkeypatch, name):
         "48f28265",
         "55ce9ca6",
         "63c5fcc7",
+        "539596fa",
     ],
 )
 @pytest.mark.parametrize(
@@ -691,7 +707,17 @@ def test_only_matching_proto_trees_belong_to_each_runtime(
 
 @pytest.mark.parametrize(
     "overlay",
-    [HF25, HF31, BEFORE_HF65, BEFORE_HF76, BEFORE_HF81, BEFORE_HF84, BEFORE_VF107, {}],
+    [
+        HF25,
+        HF31,
+        BEFORE_HF65,
+        BEFORE_HF76,
+        BEFORE_HF81,
+        BEFORE_HF84,
+        BEFORE_VF107,
+        BEFORE_HF135,
+        {},
+    ],
     ids=[
         "090db91b",
         "27786c1b",
@@ -701,6 +727,7 @@ def test_only_matching_proto_trees_belong_to_each_runtime(
         "48f28265",
         "55ce9ca6",
         "63c5fcc7",
+        "539596fa",
     ],
 )
 @pytest.mark.parametrize(
@@ -817,9 +844,68 @@ def test_rejected_verifier_revisions_match_their_git_trees(
 ):
     monkeypatch.setattr(hf, "_source", dict)
     # Both unapproved Git trees differ from 63c5fcc7 only in this file.
+    pins, _ = _view(monkeypatch, BEFORE_HF135)
     info = study._source()["hf6"]
     assert _full_signature(info | {_key("runtime.rs"): runtime}) == signature
-    _view(monkeypatch, {"runtime.rs": runtime})
+    pins[study.exp.ROOT / _key("runtime.rs")] = runtime
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+
+
+@pytest.mark.parametrize("parent", ("original", "hf128"))
+@pytest.mark.parametrize("child", ("absent", "c00130aa", "final"))
+def test_handoff_parent_and_child_are_atomic(monkeypatch, parent, child):
+    monkeypatch.setattr(hf, "_source", dict)
+    root = study.exp.ROOT
+    final = study._source()["hf6"]
+    draft = "00aaaa0c1769f4d3c19e5cbdebef0ca08c4743220258b23ff8522e0834b7544e"
+    assert _full_signature(final | {_key(HF128): draft}) == (
+        "50ab303e388e2bf37abb72da4f22d581c4f280a271a71f4238986623e7025450"
+    )
+    pins, absent = _view(monkeypatch, BEFORE_HF135)
+    if parent == "hf128":
+        del pins[root / _key(HANDOFF)]
+    if child != "absent":
+        absent.difference_update(root / _key(n) for n in (HANDOFF_DIR, HF128))
+    if child == "c00130aa":
+        pins[root / _key(HF128)] = draft
+    valid = {("original", "absent"): "63c5fcc7", ("hf128", "final"): "539596fa"}
+    if ref := valid.get((parent, child)):
+        assert _full_signature(study._source()["hf6"]) == GIT_INVENTORIES[ref]
+    else:
+        with pytest.raises(Invalid, match="hf6_raw"):
+            study._source()
+
+
+@pytest.mark.parametrize("mutation", ("link", "extra", "empty", "file"))
+def test_handoff_module_tree_is_closed(monkeypatch, mutation):
+    monkeypatch.setattr(hf, "_source", dict)
+    folder = study.exp.ROOT / _key(HANDOFF_DIR)
+    if mutation in ("link", "file"):
+        method = "is_symlink" if mutation == "link" else "is_dir"
+        original = getattr(Path, method)
+        monkeypatch.setattr(
+            Path, method, lambda p: mutation == "link" if p == folder else original(p)
+        )
+    else:
+        original = Path.iterdir
+        children = (
+            [*original(folder), folder / "unexpected.rs"] if mutation == "extra" else []
+        )
+        monkeypatch.setattr(
+            Path, "iterdir", lambda p: iter(children) if p == folder else original(p)
+        )
+    with pytest.raises(Invalid, match="hf6_raw"):
+        study._source()
+
+
+@pytest.mark.parametrize(
+    "overlay", [pytest.param(pins, id=ref) for ref, pins, _ in _references() if pins]
+)
+def test_unrelated_runtimes_reject_an_orphan_handoff_test(monkeypatch, overlay):
+    monkeypatch.setattr(hf, "_source", dict)
+    _, absent = _view(monkeypatch, overlay)
+    absent.difference_update(study.exp.ROOT / _key(n) for n in (HANDOFF_DIR, HF128))
     with pytest.raises(Invalid, match="hf6_raw"):
         study._source()
 
@@ -853,11 +939,17 @@ def test_cap_and_margin_match_independent_git_inventories(monkeypatch):
         assert sha(encode(inventory)) == signature
 
 
+@pytest.mark.parametrize(
+    "current,earlier", [("63c5fcc7", "55ce9ca6"), ("539596fa", "63c5fcc7")]
+)
 def test_cli_with_doubles_reuse_and_verified_without_engine(
-    request, monkeypatch, capsys
+    request, monkeypatch, capsys, current, earlier
 ):
     root = request.getfixturevalue("bank")
     _extend(root, monkeypatch)
+    views = {ref: overlay for ref, overlay, _ in _references()}
+    _view(monkeypatch, views[current])
+    prior_overlay = views[earlier]
     calls = Counter()
 
     def synthetic(_, pcm):
@@ -895,19 +987,24 @@ def test_cli_with_doubles_reuse_and_verified_without_engine(
         )
         assert summary["lost"] == 0
     # Produce a second receipt with the same synthetic input and peaks.
-    # Only the runtime digest in its HF6 inventory is allowed to differ.
+    # Only the inputs changed in the respective Git revision may differ.
     previous = root / "hf6-phase-previous"
     prior_args = [str(root), str(previous)]
     with monkeypatch.context() as prior:
-        _view(prior, BEFORE_VF107)
+        _view(prior, prior_overlay)
         assert study.main(prior_args) == 0
         prior_seal = capsys.readouterr().out.strip()
     prior_body = (previous / "report.json").read_bytes()
     assert seal != prior_seal == sha(prior_body)
     assert (previous / "peaks.f32le").read_bytes() == (out / "peaks.f32le").read_bytes()
-    assert _full_signature(report["source"]["hf6"]) == GIT_INVENTORIES["63c5fcc7"]
-    report["source"]["hf6"][_key("runtime.rs")] = BEFORE_VF107["runtime.rs"]
-    assert _full_signature(report["source"]["hf6"]) == GIT_INVENTORIES["55ce9ca6"]
+    inventory = report["source"]["hf6"]
+    assert _full_signature(inventory) == GIT_INVENTORIES[current]
+    if current == "539596fa":
+        del inventory[_key(HF128)]
+        inventory[_key(HANDOFF)] = BEFORE_HF135[HANDOFF]
+    else:
+        inventory[_key("runtime.rs")] = prior_overlay["runtime.rs"]
+    assert _full_signature(inventory) == GIT_INVENTORIES[earlier]
     assert prior_body == encode(report)
 
     monkeypatch.setattr(hf, "_engine", lambda *_: pytest.fail("unexpected model load"))
@@ -919,13 +1016,13 @@ def test_cli_with_doubles_reuse_and_verified_without_engine(
     assert study.main(prior_verify) == 2
     assert capsys.readouterr().out == "HF6-S rejected hf6_replay\n"
     with monkeypatch.context() as prior:
-        _view(prior, BEFORE_VF107)
+        _view(prior, prior_overlay)
         assert study.main(prior_verify) == 0
         assert capsys.readouterr().out == prior_seal + "\n"
         assert study.main(verify) == 2
         assert capsys.readouterr().out == "HF6-S rejected hf6_replay\n"
     # Even identical inputs, peaks and Git labels cannot transfer a report
-    # from VF107 to any prior inventory, even with the same Spanish wire.
+    # to any prior inventory, even with the same Spanish wire.
     for overlay in (
         HF25,
         HF31,
