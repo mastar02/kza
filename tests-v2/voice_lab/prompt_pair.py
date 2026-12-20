@@ -31,7 +31,8 @@ import prompt_reference as prompt
 # These pins bind receipts to builds verified outside this reader.
 CANDIDATES = {
     "96b0f0c69990ec072072ddc8bed7b7758a06dc02": "b3a81ae61537f0e5ba9a066c6505c0e88bf275177e554e86c6fe6a1a8c684aa7",
-    # LP134 and LP138 use the same PJ87 replies.
+    # The integrated .65 candidate, LP134 and LP138 use the same PJ87 replies.
+    "553d6dc3a9717a5e1351289b455dae7f23b57b74": "642f8c13760533da406254d088746ed0e9e47f43b55e9896fcde7265d7837226",
     "609683445f465518d669a9d0d10b3ac6b3207590": "b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd",
     "5a6aee49158b896b54dac5cdc4af841f3e0e1c26": "d44320dd0fb886aa513df37f720bb5f74e1502959d847bd8a4a5380810dc1687",
 }
