@@ -1,5 +1,6 @@
 """SS120-M. Invented BA1 manifests, first clips and sealed FT63-J replies."""
 
+from collections import UserString
 from copy import deepcopy
 
 import pytest
@@ -46,7 +47,7 @@ def _clip(key, arm):
     return c
 
 
-def _trial(cases, arm, order, key, clip):
+def _trial(cases, arm, order, key, clip, *, edit=None):
     c = cases[key]
     kind = clip["kind"]
     _, p, r = attempts._attempt({0: c}, c["goal"], c["initial"], kind)
@@ -125,6 +126,8 @@ def _trial(cases, arm, order, key, clip):
             read["no_speech_prob"] = -0.0
         if key == OFF[3]:
             r.update(reads_requested=2, missing_read=True)
+    if edit is not None:
+        edit(r)
     attempts._seal(c, p, r)
     return read, echo.verify(c, p, r)
 
@@ -389,6 +392,15 @@ def test_canonical_matrix_is_rebuilt(grid):
         (dict(rms=-1), "clip"),
         (dict(kind=5, score=0.5), "clip"),
         (dict(command_tail=CANARY), "clip"),
+        (dict(command_tail=None), "clip"),
+        (dict(command_tail=UserString("quiet")), "clip"),
+        (dict(leading_speech_cut=0), "clip"),
+        (dict(shadow_ms=1), "clip"),
+        (dict(kind=5, shadow_ms=-1), "clip"),
+        (dict(kind=5, shadow_ms=2**32), "clip"),
+        (dict(kind=5, shadow_ms=True), "clip"),
+        (dict(kind=5, shadow="x\x00"), "clip"),
+        (dict(kind=5, shadow="é" * 4097), "clip"),
         (dict(solo=1), "clip"),
         (dict(start=F + 1), "clip"),
         (dict(end=400 * F), "clip"),
@@ -473,3 +485,143 @@ def test_reject_inconsistent_receipts(grid, edit, why):
             {},
             scores["forward"]["native"][k] | edit,
         )
+
+
+def test_secondary_accepts_entire_uint32_clock_domain(grid):
+    cases, clips, _, _ = grid
+    k = OFF[0]
+    for ms in (0, 2**32 - 1):
+        metric._clip(cases[k], dict(clips["noisy"][k], shadow_ms=ms, shadow="é" * 4096))
+
+
+@pytest.mark.parametrize("source", ["non_utf8", "bad_type"])
+def test_malformed_inputs_are_opaque(grid, source, capsys):
+    cases, clips, passes, scores = grid
+    k = OFF[1]
+    if source == "non_utf8":
+        bad = dict(clips["native"][k], kind=5, shadow=CANARY + "\ud800")
+        clips = dict(clips, native=clips["native"] | {k: bad})
+    else:
+        cases = cases | {k: dict(cases[k], length_scale={CANARY})}
+    with pytest.raises(Invalid, match="^ss120m_inputs$"):
+        metric.report(cases, clips, passes, scores)
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(
+    "arm,key,edit",
+    [
+        ("native", WITHDRAW, dict(wrong_route=True)),
+        ("enhance", OFF[0], dict(wrong_route=True)),
+        ("enhance", OFF[0], dict(bad_gate=False)),
+        ("clean", NEGATIVE, dict(accidental=False)),
+        ("clean", OFF[4], dict(accidental=False)),
+    ],
+)
+def test_impossible_attempt_flags_fail_after_the_common_echo_checks(
+    grid, arm, key, edit
+):
+    cases, clips, passes, scores = grid
+    with pytest.raises(Invalid, match="^ss120m_outcome$"):
+        metric._score(
+            cases[key],
+            clips[arm][key],
+            passes["forward"][arm][key],
+            {},
+            scores["forward"][arm][key] | edit,
+        )
+
+
+def test_receipt_limit_is_the_original_echo_limit(grid):
+    cases, clips, _, _ = grid
+    key = OFF[1]
+    clip = clips["native"][key]
+
+    def repeat(n):
+        def edit(row):
+            row["posts"] *= n
+            row["receipts"] *= n
+
+        return _trial(cases, "native", "forward", key, clip, edit=edit)
+
+    read, row = repeat(127)
+    lex, _ = metric.words._score(
+        cases[key], read["text"], metric.transfer_score._formulas(cases.values())
+    )
+    accepted = metric._score(cases[key], clip, read, lex, row)
+    assert (
+        accepted["receipts"] == 127 and accepted["duplicate"] and accepted["accidental"]
+    )
+    with pytest.raises(Invalid, match="^ft63j_history$"):
+        repeat(128)
+    with pytest.raises(Invalid, match="^ss120m_outcome$"):
+        metric._score(cases[key], clip, read, lex, dict(row, receipts=128))
+
+
+def test_name_denominator_tracks_only_named_references_even_when_absent(grid):
+    cases, clips, passes, scores = grid
+    k = OFF[1]
+    col = metric._column(
+        cases,
+        metric.transfer_score._formulas(cases.values()),
+        {k: clips["native"][k]},
+        {k: passes["forward"]["native"][k]},
+        {k: scores["forward"]["native"][k]},
+    )
+    # BA1's 222 actual requests are named. Probe the missing-row rule directly
+    # with a bare reference, without relabelling a control in the public report.
+    assert sum(c["request"] and c["named"] for c in cases.values()) == 222
+    total, seen = metric._lexical(cases, [k, OFF[0], UNNAMED], col)
+    assert (
+        total["n"],
+        total["named_reference"],
+        total["initial_nexa_correct_pct"],
+    ) == (3, 2, 50)
+    assert seen["n"] == seen["named_reference"] == 1
+    assert seen["initial_nexa_correct_pct"] == 100
+
+
+def test_false_confirmation_changes_only_the_recorded_side_and_cannot_disappear(grid):
+    cases, clips, passes, scores = grid
+    k = OFF[1]
+    clip = clips["native"][k]
+    formulas = metric.transfer_score._formulas(cases.values())
+
+    def column(read, score):
+        return metric._column(cases, formulas, {k: clip}, {k: read}, {k: score})
+
+    base = column(passes["forward"]["native"][k], scores["forward"]["native"][k])
+    # The double actually turned the light off, but announced the opposite.
+    bad = column(
+        *_trial(
+            cases,
+            "native",
+            "forward",
+            k,
+            clip,
+            edit=lambda row: row.update(reply=metric.fj._REPLIES["on"]),
+        )
+    )
+    assert bad.flags[k]["effect"] and not bad.flags[k]["success"]
+    for left, right, side in ((base, bad, "gained"), (bad, base, "lost")):
+        delta = metric._paired([k], left, right)
+        assert (
+            delta["paired_deliveries"]
+            == delta["receipt_fields_changed"]["false_confirmation"]
+            == 1
+        )
+        assert delta["wire_changed"] == 0
+        assert delta[side]["false_confirmation"] == delta[side]["risky"] == 1
+    missing = bad.flags[k].copy()
+    del missing["false_confirmation"]
+    for broken in (
+        bad._replace(clips={}),
+        bad._replace(flags={}),
+        bad._replace(flags={k: missing}),
+        bad._replace(flags={k: dict(bad.flags[k], delivered=False)}),
+        bad._replace(flags={k: {}}),
+        bad._replace(flags={k: None}),
+    ):
+        for left, right in ((base, broken), (broken, base)):
+            with pytest.raises(Invalid, match="^ss120m_flags$"):
+                metric._paired([k], left, right)

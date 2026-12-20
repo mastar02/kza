@@ -8,10 +8,11 @@ The score.n denominator is delivered positions, including skipped turns.
 
 requests_delivered includes every delivered request. Empty and punctuation-only
 reads count as full word deletions. requests_all adds absent requests as full
-deletions, never as observed reads. Micro WER weights reference words, initial
-name and normalized exactness use requests, and verb_exact uses the F01-F07
-references of FT59. Omit percentages with zero denominator. These are scores
-of the supplied CT2 text whether or not the simulated turn consumed it.
+deletions, never as observed reads. Micro WER weights reference words. Normalized
+exactness uses all requests in the given denominator. Initial name accuracy
+uses named_reference only and verb_exact uses F01-F07 references from FT59.
+Omit percentages with zero denominator. The scores cover supplied CT2 text
+whether or not the simulated turn consumed it.
 
 An acoustic_false_positive is a publication on a reference without an initial
 name, even if the mix has another speaker. control_admitted includes named
@@ -75,6 +76,7 @@ def _clip(case, c):
         and c["start"] % FRAME == 0
         and c["kind"] in (1, 5)
         and type(c["solo"]) is type(c["leading_speech_cut"]) is bool
+        and type(c["command_tail"]) is str
         and c["command_tail"] in measure.TAIL_STATES
         and type(c["shadow"]) is str
         and len(c["shadow"].encode()) <= 8192
@@ -210,7 +212,7 @@ def _lexical(cases, ids, column):
     actual = Counter(dict.fromkeys(_LEXICAL, 0))
     absent = Counter()
     for k in ids:
-        if k in column.lexical:
+        if k in column.clips:
             row = column.lexical[k]
             actual.update({field: row[field] for field in _LEXICAL})
         else:
@@ -218,7 +220,7 @@ def _lexical(cases, ids, column):
             n = len(measure.words(case["text"]))
             absent.update(
                 n=1,
-                named_reference=1,
+                named_reference=int(case["named"]),
                 reference_words=n,
                 word_errors=n,
                 verb_reference=int(case["goal"] in words.lexical._GOALS),
@@ -242,14 +244,31 @@ def _lexical(cases, ids, column):
     return rates(total), rates(actual)
 
 
+def _paired_flags(column, key):
+    # Only the capture inventory establishes absence. A missing flag on a
+    # published trial must not silently turn into a zero in a paired delta.
+    published = key in column.clips
+    require(published == (key in column.flags), "ss120m_flags")
+    if not published:
+        return None
+    row = column.flags[key]
+    require(
+        type(row) is dict
+        and all(f in row for f in _PAIRED)
+        and row["delivered"] is True,
+        "ss120m_flags",
+    )
+    return row
+
+
 def _paired(keys, left, right):
     gained, lost = dict.fromkeys(_PAIRED, 0), dict.fromkeys(_PAIRED, 0)
     paired = text = words_changed = quality = only = score = either = 0
     changed = Counter()
     bounds = kind = 0
     for k in keys:
-        x, y = left.flags.get(k, {}), right.flags.get(k, {})
-        if x and y:
+        x, y = _paired_flags(left, k), _paired_flags(right, k)
+        if x is not None and y is not None:
             paired += 1
             a, b = left.wire[k], right.wire[k]
             lclip, rclip = left.clips[k], right.clips[k]
@@ -266,7 +285,7 @@ def _paired(keys, left, right):
             score += d
             either += d or a != b
         for flag in _PAIRED:
-            difference = y.get(flag, 0) - x.get(flag, 0)
+            difference = (0 if y is None else y[flag]) - (0 if x is None else x[flag])
             if difference:
                 (gained if difference > 0 else lost)[flag] += 1
     return dict(
