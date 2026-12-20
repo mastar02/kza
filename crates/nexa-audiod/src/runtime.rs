@@ -2702,7 +2702,14 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 && !onset.active();
             if !history.observe(
                 ambient_clock.frame,
-                queued_at.filter(|at| clear && *at <= now),
+                // A blocked inference can age an entire batch after W0.
+                // Its arrival is independent of any review subscription.
+                queued_at.filter(|at| {
+                    clear
+                        && now
+                            .checked_duration_since(*at)
+                            .is_some_and(|age| age <= FRAME_TIMEOUT)
+                }),
                 speech,
                 rms,
             ) && let Some((_, recording, _)) = &mut current
