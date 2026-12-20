@@ -319,6 +319,9 @@ mod tests {
     fn vf161_incomplete_or_multiply_quoted_levels_are_not_complete_withdrawals() {
         for text in [
             "¡Nexa! Por favor, ¡poné la luz al 40%, cancelá.",
+            "¡Nexa! ¡Poné la luz al 40%., cancelá.",
+            "¡Nexa! Por favor, ¡poné la luz al 40%., cancelá.",
+            "¡Nexa! Por favor, ¡poné la luz al 40%, porfa! Cancelá.",
             "¡Nexa! ¡Poné la luz al 40%, cancelá, por favor.",
             "¡Nexa! Por favor, poné la luz al 40%, por favor. Cancelá.",
             "¡Nexa! Por favor, ¡porfa, poné la luz al 40%! Cancelá.",
