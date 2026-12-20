@@ -499,6 +499,85 @@ async fn pol2_both_surfaces_preserve_infinitive_number_and_direction() -> Result
 }
 
 #[tokio::test]
+async fn vf106_light_off_still_needs_an_off_grant_and_an_unshared_group() -> Result {
+    verify_switch_policy(
+        "Nexa podrias apagar la luz",
+        "Nexa, ¿podrías apagar la luz?",
+        false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn vf106_two_readings_cannot_restore_a_missing_guard() -> Result {
+    let (mut h, ha, mut events) = lit_fixture().await?;
+    let unmarked = "Nexa podrias apagar la luz";
+    let ask = "Nexa, ¿cómo está la luz del escritorio, por favor?";
+    let status = "Nexa como esta la luz del escritorio por favor";
+    let short = "Nexa, ¿cómo está la luz del escritorio, porfa?";
+    for (i, (first, other)) in [(ask, status), (status, ask), (short, short)]
+        .into_iter()
+        .enumerate()
+    {
+        let id = format!("vf106-clear-question-{i}");
+        h.capture_clip(first, multi_rate_clip(&h, &id, other))
+            .await?;
+        let turn: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, &id).await?.payload_json)?;
+        assert_eq!(turn["admitted"], true, "{id} {turn}");
+        assert_eq!(turn["reason"], "verified_multi_rate_query");
+        assert_eq!(receive(&mut h.spoken).await?, "La luz está encendida.");
+        h.playback().await?;
+        h.clock.advance(12);
+    }
+    for (i, (a, b)) in [
+        (ask, status),
+        (status, ask),
+        (short, short),
+        ("Nexa, ¿podrías apagar la luz?", unmarked),
+        (unmarked, "Nexa, ¿podrías apagar la luz?"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for check in 0..4 {
+            let id = format!("vf106-gate-{i}-{check}");
+            let mut clip = multi_rate_clip(&h, &id, b);
+            match check {
+                0 => clip.wake_score = 0.5999,
+                1 => clip.ambiguous_source = true,
+                2 => clip.uncontested_wake = false,
+                _ => clip.leading_speech_cut = true,
+            }
+            h.capture_clip(a, clip).await?;
+            verify_turn(&mut events, &id, false).await?;
+        }
+    }
+    for (i, (a, b)) in [
+        (ask, "Nexa, cómo está la luz del escritorio. Por favor."),
+        (status, "Nexa, «cómo está la luz del escritorio por favor»"),
+        (short, "Nexa como esta la luz del living porfa"),
+        (short, "Nexa como esta la luz del escritorio porfa porfa"),
+        (unmarked, "Nexa, ¿podrías prender la luz?"),
+        (unmarked, "Nexa podrias apagar las luces"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (side, (first, other)) in [(a, b), (b, a)].into_iter().enumerate() {
+            let id = format!("vf106-mixed-{i}-{side}");
+            h.capture_clip(first, multi_rate_clip(&h, &id, other))
+                .await?;
+            verify_turn(&mut events, &id, false).await?;
+        }
+    }
+    verify_lamp(&mut h, true).await?;
+    assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
+    h.stop().await?;
+    verify_posts(&ha, &["turn_on"]).await
+}
+
+#[tokio::test]
 async fn vf106_second_person_agreement_never_repairs_a_veto() -> Result {
     let (mut h, ha, mut events) = lit_fixture().await?;
     let plain = "Nexa podrias apagar la luz";

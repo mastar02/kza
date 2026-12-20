@@ -278,13 +278,14 @@ impl RouterEngine {
         // Only here, on the read-only path, accept one courtesy inside it.
         let query = core
             .strip_suffix('?')
-            .filter(|s| s.ends_with("por favor") || s.ends_with("porfa"))
-            .map(without_terminal_courtesy)
+            .filter(|s| !s.ends_with(['.', '!']))
+            .and_then(|s| {
+                let without = without_terminal_courtesy(s);
+                (without.len() < s.len()).then_some(without)
+            })
             .filter(|s| {
-                s.strip_prefix('¿')
-                    .unwrap_or(s)
-                    .chars()
-                    .all(|c| c.is_alphabetic() || c == ' ')
+                let body = s.strip_prefix('¿').unwrap_or(s);
+                !body.is_empty() && body.chars().all(|c| c.is_alphabetic() || c == ' ')
             })
             .unwrap_or(&core);
         grammar::parse_state_query(

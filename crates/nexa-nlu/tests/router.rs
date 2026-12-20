@@ -1937,6 +1937,8 @@ fn courtesy_inside_a_status_question_still_requires_one_known_target() {
             Climate("cocina".into()),
         ),
         ("Nexa, ¿cómo está la luz del patio, por favor?", Clarify),
+        ("Nexa, ¿cómo está la luz del escritorioporfa?", Clarify),
+        ("Nexa, ¿cómo está la luz del escritorio porfa.?", Clarify),
         (
             "Nexa, ¿cómo está la luz de la cocina del living, por favor?",
             Clarify,
