@@ -164,9 +164,14 @@ HF81_INVENTORY = "9caf9ca9ff4cb5b2dadd054e51eac6d634679f53b0d3897ec92017f71cdadc
 # 55ce9ca6 keeps runtime.rs, but accounts for a retired peer's prefix.
 # Match entire inventories, never a cross product of individual files.
 HF84_INVENTORY = "4f71c0d8bcef4e5ada4556ed1cae9ccae6b42b740dea8b97a3b8a14a71fe14ad"
+# 63c5fcc7. VF107 binds the final verifier deadline and capture epoch checks
+# to HF84. The synthetic HF6 windows do not exercise verifier scheduling.
+VF107_RUNTIME = "846e46fc3ae6ebaa2c873e19cecde8b1cf00da200c0da4af734951a28399217d"
+VF107_INVENTORY = "290ebdf3d41d10677a807300051dcf64b1fe2f2544c32bd13be4ae534c99b412"
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
     HF81_RUNTIME: (HF81_INVENTORY, HF84_INVENTORY),
+    VF107_RUNTIME: (VF107_INVENTORY,),
 }
 TURN_INPUTS = (
     "echo.rs",
