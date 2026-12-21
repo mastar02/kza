@@ -110,6 +110,13 @@ def test_differential_check_against_ft56v(monkeypatch, fault):
 
 def test_no_partial_evidence_allowed_for_comparison():
     t = trial(((0, F, True),))
+    for invalid in (
+        dict.fromkeys(score.VIEWS, (5 * F, 2 * F, True, 0)),
+        dict.fromkeys(score.VIEWS, (0, F, True, 33 * F)),
+        dict(t.cuts, extra=None),
+    ):
+        with pytest.raises(Invalid):
+            score.compare(replace(t, cuts=invalid))
     with pytest.raises(Invalid):
         score.compare(replace(t, cuts=dict(t.cuts, retain=None)))
     with pytest.raises(Invalid):
@@ -117,23 +124,31 @@ def test_no_partial_evidence_allowed_for_comparison():
 
 
 def rows():
-    return tuple(
-        (str(i), BOTH, score.GAPS[i % 5], ((0, F, True), (10 * F, 11 * F, False)))
-        for i in range(360)
-    )
+    data = []
+    for i in range(360):
+        gap = score.GAPS[i % 5]
+        start = (gap + 1) * F + 1
+        zones = ((0, F - 1, i < 120 or i >= 240), (start, start + F, i < 240))
+        data.append((str(i), BOTH + (0.0,) * 80, gap, zones))
+    return tuple(data)
 
 
 def test_balanced_pairs_keep_both_positions_and_veto():
     report = score.pairs(rows())
     assert report["veto"]["pause/retain"] == {}
     assert report["veto"]["retain/resume"] == dict(
-        new_mix=360, new_controls=360, lost_requests=360
+        new_mix=144, new_controls=48, lost_requests=96
     )
     assert len(report["alternatives"]) == 360
     for gap in score.GAPS:
         group = report["groups"][f"gap/{gap}/RC"]
-        assert group["pause"]["whole_0"] == 72
-        assert group["resume"]["mixed"] == 72
+        assert group["pause"]["whole_0"] == (0 if gap == 4 else 24)
+        assert group["resume"]["mixed"] == (24 if gap <= 24 else 0)
+    c = score.compare(
+        trial(((0, F, False), (17 * F, 18 * F, True)), (0.0,) * 16 + FIRST)
+    )
+    assert c["pause"]["whole_1"] == 1 and c["pause"]["isolated_requests"] == 1
+    assert not c["pause"]["control_contacts"]
 
 
 def test_rejects_partial_duplicated_or_imbalanced_grid():
@@ -142,6 +157,10 @@ def test_rejects_partial_duplicated_or_imbalanced_grid():
         data[:-1],
         data[:-1] + (data[0],),
         (("0", BOTH, 8, data[0][3]),) + data[1:],
+        (("0", data[0][1], 4, data[120][3]),) + data[1:],
+        (("0", data[0][1], 4, (data[0][3][0], (8 * F, 9 * F, True))),) + data[1:],
+        (("cut",),) + data[1:],
+        (("0", BOTH, 4, ((0, 1), (2, 3, False))),) + data[1:],
     )
     for v in changes:
         with pytest.raises(Invalid):

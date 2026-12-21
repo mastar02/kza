@@ -21,10 +21,7 @@ def _oracle(scores, keep):
     return (start, end, closed, end + (14 - keep) * F if closed else end)
 
 
-def observe(scores):
-    """Both first windows must agree exactly with the historical segmenter."""
-    require(type(scores) is tuple and len(scores) > 0, "cr192_scores")
-    cuts = rule.cuts(scores)
+def _bounds(cuts, frames):
     require(type(cuts) is dict and tuple(cuts) == VIEWS, "cr192_views")
     for span in cuts.values():
         if span is None:
@@ -34,10 +31,17 @@ def observe(scores):
         require(
             all(type(n) is int and n % F == 0 for n in (a, b, known))
             and type(closed) is bool
-            and 0 <= a < b <= known <= len(scores) * F
+            and 0 <= a < b <= known <= frames * F
             and known - a <= 80 * F,
             "cr192_bounds",
         )
+
+
+def observe(scores):
+    """Both first windows must agree exactly with the historical segmenter."""
+    require(type(scores) is tuple and len(scores) > 0, "cr192_scores")
+    cuts = rule.cuts(scores)
+    _bounds(cuts, len(scores))
     pause, retain, resume = (cuts[k] for k in VIEWS)
     require(
         pause == _oracle(scores, 4) and retain == _oracle(scores, 6),
@@ -83,7 +87,9 @@ def _annotation(trial):
         "cr192_trial",
     )
     floor = 0
-    for start, end, request in trial.zones:
+    for zone in trial.zones:
+        require(type(zone) is tuple and len(zone) == 3, "cr192_zone")
+        start, end, request = zone
         require(
             type(start) is type(end) is int
             and type(request) is bool
@@ -127,6 +133,7 @@ def _measure(span, zones):
 
 def compare(trial):
     _annotation(trial)
+    _bounds(trial.cuts, trial.frames)
     stats = {k: _measure(trial.cuts[k], trial.zones) for k in VIEWS}
     counters = {k: stats[k][0] for k in VIEWS}
     for left, right in EDGES:
@@ -174,7 +181,12 @@ def summarize(trials, holes=()):
 
 
 def pairs(rows):
-    require(type(rows) is tuple and len(rows) == 360, "cr192_count")
+    require(
+        type(rows) is tuple
+        and len(rows) == 360
+        and all(type(r) is tuple and len(r) == 4 for r in rows),
+        "cr192_count",
+    )
     counts, names = Counter(), set()
     decisions = [observe(scores) for _, scores, _, _ in rows]
     trials = []
@@ -187,12 +199,17 @@ def pairs(rows):
             and label not in names
             and type(gap) is int
             and gap in GAPS
+            and type(zones) is tuple
             and len(zones) == 2,
             "cr192_identity",
         )
         names.add(label)
-        counts[gap] += 1
+        _annotation(Trial(len(scores), zones, cuts, ("all",)))
+        # Count only complete frames strictly between the two zones. Their
+        # actual sample edges need not lie on frame boundaries.
+        require(zones[1][0] // F - (zones[0][1] + F - 1) // F == gap, "cr192_gap")
         pair = "".join("R" if req else "C" for _, _, req in zones)
+        counts[gap, pair] += 1
         trials.append(
             (
                 i,
@@ -204,7 +221,10 @@ def pairs(rows):
                 ),
             )
         )
-    require(counts == dict.fromkeys(GAPS, 72), "cr192_balance")
+    require(
+        counts == {(g, p): 24 for g in GAPS for p in ("RR", "CR", "RC")},
+        "cr192_balance",
+    )
     report = summarize(trials)
     report["veto"] = {
         edge: dict(
