@@ -409,9 +409,12 @@ fn rw191_trial_size_scores_and_replay_bounds_are_independent() {
     let full = "á".repeat(256);
     let too_long = format!("{full}x");
     assert_eq!((full.len(), too_long.len()), (512, 513));
+    let excess_spaces = " ".repeat(513);
     for (text, score, code) in [
         (full.as_str(), -0.3, None),
         (full.as_str(), -1.2, Some(2)),
+        (too_long.as_str(), -0.3, Some(8)),
+        (excess_spaces.as_str(), -0.3, Some(8)),
         (too_long.as_str(), -1.2, Some(8)),
         ("a\0b", -0.3, Some(8)),
         ("a\0b", -1.2, Some(8)),
@@ -442,7 +445,17 @@ fn rw191_trial_size_scores_and_replay_bounds_are_independent() {
                 .unwrap();
             for name in ["neutral", "peak", "hp100"] {
                 let view = &page["rows"][0]["signal_trials"][name];
-                assert_eq!(view.get("replay").is_some(), name == "neutral");
+                if name == "neutral" {
+                    assert_eq!(
+                        view["replay"],
+                        serde_json::json!({
+                            "primary_peak": 0.0, "probe_peak": 0.0,
+                            "primary_ms": edge * 80, "probe_ms": edge * 80
+                        })
+                    );
+                } else {
+                    assert!(view.get("replay").is_none());
+                }
                 if let Some(mask) = code {
                     assert_eq!(view["status"], "unavailable");
                     assert_eq!(view["failure"], "quality");

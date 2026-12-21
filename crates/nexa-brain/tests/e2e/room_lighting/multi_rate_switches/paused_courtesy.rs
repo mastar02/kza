@@ -332,6 +332,7 @@ async fn pa189_compact_switch_requires_the_grant_and_unique_room_before_admissio
     ] {
         verify_switch_policy(compact, spaced, on).await?;
         verify_switch_policy(spaced, compact, on).await?;
+        verify_switch_policy(compact, compact, on).await?;
     }
     verify_switch_policy("Nexa apaga la luz", "Nexa,apagá la luz.", false).await
 }
@@ -414,6 +415,9 @@ async fn pa189_adjacent_comma_is_not_a_general_wake_boundary() -> Result {
             assert_eq!(row["admitted"], false, "{id}");
             assert_eq!(row["multi_rate_gate"], "outside_pattern", "{id}");
             assert_eq!(row["reason"], "unverified_multi_rate_wake", "{id}");
+            assert!(h.spoken.try_recv().is_err(), "{id}");
+            assert!(h.queries.try_recv().is_err(), "{id}");
+            assert!(h.tail.requests.lock().await.is_empty(), "{id}");
         }
     }
     let requests = h.tail.requests.lock().await.clone();
