@@ -115,7 +115,7 @@ impl MlClient for Measured {
         if mode == SttMode::SignalTrial
             && OLD.matches(SIGNAL, samples)
             && let History::Trial(fault) = self.1
-            && let Some(error) = fault.inject(&mut out)
+            && let Some(error) = fault.inject(&mut out, &self.0)
         {
             return Err(error);
         }
