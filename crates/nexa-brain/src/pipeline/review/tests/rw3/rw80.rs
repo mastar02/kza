@@ -115,7 +115,7 @@ impl MlClient for Measured {
         if mode == SttMode::SignalTrial
             && OLD.matches(SIGNAL, samples)
             && let History::Trial(fault) = self.1
-            && let Some(error) = fault.inject(&mut out, &self.0)
+            && let Some(error) = fault.inject(&mut out)
         {
             return Err(error);
         }
@@ -435,7 +435,8 @@ async fn observe_history(
         brain.shutdown();
         before
     };
-    let (complete, ()) = tokio::join!(biased; feed, brain.run_command_review());
+    let worker = rw188::TRIAL.scope(brain.review.clone(), brain.run_command_review());
+    let (complete, ()) = tokio::join!(biased; feed, worker);
     Ok(complete)
 }
 

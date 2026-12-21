@@ -555,6 +555,23 @@ pub(super) struct SignalSlot {
 }
 
 impl Archive {
+    // Fault injection in the serial worker tests follows the actual slot,
+    // never a presumed RPC order. These labels stay inside the test.
+    #[cfg(test)]
+    pub(in crate::pipeline::review) fn running_synthetic_trial(&self) -> (u64, &'static str) {
+        let mut running = self.rows.iter().flat_map(|row| {
+            row.signals
+                .iter()
+                .flat_map(|s| s.views.iter().zip(PROFILES))
+                .filter_map(move |(view, (_, _, label))| {
+                    (view.as_ref()?.check == Check::Running).then_some((row.index, label))
+                })
+        });
+        let trial = running.next().expect("no running signal trial");
+        assert!(running.next().is_none());
+        trial
+    }
+
     /// Only a row that finished its own two earlier passes may enter here.
     /// Let other clips proceed when the ML queue or live audio interrupts us.
     pub(super) fn signal_slot(&self, now: u64, expiry: Instant) -> Option<SignalSlot> {

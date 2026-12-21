@@ -2,6 +2,8 @@
 //! Affect only the old conversations, never the two fresh clips.
 use super::*;
 
+tokio::task_local! { pub(super) static TRIAL: Arc<Review>; }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Fault {
     Empty,
@@ -24,7 +26,7 @@ pub(super) enum Fault {
 }
 
 impl Fault {
-    pub(super) fn inject(self, reply: &mut TranscribeResponse, lane: &Lane) -> Option<Status> {
+    pub(super) fn inject(self, reply: &mut TranscribeResponse) -> Option<Status> {
         match self {
             Self::Empty => {
                 // Whisper's empty segment list.
@@ -81,19 +83,17 @@ impl Fault {
                 reply.avg_logprob = -1.2;
             }
             Self::Mixed => {
-                // The three assigned views finish before the next old row.
-                // Give only hp100 a structural error in addition to RC1 bit 1.
-                let n = lane
-                    .calls
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|c| c.row == 0 && c.stage == SIGNAL)
-                    .count();
-                assert!(n > 0);
+                let (id, profile) = TRIAL.with(|review| {
+                    let state = review.lock();
+                    let archive = state.window.as_ref().unwrap().archive.as_ref().unwrap();
+                    archive.running_synthetic_trial()
+                });
+                assert!((1..=HISTORY as u64).contains(&id));
                 reply.no_speech_prob = 0.9;
-                if n.is_multiple_of(3) {
-                    reply.text = "a".repeat(513);
+                match profile {
+                    "hp100" => reply.text = "a".repeat(513),
+                    "neutral" | "peak" => (),
+                    _ => panic!("unexpected trial on an old conversation"),
                 }
             }
             Self::MissingReplay => {
@@ -131,12 +131,11 @@ impl Fault {
             Self::TooLong | Self::LongFiltered | Self::ControlFiltered | Self::BomFiltered => {
                 ("quality", Some(8), true)
             }
-            Self::ModelText | Self::ModelFiltered => ("quality", Some(8), false),
+            Self::ModelText | Self::ModelFiltered | Self::WrongModel => ("quality", Some(8), false),
             Self::LastFrame | Self::Mixed => ("quality", Some(1), true),
             Self::LatePrimary | Self::LateProbe | Self::MissingReplay | Self::BadFrame => {
                 ("quality", Some(1), false)
             }
-            Self::WrongModel => ("empty", None, false),
             Self::Operation => ("operation", None, false),
         };
         for row in rows {
