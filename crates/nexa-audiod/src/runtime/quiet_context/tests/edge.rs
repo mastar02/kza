@@ -195,34 +195,84 @@ fn no_holes_nonfinite_samples_recrossings_or_subfloor_edges() {
 }
 
 #[test]
+fn a_drop_in_the_last_block_of_either_frame_can_still_meet_both_growth_bounds() {
+    for lag in [17, 16] {
+        let mut p = delayed(Q);
+        if lag == 17 {
+            prior_vote(&mut p, 17);
+        }
+        // For i=7 start crossing in W-16 itself. Crossing in W-17 would
+        // require block 4 >= CROSS, so block 7 could not dip AND grow.
+        p[24 - 17].0[0] = Q / 2.;
+        p[24 - lag].0 = [Q / 2., -CROSS, CROSS, -CROSS];
+        accept(p, lag == 17);
+        p[24 - lag].0[3] = -CROSS.next_down();
+        reject(p);
+    }
+}
+
+// Leave headroom even for 0.004.next_up() in the floor or W-17.
+// Keep the first crossing in W-16 even if the high background is missed.
+fn with_margin() -> Pulse {
+    let mut p = delayed(0.004);
+    p[24 - 17].0 = [Q; 4];
+    p[24 - 16].0 = [Q, 0.008, 0.008, 0.008];
+    for f in &mut p[24 - 15..=24 - 7] {
+        f.0 = [SPEECH; 4];
+    }
+    p
+}
+
+#[test]
 fn a_later_crossing_needs_a_quiet_first_frame() {
     let mut p = delayed(0.004);
     p[24 - 17] = ([0.004; 4], 0.20_f32.next_down());
     p[24 - 16].0[0] = 0.004;
     accept(p, false);
-    for prior in [([0.004; 4], 0.2), ([0.004_f32.next_up(); 4], 0.1)] {
-        p[24 - 17] = prior;
-        reject(p);
+    let mut p = with_margin();
+    p[24 - 17] = ([0.004; 4], 0.20_f32.next_down());
+    accept(p, false);
+    p[24 - 17].1 = 0.20;
+    reject(p);
+    p[24 - 17].1 = 0.1;
+    accept(p, false);
+    p[24 - 17].0 = [0.004_f32.next_up(); 4];
+    reject(p);
+}
+
+#[test]
+fn every_background_frame_must_be_quiet_independently_of_contrast() {
+    for i in 0..7 {
+        let mut p = with_margin();
+        for (good, bad) in [
+            ((1. / 32768., 0.1), (0., 0.1)),
+            ((Q, 0.20_f32.next_down()), (Q, 0.20)),
+            ((0.004, 0.1), (0.004_f32.next_up(), 0.1)),
+        ] {
+            p[i] = ([good.0; 4], good.1);
+            accept(p, false);
+            p[i] = ([bad.0; 4], bad.1);
+            reject(p);
+        }
     }
 }
 
 #[test]
-fn every_background_frame_must_be_quiet_and_sets_the_required_contrast() {
+fn every_background_peak_sets_both_contrast_bounds() {
     for i in 0..7 {
-        for prior in [
-            ([0.; 4], 0.1),
-            ([Q; 4], 0.2),
-            ([0.004_f32.next_up(); 4], 0.1),
-        ] {
-            let mut p = delayed(0.004);
-            p[i] = prior;
-            reject(p);
-        }
-        let mut p = delayed(0.004);
+        let mut p = with_margin();
         p[..7].fill(([Q; 4], 0.1));
         p[i] = ([0.004; 4], 0.1);
-        p[24 - 14].0 = [0.012_f32.next_down(); 4];
-        reject(p);
+        // Isolate 3x at W-14 and 1.5x at the crossing's last block.
+        for (lag, factor) in [(14, 3.), (16, 1.5)] {
+            let mut trial = p;
+            let limit = factor * 0.004_f32;
+            let start = if lag == 14 { 0 } else { 3 };
+            trial[24 - lag].0[start..].fill(limit);
+            accept(trial, false);
+            trial[24 - lag].0[start..].fill(limit.next_down());
+            reject(trial);
+        }
     }
 }
 
@@ -369,6 +419,19 @@ fn an_early_crossing_needs_a_vote_in_one_of_those_two_frames() {
 }
 
 #[test]
+fn a_missing_vote_at_minus_sixteen_already_spends_the_single_gap() {
+    for other in [15, 14] {
+        let mut p = delayed(Q);
+        prior_vote(&mut p, 17);
+        accept(p, true); // Only W-16 is missing.
+        p[24 - other].1 = 0.35_f32.next_down();
+        reject(p); // Two adjacent or separated gaps.
+        p[24 - 16].1 = 0.35;
+        accept(p, true); // Only the interior gap remains.
+    }
+}
+
+#[test]
 fn a_vote_followed_by_480_ms_without_votes_is_detached() {
     let mut p = delayed(Q);
     prior_vote(&mut p, 17);
@@ -441,12 +504,25 @@ fn exactly_one_subwindow_in_the_triple_may_reach_the_floor() {
 }
 
 #[test]
-fn stop_at_the_first_confirmation_instead_of_retrying_after_a_hole() {
+fn later_votes_cannot_rescue_an_earlier_broken_bridge() {
     let mut p = delayed(Q);
     p[24 - 12..=24 - 10].fill(([SPEECH; 4], 0.5));
     p[24 - 12].0 = [Q, Q, SPEECH, SPEECH];
-    reject(p); // A later intact triple at W-9..W-7 must not help.
+    // A later window would also require that earlier bridge to be intact.
+    // The observable result cannot distinguish that from an early return.
+    reject(p);
     p[24 - 12].0 = [SPEECH; 4];
     p[24 - 9].0 = [0.; 4];
     accept(p, false); // This hole lies strictly after confirmation.
+}
+
+#[test]
+fn three_soft_votes_do_not_end_the_bridge_before_a_strong_vote() {
+    let mut p = delayed(Q);
+    p[24 - 12..=24 - 10].fill(([0.005; 4], 0.5));
+    accept(p, false); // First Strong at W-8 confirms W-10..W-8.
+    p[24 - 12].0[0] = Q;
+    reject(p); // One dip is allowed inside the confirming triple only.
+    p[24 - 10].0.fill(0.006);
+    accept(p, false); // Now the same dip is inside W-12..W-10.
 }
