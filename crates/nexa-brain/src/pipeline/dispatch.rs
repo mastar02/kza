@@ -2173,6 +2173,9 @@ impl Brain {
 }
 
 #[cfg(test)]
+mod ft210;
+
+#[cfg(test)]
 mod wake_trace;
 
 #[cfg(test)]
