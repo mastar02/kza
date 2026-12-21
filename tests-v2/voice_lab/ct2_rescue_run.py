@@ -49,7 +49,7 @@ def _source(root, binary):
         and os.environ.get("CUDA_VISIBLE_DEVICES") == ""
         and os.environ.get("HF_HUB_OFFLINE") == "1"
         and os.environ.get("TRANSFORMERS_OFFLINE") == "1"
-        and os.environ.get("PYTHONPATH", "").split(os.pathsep)[:3]
+        and os.environ.get("PYTHONPATH", "").split(os.pathsep)
         == [str(exp.ROOT / "workers/nexa-ml/src"), str(exp.LAB), str(here)],
         "cs166u_context",
     )
@@ -63,6 +63,7 @@ def _source(root, binary):
         prior.observer,
         prior.paired,
         prior.costs,
+        reader.bank,
         reader.catalog,
         reader.reads,
         reader.export,
@@ -120,7 +121,8 @@ def _inputs(row, suite):
         and row.get("baseline") == BASELINES[suite]
         and row.get("exported") == EXPORTED
         and row.get("binary") == BINARY
-        and row.get("source", {}).get("checkout") == READER
+        and type(row.get("source")) is dict
+        and row["source"].get("checkout") == READER
         and row.get("synthetic_only") is True
         and row.get("results_are_proposals") is True
         and row.get("room_scored") is (suite == "ba1")
@@ -184,17 +186,29 @@ def _replay(root, binary, suite, comparison):
     )
     panel = scoring.report(suite, slots, pcm, layout, tapes, receipts, overlap)
     require(
-        panel["schema"] == "nexa-synthetic-cs166-v1"
-        and panel["suite"] == suite
-        and type(panel["slots"]) is int
+        type(panel) is dict
+        and panel.get("schema") == "nexa-synthetic-cs166-v1"
+        and panel.get("suite") == suite
+        and type(panel.get("slots")) is int
         and panel["slots"] == columns["slots"]
-        and panel["synthetic_only"] is True
-        and panel["production_authorized_by_report"] is False
-        and panel["functional_success_measured"] is False
-        and panel["physical_actions_measured"] is False
-        and panel["eos_observed"] is False
-        and panel["independent_validation"] is False
-        and panel["room_scored"] is (suite == "ba1"),
+        and panel.get("synthetic_only") is True
+        and panel.get("production_authorized_by_report") is False
+        and panel.get("functional_success_measured") is False
+        and panel.get("physical_actions_measured") is False
+        and panel.get("eos_observed") is False
+        and panel.get("independent_validation") is False
+        and panel.get("room_scored") is (suite == "ba1")
+        and type(panel.get("groups")) is dict
+        and encode(reader.FLAGS)
+        == encode(
+            dict(
+                synthetic_only=True,
+                production_authorized_by_report=False,
+                independent_validation=False,
+                physical_actions_measured=False,
+                eos_observed=False,
+            )
+        ),
         "cs166u_panel",
     )
     require(
