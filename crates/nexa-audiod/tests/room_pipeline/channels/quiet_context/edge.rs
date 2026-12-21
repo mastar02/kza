@@ -280,6 +280,8 @@ async fn live_edge_checks_the_endpoint_ratio_not_monotonicity() {
                 ([200, 225, 275, 299], 47),
                 ([200, 225, 275, 300], 50),
                 ([200, 280, 240, 300], 50),
+                ([200, 280, 350, 300], 50),
+                ([200, 280, 350, 299], 47),
             ] {
                 assert_eq!(
                     delivered(active, 47, Signal::Live(edge), true).await,

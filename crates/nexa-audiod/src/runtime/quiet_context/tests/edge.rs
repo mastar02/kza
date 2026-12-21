@@ -201,10 +201,11 @@ fn a_drop_in_the_last_block_of_either_frame_can_still_meet_both_growth_bounds() 
         if lag == 17 {
             prior_vote(&mut p, 17);
         }
-        // For i=7 start crossing in W-16 itself. Crossing in W-17 would
-        // require block 4 >= CROSS, so block 7 could not dip AND grow.
+        // For i=7 cross in W-16 itself. A crossing in W-17 would require
+        // block 4 >= CROSS and a final level above CROSS. The penultimate
+        // block is louder in magnitude, independent of the polarity.
         p[24 - 17].0[0] = Q / 2.;
-        p[24 - lag].0 = [Q / 2., -CROSS, CROSS, -CROSS];
+        p[24 - lag].0 = [Q / 2., -CROSS, 2. * CROSS, -CROSS];
         accept(p, lag == 17);
         p[24 - lag].0[3] = -CROSS.next_down();
         reject(p);
@@ -258,7 +259,7 @@ fn every_background_frame_must_be_quiet_independently_of_contrast() {
 }
 
 #[test]
-fn every_background_peak_sets_both_contrast_bounds() {
+fn every_background_frame_rms_sets_both_contrast_bounds() {
     for i in 0..7 {
         let mut p = with_margin();
         p[..7].fill(([Q; 4], 0.1));
@@ -272,6 +273,23 @@ fn every_background_peak_sets_both_contrast_bounds() {
             accept(trial, false);
             trial[24 - lag].0[start..].fill(limit.next_down());
             reject(trial);
+        }
+    }
+}
+
+#[test]
+fn quiet_history_uses_rms_of_the_whole_frame_before_the_edge() {
+    // A single loud 20 ms block contributes half its RMS to the 80 ms
+    // frame. The other three blocks here are silent. Neither a peak nor
+    // the arithmetic mean of block magnitudes gives that result.
+    for i in 0..7 {
+        for j in 0..4 {
+            let mut p = with_margin();
+            p[i] = ([0.; 4], 0.1);
+            p[i].0[j] = -0.008;
+            accept(p, false);
+            p[i].0[j] = -0.008_f32.next_up();
+            reject(p);
         }
     }
 }
