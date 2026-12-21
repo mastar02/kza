@@ -157,6 +157,9 @@ mod tests {
             let mut p = phases([3, 81, 3], [32_768; 3]);
             p.sums[i] += 1;
             assert_eq!(Contrast::from_phases(p), None);
+            let mut p = phases([3; 3], [1; 3]);
+            p.sums[i] = u64::MAX;
+            assert_eq!(Contrast::from_phases(p), None);
         }
         assert!(Contrast::from_phases(phases([3, 81, 3], [0; 3])).is_some());
         for frames in [[3, 82, 3], [255, 7, 3], [255; 3]] {

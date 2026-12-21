@@ -44,8 +44,9 @@ fn inclusive_endpoints_and_three_frame_minimum_are_independent() {
             assert_eq!(result(&after), expected(9 - last));
         }
     }
-    let short = observed(1_280, [0; 4]).finish(1, 1).unwrap();
+    let short = observed(6 * 1_280, [MAX_POWER; 24]).finish(3, 4).unwrap();
     assert!(short.levels().iter().all(Option::is_none));
+    assert!(short.sums.iter().all(|x| *x == 0));
 }
 
 #[test]
@@ -155,6 +156,16 @@ fn unequal_spans_resolve_one_unit_of_power_around_every_ratio() {
         assert_eq!(contrast_at(mean, -1), [below; 2], "k={k}");
         assert_eq!(contrast_at(mean, 0), [at; 2], "k={k}");
         assert_eq!(contrast_at(mean, 1), [at; 2], "k={k}");
+        // Shift each denominator independently at unequal lengths.
+        for (leading, trailing, expected) in [(1, -1, [below, at]), (-1, 1, [at, below])] {
+            let mut blocks = [320_u64 * 3; 15 * 4];
+            blocks[3 * 4..8 * 4].fill(320 * mean);
+            blocks[0] = blocks[0].checked_add_signed(leading).unwrap();
+            blocks[8 * 4] = blocks[8 * 4].checked_add_signed(trailing).unwrap();
+            let phases = observed(15 * 1_280, blocks).finish(4, 8).unwrap();
+            let got = contrast::Contrast::from_phases(phases).unwrap();
+            assert_eq!(got.labels(), expected);
+        }
     }
 }
 

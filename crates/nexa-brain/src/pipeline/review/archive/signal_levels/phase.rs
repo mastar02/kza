@@ -11,6 +11,7 @@ const BLOCKS_PER_FRAME: usize = 4;
 const FRAME_SAMPLES: usize = BLOCKS_PER_FRAME * BLOCK_SAMPLES;
 const CAPACITY: usize = MAX_SAMPLES / FRAME_SAMPLES;
 const MIN_REGION: u8 = 3;
+const _: () = assert!(CAPACITY >= 3 * MIN_REGION as usize && CAPACITY <= u8::MAX as usize);
 const MAX_POWER: u64 = BLOCK_SAMPLES as u64 * 32_768 * 32_768;
 
 struct Level<'a> {
