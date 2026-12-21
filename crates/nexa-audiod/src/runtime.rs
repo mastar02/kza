@@ -2224,15 +2224,23 @@ async fn reset_room_models(
 struct SecondaryDelivery(AtomicU64);
 
 impl SecondaryDelivery {
+    // Collect only fresh level and continuity evidence while a receipt
+    // waits for a primary. Never consume here. A publication during an
+    // existing recording still cancels its extension, regardless of age.
+    fn can_observe(&self, frame: u64, recording: bool) -> bool {
+        let through = self.0.load(Ordering::Acquire);
+        through == 0 || (!recording && through < frame)
+    }
+
     fn consume_before(
         &self,
         frame: u64,
         preroll: &mut VecDeque<PrerollFrame>,
         guard: &mut PrefixGuard,
-    ) -> PrefixGuard {
+    ) -> (PrefixGuard, bool) {
         let through = self.0.swap(0, Ordering::Acquire);
         if through == 0 {
-            return PrefixGuard::default();
+            return (PrefixGuard::default(), true);
         }
         // The verifier may finish many frames after the endpoint. Preserve
         // everything since then, even if a clock change removed its stamp.
@@ -2240,7 +2248,10 @@ impl SecondaryDelivery {
         let newer =
             usize::try_from(frame.saturating_sub(through).saturating_sub(1)).unwrap_or(usize::MAX);
         preroll.drain(..preroll.len().saturating_sub(newer));
-        guard.retire_secondary(newer)
+        (
+            guard.retire_secondary(newer),
+            PrefixGuard::past_secondary(newer),
+        )
     }
 }
 
@@ -2719,7 +2730,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 && interrupted.frames.is_empty()
                 && provisional.is_none()
                 && standby.is_none()
-                && delivered.0.load(Ordering::Acquire) == 0
+                && delivered.can_observe(ambient_clock.frame, current.is_some())
                 && !onset.active();
             if !history.observe(
                 ambient_clock.frame,
@@ -3113,7 +3124,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // Only crop when taking the primary. Until then, retain the
             // original quiet evidence for another independent onset.
             // This runs after the last await before the primary claim.
-            let disputed =
+            // Re-check against the receipt actually consumed. A verifier
+            // can finish between the level observation and this claim.
+            let (disputed, independent_history) =
                 delivered.consume_before(ambient_clock.frame, &mut preroll, &mut prefix_guard);
             service.record_wake(&room.room_id, WakeEvent::Detected);
             let (floor, source_scale) = noise.floor_and_source_scale();
@@ -3172,6 +3185,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 recording.leading_speech_cut = prefix_guard.clipped_speech(kept);
                 recording.disputed_tail_cut = disputed.clipped_tail(kept);
                 if let Some(history) = evidence.as_ref()
+                    && independent_history
                     && matches!(kept, WAKE_PREROLL_FRAMES | WAKE_HISTORY_FRAMES)
                     && !recording.clipped_prefix()
                     && secondary.submitted_through.is_none_or(|end| {
@@ -5111,6 +5125,32 @@ mod onset_tests {
     }
 
     #[test]
+    fn only_a_fully_retired_secondary_lets_a_primary_reuse_fresh_evidence() {
+        let delivered = SecondaryDelivery::default();
+        let mut guard = PrefixGuard::default();
+        let mut frames = VecDeque::new();
+        const W: u64 = 200;
+        // Freeze the 24-frame PCM ring plus all 36 earlier guard marks.
+        // Acknowledgements are inclusive and W itself is not in the ring.
+        for through in (0..=W + 1).chain([u64::MAX]) {
+            delivered.0.store(through, Ordering::Release);
+            assert_eq!(delivered.can_observe(W, false), through < W);
+            assert_eq!(delivered.can_observe(W, true), through == 0);
+            assert_eq!(delivered.0.load(Ordering::Acquire), through);
+            let (_, independent) = delivered.consume_before(W, &mut frames, &mut guard);
+            assert_eq!(independent, through < W - 60, "through={through}");
+            assert!(delivered.can_observe(W, true));
+        }
+        // Verification of a more recent submission completes after W was
+        // observed. Its receipt must still veto the extension at claim time.
+        delivered.0.store(W - 100, Ordering::Release);
+        assert!(delivered.can_observe(W, false));
+        delivered.0.store(W - 60, Ordering::Release);
+        assert!(!delivered.consume_before(W, &mut frames, &mut guard).1);
+        assert!(delivered.consume_before(W, &mut frames, &mut guard).1);
+    }
+
+    #[test]
     fn delivery_cut_keeps_every_new_frame_even_without_review_stamps() {
         let delivered = SecondaryDelivery::default();
         // Frame 100 is under inference. The history ends at 99, so an
@@ -5155,7 +5195,7 @@ mod onset_tests {
             }
             let delivered = SecondaryDelivery::default();
             delivered.0.store(receipt, Ordering::Release);
-            let tail = delivered.consume_before(25, &mut history, &mut guard);
+            let (tail, _) = delivered.consume_before(25, &mut history, &mut guard);
             assert_eq!(history.len(), if receipt == 0 { 24 } else { 15 });
             assert_eq!(guard.clipped_speech(15), receipt == 0);
             assert_eq!(tail.clipped_tail(15), receipt == 9 && !gap);
