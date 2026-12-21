@@ -191,6 +191,10 @@ LP150_INVENTORY = "cf656b43cfb65f5b4782bae2e5de4e8b6f1b2d62e757b35f21466fbbdce2b
 # HF6 does not run the playback or frozen-level room_pipeline fixtures.
 HF160_RUNTIME = "e4f3e5846c81e8d7aed38ef4be383ba1b23cc5994f1f0d9529f94b0b15fffc02"
 HF160_INVENTORY = "d774c48b29d1d520e3423e1defd51e3343ec075c453c52e632359532804d93ad"
+# d6b40578. The new claim API and late prefix evidence must travel together.
+# Pin their test branches as provenance. HF6 itself exercises neither path.
+HF168_RUNTIME = "27734ed873e0678eb1f6bed1d5734127da3c0423a2d926d1a6ae804fb56dfa8b"
+HF168_INVENTORY = "7999b79bba43230297b5b60e90b3d11b8d7d9e074b05d3e606db41c6501e72a7"
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
     HF81_RUNTIME: (HF81_INVENTORY, HF84_INVENTORY),
@@ -199,6 +203,7 @@ AFTER_HF65 = {
     HF144_RUNTIME: (HF144_INVENTORY,),
     LP150_RUNTIME: (LP150_INVENTORY,),
     HF160_RUNTIME: (HF160_INVENTORY,),
+    HF168_RUNTIME: (HF168_INVENTORY,),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -265,7 +270,14 @@ def _bind_handoff(base, baseline):
     module = folder / "hf128.rs"
     require(
         baseline.get("crates/nexa-audiod/src/runtime.rs")
-        in (VF107_RUNTIME, LP131_RUNTIME, HF144_RUNTIME, LP150_RUNTIME, HF160_RUNTIME)
+        in (
+            VF107_RUNTIME,
+            LP131_RUNTIME,
+            HF144_RUNTIME,
+            LP150_RUNTIME,
+            HF160_RUNTIME,
+            HF168_RUNTIME,
+        )
         and folder.is_dir()
         and set(folder.iterdir()) == {module},
         "hf6_raw",
@@ -281,6 +293,7 @@ def _bind_quiet(base, baseline):
         HF144_RUNTIME,
         LP150_RUNTIME,
         HF160_RUNTIME,
+        HF168_RUNTIME,
     ):
         require(
             all(not p.exists() and not p.is_symlink() for p in (module, folder)),
@@ -303,9 +316,65 @@ def _bind_quiet(base, baseline):
     )
     tickets = tests / "tickets.rs"
     children = set(tests.iterdir())
-    require(children in ({tickets}, {tickets, tests / "rise.rs"}), "hf6_raw")
+    if baseline["crates/nexa-audiod/src/runtime.rs"] == HF168_RUNTIME:
+        require(
+            children == {tickets, tests / "rise.rs", tests / "late_window.rs"},
+            "hf6_raw",
+        )
+    else:
+        require(children in ({tickets}, {tickets, tests / "rise.rs"}), "hf6_raw")
     # _bind_capped requires a complete matching inventory for either layout.
     for path in (module, parent, *sorted(children)):
+        baseline[path.relative_to(exp.ROOT).as_posix()] = _raw_pin(path)
+
+
+def _bind_joint(base, baseline):
+    tests = base / "arbiter/tests"
+    closing, trigger = tests / "closing_frame", tests / "trigger_phase"
+    origin = trigger / "origin"
+    continuity = base / "runtime/primary_continuity"
+    # An old runtime cannot mask an orphan branch, including a dangling link.
+    for folder in (tests.parent, tests, closing, trigger):
+        require(not folder.is_symlink(), "hf6_raw")
+    if baseline.get("crates/nexa-audiod/src/runtime.rs") != HF168_RUNTIME:
+        for path in (continuity, closing / "ar163.rs", trigger / "origin.rs", origin):
+            require(not path.is_symlink() and not path.exists(), "hf6_raw")
+        return
+
+    files = [
+        tests / name
+        for name in ("closing_frame.rs", "trigger_phase.rs", "replaced_voice.rs")
+    ]
+    # Enumerate each closed branch top down, before reading any child.
+    for folder, names in (
+        (continuity, ("tests",)),
+        (continuity / "tests", ("fallback.rs",)),
+        (
+            closing,
+            (
+                "ar17.rs",
+                "ar18.rs",
+                "ar19.rs",
+                "ar20.rs",
+                "ar24.rs",
+                "ar25.rs",
+                "grid.rs",
+                "ar163.rs",
+            ),
+        ),
+        (trigger, ("common.rs", "drain.rs", "origin.rs", "origin")),
+        (origin, ("veto.rs", "veto")),
+        (origin / "veto", ("supersede.rs", "supersede")),
+        (origin / "veto/supersede", ("retired.rs",)),
+    ):
+        require(
+            not folder.is_symlink()
+            and folder.is_dir()
+            and set(folder.iterdir()) == {folder / name for name in names},
+            "hf6_raw",
+        )
+        files.extend(folder / name for name in names if name.endswith(".rs"))
+    for path in files:
         baseline[path.relative_to(exp.ROOT).as_posix()] = _raw_pin(path)
 
 
@@ -395,6 +464,7 @@ def _source():
         require(signature in BASES, "hf6_hf5")
     _bind_handoff(base, baseline)
     _bind_quiet(base, baseline)
+    _bind_joint(base, baseline)
     if signature in (CAPPED_BASE, HF65_BASE):
         revision = baseline["crates/nexa-audiod/src/runtime.rs"]
         _bind_capped(
