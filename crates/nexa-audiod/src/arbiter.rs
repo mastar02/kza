@@ -433,17 +433,20 @@ impl Claim {
         {
             return;
         }
-        if self.capture.overlaps(other.capture) {
+        self.note_cut_window(other.capture, self.capture.overlaps(other.capture));
+    }
+
+    fn note_cut_window(&mut self, other: CaptureWindow, contact: bool) {
+        if contact {
             self.rival_cut = true;
-        } else if other.capture.trigger > self.capture.last {
+        } else if other.trigger > self.capture.last {
             // A detached prefix before our trigger cannot bridge the
             // unobserved time from that prefix to the other trigger.
             let contact = other
-                .capture
                 .prefix
                 .map(|(first, _)| first)
                 .filter(|&first| first > self.capture.last)
-                .unwrap_or(other.capture.trigger);
+                .unwrap_or(other.trigger);
             self.rival_cut_at = Some(self.rival_cut_at.map_or(contact, |p| p.min(contact)));
         }
     }
@@ -947,6 +950,7 @@ impl State {
             expires,
             // Only this microphone's own prefix, never its peers' levels.
             earlier: claim.earlier_voice,
+            prefix_cut: claim.prefix_cut,
             voice: OriginVoice {
                 span: claim.capture,
                 level: claim.sustained_voice,
@@ -980,6 +984,12 @@ impl State {
                 && (claim.capture.trigger <= voice.span.last || voice.overlaps(claim.capture))
             {
                 voices.push(voice);
+                // A retired microphone cannot rank or veto a later phrase
+                // merely because it triggered nearby. Its own clipped start
+                // still matters on direct contact, even after queue drain.
+                if prior.prefix_cut {
+                    claim.note_cut_window(voice.span, claim.capture.intersects(voice.span));
+                }
                 // Nearby triggers still count for the original standby rule.
                 // An extra prefix veto needs actual contact, possibly only
                 // visible after the new reader drains its queued frames.
@@ -1015,6 +1025,7 @@ struct ReplacedVoice {
     epoch: u64,
     expires: Instant,
     earlier: f32,
+    prefix_cut: bool,
     voice: OriginVoice,
 }
 
