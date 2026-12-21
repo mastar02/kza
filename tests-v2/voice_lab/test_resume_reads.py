@@ -1,6 +1,7 @@
 """Exercise all six synthetic columns, restart, source checks and route replay."""
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -191,28 +192,61 @@ def test_late_collision_does_not_publish_an_earlier_column(study):
     assert not calls and not _path(args[0], "-forward-base").exists()
 
 
-@pytest.mark.parametrize("arm", ["base", "wla1", "wla2"])
-def test_model_source_and_cumulative_rss(tmp_path, arm, monkeypatch):
-    expected = tmp_path / (
-        "assets/models/whisper-v3-turbo"
-        if arm == "base"
-        else runner.ct.export.OUT + "/" + arm
-    )
-    model = object()
+@pytest.mark.parametrize("order", ["forward", "reverse"])
+@pytest.mark.parametrize(
+    "platform,peaks",
+    [("darwin", (2, 2, 4)), ("linux", (1025, 1025, 3073))],
+)
+def test_model_source_and_cumulative_rss(tmp_path, order, platform, peaks, monkeypatch):
+    pcm = {}
+    events = []
+    clock = iter([21, 35, 56, 71, 82, 98])
+    # The same process can retain a previous peak across two different models.
+    high_water = iter([1025, 1025, 3073])
+    process = object()
+
+    def now():
+        events.append("clock")
+        return next(clock)
 
     def load(where, compute):
+        events.append("load")
         assert where == expected and compute == "float32"
         return model
 
-    def read(engine, pcm, order, compute):
-        assert engine is model and order == "reverse" and compute == "float32"
-        return [pcm]
+    def read(engine, signals, traversal, compute):
+        events.append("read")
+        assert engine is model and signals is pcm
+        assert traversal == order and compute == "float32"
+        return [signals]
 
-    monkeypatch.setattr(runner.cpu, "open_model", load)
-    monkeypatch.setattr(runner.cpu, "read", read)
-    monkeypatch.setattr(runner.time, "perf_counter_ns", iter([21, 35]).__next__)
-    obs = runner._read(tmp_path, {}, "float32", "reverse", arm)
-    assert obs["load_ns"] == 14 and obs["rss_kib"] > 0 and obs["rows"] == [{}]
+    def usage(who):
+        events.append("rss")
+        assert who is process
+        return SimpleNamespace(ru_maxrss=next(high_water))
+
+    monkeypatch.setattr(runner, "cpu", SimpleNamespace(open_model=load, read=read))
+    monkeypatch.setattr(runner, "time", SimpleNamespace(perf_counter_ns=now))
+    monkeypatch.setattr(runner, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(
+        runner, "resource", SimpleNamespace(RUSAGE_SELF=process, getrusage=usage)
+    )
+    monkeypatch.setattr(
+        runner, "gc", SimpleNamespace(collect=lambda: events.append("gc"))
+    )
+    arms = ("base", "wla1", "wla2")
+    if order == "reverse":
+        arms = arms[::-1]
+    for arm, peak, duration in zip(arms, peaks, (14, 15, 16), strict=True):
+        model = object()
+        expected = tmp_path / (
+            "assets/models/whisper-v3-turbo"
+            if arm == "base"
+            else runner.ct.export.OUT + "/" + arm
+        )
+        obs = runner._read(tmp_path, pcm, "float32", order, arm)
+        assert obs == dict(load_ns=duration, rss_kib=peak, rows=[pcm])
+    assert events == ["clock", "load", "clock", "read", "rss", "gc"] * 3
 
 
 def test_only_explicit_cpu_budget_before_any_inventory(tmp_path, monkeypatch):

@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+import numpy as np
 import pytest
 
 from experiment import Invalid
@@ -148,7 +149,7 @@ def test_rebuild_rejects_modified_synthetic_control(grid, tmp_path, monkeypatch,
         "not_named",
         "reshape",
         "mutable",
-        "metadata",
+        "uint8",
         "control",
         "delivered",
         "disjoint",
@@ -170,7 +171,7 @@ def test_non_overlapping_or_unbound_reference_is_never_counted(grid, bad):
         pcm[k] = pcm[k].reshape(1, -1)
     if bad == "mutable":
         pcm[k] = pcm[k].copy()
-    if bad == "metadata":
+    if bad == "uint8":
         pcm[k] = pcm[k].view("|u1")
     if bad == "disjoint":
         marks["onset"], marks["end"] = (
@@ -184,3 +185,32 @@ def test_non_overlapping_or_unbound_reference_is_never_counted(grid, bad):
             lab._population("vd54", data, {})
         else:
             lab.fingerprint({"vd54": items}, pcm)
+
+
+@pytest.mark.parametrize(
+    "source,code", [(True, "cr195_interval"), (False, "wt102_pcm")]
+)
+def test_fingerprint_rejects_dtype_metadata_alone(grid, source, code):
+    data, pcm, items = grid
+    lab.fingerprint({"vd54": items}, pcm)
+    case, wave, marks = items[0].source
+    key = next(iter(pcm))
+    original = wave if source else pcm[key]
+    tagged = original.view(np.dtype("<f4", metadata={"synthetic": True}))
+    # NumPy dtype equality ignores metadata. Keep even the sample bytes unchanged.
+    assert tagged.dtype.str == original.dtype.str == "<f4"
+    assert original.dtype.metadata is None and tagged.dtype.metadata == {
+        "synthetic": True
+    }
+    assert tagged.shape == original.shape and tagged.strides == original.strides
+    assert not tagged.flags.writeable and np.shares_memory(original, tagged)
+    assert tagged.tobytes() == original.tobytes()
+    if source:
+        data[0][0] = (case, tagged, marks)
+        with pytest.raises(Invalid, match="^cr195_immutable$"):
+            lab._population("vd54", data, {})
+        items = (replace(items[0], source=data[0][0]), *items[1:])
+    else:
+        pcm[key] = tagged
+    with pytest.raises(Invalid, match=f"^{code}$"):
+        lab.fingerprint({"vd54": items}, pcm)
