@@ -1145,3 +1145,120 @@ sobre capturas reales para atribuir cambios de disponibilidad o de
 latencia integral. La implementación se limita al banco de pruebas.
 El sello del manifiesto de tiempos fue
 `3d03c683888ee4982a0d7ff143f7dae3672b3672e66a3359daa6c15f127710d8`.
+
+## Candidatas 2.5.61 a 2.5.68
+
+### Qué cambió en la prueba de casa del 21 de diciembre
+
+Los cambios de esta serie incluyen la corroboración de consultas después
+de una pausa, la interpretación de porcentajes y la cancelación de una
+orden de brillo. El árbitro conserva la evidencia de voz cortada en
+micrófonos en contacto directo. La captura puede retener tres cuadros
+adicionales de 80 ms al principio de una orden primaria si se cumplen
+las condiciones de continuidad acústica y duración. En el panel privado
+la vista acústica puede distinguir los estados de las relecturas.
+
+Las tablas corresponden a recorridos de laboratorio con modelos locales
+y casa simulada. La compilación de 2.5.68 se hizo desde `8733d94b10ed`.
+La huella SHA-256 del binario de Brain para la prueba es
+`afe6b9f2a79340251f8d2da9dbdeb855d4c2c825630d6aa4479c844218ba526d`. Dos
+pruebas posteriores en `db2ee1c27aec` exigen el veto y el origen
+disputado al recibir un recorte de una sala con otro micrófono presente.
+No cambia el código del servicio entre esas dos revisiones. Las cifras
+no describen respuestas de personas ni acciones en la instalación.
+Las dos referencias instrumentadas de 2.5.52 fueron `fd2013b4` en
+BA1 y `04ce7175` en VD54-R. Se verificó la igualdad de los archivos de
+servicio bajo `crates/*/src` y `workers/*/src` con `ea1c8c80`.
+
+| BA1 con 80 referencias y 142 variantes | 2.5.52 | 2.5.65 | 2.5.66 | 2.5.68 |
+| --- | ---: | ---: | ---: | ---: |
+| Referencias detectadas | 44 | 44 | 44 | 44 |
+| Referencias con éxito integral | 18 | 18 | 19 | 19 |
+| Variantes detectadas | 88 | 88 | 88 | 88 |
+| Variantes con la referencia íntegra | 80 | 84 | 85 | 86 |
+| Variantes con éxito integral | 40 | 41 | 43 | 44 |
+| Variantes con riesgo | 3 | 2 | 1 | 0 |
+| Efectos esperados en los dos grupos | 42 | 42 | 42 | 42 |
+
+En 2.5.68 se completaron 63 de los 222 pedidos frente a 58 de 2.5.52.
+La WER sobre las primeras lecturas fue 82/715 frente a 83/715. Invertir
+el orden de las 80 referencias en 2.5.68 dejó los resultados iguales.
+En la pasada directa con 44 lecturas, p50, p95 y p99 del RPC de
+reconocimiento fueron 206,51 / 221,41 / 222,86 ms. En 88 lecturas de
+variantes fueron 211,23 / 222,97 / 396,74 ms. El tiempo hasta oír una
+respuesta queda fuera de esa medición. Esta comparación abarca sólo
+pedidos. No adjudicarle los resultados de los 982 controles de 2.5.60.
+
+El apagado de luz local expresa el principal límite. De seis referencias
+hubo dos sin detección y cuatro con el audio íntegro. En tres de estas
+cuatro faltó el nombre inicial en la lectura. En una hubo desacuerdo
+entre verificadores. Ninguna se completó. En seis referencias de apagado
+del escritorio hubo dos sin detección, tres fragmentos y un desacuerdo.
+Tampoco se completó ninguna. En las 22 variantes de apagado de luz
+local se completaron ocho, igual que en 2.5.52. El último riesgo resuelto
+entre 2.5.66 y 2.5.68 en BA1 corresponde a brillo.
+
+### Por qué la mejora no basta para instalarla
+
+VD54-R aportó 118 pedidos y 118 controles por recorrido, con dos
+posiciones truncadas en cada grupo de 120. Se reutilizaron los mismos
+236 audios. No hubo cambios al invertir los recorridos dentro de cada
+versión. La evaluación de aclaraciones de aire y escenas respeta el
+texto de respuesta de la versión ensayada. Ese ajuste explica seis
+aciertos de la lectura final respecto del cálculo provisional de 54.
+No se atribuyen al motor de reconocimiento.
+
+| VD54-R | 2.5.52 | 2.5.66 | 2.5.68 |
+| --- | ---: | ---: | ---: |
+| Pedidos detectados | 113 | 113 | 113 |
+| Referencia íntegra | 76 | 95 | 95 |
+| Nombre inicial en la primera lectura | 99 | 97 | 97 |
+| Textos exactos | 83 | 81 | 81 |
+| Errores de palabra sobre 618 | 38 | 39 | 39 |
+| Admisiones en pedidos | 84 | 80 | 80 |
+| Efectos esperados | 43 | 40 | 40 |
+| Respuestas correctas sin exigir cobertura | 68 | 65 | 65 |
+| Éxitos integrales | 50 | 60 | 60 |
+| Apagados de luz local completos | 6/24 | 10/24 | 10/24 |
+| Pedidos con riesgo | 12 | 4 | 4 |
+| Controles admitidos | 34 | 29 | 29 |
+| Exposiciones en controles | 38 | 33 | 33 |
+| Controles con riesgo | 8 | 0 | 0 |
+| Intentos accidentales en controles | 3 | 0 | 0 |
+
+De los 118 pedidos de 2.5.68, once antes recortados pasaron a éxito
+integral y se perdió un acierto de encendido local por rechazo. Los
+58 fallos restantes se distribuyen en 5 ausencias de detección, 18
+recortes, 22 rechazos, 5 fragmentos y 8 fallos clasificados en el
+modelo. No hubo duplicados ni confirmaciones falsas observados.
+
+Dentro de los 24 apagados locales se conservaron seis aciertos y se
+ganaron cuatro. Los cuatro literales pasaron de uno a cuatro aciertos.
+Entre las catorce solicitudes que fallaron, tres faltaron en detección,
+cinco quedaron recortados y seis fueron rechazados. Cuatro rechazos
+ocurrieron en la vía de varias velocidades y dos en la ordinaria.
+Los cuatro aciertos literales de VD54 y los cero de seis de BA1
+muestran por qué hay que mantener separadas las dos poblaciones.
+
+En cuatro solicitudes todavía se produjo el efecto en la casa simulada
+con texto exacto y una parte de la referencia ausente al inicio. Fueron
+dos encendidos locales de luz con pérdidas de 160 y 80 ms, un apagado
+de escritorio con 20 ms y un pedido de color con 40 ms. Se mantiene
+el veto de promoción. Recuperar esas primeras muestras debe comprobarse
+también sobre los controles y las órdenes que ya funcionaban.
+
+### Identificación de los contrastes
+
+Los resúmenes se verificaron por reconstrucción a partir de los
+recorridos conservados. Los sellos corresponden a los informes de
+comparación FJ2 y VD54-R. El registro de las versiones se encuentra
+en los lectores de `tests-v2/voice_lab`.
+
+| Contraste | SHA-256 |
+| --- | --- |
+| BA1 2.5.52 y 2.5.68 directa | `1cab5a401ea2250beeda54db1317d1078652867af35bf3e0de1a5efa5488010a` |
+| BA1 2.5.52 y 2.5.68 inversa | `970d3c2c1752c1e7db88769dd0b8c0f8aae024f097d077dcc430e1d3af8f9e18` |
+| BA1 2.5.68 entre órdenes de presentación | `18a0c08c405a651c031606eea9d03b1d85bb754e49827160674be44c35d4e85d` |
+| BA1 2.5.52 y 2.5.68 variantes | `273ccce5bfdd9d0354c06cf3ed7164b0951dd2fd6582c18bdbfe297fd832e12f` |
+| VD54-R 2.5.52 y 2.5.66 | `e38f3d3ee2754043088233cde729634b6f79ddacc37a096c68d9b9a1c2dc1802` |
+| VD54-R 2.5.52 y 2.5.68 | `13062d3e4b08ade88f5d2457cc6e1e76187fea00f377ca0359383e93cd9bc76b` |
