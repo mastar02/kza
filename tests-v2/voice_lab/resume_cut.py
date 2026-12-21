@@ -1,8 +1,10 @@
 """CR192-C. Synthetic VAD geometry only, without labels or authority.
 
 Intervals are half-open 16 kHz sample ranges. The decision is the exclusive
-sample boundary where the returned interval is known. Resume is a separate
-speculative crop. It never delays either first-interval observation.
+sample boundary where the interval becomes knowable in a streaming model.
+The extra speculative crop does not change that boundary for the first cut.
+This offline scorer returns all observations together after validating the
+entire finite trace, including suffixes beyond the last decision.
 """
 
 from collections.abc import Iterable
@@ -39,7 +41,7 @@ def _finish(frames, confirmed):
 
 
 def cuts(scores: Iterable[float]) -> dict[str, Cut | None]:
-    """Consume one validated stream in constant space, using at most two openings."""
+    """Score one finite trace in constant space, using at most two openings."""
     stream = enumerate(_scores(scores))
     first = _open(stream)
     if first is None:
