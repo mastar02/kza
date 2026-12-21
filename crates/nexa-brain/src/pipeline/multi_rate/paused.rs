@@ -72,6 +72,20 @@ impl Clause<'_> {
     }
 }
 
+// Only the extra parser is this narrow. Two ordinary name boundaries
+// stay on body/marked. If either reader omitted the space after the
+// comma, both must supply bare local switches here.
+fn plain_switch(text: &str) -> Option<Clause<'_>> {
+    let body = ["nexa, ", "nexa,", "nexa "]
+        .into_iter()
+        .find_map(|prefix| text.strip_prefix(prefix))?;
+    let clause = Clause {
+        core: body.strip_suffix('.').unwrap_or(body),
+        interrogative: false,
+    };
+    clause.switch().then_some(clause)
+}
+
 fn accepted(turn: &RoutedTurn) -> bool {
     turn.acceptance.accept
         && !turn.acceptance.refusal_only
@@ -169,8 +183,18 @@ impl Brain {
         {
             return false;
         }
-        let (Some(first), Some(second)) = (marked(&turn.decision.normalized_text), marked(shadow))
-        else {
+        let primary = &turn.decision.normalized_text;
+        let Some((first, second)) = marked(primary).zip(marked(shadow)).or_else(|| {
+            let pair = plain_switch(primary).zip(plain_switch(shadow))?;
+            // Require the operation grant before admitting this new boundary.
+            // The ordinary typed agreement and execution gates still apply.
+            let Route::Domotics(command) = &turn.route else {
+                return None;
+            };
+            let action = self.resolve_voice_action(command, &u.room_id)?;
+            self.allow_home(&action).ok()?;
+            Some(pair)
+        }) else {
             return false;
         };
         let text = words(first.core);
