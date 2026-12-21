@@ -6,9 +6,11 @@ Groups overlap. Compare like orders separately, never as independent trials.
 
 Baseline is WT102 alone. Initial requires the reviewer's first normalized
 token to be Nexa. Tokens additionally requires identical normalized sequences.
-Proposal instead requires two named, accepted, specific proposals with the
-same typed fields. Every mask only removes observations from WT102. In
-particular a retained veto remains a veto. No reference selects a mask.
+Proposal requires Initial plus two named, accepted, specific proposals
+with matching typed fields. This checks the reviewer's first token only.
+A named CT2 receipt cannot establish that CT2 began with an address.
+Every mask only removes observations from WT102. In particular a retained
+veto remains a veto. No reference selects a mask.
 
 Missed excludes synthesis failures. Within each view, present counts crops.
 The reviewer's empty, truncated and starts_nexa counts use that denominator.
@@ -57,6 +59,13 @@ def _validate(pcm, readings, alternate, receipts):
             for pair in readings.values()
         ),
         "cr187_readings",
+    )
+    # Bind the two traversals of unique crops before expanding them to slots.
+    forward = tuple(pcm)
+    reverse = forward[::-1]
+    require(
+        all(tuple(a) == forward and tuple(b) == reverse for a, b in readings.values()),
+        "cr187_order",
     )
     # FT58 validates each FT56 item, excludes truncated hypotheses only,
     # and binds receipts to the unnormalized UTF-8 bytes (even empty text).
@@ -225,6 +234,9 @@ def report(slots, pcm, layout, tapes, receipts, readings, alternate) -> dict:
         refs, cohorts = paired._catalog("vd54", slots)
         paired._validate(cells, refs)
         _validate(pcm, readings, alternate, receipts)
+    except BAD:
+        raise Invalid("cr187_input") from None
+    try:
         result = dict(
             schema="nexa-synthetic-cr187-v1",
             suite="vd54",
@@ -244,4 +256,4 @@ def report(slots, pcm, layout, tapes, receipts, readings, alternate) -> dict:
         require(len(encode(result)) < 5 << 20, "cr187_limit")
         return result
     except BAD:
-        raise Invalid("cr187_input") from None
+        raise Invalid("cr187_score") from None
