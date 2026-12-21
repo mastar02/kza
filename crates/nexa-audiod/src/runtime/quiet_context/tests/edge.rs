@@ -40,7 +40,12 @@ fn observed(pulse: Pulse) -> Scene {
     let mut history = History::default();
     for ((pcm, vote, origin), (blocks, vad)) in scene.frames.iter_mut().zip(pulse) {
         *vote = (PREROLL_VAD_THRESHOLD..=1.).contains(&vad);
-        for (part, level) in pcm.chunks_exact_mut(FRAME / 4).zip(blocks) {
+        for (part, level) in pcm
+            .as_chunks_mut::<{ FRAME / 4 }>()
+            .0
+            .iter_mut()
+            .zip(blocks)
+        {
             part.fill(level);
         }
         let stamp = origin.unwrap();
@@ -305,7 +310,9 @@ fn only_voice_before_the_crop_marks_a_length_veto_and_no_tail_is_lost() {
             assert!(rec.samples[rec.onset_samples..] == original);
             if fits {
                 for (actual, (pcm, _, _)) in rec.samples[..rec.onset_samples]
-                    .chunks_exact(FRAME)
+                    .as_chunks::<FRAME>()
+                    .0
+                    .iter()
                     .zip(scene.frames.range(BEGIN..START))
                 {
                     assert!(actual == pcm);
