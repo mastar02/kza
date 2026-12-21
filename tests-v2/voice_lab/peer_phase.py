@@ -201,6 +201,9 @@ LP180_RUNTIME = "44a386249ce3fc29932d476a67948acb855ea2b68d6bd43873f2a0aac39bead
 LP180_GUARD = "914c901197dbcca6dc3c4e077a05d224f69e6f32c6bf3ffa4569117ed3fc77d6"
 LP180_HANDOFF = "aca3b3824f2e0257929503d3e833bbf25327d74a0aabffe7682a85c0104d5ad3"
 LP180_INVENTORY = "5f3d4c3786c91c62a31d9d0b282b872e8f5a6bd34802962ddc912da782d0aaa5"
+# 3182fd95 retains runtime.rs. Only the full onset module and its exact
+# tests, including both parent files, distinguish this tree from LP180.
+LP203_INVENTORY = "32eb7da364cb24b086959f9b1ca38b10333ebcb74895de15003dd406319e61e3"
 JOINT_RUNTIMES = (HF168_RUNTIME, LP180_RUNTIME)
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
@@ -211,7 +214,7 @@ AFTER_HF65 = {
     LP150_RUNTIME: (LP150_INVENTORY,),
     HF160_RUNTIME: (HF160_INVENTORY,),
     HF168_RUNTIME: (HF168_INVENTORY,),
-    LP180_RUNTIME: (LP180_INVENTORY,),
+    LP180_RUNTIME: (LP180_INVENTORY, LP203_INVENTORY),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -318,25 +321,27 @@ def _bind_quiet(base, baseline):
     require(not module.parent.is_symlink(), "hf6_raw")
     tests = folder / "tests"
     parent = folder / "tests.rs"
+    require(not folder.is_symlink() and folder.is_dir(), "hf6_raw")
+    runtime = baseline["crates/nexa-audiod/src/runtime.rs"]
+    members = set(folder.iterdir())
+    edge = folder / "edge.rs"
+    with_edge = runtime == LP180_RUNTIME and edge in members
+    modules = (parent, edge) if with_edge else (parent,)
     require(
-        not folder.is_symlink()
-        and folder.is_dir()
-        and set(folder.iterdir()) == {parent, tests}
-        and not tests.is_symlink()
-        and tests.is_dir(),
+        members == {*modules, tests} and not tests.is_symlink() and tests.is_dir(),
         "hf6_raw",
     )
     tickets = tests / "tickets.rs"
     children = set(tests.iterdir())
-    if baseline["crates/nexa-audiod/src/runtime.rs"] in JOINT_RUNTIMES:
-        require(
-            children == {tickets, tests / "rise.rs", tests / "late_window.rs"},
-            "hf6_raw",
-        )
+    if runtime in JOINT_RUNTIMES:
+        expected = {tickets, tests / "rise.rs", tests / "late_window.rs"}
+        if with_edge:
+            expected.add(tests / "edge.rs")
+        require(children == expected, "hf6_raw")
     else:
         require(children in ({tickets}, {tickets, tests / "rise.rs"}), "hf6_raw")
     # _bind_capped requires a complete matching inventory for each layout.
-    for path in (module, parent, *sorted(children)):
+    for path in (module, *modules, *sorted(children)):
         baseline[path.relative_to(exp.ROOT).as_posix()] = _raw_pin(path)
 
 
