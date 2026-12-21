@@ -71,6 +71,14 @@ impl Bounds {
 }
 
 impl Activity {
+    // Only a sustained, checked neutral observation can set the common
+    // interval. It includes all voiced frames, including weak edges and
+    // intervening gaps, not just the longest run.
+    pub(super) fn anchor(&self) -> Option<(u8, u8)> {
+        let bounds = self.bounds.as_ref()?;
+        (self.longest >= 3).then_some((bounds.first, bounds.last))
+    }
+
     pub(super) fn trial_signal(&self) -> &'static str {
         if self.voiced == 0 {
             "quiet"

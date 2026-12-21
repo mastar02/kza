@@ -5,9 +5,12 @@
 use super::{BLOCK_SAMPLES, MAX_SAMPLES};
 use zeroize::Zeroizing;
 
+pub(in crate::pipeline::review::archive) mod contrast;
+
 const BLOCKS_PER_FRAME: usize = 4;
 const FRAME_SAMPLES: usize = BLOCKS_PER_FRAME * BLOCK_SAMPLES;
 const CAPACITY: usize = MAX_SAMPLES / FRAME_SAMPLES;
+const MIN_REGION: u8 = 3;
 const MAX_POWER: u64 = BLOCK_SAMPLES as u64 * 32_768 * 32_768;
 
 pub(in crate::pipeline::review::archive) struct Level {
@@ -78,7 +81,7 @@ impl Accumulator {
 }
 
 fn level(frames: &[u64]) -> Option<Level> {
-    if frames.len() < 3 {
+    if frames.len() < usize::from(MIN_REGION) {
         return None;
     }
     // At most 87 * 1280 * 32768², with a single division over the entire phase.

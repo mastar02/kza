@@ -12,7 +12,10 @@ use super::{
     comparison::Replay,
     fingerprint, readable,
     signal_dsp::{self, Profile},
-    signal_levels::{Levels, PairMeasurement},
+    signal_levels::{
+        Levels, PairMeasurement,
+        phase::{Accumulator, contrast::Contrast},
+    },
 };
 use nexa_proto::v1::{
     AudioUtterance, SttMode, TranscribeRequest, TranscribeResponse, UtteranceKind,
@@ -42,6 +45,7 @@ struct View {
     replay: Option<Replay>,
     levels: Option<Levels>,
     voice: Option<Activity>,
+    contrast: Option<Contrast>,
 }
 
 impl View {
@@ -53,7 +57,13 @@ impl View {
             replay: None,
             levels: None,
             voice: None,
+            contrast: None,
         }
+    }
+
+    fn anchor(&self) -> Option<(u32, u8, u8)> {
+        let (first, last) = self.voice.as_ref()?.anchor()?;
+        Some((self.levels?.samples, first, last))
     }
 }
 
@@ -139,6 +149,36 @@ pub(in crate::pipeline::review) struct Ticket {
     pair: Option<PairMeasurement>,
 }
 
+/// One attempt in the private worker. Neither a copyable ticket nor an
+/// archive row owns the underlying energy sequence.
+pub(in crate::pipeline::review) struct TrialPower {
+    id: u64,
+    slot: usize,
+    attempt: u8,
+    samples: u32,
+    frames: Accumulator,
+}
+
+impl TrialPower {
+    fn reduce(self, t: Ticket, view: &View, neutral: Option<(u32, u8, u8)>) -> Option<Contrast> {
+        if (self.id, self.slot, self.attempt) != (t.id, t.slot, t.attempt) {
+            return None;
+        }
+        // Check each rendering on its own reply, but never move the
+        // reference interval when a filter changes the VAD result.
+        view.voice.as_ref()?;
+        let (samples, first, last) = if t.slot == 0 {
+            view.anchor()?
+        } else {
+            neutral?
+        };
+        if self.samples != samples || view.levels?.samples != samples {
+            return None;
+        }
+        Contrast::from_phases(self.frames.finish(first, last)?)
+    }
+}
+
 fn replay(r: &TranscribeResponse, duration: u32) -> Option<Replay> {
     if r.model_id != MODEL || !super::super::valid_comparison(r) {
         return None;
@@ -147,9 +187,19 @@ fn replay(r: &TranscribeResponse, duration: u32) -> Option<Replay> {
 }
 
 impl Ticket {
+    #[cfg(test)]
+    pub(in crate::pipeline::review) fn prepare(&mut self, input: &mut TranscribeRequest) -> bool {
+        self.prepare_measured(input, &mut None)
+    }
+
     /// Do the DSP passes outside the consent lock. Drop the decrypted
     /// source before transferring ownership of the single result to ML.
-    pub(in crate::pipeline::review) fn prepare(&mut self, input: &mut TranscribeRequest) -> bool {
+    pub(in crate::pipeline::review) fn prepare_measured(
+        &mut self,
+        input: &mut TranscribeRequest,
+        power: &mut Option<TrialPower>,
+    ) -> bool {
+        *power = None;
         self.levels = None;
         self.pair = None;
         let pcm = Zeroizing::new(std::mem::take(&mut input.pcm_f32le));
@@ -161,7 +211,16 @@ impl Ticket {
         };
         // Measure after filtering and before the model sees the signal.
         // A missing observation never changes the submitted samples.
-        self.levels = Levels::for_trial(&rendered);
+        if let Some((levels, frames)) = Levels::measured_trial(&rendered) {
+            self.levels = Some(levels);
+            *power = frames.map(|frames| TrialPower {
+                id: self.id,
+                slot: self.slot,
+                attempt: self.attempt,
+                samples: levels.samples,
+                frames,
+            });
+        }
         input.pcm_f32le = rendered;
         true
     }
@@ -453,6 +512,15 @@ pub(super) fn acoustic_coverage(row: &Segment) -> Option<([Coverage; 4], bool)> 
     Some((coverage, series.pair_measurement(row).is_some()))
 }
 
+// Read only the two categories per view. Never open audio, text, paired
+// observations or the full signal card to prepare this page.
+pub(super) fn phase_contrast(row: &Segment) -> [Option<[&'static str; 2]>; 4] {
+    std::array::from_fn(|slot| {
+        let view = row.signals.as_ref()?.views[slot].as_ref()?;
+        Some(view.contrast?.labels())
+    })
+}
+
 /// Valid only during one scheduling decision with the archive locked.
 pub(super) struct SignalSlot {
     row: usize,
@@ -629,6 +697,16 @@ impl Archive {
         t: Ticket,
         response: Result<&TranscribeResponse, Failure>,
     ) {
+        self.finish_measured_signal(id, t, response, None);
+    }
+
+    pub(in crate::pipeline::review) fn finish_measured_signal(
+        &mut self,
+        id: u64,
+        t: Ticket,
+        response: Result<&TranscribeResponse, Failure>,
+        power: Option<TrialPower>,
+    ) {
         let Some(row) = self.rows.iter_mut().find(|r| r.index == id) else {
             return;
         };
@@ -636,6 +714,12 @@ impl Archive {
         let Some(views) = row.signals.as_mut() else {
             return;
         };
+        // A later slot cannot substitute its own interval for a missing
+        // neutral contrast, including when the neutral attempt failed.
+        let neutral = views.views[0]
+            .as_ref()
+            .filter(|v| v.contrast.is_some() && matches!(v.check, Check::Done | Check::Failed(_)))
+            .and_then(View::anchor);
         let Some(view) = views.views[t.slot].as_mut() else {
             return;
         };
@@ -660,6 +744,7 @@ impl Archive {
             let voice = response.ok()?.wake_replay.as_ref()?.trial_voice.as_ref()?;
             Activity::checked(voice, levels)
         });
+        view.contrast = power.and_then(|p| p.reduce(t, view, neutral));
         if let Some(result) = view.check.accept(response) {
             view.check = if result.model_id != MODEL
                 || result.text.len() > MAX_TEXT

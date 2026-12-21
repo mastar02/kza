@@ -1,5 +1,6 @@
 //! Two coarse RMS ratios over the same complete three-region observation.
-//! No levels or frame counts survive conversion.
+//! Keep the two buckets only. Zero-floor categories reveal which regions
+//! have an integer RMS below one S16 unit, including sub-unit signals.
 
 use std::num::NonZeroU8;
 
@@ -39,13 +40,15 @@ impl Contrast {
     pub(in crate::pipeline::review::archive) fn from_phases(p: super::Phases) -> Option<Self> {
         let levels = [p.before?, p.during?, p.after?];
         let frames: u16 = levels.iter().map(|v| u16::from(v.frames)).sum();
-        if !(9..=87).contains(&frames)
-            || levels.iter().any(|v| v.frames < 3 || v.rms_floor > 32_768)
+        if usize::from(frames) > super::CAPACITY
+            || levels
+                .iter()
+                .any(|v| v.frames < super::MIN_REGION || v.rms_floor > i16::MIN.unsigned_abs())
         {
             return None;
         }
         let [before, during, after] = levels.map(|v| v.rms_floor);
-        // Two three-bit codes, offset by one to keep measured silence
+        // Two three-bit codes, offset by one to keep two zero floors
         // distinct from an unavailable observation.
         let code = (bucket(during, before) << 3) | bucket(during, after);
         NonZeroU8::new(code + 1).map(Self)
@@ -148,8 +151,10 @@ mod tests {
     #[test]
     fn real_accumulator_uses_whole_frame_spans_and_ignores_partial_tail() {
         let measured = |first, last| {
-            let mut acc = Accumulator::new(9 * 1_280 + 640)?;
-            for rms in [256_u64, 1_024, 4_096] {
+            let Some(mut acc) = Accumulator::new(9 * 1_280 + 640) else {
+                panic!("nine full frames and a half")
+            };
+            for rms in [256_u64, 1_024, 512] {
                 for _ in 0..12 {
                     acc.observe(320 * rms * rms);
                 }
@@ -157,14 +162,23 @@ mod tests {
             for _ in 0..2 {
                 acc.observe(320 * 32_768_u64.pow(2));
             }
-            Contrast::from_phases(acc.finish(first, last)?)
+            acc.finish(first, last)
         };
+        let Some(phases) = measured(4, 6) else {
+            panic!("within nine whole frames")
+        };
+        // Even one loud tail block would move the second bucket to below.
+        assert_eq!(phases.after.as_ref().map(|v| v.rms_floor), Some(512));
         assert_eq!(
-            measured(4, 6).map(Contrast::labels),
-            Some(["under_eight", "below"])
+            Contrast::from_phases(phases).map(Contrast::labels),
+            Some(["under_eight", "under_four"])
         );
-        for (first, last) in [(3, 6), (4, 5), (4, 7), (0, 0)] {
-            assert_eq!(measured(first, last), None);
+        for (first, last) in [(3, 6), (4, 5), (4, 7)] {
+            let Some(phases) = measured(first, last) else {
+                panic!("valid span but one short region")
+            };
+            assert_eq!(Contrast::from_phases(phases), None);
         }
+        assert!(measured(0, 0).is_none());
     }
 }
