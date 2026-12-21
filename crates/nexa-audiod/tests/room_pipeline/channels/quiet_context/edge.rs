@@ -1,10 +1,24 @@
 //! LP198. An acoustic edge at W−16 precedes the first VAD vote by four
-//! frames. Vary only its four 20 ms periods, keeping W−15 onward identical.
+//! frames. LP201 keeps the same active envelope from W−15 onward while
+//! varying polarity and which microphone receives the edge.
 use super::*;
 
 const PERIOD: usize = FRAME_SAMPLES / 4;
-const RAMP: [i16; 4] = [38, 120, 270, 350];
+const RISE: [i16; 4] = [38, 120, 270, 350];
+const RAMP: Signal = Signal::Live(RISE);
 const FIRST_VOTE: usize = W0 - 12;
+const _: () = {
+    assert!(FRAME_SAMPLES == 1280 && PERIOD == 320);
+    assert!(W0 == 24 && BASE == 9 && W0 - BASE == 15);
+    assert!(BASE - 3 == 6 && BASE - 1 == 8 && FIRST_VOTE == BASE + 3);
+};
+
+#[derive(Clone, Copy)]
+enum Signal {
+    Live([i16; 4]),
+    Bipolar,
+    PeerOnly,
+}
 
 // StereoSource sends only constant 80 ms frames. Hand the actual ring writer
 // to the test so the four periods can differ within one frame.
@@ -29,7 +43,11 @@ impl CaptureSource for Periods {
     }
 }
 
-fn levels(end: usize, edge: [i16; 4]) -> Vec<[i16; 2]> {
+fn levels(end: usize, signal: Signal) -> Vec<[i16; 2]> {
+    let edge = match signal {
+        Signal::Live(levels) => levels,
+        Signal::Bipolar | Signal::PeerOnly => RISE,
+    };
     (0..(end + 4) * 4)
         .map(|period| {
             let i = period / 4;
@@ -42,6 +60,11 @@ fn levels(end: usize, edge: [i16; 4]) -> Vec<[i16; 2]> {
                 _ if (FIRST_VOTE..end - 8).contains(&i) => 4096 + i as i16,
                 _ => 32 + i as i16,
             };
+            // The peer gets the entire eligible timeline, including the
+            // low floor. Only the active channel has a flat W−16 instead.
+            if matches!(signal, Signal::PeerOnly) {
+                return [if i == BASE - 1 { 230 } else { live }, live];
+            }
             let other = match i {
                 6 => i16::MIN,
                 7 => 0,
@@ -85,9 +108,10 @@ fn totals(stats: ChannelComparison, active: usize, pairs: &[[i16; 2]], start: us
     }
 }
 
-async fn delivered(active: usize, frames: usize, edge: [i16; 4], enabled: bool) -> usize {
+async fn delivered(active: usize, frames: usize, signal: Signal, enabled: bool) -> usize {
     let end = BASE + frames;
-    let periods = levels(end, edge);
+    let periods = levels(end, signal);
+    let bipolar = matches!(signal, Signal::Bipolar);
     let (_, service) = services();
     let mut plain = subscribe(&service, false).await;
     let mut review = subscribe(&service, true).await;
@@ -119,10 +143,24 @@ async fn delivered(active: usize, frames: usize, edge: [i16; 4], enabled: bool) 
     // Each burst fits the ring. Gate the next on the actual frame count.
     for (i, burst) in periods.chunks(4 * 16).enumerate() {
         for mut pair in burst.iter().copied() {
-            let mono = [f32::from(pair[0]) / 32768.; PERIOD];
             pair.swap(0, active);
+            let mut stereo = pair.repeat(PERIOD);
+            if bipolar {
+                // Alternate sign on the active side only. Each period has
+                // zero mean and the same RMS and first sample as the DC case.
+                for j in (1..PERIOD).step_by(2) {
+                    let sample = &mut stereo[2 * j + active];
+                    *sample = -*sample;
+                }
+            }
+            let mono: Vec<_> = stereo
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| f32::from(p[active]) / 32768.)
+                .collect();
             writer
-                .try_push_stereo(&mono, &pair.repeat(PERIOD), active, Some(grant))
+                .try_push_stereo(&mono, &stereo, active, Some(grant))
                 .unwrap();
         }
         wait_for_frames(&service, (16 * i + burst.len() / 4) as u64).await;
@@ -144,16 +182,26 @@ async fn delivered(active: usize, frames: usize, edge: [i16; 4], enabled: bool) 
     assert!(clip.uncontested_wake && !clip.ambiguous_source && clip.follow_up_of.is_empty());
     assert!(!clip.leading_speech_cut);
     assert_eq!(clip.parakeet_shadow_text, "synthetic");
+    // Buffered synthetic writes establish stamp presence and ordering
+    // only. Their wall times cannot establish a 240 ms displacement.
     assert!((1..=clip.captured_at_unix_ms).contains(&clip.audio_start_bound_unix_ms));
 
     let actual = shadow.len() / FRAME_SAMPLES;
     assert!(actual == frames || actual == frames + 3);
+    if matches!(signal, Signal::PeerOnly) {
+        assert_eq!(actual, frames, "inactive ramp changed the primary crop");
+    }
     let start = end - actual;
     let pairs = &periods[start * 4..end * 4];
-    let expected: Vec<_> = pairs
+    let mut expected: Vec<_> = pairs
         .iter()
         .flat_map(|p| std::iter::repeat_n(f32::from(p[0]) / 32768., PERIOD))
         .collect();
+    if bipolar {
+        for sample in expected.iter_mut().skip(1).step_by(2) {
+            *sample = -*sample;
+        }
+    }
     assert!(shadow == expected);
     assert!(
         clip.pcm_f32le
@@ -189,9 +237,12 @@ async fn flat_step_detached_rise_opt_out_and_pair_budget_keep_fifteen() {
     tokio::time::timeout(Duration::from_secs(8), async {
         for active in [0, 1] {
             for frames in [47, 51] {
-                assert_eq!(delivered(active, frames, [230; 4], true).await, frames);
                 assert_eq!(
-                    delivered(active, frames, [38, 270, 38, 350], true).await,
+                    delivered(active, frames, Signal::Live([230; 4]), true).await,
+                    frames
+                );
+                assert_eq!(
+                    delivered(active, frames, Signal::Live([38, 270, 38, 350]), true).await,
                     frames
                 );
                 assert_eq!(delivered(active, frames, RAMP, false).await, frames);
@@ -199,6 +250,42 @@ async fn flat_step_detached_rise_opt_out_and_pair_budget_keep_fifteen() {
             // Neither room for all three frames nor a VAD vote before W−15.
             for frames in [48, 50] {
                 assert_eq!(delivered(active, frames, RAMP, true).await, frames);
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn only_the_live_rms_edge_counts_even_when_its_mean_is_zero() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for active in [0, 1] {
+            assert_eq!(delivered(active, 47, Signal::Bipolar, true).await, 50);
+            assert_eq!(delivered(active, 47, Signal::PeerOnly, true).await, 47);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn live_edge_checks_the_endpoint_ratio_not_monotonicity() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // W−17 is 39 and the floor is 38 (S16). All four periods clear
+        // both thresholds. Only the W−16 end/start ratio is in question.
+        for active in [0, 1] {
+            for (edge, expected) in [
+                ([300, 240, 180, 120], 47),
+                ([200, 225, 275, 299], 47),
+                ([200, 225, 275, 300], 50),
+                ([200, 280, 240, 300], 50),
+            ] {
+                assert_eq!(
+                    delivered(active, 47, Signal::Live(edge), true).await,
+                    expected,
+                    "channel={active}, edge={edge:?}"
+                );
             }
         }
     })
