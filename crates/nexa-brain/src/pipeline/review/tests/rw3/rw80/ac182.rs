@@ -1,0 +1,166 @@
+//! AC182. Drive a real review worker with a single synthetic RW80 pair.
+//! Only the ML replies vary. The worker owns preparation and completion.
+use super::*;
+
+#[derive(Debug)]
+struct Views {
+    lane: Arc<Lane>,
+    sustained: bool,
+}
+
+#[tonic::async_trait]
+impl MlClient for Views {
+    async fn transcribe(&self, req: TranscribeRequest) -> Result<TranscribeResponse, Status> {
+        let trial = req.mode() == SttMode::SignalTrial;
+        let mut reply = Measured(self.lane.clone(), History::Clean)
+            .transcribe(req)
+            .await?;
+        if trial {
+            let ordinal = self
+                .lane
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.stage == SIGNAL)
+                .count();
+            // One-based votes on the same 24 frames. Other-neutral has no
+            // leading context, peak has its own valid but different interval,
+            // and hp100 is quiet. None may set or replace the neutral anchor.
+            let (first, count) = match ordinal {
+                1 => (4, if self.sustained { 3 } else { 2 }),
+                2 => (1, 3),
+                3 => (9, 4),
+                4 => (0, 0),
+                _ => panic!("unexpected signal trial"),
+            };
+            let last = if count == 0 { 0 } else { first + count - 1 };
+            reply.wake_replay.as_mut().unwrap().trial_voice = Some(v1::TrialVoice {
+                recipe: "silero80-v1".into(),
+                frames: Some(24),
+                voiced: Some(count),
+                strong: Some(count),
+                longest: Some(count),
+                bounds: Some(v1::TrialVoiceBounds {
+                    first: Some(first),
+                    last: Some(last),
+                    first_strong: Some(first),
+                    last_strong: Some(last),
+                }),
+            });
+        }
+        Ok(reply)
+    }
+
+    async fn synthesize(
+        &self,
+        _: v1::SynthesizeRequest,
+    ) -> Result<StreamOf<Result<v1::TtsAudioChunk, Status>>, Status> {
+        unreachable!()
+    }
+
+    async fn embed_speaker(
+        &self,
+        _: v1::EmbedSpeakerRequest,
+    ) -> Result<v1::SpeakerEmbeddingResponse, Status> {
+        unreachable!()
+    }
+
+    async fn embed_text(
+        &self,
+        _: v1::EmbedTextRequest,
+    ) -> Result<v1::BatchEmbeddingResponse, Status> {
+        unreachable!()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac182_worker_uses_one_anchor_without_extra_calls() -> Result<(), BrainError> {
+    for sustained in [true, false] {
+        let lane = Arc::new(Lane {
+            clips: vec![REQUEST],
+            cost: [215, 215, rw19::CPU_MS, rw19::SIGNAL_MS],
+            residual: false,
+            calls: Mutex::default(),
+        });
+        let dir = tempfile::tempdir()?;
+        let brain = open(
+            dir.path(),
+            Arc::new(Views {
+                lane: lane.clone(),
+                sustained,
+            }),
+        )
+        .await?;
+        let mut session = brain
+            .review
+            .pair_session(0, brain.now(), AmbientControlStatus::default())
+            .unwrap();
+        advance(Duration::from_secs(10)).await;
+        attempt(&brain, &mut session, 0);
+        let q = json!({
+            "view":"private_review", "room_id":ROOMS[REQUEST.room], "before":0,
+            "revision":brain.review.lock().generation, "quality_reasons":true,
+            "channel_timing":true, "trial_voice":true, "turn_signals":true,
+            "voice_bounds":true, "signal_bands":true, "acoustic_only":true,
+            "command_origin":true, "phase_contrast":true,
+        })
+        .to_string();
+        let read = || brain.review.transcript_page(&q, brain.now());
+        let check = async {
+            // Allow the normal idle delay, both readings, all four trials
+            // and spare scheduling cycles. Never advance past an in-flight RPC.
+            tokio::time::sleep(Duration::from_secs(45)).await;
+            let raw = read().unwrap();
+            assert!(!raw.contains("ensayo") && !raw.contains("pcm_f32le"));
+            let page: Value = serde_json::from_str(&raw).unwrap();
+            let rows = page["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row["pair_available"], true);
+            let views = row["trial_coverage"].as_array().unwrap();
+            assert_eq!(views.len(), 4);
+            let neutral = if sustained { "sustained" } else { "brief" };
+            for (v, signal) in views
+                .iter()
+                .zip([neutral, "sustained", "sustained", "quiet"])
+            {
+                assert_eq!(v["trial_state"], "done");
+                assert_eq!(v["trial_signal"], signal);
+            }
+            // Both raw channels and the amplified view are constant. The
+            // high-pass rendering has only an initial transient before frame 4.
+            let expected = if sustained {
+                json!([
+                    ["under_two", "under_two"],
+                    ["under_two", "under_two"],
+                    ["under_two", "under_two"],
+                    ["inner_floor", "both_floor"]
+                ])
+            } else {
+                json!([null, null, null, null])
+            };
+            assert_eq!(row["phase_contrast"], expected);
+            // Reading this projection must not enqueue a new pass. Leave the
+            // worker live and idle, then verify the same snapshot again.
+            tokio::time::sleep(IDLE + MIN_GAP).await;
+            assert_eq!(
+                serde_json::from_str::<Value>(&read().unwrap()).unwrap(),
+                page
+            );
+            // A pending pause must already close this exact same projection.
+            let _pause = brain.review.register_change().unwrap();
+            assert_eq!(read().unwrap_err().code(), tonic::Code::FailedPrecondition);
+            brain.shutdown();
+        };
+        tokio::join!(biased; check, brain.run_command_review());
+        let calls = lane.calls.lock().unwrap();
+        assert_eq!(calls.len(), 6);
+        assert!(calls.iter().all(|c| c.row == 0 && c.result == "done"));
+        assert_eq!(
+            [0, 1, CPU, SIGNAL].map(|s| calls.iter().filter(|c| c.stage == s).count()),
+            [0, 1, 1, 4]
+        );
+    }
+    Ok(())
+}

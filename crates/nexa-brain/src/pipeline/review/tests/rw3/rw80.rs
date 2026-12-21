@@ -1,6 +1,7 @@
 //! RW80. Can completed, expiring conversations delay a fresh comparison
 //! and its attached channel, even after live traffic has stopped?
 //! Drive both clocks together. No expiry overrides, real speech or services.
+mod ac182;
 mod controls;
 mod rw130;
 mod terminal;
