@@ -102,7 +102,9 @@ def open_model(directory: Path, compute: str):
         require(_directory(directory) == identity, "cr195_directory_changed")
         return model
     except Exception:
-        raise Invalid("cr195_open") from None
+        pass
+    # Leave the handler before raising so the backend error is not retained.
+    raise Invalid("cr195_open") from None
 
 
 def _decoder(model, slot):
@@ -110,40 +112,71 @@ def _decoder(model, slot):
     # CPU engine and pinned kwargs without changing DT1 or faking the device.
     method = model.transcribe
     require(
-        nbest.fingerprint(reads.dt.WORKER) == reads._WORKER
+        inspect.ismethod(method)
+        and method.__self__ is model
+        and nbest.fingerprint(reads.dt.WORKER) == reads._WORKER
         and inspect.signature(method).parameters["without_timestamps"].default is False,
         "cr195_recipe",
     )
     opts = factor._options(slot, "000")
 
+    def bound():
+        current = model.transcribe
+        return (
+            inspect.ismethod(current)
+            and current.__self__ is model
+            and current.__func__ is method.__func__
+        )
+
     def decode(x):
-        called = False
+        attempts = 0
+        complete = False
+        has_text = False
+
+        def checked_segments(segments):
+            # The backend decodes lazily. Even if the worker recovers from
+            # malformed output, only a valid, exhausted stream counts.
+            nonlocal complete, has_text
+            for segment in segments:
+                slot._segment_scores(segment)
+                stripped = segment.text.strip()
+                require(isinstance(stripped, str), "cr195_segment")
+                has_text |= bool(stripped)
+                yield segment
+            complete = True
 
         def transcribe(audio, **kwargs):
-            nonlocal called
             require(
-                not called
-                and audio is x
-                and nbest.fingerprint(kwargs) == reads._WORKER,
+                bound() and audio is x and nbest.fingerprint(kwargs) == reads._WORKER,
                 "cr195_options",
             )
-            called = True
             segments, info = method(audio, **kwargs)
             require(
                 info.language == "es"
                 and info.transcription_options.without_timestamps is False,
                 "cr195_result",
             )
-            return segments, info
+            return checked_segments(segments), info
 
-        proxy = SimpleNamespace(transcribe=transcribe)
+        def counted(*args, **kwargs):
+            # Count before argument binding, including attempts that fail.
+            nonlocal attempts
+            attempts += 1
+            require(attempts == 1, "cr195_call")
+            return transcribe(*args, **kwargs)
+
+        proxy = SimpleNamespace(transcribe=counted)
         start = time.perf_counter_ns()
         cpu = time.process_time_ns()
         result = slot.transcribe_blocking(proxy, x, opts, nbest.MODEL)
         used = time.process_time_ns() - cpu
         wall = time.perf_counter_ns() - start
         require(
-            called and result.model_id == nbest.MODEL and model.transcribe == method,
+            attempts == 1
+            and complete
+            and bool(result.text) == has_text
+            and result.model_id == nbest.MODEL
+            and bound(),
             "cr195_call",
         )
         return dict(
@@ -183,5 +216,6 @@ def read(model, pcm, order, compute):
         require(all(pcm.get(k) is x for k, x in plan), "cr195_changed")
         return reads.validate(rows, pcm, order)
     except Exception:
-        # A lazy backend may even throw Invalid with arbitrary payload.
-        raise Invalid("cr195_read") from None
+        pass
+    # A lazy backend may even throw Invalid with arbitrary payload.
+    raise Invalid("cr195_read") from None
