@@ -6,6 +6,7 @@
 use super::*;
 use zeroize::Zeroizing;
 
+mod edge;
 #[cfg(test)]
 mod tests;
 
@@ -31,6 +32,7 @@ enum Level {
     Quiet,
     Weak,
     Rising,
+    SoftVote,
     Strong,
     Other,
 }
@@ -72,6 +74,8 @@ impl History {
             Level::Weak
         } else if speech >= 0.50 && rms >= 0.006 {
             Level::Strong
+        } else if speech >= 0.50 {
+            Level::SoftVote
         } else if speech >= 0.20 && rms >= 0.006 {
             Level::Rising
         } else {
@@ -191,6 +195,7 @@ impl History {
             && matches!(self.levels[first - 1], Level::Quiet | Level::Weak);
         let kind = if ((START - 1..=START + 1).contains(&first) && self.joined_rise())
             || (first == START - 2 && self.notched_rise(frames))
+            || self.edge_rise(first, frames)
         {
             LeadKind::Rise {
                 voiced: first < START,
