@@ -7,6 +7,8 @@ mod after_delivery;
 mod barriers;
 #[path = "quiet_context/early.rs"]
 mod early;
+#[path = "quiet_context/edge.rs"]
+mod edge;
 #[path = "quiet_context/priority.rs"]
 mod priority;
 #[path = "quiet_context/width.rs"]
