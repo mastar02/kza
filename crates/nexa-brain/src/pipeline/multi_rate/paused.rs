@@ -72,9 +72,9 @@ impl Clause<'_> {
     }
 }
 
-// If a reader omitted the space after the comma, check BOTH surfaces
-// as bare local switches. Never let this boundary reach the general
-// name parser, where it could also introduce a plan or a query.
+// Only the extra parser is this narrow. Two ordinary name boundaries
+// stay on body/marked. If either reader omitted the space after the
+// comma, both must supply bare local switches here.
 fn plain_switch(text: &str) -> Option<Clause<'_>> {
     let body = ["nexa, ", "nexa,", "nexa "]
         .into_iter()

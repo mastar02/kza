@@ -4,6 +4,13 @@ use v1::CommandTailState as Tail;
 
 const SPACED: &str = "Nexa, apagá la luz.";
 const COMPACT: &str = "Nexa,apagá la luz.";
+const VETO_PROBES: [(&str, &str, Option<&str>); 5] = [
+    ("command", COMPACT, None),
+    ("spaced", SPACED, Some(SPACED)),
+    ("primary", COMPACT, Some(SPACED)),
+    ("verifier", SPACED, Some(COMPACT)),
+    ("compact", COMPACT, Some(COMPACT)),
+];
 
 #[tokio::test]
 async fn each_command_and_the_spaced_pair_turn_off_only_the_desk_lamp() -> Result {
@@ -72,10 +79,10 @@ async fn compact_pairs_cannot_supply_an_order_or_override_a_disagreement() -> Re
 
 #[tokio::test]
 async fn a_cut_vetoes_the_compact_switch_before_the_tail_check() -> Result {
-    for second in [None, Some(COMPACT)] {
-        let (h, ha, events, row) = capture_probe(COMPACT, second, true, Tail::Quiet).await?;
-        assert_eq!(row["admitted"], false);
-        assert_eq!(row["reason"], "preceding_speech_cut");
+    for (mode, first, second) in VETO_PROBES {
+        let (h, ha, events, row) = capture_probe(first, second, true, Tail::Quiet).await?;
+        assert_eq!(row["admitted"], false, "{mode}");
+        assert_eq!(row["reason"], "preceding_speech_cut", "{mode}");
         assert!(h.tail.requests.lock().await.is_empty());
         check_unchanged(h, ha, events).await?;
     }
@@ -90,11 +97,7 @@ async fn the_compact_switch_still_requires_the_same_quiet_tail() -> Result {
         (Tail::Unspecified, "speech_tail_unavailable"),
         (Tail::Continued, "speech_continued"),
     ] {
-        for (mode, first, second) in [
-            ("command", COMPACT, None),
-            ("spaced", SPACED, Some(SPACED)),
-            ("compact", COMPACT, Some(COMPACT)),
-        ] {
+        for (mode, first, second) in VETO_PROBES {
             let (h, ha, events, row) = capture_probe(first, second, false, tail).await?;
             assert_eq!(row["admitted"], false);
             let queries = h.tail.requests.lock().await.clone();

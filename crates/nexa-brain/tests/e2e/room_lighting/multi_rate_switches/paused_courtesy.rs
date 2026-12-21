@@ -300,10 +300,16 @@ async fn vf144_same_paused_imperatives_need_the_operation_grant_and_unique_owner
 async fn pa189_adjacent_comma_preserves_one_local_on_and_the_same_limits() -> Result {
     use Boundary::*;
     let compact = "Nexa,prendé la luz.";
-    for other in ["Nexa, prendé la luz.", "Nexa prende la luz"] {
-        for pair in [(other, compact), (compact, other)] {
-            at_boundary(pair, Inclusive).await?;
+    let spaced = "Nexa, prendé la luz.";
+    at_boundary((spaced, spaced), Inclusive).await?;
+    for pair in [(compact, spaced), (spaced, compact)] {
+        for limit in [Inclusive, Cut, Contested, Ambiguous] {
+            at_boundary(pair, limit).await?;
         }
+    }
+    let plain = "Nexa prende la luz";
+    for pair in [(compact, plain), (plain, compact)] {
+        at_boundary(pair, Inclusive).await?;
     }
     at_boundary(
         ("Nexa,encendé las luces.", "Nexa encende las luces"),
@@ -320,7 +326,13 @@ async fn pa189_adjacent_comma_preserves_one_local_on_and_the_same_limits() -> Re
 
 #[tokio::test]
 async fn pa189_compact_switch_requires_the_grant_and_unique_room_before_admission() -> Result {
-    verify_switch_policy("Nexa,prendé la luz.", "Nexa, prende la luz.", true).await?;
+    for (on, compact, spaced) in [
+        (true, "Nexa,prendé la luz.", "Nexa, prende la luz."),
+        (false, "Nexa,apagá la luz.", "Nexa, apaga la luz."),
+    ] {
+        verify_switch_policy(compact, spaced, on).await?;
+        verify_switch_policy(spaced, compact, on).await?;
+    }
     verify_switch_policy("Nexa apaga la luz", "Nexa,apagá la luz.", false).await
 }
 
@@ -375,7 +387,38 @@ async fn pa189_adjacent_comma_is_not_a_general_wake_boundary() -> Result {
         h.capture_clip(a, multi_rate_clip(&h, id, b)).await?;
         verify_turn(&mut events, id, false).await?;
     }
-    assert!(h.tail.requests.lock().await.is_empty());
+    // One ULP below 0.60 the ordinary pair can ask for the room.
+    // A compact boundary on either side must stop before the quiet-tail RPC.
+    let spaced = "Nexa, prendé la luz.";
+    for (id, primary, second) in [
+        ("primary", compact, spaced),
+        ("verifier", spaced, compact),
+        ("ordinary", spaced, spaced),
+    ] {
+        let mut clip = multi_rate_clip(&h, id, second);
+        clip.wake_score = 0.60_f32.next_down();
+        h.capture_clip(primary, clip).await?;
+        let row: Value =
+            serde_json::from_str(&event(&mut events, Event::Turn, id).await?.payload_json)?;
+        assert!(row["transcript"].is_null() && row["normalized"].is_null());
+        if id == "ordinary" {
+            assert_eq!(row["admitted"], true);
+            assert_eq!(row["multi_rate_gate"], "matched");
+            assert_eq!(row["reason"], "ask_explicit_room");
+            assert_eq!(
+                receive(&mut h.spoken).await?,
+                "Repetí mi nombre y el pedido con la habitación."
+            );
+            h.playback().await?;
+        } else {
+            assert_eq!(row["admitted"], false, "{id}");
+            assert_eq!(row["multi_rate_gate"], "outside_pattern", "{id}");
+            assert_eq!(row["reason"], "unverified_multi_rate_wake", "{id}");
+        }
+    }
+    let requests = h.tail.requests.lock().await.clone();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].utterance_id, "ordinary");
     verify_lamp(&mut h, false).await?;
     assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
     h.stop().await?;
