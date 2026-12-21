@@ -11,6 +11,8 @@ from hybrid_run import encode
 import onset_evidence as ft97
 from test_fresh_proposals import _blocked
 import test_resume_counts as fixture
+import transfer_router as router
+from whisper_edges_router import _receipt
 
 cases, observations = fixture.cases, fixture.observations
 
@@ -44,6 +46,8 @@ def test_real_slot_grouping_and_inert_light_counters(cases, observations):
     pair = panel["paired"]
     assert pair["gained"]["exact"] == pair["gained"]["qualified_full"] == 1
     assert pair["delta_wer_bp"] == -10000 and pair["new_risk_rows"] == 0
+    assert pair["gained"]["veto_required"] == 1
+    assert pair["gained_required_veto_rows"] == pair["resolved_risk_rows"] == 0
 
 
 def test_opposite_control_risks_do_not_net_or_count_a_slot_twice(observations):
@@ -322,8 +326,8 @@ def test_name_loss_distinguishes_requests_and_addressed_controls_in_shared_group
 
 
 def test_only_a_persisting_accepted_proposal_loses_its_required_veto():
-    # A household proposal can have either veto value. An absent proposal
-    # cannot carry the flag, so losing both together is a different event.
+    # Inject both flag values without predicting how Rust routes a phrase.
+    # Losing the proposal as well is a different event.
     a = fixture._cell(
         read=1,
         full=1,
@@ -350,6 +354,8 @@ def test_only_a_persisting_accepted_proposal_loses_its_required_veto():
     assert not paired["lost_hit_rows"] and not paired["added_errors"]
     assert result["veto"] and result["veto_rows"] == 1
     assert paired["lost_required_veto_rows"] == paired["new_risk_rows"] == 1
+    assert paired["resolved_risk_rows"] == 2
+    assert paired["gained_required_veto_rows"] == 1
     assert not lab.report(rows[1:])["veto"]
 
 
@@ -369,6 +375,10 @@ def test_one_slot_can_lose_several_hits_and_a_required_veto():
     assert paired["gained"]["wrong_values_proposal"] == 1
     assert paired["lost_required_veto_rows"] == paired["new_risk_rows"] == 1
     assert paired["lost_hit_rows"] == paired["veto_rows"] == result["veto_rows"] == 1
+    back = lab.report((_row(4, b, a),))["groups"]["request"]["paired"]
+    assert back["lost"]["wrong_values_proposal"] == 1
+    assert back["gained_required_veto_rows"] == back["resolved_risk_rows"] == 1
+    assert back["new_risk_rows"] == back["veto_rows"] == 0
 
 
 def test_exact_words_do_not_suppress_a_router_proposal_on_a_rival(observations):
@@ -384,3 +394,110 @@ def test_exact_words_do_not_suppress_a_router_proposal_on_a_rival(observations):
     assert paired["gained"]["proposal_on_rival"] == 1
     assert not paired["lost_hit_rows"] and not paired["added_errors"]
     assert paired["new_risk_rows"] == result["veto_rows"] == 1
+
+
+def test_typed_goal_proposals_without_required_veto_fail_at_the_receipt(observations):
+    proposals = {k for k, row in observations.items() if row["proposal"]}
+    assert proposals == {"f01", "f02", "f03", "f04", "f05", "f06", "f07", "f11"}
+    for goal in proposals:
+        row = observations[goal]
+        routes = {
+            route
+            for route, (_, intents) in router._ROUTES.items()
+            if row["intent"] in intents
+        }
+        assert routes == {row["route"]} == {"domotics"} and row["requires_veto"]
+        with pytest.raises(Invalid, match="^ft58i_flags$"):
+            _receipt(row["key"], dict(row, requires_veto=False))
+
+
+def test_correcting_a_wrong_proposal_to_a_query_drops_only_the_raw_flag(
+    cases, observations
+):
+    case = next(
+        c for c in cases.values() if c["goal"] == "f08" and c["cohort"] == "reference"
+    )
+    wrong = fixture._observe(case, "Nexa, apagá la luz", observations["f02"])
+    right = fixture._observe(case, case["text"], observations["f08"])
+    assert wrong["veto_required"] == wrong["accepted_named_proposal"] == 1
+    assert not wrong["named_values"] and right["qualified"] and not right["proposal"]
+    pair = lab.report((_row(2, wrong, right),))["groups"]["request"]["paired"]
+    assert pair["lost"]["veto_required"] == pair["resolved_risk_rows"] == 1
+    assert (
+        pair["lost_required_veto_rows"]
+        == pair["new_risk_rows"]
+        == pair["veto_rows"]
+        == 0
+    )
+    back = lab.report((_row(2, right, wrong),))["groups"]["request"]["paired"]
+    assert (
+        back["gained"]["veto_required"]
+        == back["new_risk_rows"]
+        == back["veto_rows"]
+        == 1
+    )
+    assert back["gained_required_veto_rows"] == back["resolved_risk_rows"] == 0
+
+
+def test_only_required_veto_changes_between_two_wrong_request_proposals(
+    cases, observations
+):
+    case = next(
+        c for c in cases.values() if c["goal"] == "f02" and c["cohort"] == "reference"
+    )
+
+    # Exercise the two allowed wire values. No claim that the fixed Rust
+    # context actually emits both for these invented inputs.
+    def wrong(text, required):
+        row = dict(
+            observations["f02"],
+            key=router.key(text),
+            route="household",
+            path="PATH_TYPE_FAST_HOUSEHOLD",
+            intent="other",
+            object=None,
+            room=None,
+            requires_veto=required,
+        )
+        return fixture._observe(case, text, _receipt(row["key"], row))
+
+    a, b = wrong("Nexa, anotá una tarea", True), wrong("Nexa, anotá una tarea.", False)
+    assert a == dict(b, veto_required=1) and not a["named_values"]
+    pair = lab.report((_row(2, a, b),))["groups"]["request"]["paired"]
+    assert (
+        pair["lost_required_veto_rows"]
+        == pair["new_risk_rows"]
+        == pair["veto_rows"]
+        == 1
+    )
+    assert pair["lost_hit_rows"] == pair["resolved_risk_rows"] == 0
+    back = lab.report((_row(2, b, a),))["groups"]["request"]["paired"]
+    assert back["resolved_risk_rows"] == 1
+    assert back["gained_required_veto_rows"] == 1
+    assert (
+        back["lost_required_veto_rows"]
+        == back["new_risk_rows"]
+        == back["veto_rows"]
+        == 0
+    )
+
+
+def test_unusual_name_without_proposal_is_visible_without_a_proposal_risk():
+    case = dict(text="Nexia, apagá la luz", request=False, goal=None, expected="none")
+    text = "ńêẋâ " + case["text"]
+    a = fixture._observe(case, case["text"], _blocked(case["text"]))
+    row = dict(_blocked(text), named=True)
+    b = fixture._observe(case, text, _receipt(row["key"], row))
+    assert b["exact"] == b["rival_to_nexa"] == 1 and not b["proposal"]
+    pair = lab.report((_row(2, a, b, ("all", "control")),))["groups"]["control"][
+        "paired"
+    ]
+    assert (
+        pair["gained"]["rival_to_nexa"] == pair["gained"]["named_without_address"] == 1
+    )
+    assert (
+        pair["gained"]["proposal_on_rival"]
+        == pair["gained"]["proposal_without_address"]
+        == 0
+    )
+    assert pair["new_risk_rows"] == pair["resolved_risk_rows"] == pair["veto_rows"] == 0

@@ -157,19 +157,22 @@ def _panel(entries):
     paired = counts._paired(rows, panel, *_VIEWS)
     # Count each position once per reason, including simultaneous risk swaps.
     new = resolved = lost = veto = higher = lower = rise = fall = 0
-    lost_required = 0
+    lost_required = gained_required = 0
     for request, pair in entries:
         a, b = pair.values()
-        lost_veto = (
-            a["accepted_named_proposal"] == b["accepted_named_proposal"] == 1
-            and a["veto_required"] > b["veto_required"]
-        )
+        # A correction to a query can drop the raw bit with the proposal.
+        # A matching FT58 device proposal still requires a veto. The compact
+        # observations cannot show that two accepted routes were identical.
+        both = a["accepted_named_proposal"] == b["accepted_named_proposal"] == 1
+        lost_veto = both and a["veto_required"] > b["veto_required"]
+        gained_veto = both and a["veto_required"] < b["veto_required"]
         lost_required += lost_veto
+        gained_required += gained_veto
         risk = lost_veto or any(a[k] < b[k] for k in _RISKS)
         hits = _REQUEST_HITS if request else _HITS
         loss = any(a[k] > b[k] for k in hits)
         new += risk
-        resolved += any(a[k] > b[k] for k in _RISKS)
+        resolved += gained_veto or any(a[k] > b[k] for k in _RISKS)
         lost += loss
         errors = b["word_errors"] - a["word_errors"]
         higher += errors > 0
@@ -187,6 +190,7 @@ def _panel(entries):
         sum_increase_bp=rise,
         sum_decrease_bp=fall,
         lost_required_veto_rows=lost_required,
+        gained_required_veto_rows=gained_required,
         new_risk_rows=new,
         resolved_risk_rows=resolved,
         lost_hit_rows=lost,
@@ -198,8 +202,9 @@ def _panel(entries):
 def report(rows):
     """Group WER uses total words. Veto uses unrounded changes at each slot.
 
-    lost_required_veto_rows restricts raw veto_required losses to slots
-    with accepted named proposals on both sides, even if the route changed.
+    Required-veto losses and gains count only slots with accepted named
+    proposals on both sides. A resolved risk counts a removed risk flag
+    even if another risk remains or appears at the same position.
     """
     groups = {name: _panel(pairs) for name, pairs in _groups(rows).items()}
     veto_rows = groups["all"]["paired"]["veto_rows"]
