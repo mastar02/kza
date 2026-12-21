@@ -1,6 +1,9 @@
 //! Same-crop comparisons for verified private captures. An optional
 //! opposite channel remains sealed only until its neutral pass terminates.
 //! Never feed a result into a live turn.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod binding;
 mod paired;
 mod voice;
 

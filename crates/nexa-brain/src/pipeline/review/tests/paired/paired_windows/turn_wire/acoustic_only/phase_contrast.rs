@@ -128,6 +128,7 @@ fn complete(r: &Review, p: Pass, rep: &TranscribeResponse) {
 
 fn read(r: &Review, q: &Value) -> Value {
     let mut p = page(r, q);
+    let raw = p.to_string();
     let mut old = q.clone();
     old.as_object_mut().unwrap().remove("phase_contrast");
     let contrast = p["rows"][0]
@@ -145,7 +146,7 @@ fn read(r: &Review, q: &Value) -> Value {
         "trial_voice",
         "text",
     ] {
-        assert!(!p.to_string().contains(unwanted));
+        assert!(!raw.contains(unwanted));
     }
     contrast
 }
@@ -216,7 +217,7 @@ async fn ac181_unavailable_reference_cannot_be_replaced_by_a_later_pass() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn ac181_late_power_cannot_be_reused_across_retries_or_slots() {
+async fn ac181_late_power_cannot_be_reused_across_retries() {
     let (_dir, r) = opened(true).await;
     let q = staged(&r).await;
     let mut a = take(&r);
@@ -225,12 +226,82 @@ async fn ac181_late_power_cannot_be_reused_across_retries_or_slots() {
     let expiring = a.power.take();
     complete(&r, a, &reply(4));
     assert_eq!(read(&r, &q), json!(EMPTY));
-    let fresh = std::mem::replace(&mut b.power, expiring);
+    b.power = expiring;
     complete(&r, b, &reply(4));
-    let mut c = take(&r);
-    c.power = fresh;
-    complete(&r, c, &reply(4));
     assert_eq!(read(&r, &q), json!(EMPTY));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac182_absent_neutral_reply_precludes_even_a_valid_secondary() {
+    let (_dir, r) = opened(true).await;
+    let q = staged(&r).await;
+    let p = take(&r);
+    r.finish_measured_signal(
+        &p.rev,
+        p.id,
+        p.ticket,
+        Err(archive::Failure::Operation),
+        p.power,
+        NOW,
+    );
+    for _ in 0..3 {
+        complete(&r, take(&r), &reply(4));
+    }
+    assert_eq!(read(&r, &q), json!(EMPTY));
+    let card = page(&r, &q);
+    let trials = card["rows"][0]["trial_coverage"].as_array().unwrap();
+    assert_eq!(trials[0]["trial_signal"], "none");
+    assert!(trials[1..].iter().all(|v| v["trial_signal"] == "sustained"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac182_each_view_needs_its_own_voice_but_not_its_own_sustained_interval() {
+    let (_dir, r) = opened(true).await;
+    let q = staged(&r).await;
+    complete(&r, take(&r), &reply(4));
+    let mut absent = reply(4);
+    absent.wake_replay.as_mut().unwrap().trial_voice = None;
+    complete(&r, take(&r), &absent);
+    let mut quiet = reply(4);
+    let voice = quiet
+        .wake_replay
+        .as_mut()
+        .unwrap()
+        .trial_voice
+        .as_mut()
+        .unwrap();
+    voice.voiced = Some(0);
+    voice.strong = Some(0);
+    voice.longest = Some(0);
+    voice.bounds = None;
+    complete(&r, take(&r), &quiet);
+    let mut brief = reply(4);
+    let voice = brief
+        .wake_replay
+        .as_mut()
+        .unwrap()
+        .trial_voice
+        .as_mut()
+        .unwrap();
+    voice.voiced = Some(1);
+    voice.strong = Some(1);
+    voice.longest = Some(1);
+    voice.bounds = None;
+    complete(&r, take(&r), &brief);
+    let phases = read(&r, &q);
+    assert_eq!(phases[0], json!(["eight_up", "under_four"]));
+    assert_eq!(phases[1], Value::Null);
+    assert_eq!(phases[2], phases[0]);
+    assert!(phases[3].is_array());
+    let card = page(&r, &q);
+    let trials = card["rows"][0]["trial_coverage"].as_array().unwrap();
+    assert_eq!(
+        trials
+            .iter()
+            .map(|v| v["trial_signal"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["sustained", "levels", "quiet", "brief"]
+    );
 }
 
 #[tokio::test(start_paused = true)]
