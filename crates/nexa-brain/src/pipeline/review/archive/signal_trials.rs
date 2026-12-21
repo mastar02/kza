@@ -189,6 +189,18 @@ fn replay(r: &TranscribeResponse, duration: u32) -> Option<Replay> {
     Replay::checked(r.wake_replay.as_ref()?, duration)
 }
 
+// Trial-specific structural errors are RC1 8 even when a score also fails.
+// Leave an in-bounds blank to Check::accept, including Whisper's empty result.
+fn trial_text(r: &TranscribeResponse) -> Result<&TranscribeResponse, Failure> {
+    if r.text.len() > MAX_TEXT
+        || (readable(&r.text)
+            && (r.model_id != MODEL || r.text.chars().any(|c| c.is_control() || c == '\u{feff}')))
+    {
+        return Err(Failure::Quality);
+    }
+    Ok(r)
+}
+
 impl Ticket {
     #[cfg(test)]
     pub(in crate::pipeline::review) fn prepare(&mut self, input: &mut TranscribeRequest) -> bool {
@@ -758,25 +770,14 @@ impl Archive {
             Activity::checked(voice, levels)
         });
         view.contrast = power.and_then(|p| p.reduce(t, view, neutral));
-        if let Some(result) = view.check.accept(response) {
-            view.check = if result.model_id != MODEL
-                || result.text.len() > MAX_TEXT
-                || !readable(&result.text)
-                || result
-                    .text
-                    .chars()
-                    .any(|c| c.is_control() || c == '\u{feff}')
-            {
-                Check::Failed(Failure::Quality)
+        if let Some(result) = view.check.accept(response.and_then(trial_text)) {
+            view.text = self
+                .cipher
+                .seal(id, row.room, PROFILES[t.slot].1, result.text.as_bytes());
+            view.check = if view.text.is_some() {
+                Check::Done
             } else {
-                view.text =
-                    self.cipher
-                        .seal(id, row.room, PROFILES[t.slot].1, result.text.as_bytes());
-                if view.text.is_some() {
-                    Check::Done
-                } else {
-                    Check::Failed(Failure::Storage)
-                }
+                Check::Failed(Failure::Storage)
             };
         }
         if t.slot == OTHER {
