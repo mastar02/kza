@@ -301,3 +301,5 @@ fn a_late_arrival_cannot_release_an_unsafe_reserved_clip() {
         }
     }
 }
+
+mod supersede;
