@@ -2985,8 +2985,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 recording.endpoint = Some(endpoint.telemetry());
                 let final_rms = recording.decision_rms();
                 claim.settle_delivery(frame_time).await;
-                let (decision, reserve, source) =
-                    claim.finish_capture(final_rms, frame_time, !speaking);
+                let (decision, reserve, source, rival_cut) =
+                    claim.finish_recording(final_rms, frame_time.with_prefix_cut(cut), !speaking);
                 if let Some(hold) = reserve {
                     // Observe from the original endpoint, not from the later rescue.
                     tails.begin(recording.id);
@@ -3012,6 +3012,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         tails.begin(recording.id);
                         recording.uncontested_wake = !speaking && source.alone;
                         recording.ambiguous_source = source.ambiguous;
+                        // A discarded microphone can still have witnessed a
+                        // missing clause. Its veto cannot be cleared by a
+                        // local continuation or by matching transcriptions.
+                        recording.leading_speech_cut |= rival_cut;
                         service.record_wake(&room.room_id, WakeEvent::Selected);
                         guard.record(now, CaptureOutcome::Accepted);
                         onset_debt::mark(&mut recording, cut);
@@ -3274,7 +3278,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             recording.append_stamped(frame, origin);
             let claim = arbiter.begin_with_floor(
                 &room.room_id,
-                frame_time.with_preroll(prefix_at),
+                frame_time
+                    .with_preroll(prefix_at)
+                    .with_prefix_cut(recording.clipped_prefix()),
                 score,
                 rms.max(voiced_level),
                 VoiceLead {
