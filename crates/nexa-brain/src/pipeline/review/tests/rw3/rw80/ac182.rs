@@ -2,10 +2,13 @@
 //! Only the ML replies vary. The worker owns preparation and completion.
 use super::*;
 
+// One-based start and number of consecutive strong votes.
+const PEAK_VOTES: (u32, u32) = (9, 4);
+
 #[derive(Debug)]
 struct Views {
     lane: Arc<Lane>,
-    sustained: bool,
+    neutral_votes: (u32, u32),
 }
 
 #[tonic::async_trait]
@@ -28,9 +31,9 @@ impl MlClient for Views {
             // leading context, peak has its own valid but different interval,
             // and hp100 is quiet. None may set or replace the neutral anchor.
             let (first, count) = match ordinal {
-                1 => (4, if self.sustained { 3 } else { 2 }),
+                1 => self.neutral_votes,
                 2 => (1, 3),
-                3 => (9, 4),
+                3 => PEAK_VOTES,
                 4 => (0, 0),
                 _ => panic!("unexpected signal trial"),
             };
@@ -74,93 +77,117 @@ impl MlClient for Views {
     }
 }
 
+async fn contrasts(neutral_votes: (u32, u32)) -> Result<Value, BrainError> {
+    let lane = Arc::new(Lane {
+        clips: vec![REQUEST],
+        cost: [215, 215, rw19::CPU_MS, rw19::SIGNAL_MS],
+        residual: false,
+        calls: Mutex::default(),
+    });
+    let dir = tempfile::tempdir()?;
+    let brain = open(
+        dir.path(),
+        Arc::new(Views {
+            lane: lane.clone(),
+            neutral_votes,
+        }),
+    )
+    .await?;
+    let mut session = brain
+        .review
+        .pair_session(0, brain.now(), AmbientControlStatus::default())
+        .unwrap();
+    advance(Duration::from_secs(10)).await;
+    let mut live = [512; REQUEST_FRAMES];
+    live[3..6].fill(3072);
+    attempt_with_levels(&brain, &mut session, 0, live);
+    let q = json!({
+        "view":"private_review", "room_id":ROOMS[REQUEST.room], "before":0,
+        "revision":brain.review.lock().generation, "quality_reasons":true,
+        "channel_timing":true, "trial_voice":true, "turn_signals":true,
+        "voice_bounds":true, "signal_bands":true, "acoustic_only":true,
+        "command_origin":true, "phase_contrast":true,
+    })
+    .to_string();
+    let read = || brain.review.transcript_page(&q, brain.now());
+    let check = async {
+        // Allow the normal idle delay, both readings, all four trials
+        // and spare scheduling cycles. Never advance past an in-flight RPC.
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        let raw = read().unwrap();
+        assert!(!raw.contains("ensayo") && !raw.contains("pcm_f32le"));
+        let page: Value = serde_json::from_str(&raw).unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row["pair_available"], true);
+        let views = row["trial_coverage"].as_array().unwrap();
+        assert_eq!(views.len(), 4);
+        let neutral = if neutral_votes.1 >= 3 {
+            "sustained"
+        } else {
+            "brief"
+        };
+        for (v, signal) in views
+            .iter()
+            .zip([neutral, "sustained", "sustained", "quiet"])
+        {
+            assert_eq!(v["trial_state"], "done");
+            assert_eq!(v["trial_signal"], signal);
+        }
+        // Reading this projection must not enqueue a new pass. Leave the
+        // worker live and idle, then verify the same snapshot again.
+        tokio::time::sleep(IDLE + MIN_GAP).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&read().unwrap()).unwrap(),
+            page
+        );
+        // A pending pause must already close this exact same projection.
+        let _pause = brain.review.register_change().unwrap();
+        assert_eq!(read().unwrap_err().code(), tonic::Code::FailedPrecondition);
+        brain.shutdown();
+        row["phase_contrast"].clone()
+    };
+    let (observed, ()) = tokio::join!(biased; check, brain.run_command_review());
+    let calls = lane.calls.lock().unwrap();
+    assert_eq!(calls.len(), 6);
+    assert!(calls.iter().all(|c| c.row == 0 && c.result == "done"));
+    assert_eq!(
+        [0, 1, CPU, SIGNAL].map(|s| calls.iter().filter(|c| c.stage == s).count()),
+        [0, 1, 1, 4]
+    );
+    Ok(observed)
+}
+
 #[tokio::test(start_paused = true)]
 async fn ac182_worker_uses_one_anchor_without_extra_calls() -> Result<(), BrainError> {
-    for sustained in [true, false] {
-        let lane = Arc::new(Lane {
-            clips: vec![REQUEST],
-            cost: [215, 215, rw19::CPU_MS, rw19::SIGNAL_MS],
-            residual: false,
-            calls: Mutex::default(),
-        });
-        let dir = tempfile::tempdir()?;
-        let brain = open(
-            dir.path(),
-            Arc::new(Views {
-                lane: lane.clone(),
-                sustained,
-            }),
-        )
-        .await?;
-        let mut session = brain
-            .review
-            .pair_session(0, brain.now(), AmbientControlStatus::default())
-            .unwrap();
-        advance(Duration::from_secs(10)).await;
-        attempt(&brain, &mut session, 0);
-        let q = json!({
-            "view":"private_review", "room_id":ROOMS[REQUEST.room], "before":0,
-            "revision":brain.review.lock().generation, "quality_reasons":true,
-            "channel_timing":true, "trial_voice":true, "turn_signals":true,
-            "voice_bounds":true, "signal_bands":true, "acoustic_only":true,
-            "command_origin":true, "phase_contrast":true,
-        })
-        .to_string();
-        let read = || brain.review.transcript_page(&q, brain.now());
-        let check = async {
-            // Allow the normal idle delay, both readings, all four trials
-            // and spare scheduling cycles. Never advance past an in-flight RPC.
-            tokio::time::sleep(Duration::from_secs(45)).await;
-            let raw = read().unwrap();
-            assert!(!raw.contains("ensayo") && !raw.contains("pcm_f32le"));
-            let page: Value = serde_json::from_str(&raw).unwrap();
-            let rows = page["rows"].as_array().unwrap();
-            assert_eq!(rows.len(), 1);
-            let row = &rows[0];
-            assert_eq!(row["pair_available"], true);
-            let views = row["trial_coverage"].as_array().unwrap();
-            assert_eq!(views.len(), 4);
-            let neutral = if sustained { "sustained" } else { "brief" };
-            for (v, signal) in views
-                .iter()
-                .zip([neutral, "sustained", "sustained", "quiet"])
-            {
-                assert_eq!(v["trial_state"], "done");
-                assert_eq!(v["trial_signal"], signal);
-            }
-            // Both raw channels and the amplified view are constant. The
-            // high-pass rendering has only an initial transient before frame 4.
-            let expected = if sustained {
-                json!([
-                    ["under_two", "under_two"],
-                    ["under_two", "under_two"],
-                    ["under_two", "under_two"],
-                    ["inner_floor", "both_floor"]
-                ])
-            } else {
-                json!([null, null, null, null])
-            };
-            assert_eq!(row["phase_contrast"], expected);
-            // Reading this projection must not enqueue a new pass. Leave the
-            // worker live and idle, then verify the same snapshot again.
-            tokio::time::sleep(IDLE + MIN_GAP).await;
-            assert_eq!(
-                serde_json::from_str::<Value>(&read().unwrap()).unwrap(),
-                page
-            );
-            // A pending pause must already close this exact same projection.
-            let _pause = brain.review.register_change().unwrap();
-            assert_eq!(read().unwrap_err().code(), tonic::Code::FailedPrecondition);
-            brain.shutdown();
-        };
-        tokio::join!(biased; check, brain.run_command_review());
-        let calls = lane.calls.lock().unwrap();
-        assert_eq!(calls.len(), 6);
-        assert!(calls.iter().all(|c| c.row == 0 && c.result == "done"));
-        assert_eq!(
-            [0, 1, CPU, SIGNAL].map(|s| calls.iter().filter(|c| c.stage == s).count()),
-            [0, 1, 1, 4]
-        );
-    }
+    // The live channel is six times louder in frames 4..=6. Peak scales
+    // every sample equally. The peer is flat, and hp100 only responds at
+    // the three steps (frames 1, 4 and 7).
+    let common = contrasts((4, 3)).await?;
+    // Change only neutral's votes to peak's own valid interval 9..=12.
+    // If peak indexed itself these two results would agree.
+    let shifted = contrasts(PEAK_VOTES).await?;
+    assert_ne!(common[2], shifted[2]);
+    assert_eq!(
+        common,
+        json!([
+            ["under_eight", "under_eight"],
+            ["under_two", "under_two"],
+            ["under_eight", "under_eight"],
+            ["under_eight", "under_four"]
+        ])
+    );
+    assert_eq!(
+        shifted,
+        json!([
+            ["below", "under_two"],
+            ["under_two", "under_two"],
+            ["below", "under_two"],
+            ["inner_floor", "both_floor"]
+        ])
+    );
+    // Two neutral votes cannot borrow a sustained interval from peak.
+    assert_eq!(contrasts((4, 2)).await?, json!([null, null, null, null]));
     Ok(())
 }

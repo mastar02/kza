@@ -137,9 +137,28 @@ impl MlClient for Measured {
 // A technical attempt that never reached primary recognition. Keep the same
 // private archive path and authenticated peer reply, without a padding job.
 fn attempt(brain: &Brain, session: &mut Session, index: usize) {
+    attempt_with_levels(brain, session, index, [2048; REQUEST_FRAMES]);
+}
+
+const REQUEST_FRAMES: usize = REQUEST.ms as usize / 80;
+
+// One nonzero S16 level per live frame. Derive both the authenticated
+// channel totals and the submitted PCM from the same synthetic envelope.
+fn attempt_with_levels(
+    brain: &Brain,
+    session: &mut Session,
+    index: usize,
+    live: [i16; REQUEST_FRAMES],
+) {
     let now = brain.now();
     let n = REQUEST.ms as usize * 16;
-    let energy = [2048u64, 1024].map(|s| s * s * n as u64).to_vec();
+    assert_eq!(n, live.len() * 1280);
+    assert!(live.iter().all(|s| (1..32767).contains(&s.unsigned_abs())));
+    let power = live
+        .iter()
+        .map(|s| u64::from(s.unsigned_abs()).pow(2))
+        .sum::<u64>();
+    let energy = vec![power * 1280, 1024 * 1024 * n as u64];
     let u = AudioUtterance {
         kind: UtteranceKind::Command.into(),
         utterance_id: utterance_id(index),
@@ -147,7 +166,9 @@ fn attempt(brain: &Brain, session: &mut Session, index: usize) {
         sample_rate: 16_000,
         audio_start_bound_unix_ms: now - REQUEST.ms,
         captured_at_unix_ms: now - REQUEST.ms + 80,
-        pcm_f32le: 0.0625f32.to_le_bytes().repeat(n),
+        pcm_f32le: (0..n)
+            .flat_map(|i| (f32::from(live[i / 1280]) / 32768.0).to_le_bytes())
+            .collect(),
         speech_ratio: 1.0,
         channels: Some(v1::ChannelComparison {
             live_channel: Some(0),
