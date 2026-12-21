@@ -180,3 +180,56 @@ def test_public_error_is_closed(monkeypatch, capsys, exception, code):
     assert runner.main([".", "router", "float32"]) == 1
     captured = capsys.readouterr()
     assert captured.err == code + "\n" and not captured.out
+
+
+def test_late_collision_does_not_publish_an_earlier_column(study):
+    args, calls, _ = study
+    late = _path(args[0], "-reverse-base").parent
+    late.mkdir(mode=0o700)
+    with pytest.raises(Invalid, match="^cr195_exists$"):
+        runner.run(*args)
+    assert not calls and not _path(args[0], "-forward-base").exists()
+
+
+@pytest.mark.parametrize("arm", ["base", "wla1", "wla2"])
+def test_model_source_and_cumulative_rss(tmp_path, arm, monkeypatch):
+    expected = tmp_path / (
+        "assets/models/whisper-v3-turbo"
+        if arm == "base"
+        else runner.ct.export.OUT + "/" + arm
+    )
+    model = object()
+
+    def load(where, compute):
+        assert where == expected and compute == "float32"
+        return model
+
+    def read(engine, pcm, order, compute):
+        assert engine is model and order == "reverse" and compute == "float32"
+        return [pcm]
+
+    monkeypatch.setattr(runner.cpu, "open_model", load)
+    monkeypatch.setattr(runner.cpu, "read", read)
+    monkeypatch.setattr(runner.time, "perf_counter_ns", iter([21, 35]).__next__)
+    obs = runner._read(tmp_path, {}, "float32", "reverse", arm)
+    assert obs["load_ns"] == 14 and obs["rss_kib"] > 0 and obs["rows"] == [{}]
+
+
+def test_only_explicit_cpu_budget_before_any_inventory(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("OMP_NUM_THREADS", "2")
+    with pytest.raises(Invalid, match="^cr195_threads$"):
+        runner._source(tmp_path, Path("router"), "float32")
+
+
+def test_telemetry_unit_conversion():
+    assert runner._kib(1025, "darwin") == 2
+    assert runner._kib(1025, "linux") == 1025
+    with pytest.raises(Invalid, match="^cr195_platform$"):
+        runner._kib(1025, "other")
+
+
+@pytest.mark.parametrize("data", [b"null", b"{}", b"[]", b"true"])
+def test_missing_fields_are_reported_as_a_bad_record(data):
+    with pytest.raises(Invalid, match="^cr195_record$"):
+        runner._field(data, "payload")

@@ -124,6 +124,17 @@ def _source(root, binary, compute):
     )
 
 
+def _kib(peak, platform):
+    require(platform in ("linux", "darwin"), "cr195_platform")
+    return (peak + 1023) // 1024 if platform == "darwin" else peak
+
+
+def _field(raw, key):
+    row = base.store.record(raw, "cr195_record")
+    require(type(row) is dict and key in row, "cr195_record")
+    return row[key]
+
+
 def _read(root, pcm, compute, order, arm):
     require((order, arm) in SCHEDULE, "cr195_schedule")
     directory = (
@@ -140,7 +151,9 @@ def _read(root, pcm, compute, order, arm):
         return dict(
             load_ns=loaded,
             rows=rows,
-            rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            rss_kib=_kib(
+                resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, sys.platform
+            ),
         )
     finally:
         del model
@@ -165,6 +178,9 @@ def _traverse(root, header, pcm, folder, pins):
     loads = {o: {} for o in ORDERS}
     peaks = {o: {} for o in ORDERS}
     receipts = {}
+    for order, arm in SCHEDULE[len(pins) :]:
+        destination = folder.with_name(f"{folder.name}-{order}-{arm}")
+        require(not os.path.lexists(destination), "cr195_exists")
     for i, (order, arm) in enumerate(SCHEDULE):
         name = f"{order}-{arm}"
         destination = folder.with_name(f"{folder.name}-{name}")
@@ -172,7 +188,7 @@ def _traverse(root, header, pcm, folder, pins):
         if i < len(pins):
             seal = ct.bank._pin(pins[i])
             old = base.ft97._sealed(destination, seal)
-            payload = base.store.record(old[1], "cr195_record")["payload"]
+            payload = _field(old[1], "payload")
             require(encode(dict(**col, payload=payload)) == old[1], "cr195_column")
         else:
             require(not os.path.lexists(destination), "cr195_exists")
@@ -214,7 +230,10 @@ def _evaluate(root, binary, groups, pcm, tapes, loads, peaks):
     require(before == sha(encode((tapes, loads, peaks))), "cr195_changed")
     return dict(
         cost=stats,
+        # Process high water at each observation. A resumed process starts
+        # with a new high water mark. Never attribute it to a single model.
         process_peak_kib=peaks,
+        rss_scope="cumulative_process_peak_at_read_in_acquiring_process",
         panels=result,
         receipt_sha256=sha(encode(receipts)),
         distinct_texts=len(receipts),
@@ -234,7 +253,7 @@ def run(root, binary, compute, verify=None, prefix=()):
     folder = root / ("cr195-" + compute)
     if verify is not None:
         previous = base.ft97._sealed(folder, ct.bank._pin(verify))
-        seals = base.store.record(previous[1], "cr195_record")["seals"]
+        seals = _field(previous[1], "seals")
         require(
             type(seals) is dict and seals.keys() == {f"{o}-{a}" for o, a in SCHEDULE},
             "cr195_seals",
@@ -284,6 +303,14 @@ def main(argv=None):
         )
     except Invalid as exc:
         known = {
+            "cr195_threads",
+            "cr195_schedule",
+            "cr195_clock",
+            "cr195_record",
+            "cr195_seals",
+            "cr195_written",
+            "cr195_platform",
+            "cr195_disjoint",
             "cr195_grid",
             "cr195_column",
             "cr195_publish",
