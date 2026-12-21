@@ -552,6 +552,8 @@ struct PageRequest {
     cap_levels: bool,
     #[serde(default, deserialize_with = "explicit_detail")]
     spanish_pair: bool,
+    #[serde(default, deserialize_with = "explicit_detail")]
+    phase_contrast: bool,
 }
 
 fn explicit_detail<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -757,6 +759,7 @@ impl Review {
             || (q.acoustic_only && !q.signal_bands)
             || (q.command_origin && !q.acoustic_only)
             || (q.read_coverage && !q.command_origin)
+            || (q.phase_contrast && (!q.command_origin || q.read_coverage))
             || (q.literal_probe && (!q.signal_bands || q.acoustic_only || q.command_origin))
             || (q.cap_levels && !q.literal_probe)
             || (q.spanish_pair && (!q.signal_bands || q.acoustic_only || q.literal_probe))
@@ -802,7 +805,9 @@ impl Review {
         let mut page = if q.spanish_pair {
             archive.spanish_page(room, &q.room_id, q.before, now)
         } else if q.acoustic_only {
-            if q.read_coverage {
+            if q.phase_contrast {
+                archive.phase_page(room, &q.room_id, q.before, now)
+            } else if q.read_coverage {
                 archive.read_coverage_page(room, &q.room_id, q.before, now)
             } else {
                 archive.acoustic_page(room, &q.room_id, q.before, now, q.command_origin)
@@ -998,6 +1003,18 @@ impl Review {
         result: Result<&nexa_proto::v1::TranscribeResponse, archive::Failure>,
         now: u64,
     ) {
+        self.finish_measured_signal(generation, id, ticket, result, None, now);
+    }
+
+    fn finish_measured_signal(
+        &self,
+        generation: &str,
+        id: u64,
+        ticket: archive::SignalTicket,
+        result: Result<&nexa_proto::v1::TranscribeResponse, archive::Failure>,
+        power: Option<archive::TrialPower>,
+        now: u64,
+    ) {
         let mut state = self.lock();
         let allowed = state.private_ready();
         if state.generation == generation
@@ -1010,7 +1027,7 @@ impl Review {
             } else {
                 Err(archive::Failure::Interrupted)
             };
-            a.finish_signal(id, ticket, result);
+            a.finish_measured_signal(id, ticket, result, power);
         }
     }
 
@@ -1121,8 +1138,9 @@ impl Brain {
                 mut input,
             } = job;
             after = Instant::now() + MIN_GAP;
+            let mut power = None;
             if let Purpose::Signal(ticket) = &mut purpose {
-                let failure = if !ticket.prepare(&mut input) {
+                let failure = if !ticket.prepare_measured(&mut input, &mut power) {
                     Some(archive::Failure::Quality)
                 } else if !self
                     .review
@@ -1198,8 +1216,14 @@ impl Brain {
                             )
                         })
                         .unwrap_or(ticket);
-                    self.review
-                        .finish_signal(&generation, id, ticket, response, self.now());
+                    self.review.finish_measured_signal(
+                        &generation,
+                        id,
+                        ticket,
+                        response,
+                        power,
+                        self.now(),
+                    );
                     if let Ok(Ok(output)) = &mut result {
                         output.text.zeroize();
                     }

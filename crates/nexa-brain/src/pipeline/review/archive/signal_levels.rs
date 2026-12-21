@@ -1,10 +1,12 @@
-//! Aggregate digital levels. No raw samples, time series or fingerprints
-//! leave this pass. It runs on the private review worker, off the live path.
+//! Digital levels for the private review worker, off the live path.
+//! Only aggregates survive an attempt. The worker can hold a bounded,
+//! erasable energy buffer until it learns the original activity span.
 
 mod bands;
 #[cfg(test)]
 mod oracle;
 mod paired;
+pub(super) mod phase;
 
 pub(super) use paired::PairMeasurement;
 use serde::Serialize;
@@ -91,12 +93,18 @@ impl Levels {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn for_trial(pcm: &[u8]) -> Option<Self> {
-        let mut stats = Self::measure(pcm)?;
+        Self::measured_trial(pcm).map(|(levels, _)| levels)
+    }
+
+    pub(super) fn measured_trial(pcm: &[u8]) -> Option<(Self, Option<phase::Accumulator>)> {
+        let mut frames = phase::Accumulator::new((pcm.len() / 4).try_into().ok()?);
+        let mut stats = Self::measure_into(pcm, frames.as_mut())?;
         if stats.peak_abs > 0 && stats.zeros < stats.samples {
             stats.bands = bands::measure(pcm);
         }
-        Some(stats)
+        Some((stats, frames))
     }
 
     /// A strong block at RMS >= .006 needs a peak of at least
@@ -105,9 +113,14 @@ impl Levels {
         blocks == 0 || (self.peak_abs >= 197 && self.samples.saturating_sub(self.zeros) >= blocks)
     }
 
+    #[cfg(test)]
+    pub(super) fn measure(pcm: &[u8]) -> Option<Self> {
+        Self::measure_into(pcm, None)
+    }
+
     /// Measure exactly what is submitted to ML. Never retain a partial
     /// result if an input is not canonical little-endian S16/32768.
-    pub(super) fn measure(pcm: &[u8]) -> Option<Self> {
+    fn measure_into(pcm: &[u8], mut frames: Option<&mut phase::Accumulator>) -> Option<Self> {
         let (values, tail) = pcm.as_chunks::<4>();
         if !tail.is_empty() || !(1..=MAX_SAMPLES).contains(&values.len()) {
             return None;
@@ -146,6 +159,9 @@ impl Levels {
             }
             // A partial tail counts only towards the clip-wide statistics.
             if block.len() == BLOCK_SAMPLES {
+                if let Some(f) = frames.as_mut() {
+                    f.observe(power - before);
+                }
                 stats
                     .windows
                     .observe(power - before, stats.near_full != near, &mut pending);
