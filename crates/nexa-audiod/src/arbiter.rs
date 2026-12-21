@@ -41,6 +41,7 @@ pub(crate) struct FrameTime {
     arrived: Instant,
     prefix: Option<(Instant, Instant)>,
     measured: bool,
+    prefix_cut: bool,
 }
 
 impl FrameTime {
@@ -51,6 +52,7 @@ impl FrameTime {
             arrived: arrived.min(decided),
             prefix: None,
             measured: arrived <= decided,
+            prefix_cut: false,
         }
     }
 
@@ -64,6 +66,12 @@ impl FrameTime {
 
     pub(crate) fn in_epoch(mut self, epoch: u64) -> Self {
         self.epoch = epoch;
+        self
+    }
+
+    /// A local veto is never additional acoustic evidence.
+    pub(crate) fn with_prefix_cut(mut self, cut: bool) -> Self {
+        self.prefix_cut |= cut;
         self
     }
 
@@ -287,6 +295,13 @@ struct Claim {
     started_at: Instant,
     completed_at: Option<Instant>,
     capture: CaptureWindow,
+    // Direct evidence can veto a contemporary rival. A received veto
+    // belongs to this candidate only and must not travel via a third one.
+    prefix_cut: bool,
+    rival_cut: bool,
+    // Earliest direct contact still reachable by our delayed reader.
+    // Only the end of our own capture can advance after a peer leaves.
+    rival_cut_at: Option<Instant>,
     // Keep a witnessed winner even if it ages out during a stalled endpoint.
     captured_by: Option<String>,
     replaced: Option<Vec<OriginVoice>>,
@@ -410,6 +425,47 @@ impl SourceTrace {
 }
 
 impl Claim {
+    fn note_rival_cut(&mut self, other: &Self) {
+        if !other.prefix_cut
+            || other.won
+            || self.epoch != other.epoch
+            || self.room_id == other.room_id
+        {
+            return;
+        }
+        self.note_cut_window(other.capture, self.capture.overlaps(other.capture));
+    }
+
+    fn note_cut_window(&mut self, other: CaptureWindow, contact: bool) {
+        if contact {
+            self.rival_cut = true;
+        } else if other.trigger > self.capture.last {
+            // A detached prefix before our trigger cannot bridge the
+            // unobserved time from that prefix to the other trigger.
+            let contact = other
+                .prefix
+                .map(|(first, _)| first)
+                .filter(|&first| first > self.capture.last)
+                .unwrap_or(other.trigger);
+            self.rival_cut_at = Some(self.rival_cut_at.map_or(contact, |p| p.min(contact)));
+        }
+    }
+
+    fn cut_from(&self, other: &Self) -> bool {
+        other.prefix_cut
+            && !other.won
+            && self.epoch == other.epoch
+            && self.room_id != other.room_id
+            && self.capture.overlaps(other.capture)
+    }
+
+    // Losing the open lead because a clause was omitted must not give an
+    // isolated peak precedence over a measured voice. This only
+    // chooses which vetoed audio to retain, never which room to authorize.
+    fn measured_over_cut(&self, other: &Self) -> bool {
+        self.sustained_voice > 0. && other.sustained_voice == 0. && self.cut_from(other)
+    }
+
     fn note_earlier(&mut self, other: &Self) {
         if other.epoch == self.epoch {
             self.note_prefix(OriginVoice {
@@ -894,6 +950,7 @@ impl State {
             expires,
             // Only this microphone's own prefix, never its peers' levels.
             earlier: claim.earlier_voice,
+            prefix_cut: claim.prefix_cut,
             voice: OriginVoice {
                 span: claim.capture,
                 level: claim.sustained_voice,
@@ -927,6 +984,12 @@ impl State {
                 && (claim.capture.trigger <= voice.span.last || voice.overlaps(claim.capture))
             {
                 voices.push(voice);
+                // A retired microphone cannot rank or veto a later phrase
+                // merely because it triggered nearby. Its own clipped start
+                // still matters on direct contact, even after queue drain.
+                if prior.prefix_cut {
+                    claim.note_cut_window(voice.span, claim.capture.intersects(voice.span));
+                }
                 // Nearby triggers still count for the original standby rule.
                 // An extra prefix veto needs actual contact, possibly only
                 // visible after the new reader drains its queued frames.
@@ -962,6 +1025,7 @@ struct ReplacedVoice {
     epoch: u64,
     expires: Instant,
     earlier: f32,
+    prefix_cut: bool,
     voice: OriginVoice,
 }
 
@@ -1133,6 +1197,7 @@ impl WakeArbiter {
             arrived,
             prefix,
             measured,
+            prefix_cut,
         } = time.into();
         let capture = CaptureWindow {
             prefix,
@@ -1195,6 +1260,9 @@ impl WakeArbiter {
             started_at: now,
             completed_at: None,
             capture,
+            prefix_cut,
+            rival_cut: false,
+            rival_cut_at: None,
             captured_by,
             replaced: None,
             blocker_until: None,
@@ -1287,6 +1355,7 @@ impl WakeArbiter {
                 if candidate.won || candidate.room_id == withdrawn.room_id {
                     continue;
                 }
+                candidate.note_rival_cut(&withdrawn);
                 // A late endpoint or a device loss can race another
                 // microphone's completion. Preserve the same voice veto
                 // even outside the narrower trigger window for peaks.
@@ -1302,6 +1371,11 @@ impl WakeArbiter {
                     candidate.note_blocker(&withdrawn, silence);
                 }
             }
+        }
+        // While the reserve was frozen a delayed reader may have reached
+        // its first frame. Never release the hold on newly disputed audio.
+        if let Some(reserve) = &mut state.reserve {
+            reserve.candidate.rival_cut |= reserve.candidate.cut_from(&withdrawn);
         }
         if let Some(reserve) = &mut state.reserve
             && reserve.blocked_by == Some(id)
@@ -1327,7 +1401,12 @@ impl WakeArbiter {
         final_rms: f32,
         time: FrameTime,
         standby: bool,
-    ) -> (ArbitrationOutcome, Option<PendingWake>, SourceEvidence) {
+    ) -> (
+        ArbitrationOutcome,
+        Option<PendingWake>,
+        SourceEvidence,
+        bool,
+    ) {
         let FrameTime {
             decided: now,
             arrived,
@@ -1340,7 +1419,12 @@ impl WakeArbiter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         prune(&mut state.claims, now);
         let Some(index) = state.claims.iter().position(|claim| claim.id == id) else {
-            return (ArbitrationOutcome::Expired, None, SourceEvidence::default());
+            return (
+                ArbitrationOutcome::Expired,
+                None,
+                SourceEvidence::default(),
+                false,
+            );
         };
         #[cfg(feature = "voice-lab")]
         state.record_rank("finish", id, Some(final_rms));
@@ -1349,6 +1433,7 @@ impl WakeArbiter {
         state.claims[index].peak_rms = state.claims[index].peak_rms.max(final_rms);
         state.note_activity(now);
         state.claims[index].completed_at = Some(now);
+        state.claims[index].prefix_cut |= time.prefix_cut;
         state.claims[index].capture.last = arrived.max(state.claims[index].capture.trigger);
         state.claims[index].close_earlier();
         let current = state.claims[index].clone();
@@ -1366,11 +1451,24 @@ impl WakeArbiter {
             .iter()
             .filter(|other| other.id != current.id && other.room_id != current.room_id)
             .filter(|other| overlaps(&current, other));
-        // Keep the two-room peak fallback. With three or more microphones,
+        // The decision clock orders ranks. Only the original queue and
+        // direct voice spans can witness a competing prefix veto.
+        let rival_cut = current.rival_cut
+            || current
+                .rival_cut_at
+                .is_some_and(|edge| current.capture.last >= edge)
+            || state.claims.iter().any(|c| current.cut_from(c));
+        let contested_cut = rival_cut || (current.prefix_cut && current.peers != 0);
+        // Keep the ordinary two-room fallback. With three or more microphones,
         // one without sustained voice can veto the measured leader but
         // cannot change the ranking between two measured voices.
         let sustained = if current.peers > 1 {
             current.sustained_voice > 0. || contenders.clone().any(|c| c.sustained_voice > 0.)
+        } else if contenders
+            .clone()
+            .any(|c| current.measured_over_cut(c) || c.measured_over_cut(&current))
+        {
+            true
         } else {
             current.sustained_voice > 0. && contenders.clone().all(|c| c.sustained_voice > 0.)
         };
@@ -1457,13 +1555,23 @@ impl WakeArbiter {
             // A weaker or withdrawn microphone still counts as a peer.
             // Decide with the same lock as the winner, before pruning claims.
             drop(state);
+            let source = if contested_cut {
+                SourceEvidence {
+                    alone: false,
+                    ambiguous: true,
+                }
+            } else {
+                source
+            };
             trace.emit(source);
-            return (ArbitrationOutcome::Won, None, source);
+            return (ArbitrationOutcome::Won, None, source, rival_cut);
         };
         // The two-room rule is unchanged. A larger group can reserve just
         // one recording, and only behind a single non-voiced peak.
         let can_wait = standby
             && !duplicate
+            && !current.prefix_cut
+            && !rival_cut
             && state.reserve.is_none()
             && ((eligible && current.peers == 1)
                 || state
@@ -1481,6 +1589,12 @@ impl WakeArbiter {
         let expiry = can_wait
             .then(|| (now + RESERVE_WINDOW).min(current.started_at + Duration::from_secs(8)));
         state.claims.remove(index);
+        if let Some(reserve) = &mut state.reserve {
+            reserve.candidate.rival_cut |= reserve.candidate.cut_from(&current);
+        }
+        for peer in state.claims.iter_mut().filter(|c| !c.won) {
+            peer.note_rival_cut(&current);
+        }
         for peer in state
             .claims
             .iter_mut()
@@ -1525,6 +1639,7 @@ impl WakeArbiter {
             },
             pending,
             SourceEvidence::default(),
+            false,
         )
     }
 }
@@ -1573,16 +1688,33 @@ impl WakeClaim {
         }
     }
 
-    /// Decide once, under the same lock, even when standby is disabled.
-    pub(crate) fn finish_capture(
+    /// Decide once under the same lock. The last bit vetoes an otherwise
+    /// complete local clip without transferring the other room's samples.
+    pub(crate) fn finish_recording(
         mut self,
         final_rms: f32,
         time: impl Into<FrameTime>,
         standby: bool,
-    ) -> (ArbitrationOutcome, Option<PendingWake>, SourceEvidence) {
+    ) -> (
+        ArbitrationOutcome,
+        Option<PendingWake>,
+        SourceEvidence,
+        bool,
+    ) {
         self.settled = true;
         self.arbiter
             .finish(self.id, final_rms, time.into(), standby)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_capture(
+        self,
+        final_rms: f32,
+        time: impl Into<FrameTime>,
+        standby: bool,
+    ) -> (ArbitrationOutcome, Option<PendingWake>, SourceEvidence) {
+        let (result, pending, source, _) = self.finish_recording(final_rms, time, standby);
+        (result, pending, source)
     }
 
     #[cfg(test)]
@@ -1626,7 +1758,7 @@ impl PendingWake {
         let Some(reserve) = state.reserve.as_ref().filter(|r| r.candidate.id == self.id) else {
             return yielded();
         };
-        if superseded || now >= reserve.expires {
+        if superseded || now >= reserve.expires || reserve.candidate.rival_cut {
             state.reserve = None;
             return yielded();
         }

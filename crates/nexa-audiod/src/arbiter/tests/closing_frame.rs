@@ -8,6 +8,7 @@ use crate::endpoint::{
     PostWakeEndpoint,
 };
 
+mod ar163;
 mod ar17;
 mod ar18;
 mod ar19;

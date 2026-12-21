@@ -26,6 +26,7 @@ use tonic::Request;
 
 mod common;
 mod drain;
+mod origin;
 
 const ROOMS: [&str; 3] = ["escritorio", "living", "hall"];
 const END: usize = 59; // voice through 50, then 8 quiet frames
@@ -38,6 +39,7 @@ enum Prefix {
     PriorClause,
     Separate,
     Impact,
+    Origin(origin::Stimulus),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -77,7 +79,9 @@ impl Scene {
         } else {
             0
         };
-        let level = if role == 0 {
+        let level = if let Prefix::Origin(stimulus) = self.prefix {
+            stimulus.level(role, i, self.trigger(role))
+        } else if role == 0 {
             tone * self.near_gain
         } else {
             tone >> (role - 1)
@@ -233,7 +237,11 @@ async fn play(scene: Scene, names: &[&str], reverse: bool, close_reverse: bool) 
     let winner = names.iter().position(|id| *id == clip.room_id).unwrap();
     assert_eq!(clip.kind(), UtteranceKind::Command);
     assert_eq!(clip.uncontested_wake, names.len() == 1);
-    assert_eq!(clip.leading_speech_cut, scene.prefix == Prefix::PriorClause);
+    let expected_cut = match scene.prefix {
+        Prefix::Origin(stimulus) => stimulus.clause[..names.len()].contains(&true),
+        _ => scene.prefix == Prefix::PriorClause,
+    };
+    assert_eq!(clip.leading_speech_cut, expected_cut);
     assert!(clip.follow_up_of.is_empty());
     assert!(
         clip.pcm_f32le.iter().copied().eq((scene.first(winner)..END)
