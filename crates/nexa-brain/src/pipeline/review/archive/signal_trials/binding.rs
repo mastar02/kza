@@ -6,6 +6,15 @@ use nexa_proto::v1::TrialVoice;
 const FULL: u32 = 9 * 1280;
 const HALF: u32 = FULL + 640;
 
+impl TrialPower {
+    pub(in crate::pipeline::review) fn assert_sibling(&self, next: &Self) {
+        assert_eq!(self.id, next.id);
+        assert_eq!(self.samples, next.samples);
+        assert_eq!(self.attempt, next.attempt);
+        assert_ne!(self.slot, next.slot);
+    }
+}
+
 fn checked(samples: u32) -> (Ticket, View, TrialPower) {
     let mut ticket = Ticket {
         id: 9,

@@ -44,6 +44,8 @@ fn inclusive_endpoints_and_three_frame_minimum_are_independent() {
             assert_eq!(result(&after), expected(9 - last));
         }
     }
+    let single = observed(1_280, [0; 4]).finish(1, 1).unwrap();
+    assert!(single.levels().iter().all(Option::is_none));
     let short = observed(6 * 1_280, [MAX_POWER; 24]).finish(3, 4).unwrap();
     assert!(short.levels().iter().all(Option::is_none));
     assert!(short.sums.iter().all(|x| *x == 0));

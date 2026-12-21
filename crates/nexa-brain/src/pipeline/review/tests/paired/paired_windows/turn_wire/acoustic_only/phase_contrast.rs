@@ -242,6 +242,7 @@ async fn ac184_cannot_bind_a_siblings_power_to_a_valid_peak_reply() {
     complete(&r, other, &reply(4));
     let mut peak = take(&r);
     assert!(!peak.ticket.pair_candidate());
+    wrong.assert_sibling(peak.power.as_ref().unwrap());
     // Same recording, sample count and attempt number. Only the slot
     // differs. The valid neutral anchor must survive this mix-up.
     peak.power = Some(wrong);

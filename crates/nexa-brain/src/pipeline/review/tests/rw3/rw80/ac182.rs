@@ -123,10 +123,10 @@ async fn contrasts(neutral_votes: (u32, u32)) -> Result<Value, BrainError> {
         assert_eq!(row["pair_available"], true);
         let views = row["trial_coverage"].as_array().unwrap();
         assert_eq!(views.len(), 4);
-        let neutral = if neutral_votes.1 >= 3 {
-            "sustained"
-        } else {
-            "brief"
+        let neutral = match neutral_votes.1 {
+            0 => "quiet",
+            1..=2 => "brief",
+            _ => "sustained",
         };
         for (v, signal) in views
             .iter()
@@ -189,5 +189,6 @@ async fn ac182_worker_uses_one_anchor_without_extra_calls() -> Result<(), BrainE
     );
     // Two neutral votes cannot borrow a sustained interval from peak.
     assert_eq!(contrasts((4, 2)).await?, json!([null, null, null, null]));
+    assert_eq!(contrasts((0, 0)).await?, json!([null, null, null, null]));
     Ok(())
 }
