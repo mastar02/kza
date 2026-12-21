@@ -1,6 +1,9 @@
 """CS166-S. Synthetic WT102 opportunities on waves without a native clip.
 
-The caller authenticates the FT97 inventory and the six tapes and FT58 receipts.
+The caller authenticates the FT97 inventory, six tapes and FT58 receipts,
+including the overlap digest from ct2_run._columns and the external digest of
+the WT102-U report. _clean checks internal consistency only. It cannot verify
+membership in the training sets without those external bindings.
 All strata retain scheduled, failed, published and missed counts. Only missed
 positions (wave present, native absent) enter the rest of the report. A miss
 does not prove why nothing was published. Each view is the first Silero span.
@@ -14,7 +17,9 @@ requires full nominal coverage of each contributing crop. Only BA1 can score
 room qualification. Same PCM is one decoder result reused, and even distinct
 crops are related observations. No rule here grants permission.
 
-In both, hits intersect and hazards/exposures take the union by position.
+In both, hits require agreement across orders on all typed fields. The
+_intersection counters retain raw double hits even when those fields drift.
+Hazards and exposures take the union by position.
 Deltas count gained and lost positions independently, even for adverse flags.
 Groups overlap. Clean excludes exact WLA2 wave, crop or normalized script hits.
 Control proposals include BA1's other requests. They need separate review and
@@ -48,6 +53,10 @@ _COMPARE = (
     "exposed_proposal",
     "control_proposal",
     "proposal_lost_marker",
+    "proposal_veto_required",
+    "proposal_without_address",
+    "proposal_on_rival",
+    "light_change",
     "partial_proposal",
     "wrong_values_proposal",
     "unqualified_proposal",
@@ -93,6 +102,7 @@ def _clean(suite, slots, layout, refs, overlap):
             and entry.keys() == {"training", "wave_pcm", "normalized_text", "clip_pcm"}
             and type(entry["training"]) is int
             and entry["training"] == (4320 if arm == "wla2" else 2160)
+            and type(entry["clip_pcm"]) is dict
             and entry["clip_pcm"].keys() == set(VIEWS),
             "cs166_training",
         )
@@ -161,16 +171,20 @@ def _strata(slots, cohorts, geometry, clean):
             if k in cohorts:
                 groups[k] = cohorts[k]
     for i in groups["request"]:
-        goal = slots[i][0]["goal"]
-        if goal == "f04" and i in groups["reference"]:
+        case = slots[i][0]
+        goal = case["goal"]
+        if goal == "f04" and case["cohort"] == "reference":
             groups.setdefault("desk_off_literal", set()).add(i)
-        kind = (
-            "query"
-            if goal in ("f08", "f09", "f10")
-            else "clarification"
-            if goal in ("f11", "f12")
-            else "lighting"
-        )
+        # paired._catalog already requires a registered goal and label pair.
+        if goal in ("f08", "f09", "f10"):
+            kind = "query"
+        elif goal in ("f11", "f12"):
+            kind = "clarification"
+        else:
+            require(
+                goal in ("f01", "f02", "f03", "f04", "f05", "f06", "f07"), "cs166_goal"
+            )
+            kind = "lighting"
         groups.setdefault(kind, set()).add(i)
     for i in groups["control"]:
         c = slots[i][0]
@@ -239,14 +253,15 @@ def _events(view, votes, cells, arm, cohorts):
 
 
 def _combined(first, second, a, b):
-    flags = {
-        k: first[k] & second[k] if k in _HITS else first[k] | second[k] for k in first
-    }
+    flags = {k: first[k] | second[k] for k in first if k not in _HITS}
     flags["one_order_only"] = a.keys() ^ b.keys()
     flags["typed_drift"] = {
         i for i in a.keys() & b.keys() if not typed.same(a[i], b[i])
     }
     for k in _HITS:
+        intersection = first[k] & second[k]
+        flags[k + "_intersection"] = intersection
+        flags[k] = intersection - flags["typed_drift"]
         flags[k + "_one_order_only"] = first[k] ^ second[k]
     return flags
 

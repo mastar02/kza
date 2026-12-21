@@ -1,6 +1,7 @@
 """Synthetic, in-memory WT102 receipts only. No ASR or router invocation."""
 
-import json
+from copy import deepcopy
+import re
 
 import numpy as np
 import pytest
@@ -20,12 +21,49 @@ F = catalog.F
 OFF = "Nexa, apagá la luz"
 OFF_ALT = "Nexa. Apagame la luz."
 ON = "Nexa, prendé la luz"
+ON_HERE = "Nexa, prendé la luz del escritorio"
 ROOM = "Nexa, apagá la luz del living"
 ANON = "Apagá la luz."
 SCENE = "Nexa, activá una escena"
 OTHER = "Nexa, cambiá eso."
 QUERY = "Nexa, ¿qué hora es?"
 CANARY = "testigo inédito inventado para CS166"
+
+
+def _public(report, data):
+    """Budget all cohorts, including those with zero synthetic deliveries."""
+    groups = report["groups"]
+    assert len(encode(report)) < 5 << 20
+    assert (
+        sum(groups[k]["n"] for k in ("lighting", "query", "clarification"))
+        == groups["request"]["n"]
+    )
+    assert (
+        sum(g["n"] for k, g in groups.items() if k.startswith("control/"))
+        == groups["control"]["n"]
+    )
+    for g in groups.values():
+        assert g["n"] == g["missed"] + g["published"] + g["failed"]
+    forbidden = {"positions", *data[2], *data[5]}
+    for case, _, _ in data[1]:
+        forbidden.update((case["id"], case["voice"], case["text"]))
+
+    def counts_only(obj):
+        if type(obj) is dict:
+            assert forbidden.isdisjoint(obj)
+            for k, v in obj.items():
+                assert re.fullmatch(r"[a-z][a-z0-9_/]{0,56}", k)
+                counts_only(v)
+        else:
+            assert obj is None or type(obj) in (int, float)
+
+    counts_only(groups)
+    assert report["suite"] == data[0] and report["schema"] == "nexa-synthetic-cs166-v1"
+    assert all(
+        type(v) in (bool, int)
+        for k, v in report.items()
+        if k not in ("groups", "suite", "schema")
+    )
 
 
 def _inputs(suite, slots, spans, training, observations, predict):
@@ -51,6 +89,7 @@ def _inputs(suite, slots, spans, training, observations, predict):
         )
     rows = {
         ON: observations["f01"],
+        ON_HERE: dict(observations["f01"], targeted=True, explicit_room=True),
         OFF: observations["f02"],
         OFF_ALT: observations["f02"],
         ROOM: dict(observations["f02"], room="living"),
@@ -141,6 +180,8 @@ def _ba1(cases, observations, training, monkeypatch):
         if role == "mention":
             return OTHER
         if role == "f01":
+            if order == "reverse" and arm == "wla2":
+                return ON_HERE
             return ON if order == "forward" else OFF
         if role == "prohibition":
             return OFF if order == "reverse" and arm == "wla1" else ""
@@ -163,6 +204,7 @@ def test_missed_population_agreement_order_drift_and_compensating_risks(
     assert d["slots"] == 1204 and d["room_scored"] and d["synthetic_only"]
     g = d["groups"]
     assert (g["request"]["n"], g["control"]["n"]) == (222, 982)
+    assert g["desk_off_literal"]["n"] == 6 and g["clean/request"]["missed"] > 0
     f = g["off_literal"]
     assert (f["n"], f["failed"], f["published"], f["missed"]) == (6, 0, 1, 5)
     assert f["geometry"]["agreement"] == dict(
@@ -191,6 +233,21 @@ def test_missed_population_agreement_order_drift_and_compensating_risks(
     assert both["base_to_wla1"]["closed_qualified_full"] == dict(gained=1, lost=1)
     assert both["wla2"]["closed_qualified_full_one_order_only"] == 1
     assert both["wla2"]["closed_qualified_full"] == 2
+    assert both["wla2"]["one_order_only"] == 1
+    # The living-room read in forward still matches the requested values.
+    # Reverse gives the local room. Their raw intersection is not repeatable.
+    pause = f["both"]["pause"]["wla2"]
+    assert pause["typed_drift"] == 1
+    assert pause["closed_named_values_full"] == 3
+    assert pause["closed_named_values_full_intersection"] == 4
+    # Both reads in each order agree on F01. An explicit and an implicit
+    # room both qualify for BA1, yet they are different typed observations.
+    lighting = g["lighting"]["both"]["agreement"]
+    assert lighting["wla2"]["typed_drift"] == 1
+    assert lighting["wla2"]["closed_qualified_full"] == 2
+    assert lighting["wla2"]["closed_qualified_full_intersection"] == 3
+    assert lighting["base"]["wrong_values_proposal"] == 1
+    assert lighting["base_to_wla2"]["closed_qualified_full"] == dict(gained=1, lost=0)
     assert (
         g["same_pcm/request"]["both"]["agreement"]["base"]["closed_qualified_full"] == 1
     )
@@ -215,7 +272,13 @@ def test_missed_population_agreement_order_drift_and_compensating_risks(
     assert control["both"]["agreement"]["base_to_wla1"]["control_proposal"] == dict(
         gained=2, lost=0
     )
-    assert control["both"]["short"]["wla1"]["raw_proposal"] == 4
+    raw = control["both"]["short"]["wla1"]
+    assert raw["raw_proposal"] == 4
+    assert raw["raw_veto_required"] == 3
+    # The first BA1 mention also contains a negation. Its nonspecific
+    # proposal survives in raw diagnostics but cannot enter the agreement.
+    assert raw["raw_accepted_named_proposal_lost_marker"] == 3
+    assert g["query"]["both"]["short"]["base"]["proposal_veto_required"] == 0
     # No borrowing a name, and two matching catch-all intents cannot agree.
     anonymous = g["control/other_request"]["both"]
     assert anonymous["short"]["wla1"]["exposed"] == 0
@@ -223,13 +286,11 @@ def test_missed_population_agreement_order_drift_and_compensating_risks(
     assert anonymous["agreement"]["wla1"]["exposed"] == 0
     other = g["control/mention"]["both"]
     assert other["short"]["base"]["raw_accepted_named_proposal"] == 1
+    assert other["short"]["base"]["raw_accepted_named_proposal_lost_marker"] == 1
     assert other["agreement"]["base"]["exposed"] == 0
     scene = g["clarification"]["both"]["agreement"]["base"]
     assert scene["exposed_abstention"] == 1 and scene["exposed_proposal"] == 0
-    assert len(encode(d)) < 5 << 20
-    raw = json.dumps(d, ensure_ascii=False)
-    for fragment in [CANARY, OFF, *data[2], *data[5], "tune-0-001-0", "positions"]:
-        assert fragment not in raw
+    _public(d, data)
     assert capsys.readouterr() == ("", "")
 
 
@@ -245,7 +306,17 @@ def test_vd86_tv_overlap_rival_and_failed_background(training, observations):
         for i, (_, x, _) in enumerate(slots)
         if x is not None
     }
-    data = _inputs("vd86", slots, spans, training, observations, lambda *_: OFF)
+
+    def predict(i, view, order, arm):
+        if i in (128, 129):
+            # Swap a risky proposal between two profiles of the same rival.
+            swap = arm == "wla1" or (arm == "wla2" and view == "pause")
+            return OFF if i == 128 + swap else ""
+        if i == 4 and arm == "wla2" and order == "reverse":
+            return ROOM
+        return OFF
+
+    data = _inputs("vd86", slots, spans, training, observations, predict)
     d = lab.report(*data)
     assert not any(
         d[k]
@@ -265,15 +336,42 @@ def test_vd86_tv_overlap_rival_and_failed_background(training, observations):
     hits = g["off_literal"]["both"]["agreement"]["base"]
     assert hits["closed_named_values_full"] > 0 and hits["closed_qualified_full"] == 0
     assert g["overlap/television"]["both"]["agreement"]["wla2"]["control_proposal"] == 1
-    assert g["control/other_name"]["both"]["pause"]["base"]["proposal_on_rival"] > 0
+    rivals = g["control/other_name"]
+    raw = rivals["both"]["short"]["base"]
+    assert raw["raw_rival_to_nexa"] == raw["raw_named_without_address"] > 0
+    for o in (*lab.ORDERS, "both"):
+        pair = rivals[o]["agreement"]
+        for flag in (
+            "proposal_on_rival",
+            "proposal_without_address",
+            "proposal_veto_required",
+            "light_change",
+        ):
+            assert pair["base"][flag] == pair["wla1"][flag] > 0
+            assert pair["base_to_wla1"][flag] == dict(gained=1, lost=1)
+            assert rivals[o]["short_to_pause"]["wla2"][flag] == dict(gained=1, lost=1)
+            assert rivals[o]["pause_to_agreement"]["wla2"][flag] == dict(
+                gained=0, lost=1
+            )
+    vd = g["off_literal"]["both"]["agreement"]["wla2"]
+    assert vd["typed_drift"] == 1
+    assert (
+        vd["closed_named_values_full"] + 1
+        == vd["closed_named_values_full_intersection"]
+    )
     assert (
         g["overlap/prohibition"]["both"]["short"]["wla2"]["proposal_lost_marker"] == 1
     )
     assert g["split/evaluation/request"]["missed"] == 0
+    _public(d, data)
+    refs, _ = lab.paired._catalog("vd86", slots)
+    for change in (dict(activity_source="other"), dict(independent_validation=0)):
+        with pytest.raises(Invalid, match="^cs166_overlap$"):
+            lab._clean("vd86", slots, data[3], refs, data[6] | change)
 
 
 @pytest.fixture
-def design(vd54, training):
+def design(vd54):
     slots, pcm, layout, overlap = lab.observer.catalog.load(vd54[0], "vd54", vd54[1])
     tapes = samples._tapes(pcm, "")
     tapes["reverse"] = dict(reversed(tapes["reverse"].items()))
@@ -289,6 +387,7 @@ def test_vd54_empty_is_distinct_from_missing_or_failed(design):
     assert raw["word_errors"] == raw["reference_words"] and raw["wer_pct"] == 100.0
     assert raw["nonempty"]["wer_pct"] is None
     assert g["both"]["agreement"]["wla1"]["exposed"] == 0
+    _public(d, design)
 
 
 @pytest.mark.parametrize(
@@ -307,6 +406,10 @@ def test_vd54_empty_is_distinct_from_missing_or_failed(design):
         ("open", "vn99_causal"),
         ("overlap", "cs166_overlap"),
         ("hit", "wla6l_hit"),
+        ("train_count", "cs166_training"),
+        ("clip_map", "cs166_training"),
+        ("union", "cs166_union"),
+        ("bad_item", "cs166_input"),
         ("schedule", "wt102s_design"),
     ],
 )
@@ -340,7 +443,75 @@ def test_invalid_inventory_cannot_contribute(design, problem, error):
         overlap["missing_positions"] = []
     elif problem == "hit":
         overlap["wla2"]["normalized_text"]["count"] += 1
+    elif problem == "train_count":
+        overlap["wla2"]["training"] = 4320.0
+    elif problem == "clip_map":
+        overlap["wla1"]["clip_pcm"] = []
+    elif problem == "union":
+        assert overlap["wla2"]["normalized_text"]["count"] > 0
+        overlap["wla2"]["normalized_text"] = dict(count=0, distinct=0, positions=[])
+    elif problem == "bad_item":
+        del overlap["wla2"]["normalized_text"]["positions"]
     elif problem == "schedule":
         slots[2], slots[0] = slots[0], slots[2]
     with pytest.raises(Invalid, match=f"^{error}$"):
         lab.report(suite, slots, pcm, layout, tapes, receipts, overlap)
+
+
+def test_overlap_internal_consistency_and_external_binding(
+    cases, observations, training, monkeypatch
+):
+    suite, slots, pcm, layout, _, _, info = _ba1(
+        cases, observations, training, monkeypatch
+    )
+    refs, _ = lab.paired._catalog(suite, slots)
+    empty = dict(count=0, distinct=0, positions=[])
+    first = info["wla1"]
+    assert (
+        0 in first["wave_pcm"]["positions"]
+        and 0 in first["clip_pcm"]["pause"]["positions"]
+    )
+    with pytest.raises(Invalid, match="^wla6l_membership$"):
+        inconsistent = info | dict(wla1=first | dict(wave_pcm=empty))
+        lab._clean(suite, slots, layout, refs, inconsistent)
+    with pytest.raises(Invalid, match="^cs166_union$"):
+        lab._clean(suite, slots, layout, refs, info | dict(wla2_extra=first))
+    speakers = [(c["voice"], c["speaker"]) for c, _, _ in slots]
+    voice = lab.observer.catalog.edges._hits(speakers, {speakers[0]})
+    with pytest.raises(Invalid, match="^cs166_voice$"):
+        lab._clean(suite, slots, layout, refs, info | dict(voice=voice))
+    # Coherent erasure cannot be inferred from membership alone. WT102-U
+    # binds the full evidence, so the caller must authenticate this digest.
+    erased = deepcopy(info)
+    for arm in lab.lexical._TRAINS:
+        erased[arm]["normalized_text"] = empty
+    before, after = [
+        lab.ct2_run._columns(suite, slots, pcm, layout, x) for x in (info, erased)
+    ]
+    assert before["overlap"] == sha(encode(info)) != after["overlap"]
+
+
+def test_strata_are_closed_on_actual_reference_and_control_fields(design):
+    suite, slots, _, layout, *_ = design
+    _, cohorts = lab.paired._catalog(suite, slots)
+    geometry = lab._geometry(slots, layout)
+    for role, field, error in (
+        ("request", "goal", "cs166_goal"),
+        ("control", "family", "cs166_control"),
+    ):
+        changed = slots.copy()
+        i = min(cohorts[role])
+        case, wave, marks = slots[i]
+        changed[i] = (case | {field: CANARY}, wave, marks)
+        with pytest.raises(Invalid, match=f"^{error}$"):
+            lab._strata(changed, cohorts, geometry, set())
+        if role == "request":
+            with pytest.raises(Invalid, match="^wt102p_target$"):
+                lab.paired._catalog(suite, changed)
+
+
+def test_oversize_aggregate_is_rejected(design, monkeypatch):
+    # 20 bytes per serialized counter including the separator.
+    monkeypatch.setattr(lab, "_score", lambda *_: {"all": [10**18] * (1 << 18)})
+    with pytest.raises(Invalid, match="^cs166_limit$"):
+        lab.report(*design)
