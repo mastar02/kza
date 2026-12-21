@@ -38,7 +38,14 @@ SCHEDULE = (
 
 
 def _suite(suite):
-    require(type(suite) is str and suite in inputs.PINS, "cv163r_suite")
+    # The overlay pins and FT97 pins refer to different artifacts.
+    require(
+        type(suite) is str
+        and suite in inputs.PINS
+        and suite in inputs.replay.PINS
+        and suite in ("ba1", "vd54", "vd86"),
+        "cv163r_suite",
+    )
     return suite
 
 
@@ -53,9 +60,10 @@ def destination(root, suite, order, arm):
 def _source():
     lab = inputs.replay.LAB
     require(
-        all(
+        Path(__file__).resolve() == lab / "leading_reads.py"
+        and all(
             Path(m.__file__).resolve() == lab / (m.__name__ + ".py")
-            for m in (inputs, observer, sys.modules[__name__])
+            for m in (inputs, observer)
         )
         and Path(read.__file__).resolve() == exp.LAB / "ct2_run.py"
         and read.reads is inputs.ct2_reads
@@ -183,7 +191,7 @@ def open_input(root, suite, pin):
 def confirm(root, suite, pin, stamp, inventory):
     _stable(root, suite, inventory)
     require(
-        ft97._sealed(_manifest(root, suite), pin) == (stamp, inventory[-1]),
+        ft97._sealed(_manifest(root, suite), bank._pin(pin)) == (stamp, inventory[-1]),
         "cv163r_changed",
     )
 
