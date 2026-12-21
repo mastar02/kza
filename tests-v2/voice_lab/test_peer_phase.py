@@ -1580,6 +1580,38 @@ def test_secondary_retirement_requires_the_whole_git_trio(monkeypatch):
                 study._source()
 
 
+@pytest.mark.parametrize(
+    "ref,overlay", [(HF160, BEFORE_HF168), (HF168, BEFORE_LP180), (LP180, {})]
+)
+def test_full_inventory_rejects_absent_or_borrowed_handoff(
+    scoped_tree, tmp_path, monkeypatch, ref, overlay
+):
+    pins, _ = _view(monkeypatch, overlay)
+    expected = _inventory(study._source()["hf6"])
+    assert _full_signature(expected) == GIT_INVENTORIES[ref]
+    module = tmp_path / _key(HF128)
+    if ref == LP180:
+        module.parent.rename(tmp_path / "removed")
+        del expected[_key(HF128)]
+    else:
+        # Reveal the physical LP180 file in an otherwise historical tree.
+        del pins[module]
+        expected[_key(HF128)] = LP180_FILES[HF128]
+
+    # A missing directory is legal before HF128. Check that the full
+    # inventory reaches the seal with exactly this one change.
+    checked = []
+
+    def observe(raw):
+        checked.append(sha(raw))
+        return checked[-1]
+
+    monkeypatch.setattr(study, "sha", observe)
+    with pytest.raises(Invalid, match="^hf6_raw$"):
+        study._source()
+    assert checked[-1] == sha(encode(expected)) != GIT_INVENTORIES[ref]
+
+
 @pytest.mark.parametrize("ref,overlay", [(HF168, BEFORE_LP180), (LP180, {})])
 def test_joint_branches_require_the_matching_runtime_and_arbiter(
     monkeypatch, ref, overlay
@@ -1590,6 +1622,15 @@ def test_joint_branches_require_the_matching_runtime_and_arbiter(
         live = study._source()["hf6"]
     assert _full_signature(live) == GIT_INVENTORIES[ref]
     assert live[_key("arbiter.rs")] == HF168_ARBITER
+    base = study.exp.ROOT / NATIVE
+    before_quiet = []
+    bind_quiet = study._bind_quiet
+
+    def observe(base, baseline):
+        before_quiet.append({name: baseline[_key(name)] for name in LP180_FILES})
+        bind_quiet(base, baseline)
+
+    monkeypatch.setattr(study, "_bind_quiet", observe)
     # Cross the five shared files independently, with and without the new
     # branches. Exactly the two original combinations are admissible.
     for joined in (False, True):
@@ -1602,6 +1643,16 @@ def test_joint_branches_require_the_matching_runtime_and_arbiter(
                     pins[study.exp.ROOT / _key(name)] = (
                         live[_key(name)] if use_new else old
                     )
+                runtime = pins[base / "runtime.rs"]
+                # Pair the guard and handoff with the selected runtime,
+                # independently of the directory layout under test.
+                trio = (
+                    LP180_FILES
+                    if runtime == LP180_FILES["runtime.rs"]
+                    else BEFORE_LP180
+                )
+                for companion in (GUARD, HF128):
+                    pins[base / companion] = trio[companion]
                 if all(flag == joined for flag in choices):
                     expected = ref if joined else HF160
                     assert (
@@ -1609,8 +1660,15 @@ def test_joint_branches_require_the_matching_runtime_and_arbiter(
                         == GIT_INVENTORIES[expected]
                     )
                 else:
-                    with pytest.raises(Invalid, match="hf6_raw"):
+                    with pytest.raises(Invalid, match="^hf6_raw$"):
                         study._source()
+                assert before_quiet == [trio | {"runtime.rs": runtime}]
+                before_quiet.clear()
+                if all(flag != joined for flag in choices):
+                    # The late window check stops _source before the joint
+                    # branches. Exercise the latter independently as well.
+                    with pytest.raises(Invalid, match="^hf6_raw$"):
+                        study._bind_joint(base, {_key("runtime.rs"): runtime})
 
 
 @pytest.mark.parametrize("name", NEW_ROOTS)
@@ -1688,7 +1746,15 @@ def test_joint_ancestors_cannot_redirect_source_reads(
 
     monkeypatch.setattr(study.exp, "digest", observe)
     monkeypatch.setattr(hf, "_source", observe_hf5)
-    common = ("runtime", *QUIET_DIRS, "arbiter", "arbiter/tests", CLOSING, TRIGGER)
+    common = (
+        "runtime",
+        HANDOFF_DIR,
+        *QUIET_DIRS,
+        "arbiter",
+        "arbiter/tests",
+        CLOSING,
+        TRIGGER,
+    )
     branches = (
         common
         if ref == HF160
@@ -1715,6 +1781,17 @@ def test_joint_ancestors_cannot_redirect_source_reads(
             folder.unlink()
         saved.rename(folder)
         assert study._source()["hf6"] == before
+
+
+def test_room_pipeline_fixtures_are_outside_the_hf6_inventory(scoped_tree, tmp_path):
+    # LP179/180 changed the room integration tests after the last change to
+    # the 87 inputs. This assertion concerns only the HF6 inventory.
+    tests = tmp_path / "crates/nexa-audiod/tests/room_pipeline/channels"
+    (tests / "quiet_context").mkdir(parents=True)
+    (tests / "quiet_context.rs").write_bytes(b"mod after_delivery;")
+    (tests / "quiet_context/after_delivery.rs").write_bytes(b"// synthetic")
+    assert _full_signature(scoped_tree) == GIT_INVENTORIES[LP180]
+    assert study._source()["hf6"] == scoped_tree
 
 
 def test_joint_allows_unrelated_arbiter_test_siblings(scoped_tree, tmp_path):
