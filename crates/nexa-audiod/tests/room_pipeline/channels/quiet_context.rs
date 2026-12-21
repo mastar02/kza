@@ -3,6 +3,8 @@
 
 #[path = "quiet_context/barriers.rs"]
 mod barriers;
+#[path = "quiet_context/early.rs"]
+mod early;
 #[path = "quiet_context/priority.rs"]
 mod priority;
 #[path = "quiet_context/width.rs"]
