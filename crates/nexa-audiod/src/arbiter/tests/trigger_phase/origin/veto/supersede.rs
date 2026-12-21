@@ -7,6 +7,8 @@ use crate::endpoint::{
     PostWakeEndpoint,
 };
 
+mod retired;
+
 fn queued(t: Instant, arrived: u64, decided: u64) -> FrameTime {
     assert!(arrived <= decided);
     FrameTime::new(at(t, decided), at(t, arrived)).in_epoch(EPOCH)
@@ -99,16 +101,28 @@ fn yielded() -> ArbitrationOutcome {
     }
 }
 
-fn reserve(arb: &WakeArbiter, t: Instant, marked: bool) -> (Mic, PendingWake) {
+fn start_pair(
+    arb: &WakeArbiter,
+    t: Instant,
+    marked: bool,
+    voiced_after_trigger: u64,
+) -> (Mic, PendingWake) {
+    let level = |n: u64| {
+        if n <= voiced_after_trigger {
+            BLOCKER
+        } else {
+            NOISE_FLOOR_DEFAULT
+        }
+    };
     let a_time = |n: u64| queued(t, 80 * n, 1200 + 80 * n);
     let b_time = |n: u64| queued(t, 1920 + 80 * n, 1921 + 80 * n);
     let mut a = Mic::open(arb, 0, a_time(0).with_prefix_cut(marked), BLOCKER);
     for n in 1..=9 {
-        a.frame(a_time(n), BLOCKER, Listening);
+        a.frame(a_time(n), level(n), Listening);
     }
     let mut b = Mic::open(arb, 1, b_time(0), LOW);
     for n in 1..=13 {
-        a.frame(a_time(n + 9), BLOCKER, Listening);
+        a.frame(a_time(n + 9), level(n + 9), Listening);
         b.short_frame(b_time(n), n, LOW);
     }
     // B closes at 2961. A has consumed through 1760, still short of
@@ -117,6 +131,11 @@ fn reserve(arb: &WakeArbiter, t: Instant, marked: bool) -> (Mic, PendingWake) {
     assert_eq!(outcome, yielded());
     let held = held.unwrap();
     assert_eq!(held.poll(at(t, 2962), false), None);
+    (a, held)
+}
+
+fn reserve(arb: &WakeArbiter, t: Instant, marked: bool) -> (Mic, PendingWake) {
+    let (mut a, held) = start_pair(arb, t, marked, 22);
     // Drain at 51 ms per 80 ms frame. Frame 62 arrives at 4960, is
     // decided at 5000 and is fully used by A. The cap trims only #63.
     for n in 23..=62 {
@@ -139,7 +158,7 @@ fn replacement(marked: bool, arrival: u64, decision: u64) -> (bool, bool, bool) 
     let t = Instant::now();
     let (a, held) = reserve(&arb, t, marked);
     let open = || Mic::open(&arb, 2, queued(t, arrival, decision), HIGH);
-    let mut c = if decision < 5051 {
+    let c = if decision < 5051 {
         let c = open();
         assert_eq!(held.poll(at(t, decision), false), Some(yielded()));
         retire(a, t);
@@ -153,6 +172,10 @@ fn replacement(marked: bool, arrival: u64, decision: u64) -> (bool, bool, bool) 
         assert_eq!(held.poll(at(t, decision), false), Some(yielded()));
         c
     };
+    finish_c(c, t, arrival, decision)
+}
+
+fn finish_c(mut c: Mic, t: Instant, arrival: u64, decision: u64) -> (bool, bool, bool) {
     let when = |n: u64| queued(t, arrival + 80 * n, decision + 80 * n);
     for n in 1..=13 {
         c.short_frame(when(n), n, HIGH);
