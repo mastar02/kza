@@ -1,0 +1,318 @@
+//! LP198. Positions are relative to W0. Each synthetic frame specifies four
+//! successive 20 ms PCM amplitudes and one VAD score. Recompute the history
+//! after every mutation, including those inside a single frame.
+use super::*;
+
+type Pulse = [([f32; 4], f32); 24];
+const Q: f32 = 1. / 512.;
+const CROSS: f32 = 1.5 * Q;
+
+fn delayed(peak: f32) -> Pulse {
+    let mut p = [([peak; 4], 0.1); 24];
+    let floor = peak.max(0.0006);
+    let crossing = 1.5 * floor;
+    p[24 - 17].0 = [floor, crossing, crossing, crossing];
+    p[24 - 16].0 = [crossing; 4];
+    p[24 - 15..=24 - 13].fill(([(3. * floor).max(0.006); 4], 0.1));
+    p[24 - 12..=24 - 10].fill(([crossing; 4], 0.1));
+    // Last possible triple. At floor Q only W-8 is Strong.
+    p[24 - 9..=24 - 7].fill(([crossing; 4], 0.5));
+    p[24 - 8].0 = [0.006; 4];
+    p
+}
+
+fn observed(pulse: Pulse) -> Scene {
+    let mut scene = Scene::new();
+    let mut history = History::default();
+    for ((pcm, vote, origin), (blocks, vad)) in scene.frames.iter_mut().zip(pulse) {
+        *vote = (PREROLL_VAD_THRESHOLD..=1.).contains(&vad);
+        for (part, level) in pcm.chunks_exact_mut(FRAME / 4).zip(blocks) {
+            part.fill(level);
+        }
+        let stamp = origin.unwrap();
+        let rms = frame_rms(pcm);
+        assert_eq!(
+            history.observe(stamp.index, Some(stamp.bound.at), vad, rms),
+            rms.is_finite()
+        );
+    }
+    let w0 = scene.trigger;
+    assert!(history.observe(w0.index, Some(w0.bound.at), 0.5, SPEECH));
+    scene.history = history;
+    scene
+}
+
+#[track_caller]
+fn accept(p: Pulse, voiced: bool) -> Scene {
+    let scene = observed(p);
+    assert_eq!(wake_preroll_start(&scene.frames, false, 0.002), START);
+    let lead = scene
+        .lead()
+        .expect("expected an edge on the ordinary 15-frame crop");
+    assert!(matches!(lead.kind, LeadKind::Rise { voiced: v } if v == voiced));
+    scene
+}
+
+#[track_caller]
+fn reject(p: Pulse) {
+    assert!(observed(p).lead().is_none());
+}
+
+#[test]
+fn all_triple_positions_and_one_strong_vote_are_sufficient() {
+    for vad in [0.35_f32.next_down(), 0.35] {
+        for start in START..=24 - 9 {
+            for strong in start..start + 3 {
+                let mut p = delayed(Q);
+                p[24 - 17].1 = vad; // Also rules out the old ordinary quiet lead.
+                p[24 - 9..=24 - 7].fill(([CROSS; 4], 0.1));
+                for frame in &mut p[start..start + 3] {
+                    frame.1 = 0.5;
+                }
+                p[strong].0 = [0.006; 4];
+                accept(p, vad >= 0.35);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_late_split_or_unconfirmed_triple_cannot_borrow_a_strong_vote() {
+    let mut p = delayed(Q);
+    p[24 - 9].1 = 0.1;
+    p[24 - 6] = ([0.006; 4], 0.5); // First triple ends one frame too late.
+    reject(p);
+    for lag in 7..=9 {
+        let mut p = delayed(Q);
+        p[24 - lag].1 = 0.5_f32.next_down(); // Still set in the primary VAD mask.
+        reject(p);
+    }
+    let mut p = delayed(Q);
+    p[24 - 8].0 = [0.006_f32.next_down(); 4];
+    p[24 - 11] = ([SPEECH; 4], 1.);
+    reject(p);
+}
+
+#[test]
+fn the_bridge_extends_through_the_third_vote_but_no_further() {
+    for lag in 7..=12 {
+        let mut p = delayed(Q);
+        p[24 - 9].0 = [SPEECH; 4];
+        p[24 - lag].0 = [CROSS.next_down(); 4];
+        reject(p);
+    }
+    let mut p = delayed(Q);
+    p[24 - 6].0 = [0.; 4];
+    accept(p, false);
+}
+
+#[test]
+fn crossing_can_be_in_either_frame_and_need_not_be_monotone_above_the_floor() {
+    for first in 0..8 {
+        let mut p = delayed(Q);
+        let mut blocks = [CROSS; 8];
+        blocks[..first].fill(Q);
+        blocks[first] = 2. * CROSS;
+        // A crossing at the first block also has to grow locally and overall.
+        if first == 0 || first == 4 {
+            blocks[first + 3] = 3. * CROSS;
+            blocks[7] = 3. * CROSS;
+        }
+        p[24 - 17].0.copy_from_slice(&blocks[..4]);
+        p[24 - 16].0.copy_from_slice(&blocks[4..]);
+        accept(p, false);
+    }
+}
+
+#[test]
+fn local_and_overall_growth_are_independent_inclusive_bounds() {
+    let start = 1.25 * Q;
+    let last = 1.5 * start;
+    for lag in [17, 16] {
+        let mut p = delayed(Q);
+        p[24 - 17].0 = [Q; 4];
+        p[24 - 16].0 = [2. * CROSS; 4];
+        p[24 - lag].0 = [start, CROSS, CROSS, last];
+        accept(p, false);
+        p[24 - lag].0[3] = last.next_down(); // Still passes overall growth.
+        reject(p);
+    }
+    let mut p = delayed(Q);
+    p[24 - 17].0 = [start, Q, Q, Q];
+    p[24 - 16].0 = [Q, CROSS, CROSS, last];
+    accept(p, false);
+    p[24 - 16].0[3] = last.next_down(); // Still passes growth within W-16.
+    reject(p);
+}
+
+#[test]
+fn no_holes_nonfinite_samples_recrossings_or_subfloor_edges() {
+    for i in 0..8 {
+        for invalid in [0., f32::NAN, f32::INFINITY] {
+            let mut p = delayed(Q);
+            p[24 - 17 + i / 4].0[i % 4] = invalid;
+            reject(p);
+        }
+        if i >= 2 {
+            let mut p = delayed(Q);
+            p[24 - 17 + i / 4].0[i % 4] = CROSS.next_down();
+            reject(p);
+        }
+    }
+    accept(delayed(0.0002), false);
+    let mut p = delayed(0.0002);
+    let below = (1.5 * 0.0006_f32).next_down();
+    p[24 - 17].0 = [0.0002; 4];
+    p[24 - 16].0 = [0.0002, below, below, below];
+    reject(p);
+}
+
+#[test]
+fn a_later_crossing_needs_a_quiet_first_frame() {
+    let mut p = delayed(0.004);
+    p[24 - 17] = ([0.004; 4], 0.20_f32.next_down());
+    p[24 - 16].0[0] = 0.004;
+    accept(p, false);
+    for prior in [([0.004; 4], 0.2), ([0.004_f32.next_up(); 4], 0.1)] {
+        p[24 - 17] = prior;
+        reject(p);
+    }
+}
+
+#[test]
+fn every_background_frame_must_be_quiet_and_sets_the_required_contrast() {
+    for i in 0..7 {
+        for prior in [
+            ([0.; 4], 0.1),
+            ([Q; 4], 0.2),
+            ([0.004_f32.next_up(); 4], 0.1),
+        ] {
+            let mut p = delayed(0.004);
+            p[i] = prior;
+            reject(p);
+        }
+        let mut p = delayed(0.004);
+        p[..7].fill(([Q; 4], 0.1));
+        p[i] = ([0.004; 4], 0.1);
+        p[24 - 14].0 = [0.012_f32.next_down(); 4];
+        reject(p);
+    }
+}
+
+#[test]
+fn each_of_the_three_loud_frames_must_have_no_holes_and_meet_both_floors() {
+    for background in [Q, 0.004] {
+        for lag in 13..=15 {
+            let mut p = delayed(background);
+            p[24 - lag].0.fill((3. * background).max(0.006).next_down());
+            reject(p);
+            for block in 0..4 {
+                p[24 - lag].0 = [SPEECH; 4];
+                p[24 - lag].0[block] = 0.;
+                reject(p);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edge_cannot_cross_a_clause_an_origin_gap_or_another_crop() {
+    let mut scene = observed(delayed(Q));
+    let mut clause = PrefixGuard::default();
+    for _ in 0..4 {
+        clause.push(true, SPEECH);
+    }
+    for (pcm, vote, _) in &scene.frames {
+        clause.push(*vote, frame_rms(pcm));
+    }
+    assert!(clause.clipped_speech(WIDE) && clause.clipped_tail(WIDE));
+    let none = PrefixGuard::default();
+    for (kept, guards) in [
+        (15, (clause, none)),
+        (15, (none, clause)),
+        (14, (none, none)),
+        (16, (none, none)),
+        (20, (none, none)),
+    ] {
+        assert!(
+            scene
+                .history
+                .prepare_for(
+                    kept,
+                    &scene.frames,
+                    &scene.clock,
+                    Some(scene.trigger),
+                    guards,
+                    false
+                )
+                .is_none()
+        );
+    }
+    scene.frames[0].2 = None;
+    assert!(scene.lead().is_none());
+}
+
+#[test]
+fn only_voice_before_the_crop_marks_a_length_veto_and_no_tail_is_lost() {
+    for vote in [None, Some(17), Some(16)] {
+        let mut p = delayed(Q);
+        if let Some(lag) = vote {
+            p[24 - lag].1 = 0.35;
+        }
+        let scene = accept(p, vote.is_some());
+        for (samples, fits, blocked_by_length) in [
+            (47 * FRAME, true, false),
+            (48 * FRAME, false, true),
+            (49 * FRAME, false, true),
+            (64_000, false, true),
+            (51 * FRAME, true, false),
+            (84 * FRAME, true, false),
+            (85 * FRAME, false, true),
+            (63_999, false, false),
+            (64_001, false, false),
+            (108_801, false, false),
+        ] {
+            let mut rec = scene.capture();
+            rec.samples.resize(samples, SPEECH);
+            let original = rec.samples.clone();
+            let rms = rec.decision_rms();
+            finish(&mut rec);
+            assert_eq!(rec.leading_speech_cut, vote.is_some() && blocked_by_length);
+            assert_eq!(rec.onset_samples, if fits { 3 * FRAME } else { 0 });
+            assert_eq!(rec.decision_rms(), rms);
+            assert!(rec.samples[rec.onset_samples..] == original);
+            if fits {
+                for (actual, (pcm, _, _)) in rec.samples[..rec.onset_samples]
+                    .chunks_exact(FRAME)
+                    .zip(scene.frames.range(BEGIN..START))
+                {
+                    assert!(actual == pcm);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_competing_veto_never_marks_new_voice_or_adds_context() {
+    let mut p = delayed(Q);
+    p[24 - 17].1 = 0.5;
+    let scene = accept(p, true);
+    for n in [47 * FRAME, 50 * FRAME] {
+        for fault in 0..4 {
+            let mut rec = scene.capture();
+            rec.samples.resize(n, SPEECH);
+            match fault {
+                0 => rec.uncontested_wake = false,
+                1 => rec.ambiguous_source = true,
+                2 => rec.disputed_tail_cut = true,
+                _ => rec.kind = UtteranceKind::MultiRateWake,
+            }
+            let original = rec.samples.clone();
+            finish(&mut rec);
+            assert!(!rec.leading_speech_cut);
+            assert_eq!(rec.onset_samples, 0);
+            assert!(rec.samples == original);
+        }
+    }
+}

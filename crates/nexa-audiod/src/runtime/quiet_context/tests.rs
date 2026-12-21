@@ -1,5 +1,6 @@
 use super::*;
 
+mod edge;
 mod late_window;
 mod tickets;
 
