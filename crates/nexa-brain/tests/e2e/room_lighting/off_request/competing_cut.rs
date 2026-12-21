@@ -169,7 +169,15 @@ async fn record(
     assert_eq!(clip.kind(), Kind::Command);
     assert_eq!(clip.room_id, "escritorio");
     assert_eq!(clip.uncontested_wake, peer == Peer::None);
-    assert_eq!(clip.ambiguous_source, peer == Peer::Close);
+    // A weak peer cannot clear a clipped prefix by losing the election.
+    // Compute both expectations from the stimulus, never from the wire.
+    assert_eq!(clip.leading_speech_cut, lost != 0);
+    let disputed = match peer {
+        Peer::None => false,
+        Peer::Weak => lost != 0,
+        Peer::Close => true,
+    };
+    assert_eq!(clip.ambiguous_source, disputed);
     assert!(clip.follow_up_of.is_empty() && clip.parakeet_shadow_text.is_empty());
     assert_eq!(clip.wake_score, 0.90);
     let expected: Vec<_> = pattern[53..72]
@@ -291,10 +299,12 @@ async fn another_room_cannot_turn_a_clipped_prefix_into_a_light_action() -> Resu
                 "explicit destination with {lost} missing frames and {peer:?}"
             );
         }
-        assert!(
-            !trial(lost, Peer::Weak, VOSEO).await?,
-            "local destination with {lost} missing frames and a weak peer"
-        );
+        for peer in [Peer::None, Peer::Weak, Peer::Close] {
+            assert!(
+                !trial(lost, peer, VOSEO).await?,
+                "local destination with {lost} missing frames and {peer:?}"
+            );
+        }
     }
     Ok(())
 }

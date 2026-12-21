@@ -82,10 +82,10 @@ async fn compare(missing: usize, peer: Peer, peer_first: bool) {
     assert_eq!(command.wake_score, 0.90);
     check_pcm(&command.pcm_f32le, &input[start..end]);
     let solo = peer == Peer::Absent;
-    let ambiguous = peer == Peer::NearTie;
-    // A competing microphone changes attribution, never which prefix
-    // was discarded on the channel that actually won the election.
+    // AR167 also disputes a cut winner when a weaker source competed.
+    // Neither arrival order nor a clear level margin restores prior PCM.
     let cut = missing != 0;
+    let ambiguous = peer == Peer::NearTie || (cut && !solo);
     assert_eq!(command.uncontested_wake, solo);
     assert_eq!(command.ambiguous_source, ambiguous);
     assert_eq!(command.leading_speech_cut, cut);
@@ -99,7 +99,7 @@ async fn compare(missing: usize, peer: Peer, peer_first: bool) {
         wait_for_input(&service, Some(id), (end + 28) as u64).await;
     }
     let next = stream.next().await.unwrap().unwrap();
-    let linked = !cut && !ambiguous;
+    let linked = missing == 0 && peer != Peer::NearTie;
     assert_eq!(next.room_id, "living");
     assert!(!next.utterance_id.is_empty() && next.utterance_id != command.utterance_id);
     assert_eq!(next.kind(), if linked { FollowUp } else { Ambient });
