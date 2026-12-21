@@ -1,4 +1,4 @@
-"""Compare VD54-R .52 to a pinned synthetic target, including .65 through .67.
+"""Compare VD54-R .52 to a pinned synthetic target, including .65 through .68.
 
 Supply twenty authenticated index digests in af, bf, br, ar order, with
 start, other, stop, control_a and control_b in each arm. The two acquisitions
@@ -39,6 +39,10 @@ TARGETS = {
         git="e621f686a1ba7efd2f876273fa87f845d45a4835",
         sha256="95f11c5a5231aa78f5003fe350aa2be4b48df0c93e91ad87e3e9c35122086a6c",
     ),
+    "68": dict(
+        git="8733d94b10ed843a4ac43f19be375b5f7f79bd44",
+        sha256="afe6b9f2a79340251f8d2da9dbdeb855d4c2c825630d6aa4479c844218ba526d",
+    ),
     "134": dict(
         git="609683445f465518d669a9d0d10b3ac6b3207590",
         sha256="b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd",
@@ -55,6 +59,7 @@ _ORACLES = {
     "65": "PJ87",
     "66": "PJ87",
     "67": "PJ87",
+    "68": "PJ87",
     "134": "PJ87",
     "138": "PJ87",
 }

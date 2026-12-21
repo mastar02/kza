@@ -1,6 +1,7 @@
 """VD60-U / VD61-U / LP134 / LP138 / PJ146. Numeric signals and the VD54-R receipt doubles only."""
 
 from copy import deepcopy
+from itertools import permutations
 import json
 from pathlib import Path
 import shutil
@@ -26,7 +27,8 @@ campaign = original.campaign
 source = receipts.source
 trial = receipts.trial
 references = receipts.references
-PJ87_VERSIONS = ("61", "134", "138", "65", "66", "67")
+PJ87_VERSIONS = ("61", "134", "138", "65", "66", "67", "68")
+RECENT_PAIRS = tuple(permutations(("66", "67", "68"), 2))
 
 
 def _folder(root, i, version):
@@ -133,8 +135,7 @@ def test_exact_synthetic_builds_and_reply_policies():
         ("65", "138"),
         ("66", "65"),
         ("65", "66"),
-        ("67", "66"),
-        ("66", "67"),
+        *RECENT_PAIRS,
     ],
 )
 @pytest.mark.parametrize(
@@ -189,8 +190,7 @@ def test_individually_valid_batches_cannot_mix_builds_sides_or_orders(
         ("65", "138"),
         ("65", "66"),
         ("66", "65"),
-        ("66", "67"),
-        ("67", "66"),
+        *RECENT_PAIRS,
     ],
 )
 def test_sealed_series_cannot_be_relabelled(campaign, version, other):
@@ -205,19 +205,22 @@ def test_sealed_series_cannot_be_relabelled(campaign, version, other):
     assert not _output(root, other).exists()
 
 
-def test_copied_control_receipt_cannot_replace_the_reverse_acquisition(campaign):
+@pytest.mark.parametrize("version", ["66", "67", "68"])
+def test_copied_control_receipt_cannot_replace_the_reverse_acquisition(
+    campaign, version
+):
     root, old = campaign
-    pins = _split(root, old, "67")
+    pins = _split(root, old, version)
     forward = original.BATCHES.index(("bf", "control_a"))
     reverse = original.BATCHES.index(("br", "control_a"))
-    copy = _folder(root, reverse, "67")
-    shutil.copytree(_folder(root, forward, "67"), copy, dirs_exist_ok=True)
+    copy = _folder(root, reverse, version)
+    shutil.copytree(_folder(root, forward, version), copy, dirs_exist_ok=True)
     pins[reverse] = pins[forward]
     _, _, index = complete.runner.verified(root, copy, pins[reverse])
     assert index["options"]["order"] == "forward"
     with pytest.raises(Invalid, match="^vd54u_arguments$"):
-        lab.run(root, "67", pins)
-    assert not _output(root, "67").exists()
+        lab.run(root, version, pins)
+    assert not _output(root, version).exists()
 
 
 def test_unassigned_target_has_no_default_reply_policy(monkeypatch, tmp_path):
@@ -239,6 +242,7 @@ def test_cli_is_closed_to_target_and_version_overrides(campaign, capsys):
         65,
         66,
         67,
+        68,
         134,
         138,
         True,
@@ -248,6 +252,7 @@ def test_cli_is_closed_to_target_and_version_overrides(campaign, capsys):
         "065",
         "066",
         "067",
+        "068",
         "0134",
         "0138",
         "lp138",
@@ -257,7 +262,7 @@ def test_cli_is_closed_to_target_and_version_overrides(campaign, capsys):
     ):
         with pytest.raises(Invalid, match="vd_release_version"):
             lab.run(root, version, old)
-    for alias in ("065", "067"):
+    for alias in ("065", "067", "068"):
         with pytest.raises(SystemExit) as err:
             lab.main(_args(root, alias, old))
         assert err.value.code == 2
