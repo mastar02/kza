@@ -35,6 +35,58 @@ def test_unpublished_is_distinct_from_an_unavailable_wave(monkeypatch):
     assert groups["split/design/request"]["pause"]["early"] == 1
 
 
+def missing():
+    case = dict(cohort="control", goal=None, split="evaluation", request=False)
+    marks = dict(
+        slot=0,
+        status="native_unavailable",
+        profile="overlap",
+        samples=None,
+        onset=None,
+        end=None,
+        active_onset=None,
+        active_end=None,
+        sha256=None,
+        pcm_sha256=None,
+    )
+    return case, None, marks
+
+
+def test_vd86_failed_synthesis_keeps_profile_without_fabricating_an_opportunity(
+    monkeypatch,
+):
+    monkeypatch.setitem(run.ft97.COUNTS, "vd86", 1)
+    slot = missing()
+    for reason in ("native_unavailable", "background_unavailable", "vd86_no_overlap"):
+        slot[2]["status"] = reason
+        groups = run.single("vd86", [slot], [None], [None])["groups"]
+        assert groups["control"]["pause"] == dict(unavailable=1)
+        assert groups["profile/overlap/control"]["resume"] == dict(unavailable=1)
+        assert "absent/control" not in groups
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("status", "ok"),
+        ("status", "unknown"),
+        ("slot", 1),
+        ("slot", False),
+        ("samples", 1280),
+        ("sha256", "a" * 64),
+        ("onset", 0),
+        ("active_end", 0),
+        ("pcm_sha256", False),
+    ],
+)
+def test_vd86_rejects_inconsistent_hole(monkeypatch, field, value):
+    monkeypatch.setitem(run.ft97.COUNTS, "vd86", 1)
+    slot = missing()
+    slot[2][field] = value
+    with pytest.raises(Invalid, match="^cr192_hole$"):
+        run.single("vd86", [slot], [None], [None])
+
+
 @pytest.mark.parametrize("fault", ["count", "link", "event", "sample", "sha", "hole"])
 def test_slot_or_event_mismatch(monkeypatch, fault):
     slot, event, activity = record()

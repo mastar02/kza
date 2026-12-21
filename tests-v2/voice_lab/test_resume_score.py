@@ -162,6 +162,10 @@ def test_rejects_partial_duplicated_or_imbalanced_grid():
         (("cut",),) + data[1:],
         (("0", BOTH, 4, ((0, 1), (2, 3, False))),) + data[1:],
     )
-    for v in changes:
-        with pytest.raises(Invalid):
+    reasons = ("count", "identity", "gap", "balance", "gap", "count", "zone")
+    for v, reason in zip(changes, reasons, strict=True):
+        with pytest.raises(Invalid, match=f"^cr192_{reason}$"):
             score.pairs(v)
+    # Replace a four-frame example with another valid eight-frame one.
+    with pytest.raises(Invalid, match="^cr192_balance$"):
+        score.pairs((("0", *data[1][1:]),) + data[1:])
