@@ -1,5 +1,5 @@
-//! LP131 and LP138, opt-in. A delayed wake score can leave the initial consonant
-//! outside the canonical 1.2 s. Hold three extra frames provisionally.
+//! LP131, LP138 and LP166, opt-in. A delayed wake score can leave the
+//! onset outside the crop. Hold up to three extra frames provisionally.
 //! Changes to a review subscription can only invalidate private metadata.
 //! They cannot supply physical samples or change the mono crop.
 
@@ -13,11 +13,13 @@ const EXTRA: usize = 3;
 const WIDE: usize = WAKE_PREROLL_FRAMES + EXTRA;
 const START: usize = WAKE_LOOKBACK_FRAMES - WAKE_PREROLL_FRAMES;
 const BEGIN: usize = WAKE_LOOKBACK_FRAMES - WIDE;
+const FALLBACK: usize = WAKE_LOOKBACK_FRAMES - WAKE_HISTORY_FRAMES;
 // SpanishPairRecipe v1. Never turn a readable command into an oversized one.
 const MAX_SAMPLES: usize = 4 * SAMPLE_RATE as usize;
 const REVIEW_LIMIT: usize = 7 * SAMPLE_RATE as usize;
 const _: () = {
     assert!(WIDE == 18 && BEGIN == 6);
+    assert!(FALLBACK == 4 && START == 9 && MAX_QUIET_PREFIX == 4);
     assert!(FRAME_SAMPLES == 1280 && MAX_SAMPLES == 64_000);
 };
 
@@ -108,7 +110,66 @@ impl History {
             && self.levels[START + 1..START + 3] == [Level::Strong; 2]
     }
 
-    pub(super) fn prepare(
+    fn first_vote(
+        &self,
+        frames: &VecDeque<PrerollFrame>,
+        clock: &AmbientClock,
+        trigger: Option<FrameOrigin>,
+    ) -> Option<usize> {
+        if frames.len() != WAKE_LOOKBACK_FRAMES
+            || self.last?.0 != clock.frame
+            || self.levels.contains(&Level::Unknown)
+            || !clock
+                .primary
+                .through_trigger(frames, 0, clock.frame, trigger)
+        {
+            return None;
+        }
+        frames.iter().position(|(_, v, _)| *v)
+    }
+
+    pub(super) fn prepare_for(
+        &self,
+        kept: usize,
+        frames: &VecDeque<PrerollFrame>,
+        clock: &AmbientClock,
+        trigger: Option<FrameOrigin>,
+        (guard, disputed): (PrefixGuard, PrefixGuard),
+        paired: bool,
+    ) -> Option<Box<Lead>> {
+        if kept == WAKE_PREROLL_FRAMES {
+            return self.prepare(frames, clock, trigger, guard, disputed, paired);
+        }
+        // LP166. The fallback already contains the voiced onset. Only
+        // complete its quiet lead, never slide past an earlier vote or
+        // bridge a dip. Require agreement through W−14 on both signals.
+        let first = self.first_vote(frames, clock, trigger)?;
+        if kept != WAKE_HISTORY_FRAMES
+            || !(FALLBACK + 1..=START - ONSET_GAP).contains(&first)
+            || !self.levels[..first].iter().all(|&v| v == Level::Quiet)
+            || !self.levels[first..=START + 1]
+                .iter()
+                .all(|&v| v == Level::Strong)
+            || !frames.range(first..=START + 1).all(|f| f.1)
+        {
+            return None;
+        }
+        let begin = first - MAX_QUIET_PREFIX;
+        for width in [kept, WAKE_LOOKBACK_FRAMES - begin] {
+            if guard.clipped_speech(width) || disputed.clipped_tail(width) {
+                return None;
+            }
+        }
+        Some(Lead::collect(
+            frames,
+            clock,
+            paired,
+            LeadKind::Late,
+            begin..FALLBACK,
+        ))
+    }
+
+    fn prepare(
         &self,
         frames: &VecDeque<PrerollFrame>,
         clock: &AmbientClock,
@@ -117,20 +178,12 @@ impl History {
         disputed: PrefixGuard,
         paired: bool,
     ) -> Option<Box<Lead>> {
-        if frames.len() != WAKE_LOOKBACK_FRAMES
-            || self.last?.0 != clock.frame
-            || self.levels.contains(&Level::Unknown)
-            || guard.clipped_speech(WIDE)
-            || disputed.clipped_tail(WIDE)
-            || !clock
-                .primary
-                .through_trigger(frames, 0, clock.frame, trigger)
-        {
+        if guard.clipped_speech(WIDE) || disputed.clipped_tail(WIDE) {
             return None;
         }
         // Require the original quiet-lead geometry. A weak frame may
         // touch the run. Even a single detached weak sound disqualifies it.
-        let first = frames.iter().position(|(_, v, _)| *v)?;
+        let first = self.first_vote(frames, clock, trigger)?;
         let ordinary = (START..START + 4).contains(&first)
             && self.levels[first..first + 3] == [Level::Strong; 3]
             && self.levels[..first - 1].iter().all(|&s| s == Level::Quiet)
@@ -146,25 +199,14 @@ impl History {
         } else {
             return None;
         };
-        let mut lead = Box::new(Lead {
-            pcm: Zeroizing::new(Vec::with_capacity(EXTRA * FRAME_SAMPLES)),
-            first: frames[BEGIN].2.map(|f| f.bound),
-            channels: Some(channel_comparison::Totals::default()),
-            demand: clock.demand.clone(),
-            paired,
-            kind,
-        });
-        for (samples, _, origin) in frames.range(BEGIN..START) {
-            lead.account(*origin, samples.len());
-            lead.pcm.extend_from_slice(samples);
-        }
-        Some(lead)
+        Some(Lead::collect(frames, clock, paired, kind, BEGIN..START))
     }
 }
 
 enum LeadKind {
     Ordinary,
     Rise { voiced: bool },
+    Late,
 }
 
 pub(super) struct Lead {
@@ -183,6 +225,28 @@ impl std::fmt::Debug for Lead {
 }
 
 impl Lead {
+    fn collect(
+        frames: &VecDeque<PrerollFrame>,
+        clock: &AmbientClock,
+        paired: bool,
+        kind: LeadKind,
+        range: std::ops::Range<usize>,
+    ) -> Box<Self> {
+        let mut lead = Box::new(Lead {
+            pcm: Zeroizing::new(Vec::with_capacity(range.len() * FRAME_SAMPLES)),
+            first: frames[range.start].2.map(|f| f.bound),
+            channels: Some(channel_comparison::Totals::default()),
+            demand: clock.demand.clone(),
+            paired,
+            kind,
+        });
+        for (samples, _, origin) in frames.range(range) {
+            lead.account(*origin, samples.len());
+            lead.pcm.extend_from_slice(samples);
+        }
+        lead
+    }
+
     pub(super) fn invalidate_review(&mut self) {
         self.first = None;
         self.channels = None;
@@ -208,7 +272,14 @@ impl Lead {
         // A longer command is already outside the optional Spanish pair.
         // Keep it within the overall limit for both streams. Never remove a
         // tail to make room for this prefix or change a review entitlement.
-        let limit = if matches!(self.kind, LeadKind::Rise { .. }) && rec.samples.len() > MAX_SAMPLES
+        let late = matches!(self.kind, LeadKind::Late);
+        let original_offset = if late {
+            WAKE_ONSET_FRAMES * FRAME_SAMPLES
+        } else {
+            0
+        };
+        let limit = if matches!(self.kind, LeadKind::Rise { .. } | LeadKind::Late)
+            && rec.samples.len() > MAX_SAMPLES
         {
             REVIEW_LIMIT
         } else {
@@ -220,12 +291,14 @@ impl Lead {
             || rec.cut_owned_by.is_some()
             || rec.ambiguous_source
             || !rec.uncontested_wake
-            || rec.onset_samples != 0
+            || rec.onset_samples != original_offset
+            || (late && rec.samples.len() < (WAKE_HISTORY_FRAMES + 1) * FRAME_SAMPLES)
             || !rec.samples.len().is_multiple_of(FRAME_SAMPLES)
         {
             return;
         }
-        if rec.samples.len() > limit - EXTRA * FRAME_SAMPLES {
+        let added = self.pcm.len();
+        if rec.samples.len() > limit - added {
             // No partial prefix, no shorter tail. Only mark voice that was
             // actually outside the crop on this otherwise eligible rise.
             if matches!(self.kind, LeadKind::Rise { voiced: true }) {
@@ -236,9 +309,11 @@ impl Lead {
         if !matches!(self.demand.has_changed(), Ok(false)) {
             self.invalidate_review();
         }
-        rec.onset_samples = self.pcm.len();
+        // The fallback already excluded five frames from decision RMS.
+        // Shift that boundary, but prepend only the newly retained samples.
+        rec.onset_samples += added;
         rec.samples.extend_from_slice(&self.pcm);
-        rec.samples.rotate_right(rec.onset_samples);
+        rec.samples.rotate_right(added);
         rec.sample_span = rec
             .sample_span
             .zip(self.first)

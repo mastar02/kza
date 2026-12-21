@@ -3168,18 +3168,18 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 recording.leading_speech_cut = prefix_guard.clipped_speech(kept);
                 recording.disputed_tail_cut = disputed.clipped_tail(kept);
                 if let Some(history) = evidence.as_ref()
-                    && kept == WAKE_PREROLL_FRAMES
+                    && matches!(kept, WAKE_PREROLL_FRAMES | WAKE_HISTORY_FRAMES)
                     && !recording.clipped_prefix()
                     && secondary.submitted_through.is_none_or(|end| {
                         ambient_clock.frame.saturating_sub(preroll.len() as u64) > end
                     })
                 {
-                    recording.quiet_lead = history.prepare(
+                    recording.quiet_lead = history.prepare_for(
+                        kept,
                         &preroll,
                         &ambient_clock,
                         origin,
-                        prefix_guard,
-                        disputed,
+                        (prefix_guard, disputed),
                         registration.is_some(),
                     );
                 }
