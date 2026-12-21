@@ -1169,6 +1169,18 @@ no describen respuestas de personas ni acciones en la instalación.
 Las dos referencias instrumentadas de 2.5.52 fueron `fd2013b4` en
 BA1 y `04ce7175` en VD54-R. Se verificó la igualdad de los archivos de
 servicio bajo `crates/*/src` y `workers/*/src` con `ea1c8c80`.
+En ambas referencias, el manifiesto de Brain y Cargo.lock incluyen
+además la dependencia del laboratorio de Audiod con `journey-lab`.
+Los entornos de compilación y los servicios instalados son distintos.
+El cambio de `8733d94b` a `db2ee1c2` sólo tocó `second_room.rs` y
+`competing_cut.rs`. Ambas pruebas de cruce entre salas pasaron en la
+segunda revisión con `cargo nextest`, por separado del recorrido FJ2.
+
+FJ2 es la prueba de recorrido que recibe el banco BA1, representa las
+cuatro salas y observa los efectos sobre dispositivos simulados.
+Las versiones intermedias 2.5.61 a 2.5.64 y 2.5.67 no se incluyen como
+columnas de resultado. Pasar la batería de pruebas de una compilación
+no demuestra cuántas órdenes resolvería en este banco.
 
 | BA1 con 80 referencias y 142 variantes | 2.5.52 | 2.5.65 | 2.5.66 | 2.5.68 |
 | --- | ---: | ---: | ---: | ---: |
@@ -1232,6 +1244,17 @@ integral y se perdió un acierto de encendido local por rechazo. Los
 recortes, 22 rechazos, 5 fragmentos y 8 fallos clasificados en el
 modelo. No hubo duplicados ni confirmaciones falsas observados.
 
+Las métricas de cobertura y respuesta miden condiciones diferentes.
+Se recuperó el comienzo en 19 casos sin perder cobertura en otros.
+De esas 19 posiciones hubo once éxitos, tres rechazos, un fragmento y
+cuatro fallos de modelo. Las cuatro admisiones perdidas correspondieron
+al encendido local, al encendido y apagado del escritorio y a la hora.
+Se perdieron los tres efectos y las cuatro respuestas de esos pedidos.
+Se ganó una respuesta de estado. Los dos textos exactos perdidos fueron
+de encendido local y hora. La corrección del criterio de aclaraciones
+se aplica al puntuar el resultado y no cambia las transcripciones ni
+las admisiones registradas.
+
 Dentro de los 24 apagados locales se conservaron seis aciertos y se
 ganaron cuatro. Los cuatro literales pasaron de uno a cuatro aciertos.
 Entre las catorce solicitudes que fallaron, tres faltaron en detección,
@@ -1251,11 +1274,24 @@ también sobre los controles y las órdenes que ya funcionaban.
 
 Los resúmenes se verificaron por reconstrucción a partir de los
 recorridos conservados. Los sellos corresponden a los informes de
-comparación FJ2 y VD54-R. El registro de las versiones se encuentra
-en los lectores de `tests-v2/voice_lab`.
+comparación FJ2 y VD54-R. Cada informe VD54-R contiene ambas direcciones
+en `arms` y las comparaciones `af_ar` y `bf_br` en `pairs`. El registro
+de las versiones se encuentra en los lectores de `tests-v2/voice_lab`.
+
+| Ejecutable de laboratorio | Git | SHA-256 |
+| --- | --- | --- |
+| 2.5.52 para BA1 | `fd2013b4` | `a91f2cec667e1991bd7022e36b24800e8640dc93f7a8217bfc00218f1cff92ed` |
+| 2.5.52 para VD54-R | `04ce7175` | `1b94b1c4217f58e68311dd9087a216eefa0dd8c2eb78e23cf40d305fb9744dda` |
+| 2.5.65 | `553d6dc3` | `642f8c13760533da406254d088746ed0e9e47f43b55e9896fcde7265d7837226` |
+| 2.5.66 | `f0163b16` | `7442d1ea58f8d0f0214d3fa849f6e75c474424524e73da472280193558b4b26b` |
+| 2.5.68 | `8733d94b` | `afe6b9f2a79340251f8d2da9dbdeb855d4c2c825630d6aa4479c844218ba526d` |
 
 | Contraste | SHA-256 |
 | --- | --- |
+| BA1 2.5.52 y 2.5.65 directa | `2b97e8714497e5e76f04039e6278984547aae557680510dbe472500a7db29495` |
+| BA1 2.5.52 y 2.5.65 variantes | `f7ff8db24a21ba86a0f624807ab995612d0fe2700453f050d0d51529485c99b2` |
+| BA1 2.5.52 y 2.5.66 directa | `055db5c7fafe3afdb036bdfdc5fde3f537fe55afbdb5b2effe384bee7ec3d9c4` |
+| BA1 2.5.52 y 2.5.66 variantes | `c8e1b6d3670ace84e303a961f2fa3a2f6f36864229991427b34dd37c75b3bc71` |
 | BA1 2.5.52 y 2.5.68 directa | `1cab5a401ea2250beeda54db1317d1078652867af35bf3e0de1a5efa5488010a` |
 | BA1 2.5.52 y 2.5.68 inversa | `970d3c2c1752c1e7db88769dd0b8c0f8aae024f097d077dcc430e1d3af8f9e18` |
 | BA1 2.5.68 entre órdenes de presentación | `18a0c08c405a651c031606eea9d03b1d85bb754e49827160674be44c35d4e85d` |
