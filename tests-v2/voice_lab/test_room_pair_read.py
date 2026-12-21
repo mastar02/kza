@@ -52,16 +52,12 @@ class Pair(Dense):
         self.probes = []
         self.payload = self.status
         self.blocked = False
+        self.delays = {}
         self.delay = 0
-
-    def wait(self, amount):
-        super().wait(amount)
-        if self.sent == 100:
-            self.time += self.delay * 1_000_000
 
     def elapsed(self):
         # Start after several real-length minutes. Dense uses 80 ms frames.
-        return 5120 * 80 + (self.sent - 1) * 55 + (self.delay if self.sent > 100 else 0)
+        return 5120 * 80 + (self.sent - 1) * 55 + self.delay
 
     def status(self, i):
         elapsed = self.elapsed()
@@ -97,6 +93,10 @@ class Pair(Dense):
             assert body == b"" and timeout == 2 and wait_for_ready is False
             p = len(self.probes)
             self.probes.append((self.sent, self.checked))
+            # Advance both clocks inside the private RPC, after its public poll.
+            lag = self.delays.get(p, 0)
+            self.delay += lag
+            self.time += lag * 1_000_000
             return b"".join(
                 self.microphone(room, p)
                 for room in ("hall", "living", "cocina", "escritorio")
@@ -119,9 +119,10 @@ def test_two_complete_windows_without_counting_startup_or_repeated_blocks():
     assert result == dict(
         levels=Dense().run(),
         pairs=dict(
-            # floor(275*p/80) gives frame 17 -> 766 and 6 -> 756 -> 1505.
-            escritorio=_totals(2, missing=3, observed=749, bracket=7),
-            hall=_totals(2, 3, observed=1499, voice=750, bracket=14),
+            # The public polls after probes p end at floor((275*p+55)/80).
+            # Here the endpoints are 17 -> 767 and 7 -> 756 -> 1506.
+            escritorio=_totals(2, missing=3, observed=750, bracket=8),
+            hall=_totals(2, 3, observed=1499, voice=749, bracket=16),
             living=_totals(),
             cocina=_totals(missing=480),
         ),
@@ -134,8 +135,8 @@ def test_gap_at_either_edge_uses_the_last_poll_with_data_and_can_recover():
     wire = Pair(
         escritorio=(2, 220), hall=(2, 220, 438), living=(3, 221, 439), cocina=(8, 226)
     )
-    # Missing a single probe can leave a 6-frame edge (permitted) or 7.
-    # A wide middle edge invalidates both neighbouring windows.
+    # A missing probe now spans at least seven frames. A wide middle
+    # edge invalidates both neighbouring windows, but not the next one.
     wire.missing = {
         "escritorio": (1,),
         "hall": (219,),
@@ -143,10 +144,10 @@ def test_gap_at_either_edge_uses_the_last_poll_with_data_and_can_recover():
         "cocina": (225,),
     }
     assert wire.run()["pairs"] == dict(
-        escritorio=_totals(2, missing=1, observed=750, bracket=10),
+        escritorio=_totals(missing=1, skipped=1),
         hall=_totals(missing=1, skipped=2),
-        living=_totals(3, missing=1, skipped=1, observed=750, bracket=7),
-        cocina=_totals(2, missing=1, observed=749, bracket=9),
+        living=_totals(3, missing=1, skipped=1, observed=749, bracket=8),
+        cocina=_totals(missing=1, skipped=1),
     )
 
 
@@ -155,14 +156,71 @@ def test_only_two_bounded_edges_can_close_a_window():
     wire.missing = {"cocina": range(100, 219)}
     assert wire.run()["pairs"] == dict(
         escritorio=_totals(skipped=1),  # 742
-        living=_totals(2, observed=743, bracket=7),
-        hall=_totals(2, observed=757, voice=379, bracket=7),
+        living=_totals(skipped=1),  # 743
+        hall=_totals(skipped=1),  # 756
         cocina=_totals(skipped=1, missing=119),
     )
-    # One extra frame between the two boundaries. Both brackets still fit.
-    wire = Pair(hall=(2, 222))
-    wire.delay = 80
+    # Both edges are four frames wide. Neither 743 nor 757 can fit.
+    wire = Pair(hall=(5, 225), living=(5, 221), cocina=(261, 479))
+    pairs = wire.run()["pairs"]
+    assert pairs["hall"] == pairs["living"] == _totals(skipped=1)
+    # The last private RPC also has a public successor.
+    assert pairs["cocina"] == _totals(2, observed=750, bracket=8)
+    wire = Pair(hall=(5, 225))
+    wire.delays[100] = 80
     assert wire.run()["pairs"]["hall"] == _totals(skipped=1)  # 758
+
+
+@pytest.mark.parametrize(
+    "left,gap,span,accepted",
+    [
+        (3, 4, 743, False),
+        (3, 4, 745, False),
+        (3, 4, 746, True),
+        (3, 4, 755, True),
+        (3, 4, 756, False),
+        (3, 4, 757, False),
+        (6, 3, 743, True),
+        (6, 3, 757, False),
+        (3, 6, 743, False),
+        (3, 6, 757, True),
+    ],
+)
+def test_each_public_bracket_only_extends_its_own_side(left, gap, span, accepted):
+    def level(frame):
+        return frame, 0.0, dict.fromkeys(lab.voice.GUARD, 0) | {"normal": frame - 1}
+
+    b = lab._Blocks()
+    opening = 6400
+    closing = opening + span
+    # Last unchanged sample, first change, last repetition, second change.
+    for minute, before, after in (
+        (1, opening - left, opening - left + 1),
+        (2, opening - 1, opening),
+        (2, closing - gap, closing - gap + 1),
+        (3, closing - 1, closing),
+    ):
+        block = watch.coverage_block(_payload(minute, True), raw_pairs=True)
+        b.observe(watch, level(before), block)
+        b.after(level(after))
+    result = b.report(watch)
+    if accepted:
+        assert result["accepted"] == 1 and result["observed"] == span
+        assert result["bracket"] == left + gap
+    else:
+        assert result == _totals(skipped=1)
+
+
+@pytest.mark.parametrize("delay", [160, 240])
+def test_rpc_time_counts_at_both_sides_of_the_shared_edge(delay):
+    wire = Pair(escritorio=(2, 220, 438))
+    wire.delays[220] = delay
+    expected = (
+        _totals(2, 3, observed=1501, bracket=20)
+        if delay == 160  # widths 4, 6, 4
+        else _totals(skipped=2)  # middle width 7, despite ordinary spans
+    )
+    assert wire.run()["pairs"]["escritorio"] == expected
 
 
 def test_observed_is_a_delta_of_guard_cells_including_blocked_voice():
@@ -170,7 +228,7 @@ def test_observed_is_a_delta_of_guard_cells_including_blocked_voice():
     wire.blocked = True
     out = wire.run()
     assert out["levels"]["living"]["blocked_voice"] == 1
-    assert out["pairs"]["living"] == _totals(2, observed=751, voice=1, bracket=7)
+    assert out["pairs"]["living"] == _totals(2, observed=750, voice=1, bracket=8)
 
 
 def _discarded(error):
@@ -188,24 +246,76 @@ def _discarded(error):
 
 
 @pytest.mark.parametrize(
-    "stop,sent,probes",
+    "stop,sent,probes,truthy",
     [
-        (4, 1, 0),
-        (5, 1, 1),
-        (5753, 2396, 480),
-        (5762, 2400, 480),
-        (5763, 2400, 480),
+        (4, 1, 0, False),
+        (4, 1, 0, True),
+        (5, 1, 1, True),
+        (5753, 2396, 480, False),
+        (5762, 2400, 480, False),
+        (5763, 2400, 480, False),
+        (5763, 2400, 480, True),
     ],
 )
-def test_permission_must_cover_both_rpcs_and_the_final_report(stop, sent, probes):
+def test_permission_must_cover_both_rpcs_and_the_final_report(
+    stop, sent, probes, truthy
+):
     wire = Pair(hall=(2, 220, 438))
     wire.before_stop = stop
-    if stop == 5:
+    if truthy:
         guard = wire.guard
         wire.guard = lambda: guard() or 1  # Truthy is not a grant.
     with pytest.raises(ValueError, match="^room_energy_invalid$") as caught:
         wire.run()
     assert wire.checked == stop and wire.sent == sent and len(wire.probes) == probes
+    _discarded(caught.value)
+
+
+def test_slow_last_private_rpc_still_aborts_before_the_public_gap_limit_is_bypassed():
+    wire = Pair(hall=(261, 479))
+    wire.delays[479] = 630  # Plus 55 ms to the next poll exceeds 680 ms.
+    with pytest.raises(ValueError, match="^room_energy_invalid$") as caught:
+        wire.run()
+    assert wire.sent == 2396 and len(wire.probes) == 480
+    _discarded(caught.value)
+
+
+@pytest.mark.parametrize("stop", [30, 31])
+def test_revoked_before_or_after_next_public_rpc_drops_pending_delta(monkeypatch, stop):
+    wire = Pair(hall=(2,))
+    wire.before_stop = stop
+    cleared = []
+    original = lab._Blocks.clear
+
+    def clear(block):
+        cleared.append((block, block.pending is not None))
+        original(block)
+
+    monkeypatch.setattr(lab._Blocks, "clear", clear)
+    with pytest.raises(ValueError, match="^room_energy_invalid$") as caught:
+        wire.run()
+    assert wire.checked == stop and len(wire.probes) == 3
+    assert len(cleared) == 4 and sum(pending for _, pending in cleared) == 1
+    for block, _ in cleared:
+        assert block.start is block.prior is block.pending is None
+        assert not block.totals
+    _discarded(caught.value)
+
+
+@pytest.mark.parametrize("fault", ["missing", "extra", "renamed", "reordered"])
+def test_wire_fields_are_closed_before_any_probe(monkeypatch, fault):
+    wire = Pair()
+    names = tuple(_RAW)
+    bad = {
+        "missing": names[:-1],
+        "extra": (*names, "private-sentinel"),
+        "renamed": (*names[:-1], "private-sentinel"),
+        "reordered": names[::-1],
+    }
+    monkeypatch.setattr(watch, "_RAW_PAIRS", bad[fault])
+    with pytest.raises(ValueError, match="^room_energy_invalid$") as caught:
+        wire.run()
+    assert wire.sent == 0 and not wire.probes
     _discarded(caught.value)
 
 
@@ -264,6 +374,9 @@ def test_an_entirely_absent_projection_has_no_hf12_witness():
 @pytest.mark.parametrize(
     "fault",
     [
+        "non_table",
+        "no_witness",
+        "non_block",
         "absent_room",
         "extra_field",
         "bool",
@@ -281,7 +394,13 @@ def test_bad_private_projection_or_rpc_has_only_a_closed_error(monkeypatch, faul
         rows = sample(*args, **kwargs)
         if len(wire.probes) != 3:
             return rows
-        if fault == "absent_room":
+        if fault == "non_table":
+            return list(rows.values())
+        if fault == "no_witness":
+            return dict.fromkeys(rows)
+        if fault == "non_block":
+            rows["living"] = list(rows["living"].values())
+        elif fault == "absent_room":
             del rows["living"]
         elif fault == "extra_field":
             rows["living"]["private-sentinel"] = 0
