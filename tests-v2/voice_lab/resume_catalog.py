@@ -46,7 +46,7 @@ def _population(suite, inventory, pcm):
         cuts = base._case(suite, i, slot, event, trace)
         if cuts is None:
             continue
-        require(type(event["clips"]) is list, "cr195_event")
+        require(type(event.get("clips")) is list, "cr195_event")
         changed = cuts["resume"] != cuts["retain"]
         if not _eligible(suite, True, bool(event["clips"]), changed):
             continue
@@ -62,17 +62,27 @@ def _population(suite, inventory, pcm):
         selected.append(
             Item(i, slot, tuple(base.ft97._groups(suite, i, slot)), cuts, parts)
         )
+    _counts(suite, selected)
+    return tuple(selected)
+
+
+def _counts(suite, selected):
     expected = EXPECTED[suite]
     actual = (
         sum("request" in r.groups for r in selected),
         sum("control" in r.groups for r in selected),
         sum(r.cuts["resume"] != r.cuts["retain"] for r in selected),
     )
-    require(actual == expected, "cr195_population")
-    return tuple(selected)
+    require(
+        actual == expected
+        and len(selected) == sum(expected[:2])
+        and all(("request" in r.groups) != ("control" in r.groups) for r in selected),
+        "cr195_population",
+    )
 
 
 def _rebuild(root, suite, pcm):
+    require(suite in PINS and suite in EXPECTED, "cr195_suite")
     original = base.ft97._sealed(root / ("cr192-" + suite), PINS[suite])
     prior = base.store.record(original[1], "cr195_baseline")
     inventory = base._inventory(root, suite)
@@ -83,7 +93,21 @@ def _rebuild(root, suite, pcm):
         plan=base.PLAN,
     )
     require(
-        encode(prior) == original[1]
+        type(prior) is dict
+        and prior.keys()
+        == {
+            "schema",
+            "suite",
+            "source",
+            "baseline",
+            "synthetic_only",
+            "physical_actions_measured",
+            "functional_success_measured",
+            "independent_validation",
+            "production_authorized_by_report",
+            "geometry",
+        }
+        and encode(prior) == original[1]
         and prior["schema"] == "nexa-synthetic-cr192-v1"
         and prior["suite"] == suite
         and prior["source"] == source
@@ -114,6 +138,7 @@ def fingerprint(groups, pcm):
             type(items) is tuple and len(items) == sum(EXPECTED[suite][:2]),
             "cr195_count",
         )
+        _counts(suite, items)
         previous = -1
         serial[suite] = []
         for item in items:
@@ -123,6 +148,7 @@ def fingerprint(groups, pcm):
                 type(i) is int
                 and previous < i < base.ft97.COUNTS[suite]
                 and item.groups == tuple(base.ft97._groups(suite, i, item.source))
+                and (not case["request"] or measure.words(case["text"])[:1] == ["nexa"])
                 and tuple(item.parts) == tuple(item.cuts) == VIEWS,
                 "cr195_order",
             )
@@ -131,6 +157,7 @@ def fingerprint(groups, pcm):
             require(
                 not wave.flags.writeable
                 and wave.dtype.metadata is None
+                and all(type(marks[k]) is int for k in ("onset", "end", "samples"))
                 and 0 <= marks["onset"] < marks["end"] <= marks["samples"] == wave.size,
                 "cr195_interval",
             )
@@ -138,6 +165,13 @@ def fingerprint(groups, pcm):
             for name, cut in item.cuts.items():
                 part = None if cut is None else fresh._put(linked, wave, cut[:3])
                 require(encode(item.parts[name]) == encode(part), "cr195_part")
+                # WT102 counts disjoint windows as incomplete. This fixed
+                # inventory has none. Don't silently relabel a new population.
+                require(
+                    part is None
+                    or (part["end"] > marks["onset"] and part["start"] < marks["end"]),
+                    "cr195_disjoint",
+                )
             serial[suite].append(
                 (i, item.groups, case, marks, sha(wave), item.cuts, item.parts)
             )
@@ -171,7 +205,7 @@ def observe(item, column, receipts):
     closed = {}
     cells = {}
     for name, part in item.parts.items():
-        closed[name] = part["closed"] if part else None
+        closed[name] = part["closed"] if part is not None else None
         full = (
             part is not None
             and part["start"] <= marks["onset"]

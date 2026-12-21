@@ -138,3 +138,49 @@ def test_rebuild_rejects_modified_synthetic_control(grid, tmp_path, monkeypatch,
     else:
         _, _, sig = lab.inventory(tmp_path)
         assert sig == lab.fingerprint({"vd54": items}, pcm)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "off_grid",
+        "float",
+        "not_named",
+        "reshape",
+        "mutable",
+        "metadata",
+        "control",
+        "delivered",
+        "disjoint",
+    ],
+)
+def test_non_overlapping_or_unbound_reference_is_never_counted(grid, bad):
+    data, pcm, items = grid
+    case, wave, marks = items[0].source
+    k = next(iter(pcm))
+    if bad == "float":
+        marks["samples"] = float(wave.size)
+    if bad == "off_grid":
+        marks["end"] = True
+    if bad == "not_named":
+        case["text"] = "Otra palabra"
+    if bad == "control":
+        case["request"] = False
+    if bad == "reshape":
+        pcm[k] = pcm[k].reshape(1, -1)
+    if bad == "mutable":
+        pcm[k] = pcm[k].copy()
+    if bad == "metadata":
+        pcm[k] = pcm[k].view("|u1")
+    if bad == "disjoint":
+        marks["onset"], marks["end"] = (
+            6 * lab.base.voice.FRAME,
+            7 * lab.base.voice.FRAME,
+        )
+    if bad == "delivered":
+        del data[1][0]["clips"]
+    with pytest.raises(Invalid):
+        if bad == "delivered":
+            lab._population("vd54", data, {})
+        else:
+            lab.fingerprint({"vd54": items}, pcm)
