@@ -1,4 +1,4 @@
-//! LP198. Positions are relative to W0. Each synthetic frame specifies four
+//! LP198/LP199. Positions are relative to W0. Each synthetic frame specifies four
 //! successive 20 ms PCM amplitudes and one VAD score. Recompute the history
 //! after every mutation, including those inside a single frame.
 use super::*;
@@ -11,14 +11,28 @@ fn delayed(peak: f32) -> Pulse {
     let mut p = [([peak; 4], 0.1); 24];
     let floor = peak.max(0.0006);
     let crossing = 1.5 * floor;
-    p[24 - 17].0 = [floor, crossing, crossing, crossing];
-    p[24 - 16].0 = [crossing; 4];
+    p[24 - 16] = ([floor, crossing, crossing, crossing], 0.35_f32.next_down());
     p[24 - 15..=24 - 13].fill(([(3. * floor).max(0.006); 4], 0.1));
     p[24 - 12..=24 - 10].fill(([crossing; 4], 0.1));
     // Last possible triple. At floor Q only W-8 is Strong.
     p[24 - 9..=24 - 7].fill(([crossing; 4], 0.5));
     p[24 - 8].0 = [0.006; 4];
     p
+}
+
+// Shift the crossing to W-17 for an early vote there. Leave exactly one
+// gap at W-16 so the original primary preroll still starts at W-15.
+fn prior_vote(p: &mut Pulse, lag: usize) {
+    if lag == 17 {
+        p[24 - 17] = ([Q, CROSS, CROSS, CROSS], 0.35);
+        p[24 - 16].0 = [CROSS, CROSS, CROSS, 1.5 * CROSS];
+    } else {
+        assert_eq!(lag, 16);
+        p[24 - 16].1 = 0.35;
+    }
+    for frame in p[START..].iter_mut().take_while(|f| f.1 < 0.5) {
+        frame.1 = 0.35;
+    }
 }
 
 fn observed(pulse: Pulse) -> Scene {
@@ -60,17 +74,19 @@ fn reject(p: Pulse) {
 
 #[test]
 fn all_triple_positions_and_one_strong_vote_are_sufficient() {
-    for vad in [0.35_f32.next_down(), 0.35] {
+    for voiced in [false, true] {
         for start in START..=24 - 9 {
             for strong in start..start + 3 {
                 let mut p = delayed(Q);
-                p[24 - 17].1 = vad; // Also rules out the old ordinary quiet lead.
                 p[24 - 9..=24 - 7].fill(([CROSS; 4], 0.1));
                 for frame in &mut p[start..start + 3] {
                     frame.1 = 0.5;
                 }
                 p[strong].0 = [0.006; 4];
-                accept(p, vad >= 0.35);
+                if voiced {
+                    prior_vote(&mut p, 17);
+                }
+                accept(p, voiced);
             }
         }
     }
@@ -114,13 +130,16 @@ fn crossing_can_be_in_either_frame_and_need_not_be_monotone_above_the_floor() {
         blocks[..first].fill(Q);
         blocks[first] = 2. * CROSS;
         // A crossing at the first block also has to grow locally and overall.
-        if first == 0 || first == 4 {
-            blocks[first + 3] = 3. * CROSS;
-            blocks[7] = 3. * CROSS;
+        if first == 0 {
+            blocks[3] = 3. * CROSS;
+        }
+        blocks[7] = blocks[7].max(1.5 * blocks[0]).max(1.5 * blocks[4]);
+        if first < 4 {
+            prior_vote(&mut p, 17);
         }
         p[24 - 17].0.copy_from_slice(&blocks[..4]);
         p[24 - 16].0.copy_from_slice(&blocks[4..]);
-        accept(p, false);
+        accept(p, first < 4);
     }
 }
 
@@ -130,10 +149,11 @@ fn local_and_overall_growth_are_independent_inclusive_bounds() {
     let last = 1.5 * start;
     for lag in [17, 16] {
         let mut p = delayed(Q);
-        p[24 - 17].0 = [Q; 4];
-        p[24 - 16].0 = [2. * CROSS; 4];
+        if lag == 17 {
+            prior_vote(&mut p, 17);
+        }
         p[24 - lag].0 = [start, CROSS, CROSS, last];
-        accept(p, false);
+        accept(p, lag == 17);
         p[24 - lag].0[3] = last.next_down(); // Still passes overall growth.
         reject(p);
     }
@@ -150,11 +170,13 @@ fn no_holes_nonfinite_samples_recrossings_or_subfloor_edges() {
     for i in 0..8 {
         for invalid in [0., f32::NAN, f32::INFINITY] {
             let mut p = delayed(Q);
+            prior_vote(&mut p, 17);
             p[24 - 17 + i / 4].0[i % 4] = invalid;
             reject(p);
         }
         if i >= 2 {
             let mut p = delayed(Q);
+            prior_vote(&mut p, 17);
             p[24 - 17 + i / 4].0[i % 4] = CROSS.next_down();
             reject(p);
         }
@@ -257,7 +279,7 @@ fn only_voice_before_the_crop_marks_a_length_veto_and_no_tail_is_lost() {
     for vote in [None, Some(17), Some(16)] {
         let mut p = delayed(Q);
         if let Some(lag) = vote {
-            p[24 - lag].1 = 0.35;
+            prior_vote(&mut p, lag);
         }
         let scene = accept(p, vote.is_some());
         for (samples, fits, blocked_by_length) in [
@@ -296,6 +318,7 @@ fn only_voice_before_the_crop_marks_a_length_veto_and_no_tail_is_lost() {
 #[test]
 fn a_competing_veto_never_marks_new_voice_or_adds_context() {
     let mut p = delayed(Q);
+    prior_vote(&mut p, 17);
     p[24 - 17].1 = 0.5;
     let scene = accept(p, true);
     for n in [47 * FRAME, 50 * FRAME] {
@@ -315,4 +338,108 @@ fn a_competing_veto_never_marks_new_voice_or_adds_context() {
             assert!(rec.samples == original);
         }
     }
+}
+
+#[test]
+fn an_early_crossing_cannot_end_in_a_flat_second_frame() {
+    let mut p = delayed(Q);
+    prior_vote(&mut p, 17);
+    accept(p, true);
+    p[24 - 16].0 = [CROSS; 4]; // Global and W-17 growth both meet 1.5.
+    reject(p);
+    p[24 - 16].0[3] = (1.5 * CROSS).next_down();
+    reject(p);
+}
+
+#[test]
+fn an_early_crossing_needs_a_vote_in_one_of_those_two_frames() {
+    let mut p = delayed(Q);
+    prior_vote(&mut p, 17);
+    p[24 - 17].1 = 0.35_f32.next_down();
+    reject(p);
+    p[24 - 16].1 = 0.35;
+    accept(p, true);
+}
+
+#[test]
+fn a_vote_followed_by_480_ms_without_votes_is_detached() {
+    let mut p = delayed(Q);
+    prior_vote(&mut p, 17);
+    for f in &mut p[24 - 16..=24 - 11] {
+        f.1 = 0.35_f32.next_down();
+    }
+    reject(p);
+}
+
+#[test]
+fn count_one_gap_in_total_starting_at_the_first_vote_even_inside_the_crop() {
+    for first in 12..=16 {
+        let mut p = delayed(Q);
+        for f in &mut p[24 - first..=24 - 10] {
+            f.1 = 0.35;
+        }
+        p[24 - 10].1 = 0.35_f32.next_down();
+        accept(p, first == 16);
+        // Test adjacent gaps and separated ones. The first vote is unchanged.
+        for gap in 11..first {
+            let mut broken = p;
+            broken[24 - gap].1 = 0.35_f32.next_down();
+            reject(broken);
+        }
+    }
+}
+
+#[test]
+fn a_120_ms_gap_across_two_loud_bridge_frames_is_not_continuous() {
+    let mut p = delayed(Q);
+    p[24 - 12].0 = [SPEECH, 0., 0., 0.];
+    p[24 - 11].0 = [0., 0., 0., SPEECH];
+    reject(p);
+}
+
+#[test]
+fn no_twenty_ms_dip_before_the_triple_can_hide_inside_a_loud_frame() {
+    for lag in 10..=15 {
+        for i in 0..4 {
+            let mut p = delayed(Q);
+            p[24 - lag].0 = [SPEECH; 4];
+            p[24 - lag].0[i] = CROSS;
+            accept(p, false);
+            p[24 - lag].0[i] = CROSS.next_down();
+            reject(p);
+        }
+    }
+}
+
+#[test]
+fn exactly_one_subwindow_in_the_triple_may_reach_the_floor() {
+    let mut p = delayed(Q);
+    p[24 - 9..=24 - 7].fill(([SPEECH; 4], 0.5));
+    // Even a single allowed subwindow cannot waive the whole-frame limit.
+    let mut low = p;
+    low[24 - 9].0 = [CROSS, CROSS, Q, CROSS];
+    reject(low);
+    for first in 0..12 {
+        let mut trial = p;
+        trial[24 - 9 + first / 4].0[first % 4] = Q;
+        accept(trial, false);
+        for second in first + 1..12 {
+            let mut broken = trial;
+            broken[24 - 9 + second / 4].0[second % 4] = CROSS.next_down();
+            reject(broken);
+        }
+        trial[24 - 9 + first / 4].0[first % 4] = Q.next_down();
+        reject(trial);
+    }
+}
+
+#[test]
+fn stop_at_the_first_confirmation_instead_of_retrying_after_a_hole() {
+    let mut p = delayed(Q);
+    p[24 - 12..=24 - 10].fill(([SPEECH; 4], 0.5));
+    p[24 - 12].0 = [Q, Q, SPEECH, SPEECH];
+    reject(p); // A later intact triple at W-9..W-7 must not help.
+    p[24 - 12].0 = [SPEECH; 4];
+    p[24 - 9].0 = [0.; 4];
+    accept(p, false); // This hole lies strictly after confirmation.
 }
