@@ -299,6 +299,9 @@ struct Claim {
     // belongs to this candidate only and must not travel via a third one.
     prefix_cut: bool,
     rival_cut: bool,
+    // Earliest direct contact still reachable by our delayed reader.
+    // Only the end of our own capture can advance after a peer leaves.
+    rival_cut_at: Option<Instant>,
     // Keep a witnessed winner even if it ages out during a stalled endpoint.
     captured_by: Option<String>,
     replaced: Option<Vec<OriginVoice>>,
@@ -422,6 +425,29 @@ impl SourceTrace {
 }
 
 impl Claim {
+    fn note_rival_cut(&mut self, other: &Self) {
+        if !other.prefix_cut
+            || other.won
+            || self.epoch != other.epoch
+            || self.room_id == other.room_id
+        {
+            return;
+        }
+        if self.capture.overlaps(other.capture) {
+            self.rival_cut = true;
+        } else if other.capture.trigger > self.capture.last {
+            // A detached prefix before our trigger cannot bridge the
+            // unobserved time from that prefix to the other trigger.
+            let contact = other
+                .capture
+                .prefix
+                .map(|(first, _)| first)
+                .filter(|&first| first > self.capture.last)
+                .unwrap_or(other.capture.trigger);
+            self.rival_cut_at = Some(self.rival_cut_at.map_or(contact, |p| p.min(contact)));
+        }
+    }
+
     fn cut_from(&self, other: &Self) -> bool {
         other.prefix_cut
             && !other.won
@@ -431,13 +457,10 @@ impl Claim {
     }
 
     // Losing the open lead because a clause was omitted must not give an
-    // isolated peak precedence over an intact, measured voice. This only
+    // isolated peak precedence over a measured voice. This only
     // chooses which vetoed audio to retain, never which room to authorize.
     fn measured_over_cut(&self, other: &Self) -> bool {
-        !self.prefix_cut
-            && self.sustained_voice > 0.
-            && other.sustained_voice == 0.
-            && self.cut_from(other)
+        self.sustained_voice > 0. && other.sustained_voice == 0. && self.cut_from(other)
     }
 
     fn note_earlier(&mut self, other: &Self) {
@@ -1228,6 +1251,7 @@ impl WakeArbiter {
             capture,
             prefix_cut,
             rival_cut: false,
+            rival_cut_at: None,
             captured_by,
             replaced: None,
             blocker_until: None,
@@ -1320,7 +1344,7 @@ impl WakeArbiter {
                 if candidate.won || candidate.room_id == withdrawn.room_id {
                     continue;
                 }
-                candidate.rival_cut |= candidate.cut_from(&withdrawn);
+                candidate.note_rival_cut(&withdrawn);
                 // A late endpoint or a device loss can race another
                 // microphone's completion. Preserve the same voice veto
                 // even outside the narrower trigger window for peaks.
@@ -1336,6 +1360,11 @@ impl WakeArbiter {
                     candidate.note_blocker(&withdrawn, silence);
                 }
             }
+        }
+        // While the reserve was frozen a delayed reader may have reached
+        // its first frame. Never release the hold on newly disputed audio.
+        if let Some(reserve) = &mut state.reserve {
+            reserve.candidate.rival_cut |= reserve.candidate.cut_from(&withdrawn);
         }
         if let Some(reserve) = &mut state.reserve
             && reserve.blocked_by == Some(id)
@@ -1411,7 +1440,13 @@ impl WakeArbiter {
             .iter()
             .filter(|other| other.id != current.id && other.room_id != current.room_id)
             .filter(|other| overlaps(&current, other));
-        let rival_cut = current.rival_cut || contenders.clone().any(|c| current.cut_from(c));
+        // The decision clock orders ranks. Only the original queue and
+        // direct voice spans can witness a competing prefix veto.
+        let rival_cut = current.rival_cut
+            || current
+                .rival_cut_at
+                .is_some_and(|edge| current.capture.last >= edge)
+            || state.claims.iter().any(|c| current.cut_from(c));
         let contested_cut = rival_cut || (current.prefix_cut && current.peers != 0);
         // Keep the ordinary two-room fallback. With three or more microphones,
         // one without sustained voice can veto the measured leader but
@@ -1543,6 +1578,12 @@ impl WakeArbiter {
         let expiry = can_wait
             .then(|| (now + RESERVE_WINDOW).min(current.started_at + Duration::from_secs(8)));
         state.claims.remove(index);
+        if let Some(reserve) = &mut state.reserve {
+            reserve.candidate.rival_cut |= reserve.candidate.cut_from(&current);
+        }
+        for peer in state.claims.iter_mut().filter(|c| !c.won) {
+            peer.note_rival_cut(&current);
+        }
         for peer in state
             .claims
             .iter_mut()
@@ -1551,7 +1592,6 @@ impl WakeArbiter {
             if current.peers == 1 && Some(peer.id) == blocked_by && expiry.is_some() {
                 peer.blocker_until = expiry;
             }
-            peer.rival_cut |= peer.cut_from(&current);
             if current.sustained_voice > 0. {
                 #[cfg(feature = "voice-lab")]
                 peer.note_tie(&current);
@@ -1707,7 +1747,7 @@ impl PendingWake {
         let Some(reserve) = state.reserve.as_ref().filter(|r| r.candidate.id == self.id) else {
             return yielded();
         };
-        if superseded || now >= reserve.expires {
+        if superseded || now >= reserve.expires || reserve.candidate.rival_cut {
             state.reserve = None;
             return yielded();
         }
