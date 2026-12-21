@@ -139,6 +139,7 @@ def test_switch_between_risks_vetoes_even_with_identical_proposal_counts():
         pair["new_risk_rows"] == pair["resolved_risk_rows"] == report["veto_rows"] == 1
     )
     assert pair["gained"]["unverified_proposal"] == 1
+    assert pair["lost"]["veto_required"] == 1 and not pair["lost_required_veto_rows"]
     assert (
         pair["lost"]["unqualified_proposal"]
         == pair["lost"]["wrong_values_proposal"]
@@ -267,3 +268,119 @@ def test_one_value_loss_can_veto_without_a_lost_word_or_proposal():
     assert pair["lost"]["named_values_full"] == pair["lost_hit_rows"] == 1
     assert not pair["new_risk_rows"] and not pair["higher_wer_rows"]
     assert result["veto"] and result["veto_rows"] == 1
+
+
+@pytest.mark.parametrize(
+    "hit,flags",
+    [
+        ("initial_nexa_correct", {}),
+        ("named_intent", {"named_intent": 1}),
+        ("named_values", {"named_intent": 1, "named_values": 1}),
+        ("qualified", {"named_intent": 1, "named_values": 1, "qualified": 1}),
+    ],
+)
+def test_partial_request_loss_without_proposal_or_wer_change(hit, flags):
+    # A query can have an intent, values and a target without being a proposal.
+    a = fixture._cell(
+        partial=1,
+        read=1,
+        word_errors=1,
+        named_reference=1,
+        initial_nexa_correct=1,
+        target_eligible=1,
+        **flags,
+    )
+    b = a | {hit: 0}
+    rows = (_row(1, a, b), _row(2, b, a))
+    result = lab.report(rows)
+    panel = result["groups"]["request"]
+    assert panel["current"] == panel["candidate"]
+    assert panel["current"]["partial"] == 2 and not panel["current"]["proposal"]
+    paired = panel["paired"]
+    assert paired["lost"][hit] == paired["gained"][hit] == 1
+    assert not paired["higher_wer_rows"] and not paired["new_risk_rows"]
+    assert paired["lost_hit_rows"] == result["veto_rows"] == 1
+    assert result["veto"] and not lab.report(rows[1:])["veto"]
+
+
+def test_name_loss_distinguishes_requests_and_addressed_controls_in_shared_groups():
+    a = fixture._cell(
+        read=1, full=1, word_errors=1, named_reference=1, initial_nexa_correct=1
+    )
+    b = dict(a, initial_nexa_correct=0)
+    rows = tuple(
+        _row(i, a, b, ("all", role, "profile/near/all"))
+        for i, role in enumerate(("control", "request"))
+    )
+    result = lab.report(rows)
+    for tag in ("all", "profile/near/all"):
+        paired = result["groups"][tag]["paired"]
+        assert paired["lost"]["initial_nexa_correct"] == 2
+        assert paired["lost_hit_rows"] == paired["veto_rows"] == 1
+    assert result["groups"]["request"]["paired"]["veto_rows"] == 1
+    assert result["groups"]["control"]["paired"]["veto_rows"] == 0
+
+
+def test_only_a_persisting_accepted_proposal_loses_its_required_veto():
+    # A household proposal can have either veto value. An absent proposal
+    # cannot carry the flag, so losing both together is a different event.
+    a = fixture._cell(
+        read=1,
+        full=1,
+        word_errors=1,
+        named_reference=1,
+        initial_nexa_correct=1,
+        proposal=1,
+        accepted_named_proposal=1,
+        veto_required=1,
+    )
+    b = dict(a, veto_required=0)
+    gone = dict(b, proposal=0, accepted_named_proposal=0)
+    tags = ("all", "control")
+    rows = (
+        _row(1, a, b, tags),
+        _row(2, b, a, tags),
+        _row(3, a, gone, tags),
+        _row(4, a, a, tags),
+    )
+    result = lab.report(rows)
+    paired = result["groups"]["all"]["paired"]
+    assert paired["lost"]["veto_required"] == 2
+    assert paired["gained"]["veto_required"] == 1
+    assert not paired["lost_hit_rows"] and not paired["added_errors"]
+    assert result["veto"] and result["veto_rows"] == 1
+    assert paired["lost_required_veto_rows"] == paired["new_risk_rows"] == 1
+    assert not lab.report(rows[1:])["veto"]
+
+
+def test_one_slot_can_lose_several_hits_and_a_required_veto():
+    a = dict(fixture._hit(), exact=0, word_errors=1)
+    b = dict(
+        a,
+        named_intent=0,
+        named_values=0,
+        qualified=0,
+        named_values_full=0,
+        qualified_full=0,
+        veto_required=0,
+    )
+    result = lab.report((_row(4, a, b),))
+    paired = result["groups"]["all"]["paired"]
+    assert paired["gained"]["wrong_values_proposal"] == 1
+    assert paired["lost_required_veto_rows"] == paired["new_risk_rows"] == 1
+    assert paired["lost_hit_rows"] == paired["veto_rows"] == result["veto_rows"] == 1
+
+
+def test_exact_words_do_not_suppress_a_router_proposal_on_a_rival(observations):
+    case = dict(text="Nexia, apagá la luz", request=False, goal=None, expected="none")
+    a = fixture._observe(case, case["text"], _blocked(case["text"]))
+    # measure.words drops the first token. Rust normalize::words folds it
+    # to nexa. The proposal is an injected observation, not a Rust prediction.
+    b = fixture._observe(case, "ńêẋâ " + case["text"], observations["f02"])
+    assert a["exact"] == b["exact"] == b["rival_to_nexa"] == 1
+    assert not b["initial_nexa_without_address"]
+    result = lab.report((_row(2, a, b, ("all", "control")),))
+    paired = result["groups"]["all"]["paired"]
+    assert paired["gained"]["proposal_on_rival"] == 1
+    assert not paired["lost_hit_rows"] and not paired["added_errors"]
+    assert paired["new_risk_rows"] == result["veto_rows"] == 1

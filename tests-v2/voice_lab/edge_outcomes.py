@@ -2,8 +2,8 @@
 
 The caller authenticates positions, group membership, geometry, readings and
 inert WT102 observations. Both crops exist. Neither their closure nor decoder
-EOS is known. A proposal is not an execution or permission. Even a correct
-proposal can carry veto_required, counted separately from new risks.
+EOS is known. Proposals carry no permission or evidence of execution.
+A required veto is normal. Losing it on a still accepted proposal is a risk.
 """
 
 from collections import defaultdict
@@ -15,6 +15,12 @@ import resume_counts as counts
 _VIEWS = ("current", "candidate")
 _LIMIT = max(ft97.COUNTS.values())
 _HITS = ("exact", "full", "named_values_full", "qualified_full")
+_REQUEST_HITS = _HITS + (
+    "initial_nexa_correct",
+    "named_intent",
+    "named_values",
+    "qualified",
+)
 _RISKS = tuple(k for k in counts._RISKS if k != "open_proposal")
 _PREFIXES = (
     "",
@@ -80,6 +86,7 @@ def _events(c, request):
         and c["qualified_full"] == c["full"] * c["qualified"],
         "lp200_values",
     )
+    # Lexical exactness does not constrain the router's own name recognition.
     proposal, accepted = c["proposal"], c["accepted_named_proposal"]
     require(
         c["veto_required"] <= accepted <= proposal <= read
@@ -126,7 +133,8 @@ def _groups(rows):
             and all(type(k) is str for k in cells),
             "lp200_views",
         )
-        pair = {v: _events(cells[v], "request" in tags) for v in _VIEWS}
+        request = "request" in tags
+        pair = {v: _events(cells[v], request) for v in _VIEWS}
         a, b = pair.values()
         require(
             all(a[k] == b[k] for k in counts._FIXED)
@@ -137,19 +145,29 @@ def _groups(rows):
             "lp200_reference",
         )
         for tag in tags:
-            groups[tag].append(pair)
+            groups[tag].append((request, pair))
     return groups
 
 
-def _panel(rows):
+def _panel(entries):
+    # The same panel can mix requests and named controls. Keep the slot's
+    # role for the veto without adding it to the per-view observation.
+    rows = [pair for _, pair in entries]
     panel = {v: counts._totals(rows, v) for v in _VIEWS}
     paired = counts._paired(rows, panel, *_VIEWS)
     # Count each position once per reason, including simultaneous risk swaps.
     new = resolved = lost = veto = higher = lower = rise = fall = 0
-    for pair in rows:
+    lost_required = 0
+    for request, pair in entries:
         a, b = pair.values()
-        risk = any(a[k] < b[k] for k in _RISKS)
-        loss = any(a[k] > b[k] for k in _HITS)
+        lost_veto = (
+            a["accepted_named_proposal"] == b["accepted_named_proposal"] == 1
+            and a["veto_required"] > b["veto_required"]
+        )
+        lost_required += lost_veto
+        risk = lost_veto or any(a[k] < b[k] for k in _RISKS)
+        hits = _REQUEST_HITS if request else _HITS
+        loss = any(a[k] > b[k] for k in hits)
         new += risk
         resolved += any(a[k] > b[k] for k in _RISKS)
         lost += loss
@@ -168,6 +186,7 @@ def _panel(rows):
         lower_wer_rows=lower,
         sum_increase_bp=rise,
         sum_decrease_bp=fall,
+        lost_required_veto_rows=lost_required,
         new_risk_rows=new,
         resolved_risk_rows=resolved,
         lost_hit_rows=lost,
@@ -177,7 +196,11 @@ def _panel(rows):
 
 
 def report(rows):
-    """Group WER uses total words. Veto uses unrounded changes at each slot."""
+    """Group WER uses total words. Veto uses unrounded changes at each slot.
+
+    lost_required_veto_rows restricts raw veto_required losses to slots
+    with accepted named proposals on both sides, even if the route changed.
+    """
     groups = {name: _panel(pairs) for name, pairs in _groups(rows).items()}
     veto_rows = groups["all"]["paired"]["veto_rows"]
     return dict(n=len(rows), groups=groups, veto_rows=veto_rows, veto=bool(veto_rows))
