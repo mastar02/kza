@@ -120,6 +120,31 @@ async def record(b):
 
 
 @pytest.mark.asyncio
+async def test_wt190_revalidates_binary_and_protocol_before_serving(bench, monkeypatch):
+    b = bench
+    # The tiny executable has its own digest and a closed Git stub. Bind
+    # these to the second profile without replacing src.target.
+    legacy = await driver.acquire(b.root, b.folder, *b.args)
+    monkeypatch.setattr(driver, "PJ68", driver.REVISION)
+    monkeypatch.setattr(driver, "REVISION", "e" * 40)
+    with pytest.raises(Invalid, match="^fj_binary$"):
+        await driver.acquire(b.root, b.folder, *b.args)
+    monkeypatch.setattr(driver, "PJ68_BINARY", driver.BINARY)
+    with pytest.raises(Invalid, match="^wt136_plan$"):
+        await driver.acquire(b.root, b.folder, *b.args, pin=legacy)
+    assert not b.reads and not b.folder.exists()
+    seal, plan = await record(b)
+    assert legacy != plan
+    *_, index = driver.verified(b.root, b.folder, seal, *b.args)
+    assert index["journey"]["binary"]["git"] == driver.PJ68
+    assert index["plan"] == driver.PJ68_PLAN
+    monkeypatch.setattr(driver, "PJ68_PLAN", driver.PLAN)
+    with pytest.raises(Invalid, match="^wt190_plan$"):
+        driver.verified(b.root, b.folder, seal, *b.args)
+    assert len(b.reads) == 1
+
+
+@pytest.mark.asyncio
 async def test_full_run_distinguishes_wire_id_from_real_bundle(bench, monkeypatch):
     b = bench
     seal, plan = await record(b)

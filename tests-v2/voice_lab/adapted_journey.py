@@ -1,4 +1,4 @@
-"""WT136. Compare verified synthetic LP134 turns, including the CT2 service."""
+"""WT136/190. Compare pinned synthetic turns, including the CT2 service."""
 
 from __future__ import annotations
 
@@ -24,6 +24,9 @@ import profile_stage as storage
 PLAN = "7ae29926438a4da7859e76255a6ea923a5ea102d88651a237da9601757bc8cfa"
 REVISION = "609683445f465518d669a9d0d10b3ac6b3207590"
 BINARY = "b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd"
+PJ68 = "8733d94b10ed843a4ac43f19be375b5f7f79bd44"
+PJ68_BINARY = "afe6b9f2a79340251f8d2da9dbdeb855d4c2c825630d6aa4479c844218ba526d"
+PJ68_PLAN = "f736e4b7385f92bbfc7901fe33e1c9e88902e65efec52c7507e3474fe3fe78e0"
 EXPORT = "3568e1b9891c79baa7642d98b76c02fa07eb054d5f5fca485c35961ade03be6f"
 SCHEMA = "nexa-synthetic-wt136-acquisition-v1"
 BATCHES = dict(reference=1, variant=2, control=13, wiring=1)
@@ -87,14 +90,41 @@ def _location(root, folder):
     storage.private(root, folder=True)
 
 
+def _target(wt, binary):
+    """Bind a single profile before starting the native client or any model."""
+    require(
+        isinstance(wt, Path) and wt.is_absolute() and wt.resolve(strict=True) == wt,
+        "wt190_checkout",
+    )
+    revision = src.git(wt, "rev-parse", "HEAD")
+    if revision == PJ68:
+        document = run.ROOT / "ADAPTED_CAPTURE.md"
+        require(
+            document == document.resolve(strict=True)
+            and exp.digest(document) == PJ68_PLAN,
+            "wt190_plan",
+        )
+        pin, plan = PJ68_BINARY, PJ68_PLAN
+    else:
+        require(revision == REVISION, "wt190_checkout")
+        pin, plan = BINARY, PLAN
+    target = src.target(wt, binary, revision, pin)
+    require(
+        target["test"] == src.TEST
+        and target["git"] == revision
+        and target["sha256"] == pin,
+        "wt136_target",
+    )
+    return target, plan
+
+
 def _freeze(root, wt, binary, engine, options):
     code = _code()
     source = run.source()
     cases = src.bank(root)
     order = src.schedule(cases, options)
     require(src.native_assets(root) == src.ASSETS, "wt136_assets")
-    target = src.target(wt, binary, REVISION, BINARY)
-    require(target["test"] == src.TEST, "wt136_target")
+    target, plan = _target(wt, binary)
     service, stamps = command.attest(root, engine)
     require(service["arm"] == engine and service["export"] == EXPORT, "wt136_service")
     fixed = dict(
@@ -103,7 +133,7 @@ def _freeze(root, wt, binary, engine, options):
         engine=engine,
         service=service,
         code=code,
-        plan=PLAN,
+        plan=plan,
     )
     return cases, order, fixed, (stamps, exp.stamps({"binary": binary}))
 
