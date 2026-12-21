@@ -190,11 +190,12 @@ fn replay(r: &TranscribeResponse, duration: u32) -> Option<Replay> {
 }
 
 // Trial-specific structural errors are RC1 8 even when a score also fails.
-// Leave an in-bounds blank to Check::accept, including Whisper's empty result.
+// Whisper supplies its model even with zero segments. Only an in-bounds
+// blank from that model may reach Check::accept as an empty transcription.
 fn trial_text(r: &TranscribeResponse) -> Result<&TranscribeResponse, Failure> {
-    if r.text.len() > MAX_TEXT
-        || (readable(&r.text)
-            && (r.model_id != MODEL || r.text.chars().any(|c| c.is_control() || c == '\u{feff}')))
+    if r.model_id != MODEL
+        || r.text.len() > MAX_TEXT
+        || (readable(&r.text) && r.text.chars().any(|c| c.is_control() || c == '\u{feff}'))
     {
         return Err(Failure::Quality);
     }
