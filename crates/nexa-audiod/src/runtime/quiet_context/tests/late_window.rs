@@ -162,6 +162,74 @@ fn neither_edge_can_clear_a_prior_clause_or_a_disputed_tail() {
     }
 }
 
+// At every width k the head has k−first quiet frames. Moving the cut
+// within them leaves the gap to earlier voice unchanged and can only
+// expose more of its run. The clause search ends at first+32 throughout.
+// Build the last 24 marks from the actual candidate, unlike the deliberately
+// independent masks above. A retirement keeping fewer cannot qualify.
+#[test]
+fn no_intermediate_only_veto_with_shared_primary_and_retired_marks() {
+    for first in [18, 19] {
+        let s = scene(first, None);
+        let marks: Vec<_> = s
+            .frames
+            .iter()
+            .map(|(pcm, v, _)| (*v, frame_rms(pcm)))
+            .collect();
+        let wide = first + 4;
+        let check = |blocked: &dyn Fn(usize) -> bool| {
+            let edges = blocked(20) || blocked(wide);
+            assert!(edges || !(21..wide).any(blocked));
+            edges
+        };
+        let mut seen = [[false; 2]; 2];
+        // W−34 through W−25 spans the furthest possible 11-frame
+        // connection scan at width 23. Include silent VAD hangover.
+        for mut pattern in 0..3_usize.pow(10) {
+            let mut guard = PrefixGuard::default();
+            for _ in 25..=34 {
+                let mark = pattern % 3;
+                pattern /= 3;
+                guard.push(mark != 0, if mark == 2 { SPEECH } else { QUIET });
+            }
+            for &(voice, level) in &marks {
+                guard.push(voice, level);
+            }
+            let live = check(&|n| guard.clipped_speech(n));
+            let disputed = guard.retire_secondary(24);
+            let tail = check(&|n| disputed.clipped_tail(n));
+            seen[0][usize::from(live)] = true;
+            seen[1][usize::from(tail)] = true;
+        }
+        assert_eq!(seen, [[true; 2]; 2]);
+
+        // Beyond that scan only a clause can matter. Exercise the last
+        // admitted distance and the next one with an actual disputed tail.
+        for distance in [31, 32] {
+            let newer = first + distance;
+            let mut guard = PrefixGuard::default();
+            for _ in 0..4 {
+                guard.push(true, SPEECH);
+            }
+            for _ in 24..newer {
+                guard.push(false, QUIET);
+            }
+            for &(voice, level) in &marks {
+                guard.push(voice, level);
+            }
+            let veto = distance == 31;
+            assert_eq!(check(&|n| guard.clipped_speech(n)), veto);
+            assert_eq!(
+                lead(&s, 20, (guard, PrefixGuard::default())).is_none(),
+                veto
+            );
+            let disputed = guard.retire_secondary(newer);
+            assert_eq!(check(&|n| disputed.clipped_tail(n)), veto);
+            assert_eq!(lead(&s, 20, (guard, disputed)).is_none(), veto);
+        }
+    }
+}
+
 #[test]
 fn only_the_complete_primary_history_through_the_trigger_qualifies() {
     let s = scene(19, None);
@@ -184,7 +252,7 @@ fn only_the_complete_primary_history_through_the_trigger_qualifies() {
 #[test]
 fn late_context_never_overrides_the_original_vetoes_or_the_arbitration() {
     let s = scene(18, None);
-    for fault in 0..9 {
+    for fault in 0..12 {
         let mut r = capture(&s, 40 * FRAME, false);
         match fault {
             0 => r.leading_speech_cut = true,
@@ -195,11 +263,27 @@ fn late_context_never_overrides_the_original_vetoes_or_the_arbitration() {
             5 => r.kind = UtteranceKind::MultiRateWake,
             6 => r.kind = UtteranceKind::RecoveredCommand,
             7 => r.follow_up_of = Some(uuid::Uuid::new_v4()),
-            _ => r.onset_samples = 0,
+            8 => r.onset_samples = 0,
+            9 => r.onset_samples = 4 * FRAME,
+            10 => r.onset_samples = 6 * FRAME,
+            _ => r.onset_samples = 20 * FRAME,
         }
         let prior = (r.clipped_prefix(), r.onset_samples, r.samples.clone());
         finish(&mut r);
         assert_eq!(prior, (r.clipped_prefix(), r.onset_samples, r.samples));
+    }
+}
+
+#[test]
+fn twenty_frames_without_the_trigger_are_insufficient_even_at_the_right_offset() {
+    let s = scene(18, None);
+    for (size, added) in [(20, 0), (21, 2)] {
+        let mut r = capture(&s, size * FRAME, false);
+        let original = r.samples.clone();
+        finish(&mut r);
+        assert_eq!(r.onset_samples, (5 + added) * FRAME);
+        assert!(r.samples[added * FRAME..] == original);
+        assert!(!r.clipped_prefix());
     }
 }
 

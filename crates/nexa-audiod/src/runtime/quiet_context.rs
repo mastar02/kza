@@ -20,6 +20,7 @@ const REVIEW_LIMIT: usize = 7 * SAMPLE_RATE as usize;
 const _: () = {
     assert!(WIDE == 18 && BEGIN == 6);
     assert!(FALLBACK == 4 && START == 9 && MAX_QUIET_PREFIX == 4);
+    assert!(ONSET_GAP == 2 && WAKE_ONSET_FRAMES == 5);
     assert!(FRAME_SAMPLES == 1280 && MAX_SAMPLES == 64_000);
 };
 
