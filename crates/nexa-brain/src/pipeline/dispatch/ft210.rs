@@ -493,3 +493,32 @@ async fn a_rival_in_the_second_reading_vetoes_the_same_device() -> Result<(), Br
     assert_eq!(primary.tails, 0);
     Ok(())
 }
+
+// A familiar ASR spelling can also name another assistant. In a fresh
+// legacy installation it must not grant a local switch or a model window.
+#[tokio::test]
+async fn legacy_alexa_alone_cannot_authorize_a_local_switch() -> Result<(), BrainError> {
+    let r = observe("alexa", ALEXA, Context::Clear, false).await?;
+    assert!(!r.direct && !r.model_window, "{r:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_primary_rival_is_not_rescued_by_confidence_or_a_second_reader()
+-> Result<(), BrainError> {
+    // Keep every failure visible even when the first position fails.
+    let mut exposed = Vec::new();
+    for (label, text) in RIVALS {
+        for context in INTACT.into_iter().chain([Context::ShadowNexa]) {
+            if text == ALEXA && context == Context::Clear {
+                continue; // isolated above
+            }
+            let r = observe(label, text, context, false).await?;
+            if r.direct || r.model_window {
+                exposed.push((label, context));
+            }
+        }
+    }
+    assert!(exposed.is_empty(), "{exposed:?}");
+    Ok(())
+}
