@@ -39,6 +39,7 @@ pub(super) enum Panel {
     AcousticOnly,
     CommandOrigin,
     ReadCoverage,
+    PhaseContrast,
     SpanishPair,
 }
 
@@ -48,7 +49,10 @@ impl Panel {
     }
 
     fn supports_origin(self) -> bool {
-        matches!(self, Self::CommandOrigin | Self::ReadCoverage)
+        matches!(
+            self,
+            Self::CommandOrigin | Self::ReadCoverage | Self::PhaseContrast
+        )
     }
 
     fn supports_quality(self) -> bool {
@@ -122,6 +126,9 @@ impl Panel {
         if self == Self::ReadCoverage {
             body["read_coverage"] = json!(true);
         }
+        if self == Self::PhaseContrast {
+            body["phase_contrast"] = json!(true);
+        }
         body.to_string()
     }
 }
@@ -144,7 +151,6 @@ pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
         ("signal_bands", Panel::SignalBands),
         ("acoustic_only", Panel::AcousticOnly),
         ("command_origin", Panel::CommandOrigin),
-        ("read_coverage", Panel::ReadCoverage),
     ] {
         match fields.remove(name) {
             None => complete = false,
@@ -152,9 +158,10 @@ pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
             _ => return Err(INVALID),
         }
     }
-    // Both branches require SignalBands. Neither can combine with the
-    // other branch or with any acoustic panel.
+    // Each branch requires its exact parent, excluding every sibling.
     for (name, required, panel) in [
+        ("read_coverage", Panel::CommandOrigin, Panel::ReadCoverage),
+        ("phase_contrast", Panel::CommandOrigin, Panel::PhaseContrast),
         ("spanish_pair", Panel::SignalBands, Panel::SpanishPair),
         ("literal_probe", Panel::SignalBands, Panel::LiteralProbe),
         ("cap_levels", Panel::LiteralProbe, Panel::CapLevels),
@@ -939,6 +946,10 @@ mod tests {
         acoustic["acoustic_only"] = json!(true);
         let mut coverage = acoustic.clone();
         coverage["command_origin"] = json!(true);
+        let mut phase = coverage.clone();
+        phase["phase_contrast"] = json!(true);
+        assert!(authorize_query(&actor, false, &phase).is_err());
+        assert_eq!(take_panel(&mut phase).ok(), Some(Panel::PhaseContrast));
         coverage["read_coverage"] = json!(true);
         assert!(authorize_query(&actor, false, &coverage).is_err());
         assert_eq!(take_panel(&mut coverage).ok(), Some(Panel::ReadCoverage));
@@ -964,6 +975,7 @@ mod tests {
         assert_eq!(full, req);
         assert_eq!(pair, req);
         assert_eq!(coverage, req);
+        assert_eq!(phase, req);
         // Without negotiation each extra key must fail on its own, even
         // with a complete grant and an otherwise admissible base query.
         assert_eq!(
@@ -972,6 +984,7 @@ mod tests {
         );
         for (name, value) in [
             ("read_coverage", json!(true)),
+            ("phase_contrast", json!(true)),
             ("second", json!("pending")),
             ("third", json!("done")),
         ] {
@@ -985,7 +998,7 @@ mod tests {
                 "{name}"
             );
         }
-        for normalized in [&req, &capped, &pair, &coverage] {
+        for normalized in [&req, &capped, &pair, &coverage, &phase] {
             assert!(authorize_query(&actor, false, normalized).is_ok());
             assert_eq!(
                 authorize_query(&actor, true, normalized).err().map(|e| e.0),
