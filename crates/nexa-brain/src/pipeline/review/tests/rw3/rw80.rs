@@ -4,6 +4,7 @@
 mod ac182;
 mod controls;
 mod rw130;
+mod rw188;
 mod terminal;
 use super::*;
 use terminal::History;
@@ -110,6 +111,12 @@ impl MlClient for Measured {
                 trial_voice: neutral.then(|| witness(14).0),
                 ..Default::default()
             });
+        }
+        if mode == SttMode::SignalTrial
+            && OLD.matches(SIGNAL, samples)
+            && let History::Trial(fault) = self.1
+        {
+            fault.inject(&mut out);
         }
         Ok(out)
     }

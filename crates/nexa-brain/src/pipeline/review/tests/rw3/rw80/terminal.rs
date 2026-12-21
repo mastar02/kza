@@ -1,5 +1,5 @@
-//! RW103. Hold the old conversations' RPC schedule and all signal views
-//! constant. Only change the result of one reading per old conversation.
+//! Keep the old conversations' RPC schedule constant. Vary a reading
+//! (RW103) or the results of their assigned signal trials (RW188).
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,6 +9,7 @@ pub(super) enum History {
     NoSpeechThird,
     MalformedThird,
     WrongModel,
+    Trial(rw188::Fault),
 }
 
 impl History {
@@ -32,6 +33,7 @@ impl History {
     pub(super) fn verify_rejections(self, brain: &Brain) {
         let (stage, reason, quality) = match self {
             Self::Clean => return,
+            Self::Trial(fault) => return fault.verify(brain),
             Self::EmptySecond => ("second", "empty", Value::Null),
             Self::NoSpeechThird => ("third", "quality", json!(1)),
             Self::MalformedThird => ("third", "quality", json!(8)),
@@ -69,11 +71,16 @@ impl History {
     pub(super) fn check(self, rows: &v1::ArchiveWorkRows, old: u32, new_done: u32) {
         let rejected = if self == Self::Clean { 0 } else { old };
         let second = if self == Self::EmptySecond { old } else { 0 };
+        let trials = if matches!(self, Self::Trial(_)) {
+            old
+        } else {
+            0
+        };
         assert_eq!(rows.any_failed, rejected);
         assert_eq!(rows.recheck_failed, second);
-        assert_eq!(rows.comparison_failed, rejected - second);
-        assert_eq!(rows.trials_failed, 0);
-        assert_eq!(rows.trials_completed, old + new_done);
+        assert_eq!(rows.comparison_failed, rejected - second - trials);
+        assert_eq!(rows.trials_failed, trials);
+        assert_eq!(rows.trials_completed, old - trials + new_done);
         assert_eq!(rows.completed_with_trials, old - rejected + new_done);
     }
 }
