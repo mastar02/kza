@@ -224,3 +224,80 @@ fn a_clean_departure_cannot_erase_another_rooms_direct_cut() {
         }
     }
 }
+
+/// A delayed reader can still reach a departed rival's *first* sample.
+/// Only this reader's final span is allowed to close that gap.
+#[test]
+fn contact_can_become_visible_after_the_only_cut_peer_has_left() {
+    let t = Instant::now();
+    for prefix in [false, true] {
+        let edge = if prefix { 1760 } else { 2000 };
+        for last in [edge - 1, edge] {
+            for withdrawn in [false, true] {
+                let arb = WakeArbiter::default();
+                let queued = FrameTime::new(at(t, 2200), t).in_epoch(EPOCH);
+                let strong = begin(&arb, 0, queued, HIGH);
+                let begin_at = stamp(t, 2000)
+                    .with_prefix_cut(true)
+                    .with_preroll(prefix.then_some((at(t, 1760), at(t, 1840))));
+                let weak = begin(
+                    &arb,
+                    1,
+                    FrameTime {
+                        decided: at(t, 2210),
+                        ..begin_at
+                    },
+                    LOW,
+                );
+                if withdrawn {
+                    weak.reject_endpoint();
+                } else {
+                    assert!(yield_to(weak, 0, stamp(t, 2400), false).is_none());
+                }
+                winner(
+                    strong,
+                    FrameTime::new(at(t, 2700), at(t, last)).in_epoch(EPOCH),
+                    last == edge,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_late_arrival_cannot_release_an_unsafe_reserved_clip() {
+    let t = Instant::now();
+    for last in [1999, 2000] {
+        for marked in [false, true] {
+            for silence in [false, true] {
+                let arb = WakeArbiter::default();
+                let queued = FrameTime::new(at(t, 2200), t)
+                    .in_epoch(EPOCH)
+                    .with_prefix_cut(marked);
+                let strong = begin(&arb, 0, queued, HIGH);
+                let weak = begin(
+                    &arb,
+                    1,
+                    FrameTime::new(at(t, 2210), at(t, 2000)).in_epoch(EPOCH),
+                    LOW,
+                );
+                let held = yield_to(weak, 0, stamp(t, 2400), true).expect("no contact yet");
+                assert!(held.poll(at(t, 2410), false).is_none());
+                let delayed = FrameTime::new(at(t, 2460), at(t, last)).in_epoch(EPOCH);
+                strong.observe_frame_at(LOW, 0., 0.01, Some(delayed));
+                if silence {
+                    strong.reject_silence_at(Some(delayed));
+                } else {
+                    strong.reject_endpoint();
+                }
+                let decision = held.poll(at(t, 2480), false);
+                if marked && last == 2000 {
+                    assert!(matches!(decision, Some(ArbitrationOutcome::Yielded { .. })));
+                } else {
+                    assert_eq!(decision, Some(ArbitrationOutcome::Won));
+                }
+                assert!(arb.state.lock().unwrap().reserve.is_none());
+            }
+        }
+    }
+}

@@ -134,6 +134,15 @@ async fn a_third_voice_frame_or_no_spike_preserves_the_other_recording() {
 
 #[tokio::test(start_paused = true)]
 async fn the_clearer_microphones_own_clause_always_retains_its_mark() {
+    // Losing both open leads cannot restore peak priority.
+    contrast(
+        Stimulus {
+            clause: [true; 2],
+            ..PAIR
+        },
+        (0, true),
+    )
+    .await;
     contrast(
         Stimulus {
             clause: [true, false],
@@ -154,3 +163,15 @@ async fn the_clearer_microphones_own_clause_always_retains_its_mark() {
 }
 
 mod veto;
+
+#[tokio::test(start_paused = true)]
+async fn one_marked_room_remains_uncontested_but_can_never_clear_its_cut() {
+    let single = scene(
+        [45, 43],
+        Stimulus {
+            clause: [true, false],
+            ..PAIR
+        },
+    );
+    assert_eq!(play(single, &ROOMS[..1], false, false).await, (0, false));
+}
