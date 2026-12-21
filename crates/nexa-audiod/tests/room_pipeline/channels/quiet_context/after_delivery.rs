@@ -1,6 +1,8 @@
 //! LP177. Independent primaries have an entire fresh lookback after the
 //! earlier secondary has been verified and published.
 use super::*;
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::layer::SubscriberExt;
 
 const GAP: usize = 80;
 const BODY: usize = 16;
@@ -169,4 +171,240 @@ async fn both_independent_primaries_keep_their_fresh_history_after_delivery() {
     .await
     .unwrap();
     assert_eq!(actual, [18, 18]);
+}
+
+// LP179. Stop at the secondary's actual endpoint (frame 57). In particular,
+// neither synthetic_candidate's three trailing frames nor W0 precede a near wake.
+struct HeldVerifier {
+    entered: Arc<Notify>,
+    release: std::sync::mpsc::Receiver<()>,
+    check: ExtraVerifier,
+}
+
+impl ShadowStt for HeldVerifier {
+    fn additional_only(&self) -> bool {
+        true
+    }
+
+    fn transcribe(&mut self, samples: &[f32]) -> Result<String, AudioError> {
+        self.entered.notify_one();
+        self.release
+            .recv_timeout(Duration::from_secs(4))
+            .map_err(|_| AudioError::Unavailable)?;
+        self.check.transcribe(samples)
+    }
+}
+
+// Fence the precise disposition while the primary stays open. A verifier
+// timeout or a queue drop must not satisfy the same counter assertion.
+#[derive(Clone)]
+struct Superseded(Arc<Notify>);
+
+impl tracing::field::Visit for Superseded {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "cause" && value == "quiet_proof_invalid" {
+            self.0.notify_one();
+        }
+    }
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Superseded {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().fields().field("wake_dropped").is_some() {
+            event.record(&mut self.clone());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Timing {
+    BeforeClaim,
+    AfterClaim,
+    Spent { gap: usize },
+}
+
+async fn counts(service: &AudioService<Ma1260, Simulation>) -> nexa_proto::v1::WakeCounters {
+    service
+        .get_microphones(Request::new(Empty {}))
+        .await
+        .unwrap()
+        .into_inner()
+        .microphones[0]
+        .wake
+        .unwrap()
+}
+
+fn checked_receipt(clip: nexa_proto::v1::AudioUtterance) -> String {
+    assert_eq!(clip.kind(), UtteranceKind::MultiRateWake);
+    assert_eq!(clip.parakeet_shadow_text, "verified");
+    assert_eq!(clip.pcm_f32le.len(), (16 + 1 + 14 + 8) * FRAME_SAMPLES * 4);
+    assert!(clip.uncontested_wake && !clip.ambiguous_source && !clip.leading_speech_cut);
+    clip.utterance_id
+}
+
+fn check_primary(clip: &nexa_proto::v1::AudioUtterance, levels: &[f32], added: usize) {
+    assert_eq!(clip.wake_score, 0.9);
+    assert!((1..=clip.captured_at_unix_ms).contains(&clip.audio_start_bound_unix_ms));
+    assert_eq!(clip.kind(), UtteranceKind::Command);
+    assert_eq!((clip.capture_epoch, clip.sample_rate), (0, 16_000));
+    assert!(clip.uncontested_wake && !clip.ambiguous_source && !clip.leading_speech_cut);
+    assert!(clip.follow_up_of.is_empty() && clip.parakeet_shadow_text.is_empty());
+    let pcm: Vec<_> = levels
+        .iter()
+        .flat_map(|&x| std::iter::repeat_n(x, FRAME_SAMPLES))
+        .collect();
+    assert_eq!(clip.pcm_f32le.len(), 4 * pcm.len());
+    assert!(
+        clip.pcm_f32le
+            .iter()
+            .copied()
+            .eq(pcm.iter().copied().flat_map(f32::to_le_bytes))
+    );
+    assert_eq!(
+        clip.rms.to_bits(),
+        frame_rms(&pcm[added * FRAME_SAMPLES..]).to_bits()
+    );
+}
+
+async fn near(timing: Timing, since_secondary: usize) -> usize {
+    let (_, service) = services();
+    let mut stream = subscribe(&service, false).await;
+    let (stop, shutdown) = watch::channel(false);
+    let (tx, rx) = mpsc::channel(64);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let (allow, release) = std::sync::mpsc::channel();
+    let superseded = Arc::new(Notify::new());
+    let reporter = tracing_subscriber::registry().with(Superseded(superseded.clone()));
+    let verifier = HeldVerifier {
+        entered: entered.clone(),
+        release,
+        check: ExtraVerifier(calls.clone()),
+    };
+    let worker = tokio::spawn(
+        RoomPipeline::new(
+            &room("escritorio"),
+            FrameSource(rx),
+            Detector,
+            SecondView::default(),
+            0.4,
+        )
+        .with_quiet_context()
+        .with_follow_up_window(Duration::ZERO)
+        .run(
+            service.clone(),
+            Arc::new(SharedShadow::new(verifier)),
+            shutdown,
+        )
+        .with_subscriber(reporter),
+    );
+    for (n, x) in [(24, 0.001), (10, 0.04), (1, 0.3), (14, 0.04), (8, 0.001)] {
+        frames(&tx, n, x).await;
+    }
+    entered.notified().await;
+    let mut ids = Vec::new();
+    let mut fresh = 0;
+    if let Timing::Spent { gap } = timing {
+        allow.send(()).unwrap();
+        ids.push(checked_receipt(stream.next().await.unwrap().unwrap()));
+        let mut first = vec![0.0008; gap];
+        first.push(0.75);
+        first.extend([0.06; 7]);
+        first.extend([0.001; 8]);
+        for &x in &first {
+            frames(&tx, 1, x).await;
+        }
+        let clip = stream.next().await.unwrap().unwrap();
+        // Even with no fresh prefix the previous speech and endpoint silence
+        // must be absent. The claim drains the PCM and spends the receipt.
+        check_primary(&clip, &first, 0);
+        ids.push(clip.utterance_id);
+        fresh = first.len();
+    }
+
+    // The next primary has a full new ring with a W-16 rise. Count every
+    // intervening frame, including the first primary and its endpoint.
+    let mut levels = [0.001; END];
+    levels[8] = 256. / 32768.;
+    levels[BASE..=W0 + BODY].fill(0.125);
+    levels[W0] = 0.875;
+    frames(&tx, since_secondary - fresh - W0, 0.001).await;
+    let fence = if timing == Timing::AfterClaim {
+        W0 + 2
+    } else {
+        W0
+    };
+    for &x in &levels[..fence] {
+        frames(&tx, 1, x).await;
+    }
+    wait_for_frames(&service, (57 + since_secondary + fence - W0) as u64).await;
+    if !matches!(timing, Timing::Spent { .. }) {
+        let w = counts(&service).await;
+        assert_eq!((w.selected, w.published, w.dropped), (1, 0, 0));
+        assert_eq!(w.detected, 1 + u64::from(timing == Timing::AfterClaim));
+        allow.send(()).unwrap();
+        if timing == Timing::BeforeClaim {
+            ids.push(checked_receipt(stream.next().await.unwrap().unwrap()));
+        } else {
+            // No endpoint or second submission yet. The open claim invalidates
+            // the generation of the proof before any receipt can be issued.
+            superseded.notified().await;
+            let w = counts(&service).await;
+            assert_eq!(
+                (w.detected, w.selected, w.dropped, w.published),
+                (2, 1, 1, 0)
+            );
+        }
+    }
+    for &x in &levels[fence..] {
+        frames(&tx, 1, x).await;
+    }
+    let primary = stream.next().await.unwrap().unwrap();
+    let width = primary.pcm_f32le.len() / (4 * FRAME_SAMPLES) - (END - W0);
+    assert!(matches!(width, 15 | 18));
+    check_primary(&primary, &levels[W0 - width..], width - 15);
+    ids.push(primary.utterance_id);
+    let w = counts(&service).await;
+    let total = 2 + u64::from(matches!(timing, Timing::Spent { .. }));
+    assert_eq!((w.detected, w.selected), (total, total));
+    assert_eq!(w.dropped, u64::from(timing == Timing::AfterClaim));
+    assert_eq!(w.published, total - w.dropped);
+    assert_eq!(w.yielded + w.recovered + w.incomplete + w.no_speech, 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    ids.sort_unstable();
+    ids.dedup();
+    assert!(ids.iter().all(|id| !id.is_empty()));
+    assert_eq!(ids.len() as u64, w.published);
+    stop.send_replace(true);
+    worker.await.unwrap().unwrap();
+    assert!(stream.next().now_or_never().is_none());
+    width
+}
+
+#[tokio::test]
+async fn lp179_the_open_primary_supersedes_the_verifier_before_it_can_issue_a_receipt() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        assert_eq!(near(Timing::BeforeClaim, 59).await, 15);
+        assert_eq!(near(Timing::AfterClaim, 59).await, 18);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn lp179_spending_a_receipt_does_not_clear_the_horizon_for_the_next_primary() {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        for gap in 0..=12 {
+            for (age, width) in [(59, 15), (60, 18)] {
+                assert_eq!(
+                    near(Timing::Spent { gap }, age).await,
+                    width,
+                    "gap={gap} age={age}"
+                );
+            }
+        }
+    })
+    .await
+    .unwrap();
 }
