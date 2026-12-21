@@ -1,5 +1,6 @@
 use super::*;
 
+mod late_window;
 mod tickets;
 
 const FRAME: usize = FRAME_SAMPLES;
