@@ -142,7 +142,8 @@ fn attempt(brain: &Brain, session: &mut Session, index: usize) {
 
 const REQUEST_FRAMES: usize = REQUEST.ms as usize / 80;
 
-// One nonzero S16 level per live frame. Derive both the authenticated
+// One nonzero S16 level below 32767 in magnitude per live frame.
+// Derive both the authenticated
 // channel totals and the submitted PCM from the same synthetic envelope.
 fn attempt_with_levels(
     brain: &Brain,
