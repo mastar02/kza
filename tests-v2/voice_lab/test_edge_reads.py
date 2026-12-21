@@ -62,6 +62,57 @@ def study(tmp_path, monkeypatch):
     )
 
 
+def test_frozen_inventory_and_reader_order():
+    assert native.lab.digest(driver.GRID)
+    assert driver.reader.ARMS == driver.cpu.ARMS == ("base", "wla1", "wla2")
+    assert (
+        driver.reader.SCHEDULE
+        == driver.cpu.SCHEDULE
+        == (
+            ("forward", "base"),
+            ("forward", "wla1"),
+            ("forward", "wla2"),
+            ("reverse", "wla2"),
+            ("reverse", "wla1"),
+            ("reverse", "base"),
+        )
+    )
+
+
+@pytest.mark.parametrize("fault", ("swap", "duplicate", "omit", "absent"))
+def test_bind_views_to_native_inputs_even_if_grid_is_not_frozen(
+    study, fault, monkeypatch
+):
+    args, groups, _, _, _, _, changes = study
+    bank = driver.bank
+    select = bank.selector.select
+
+    def switched(*a):
+        rows = select(*a)
+        parts = rows[0][2]
+        if fault == "swap":
+            parts["current"], parts["candidate"] = parts["candidate"], parts["current"]
+        elif fault == "duplicate":
+            parts["candidate"] = parts["current"]
+        else:
+            changes.clear()
+            if fault == "omit":
+                return ()
+        return rows
+
+    monkeypatch.setattr(bank.selector, "select", switched)
+    with pytest.raises(Invalid, match="lp200_arm|lp200_selection"):
+        bank._select(args[0], "ba1", {}, {})
+
+
+def test_mismatched_wave_rejected_even_with_both_keys_valid(study):
+    _, groups, pcm, *_ = study
+    part = groups["ba1"][0][3]["current"]
+    part["key"] = groups["ba1"][0][3]["candidate"]["key"]
+    with pytest.raises(Invalid, match="lp200_signal"):
+        driver.bank.fingerprint(groups, pcm)
+
+
 def test_summary_and_verified_replay_are_identical(study):
     args, groups, pcm, calls, *_ = study
     assert len(groups["ba1"]) == 2 and len(pcm) == 2
@@ -70,7 +121,9 @@ def test_summary_and_verified_replay_are_identical(study):
     assert calls == list(driver.reader.SCHEDULE)
     raw = driver.reader.store.locked(args[0] / "lp200-float32" / "summary.json", seal)
     d = driver.reader.store.record(raw, "summary")
-    assert b"Nexa apaga" not in raw and b"Otra palabra" not in raw
+    # The final aggregate omits strings. The six replay columns intentionally
+    # retain the synthetic outputs for scoring and sealed verification.
+    assert b"nexa apaga" not in raw.lower() and b"otra palabra" not in raw.lower()
     assert d["synthetic_only"] and d["changed_native_starts_only"]
     assert (
         not d["physical_actions_measured"] and not d["production_authorized_by_report"]
@@ -135,8 +188,65 @@ def test_reject_before_export(study, bad, monkeypatch):
         else:
             driver.run(*args)
     assert not (args[0] / "lp200-float32").exists()
-    if bad == "stale":
+    if bad in ("stale", "sequence", "hash", "membership", "overlap"):
         assert not calls
+        assert not list(args[0].glob("lp200-float32-*"))
+
+
+def test_panel_alone_can_veto_without_changed_order(study):
+    args, _, _, _, tapes, receipt, _ = study
+    # The two slots deliberately share both signals. Change only the longer
+    # signal, for the same arm in both directions.
+    text = "Nexa apaga la luz por favor"
+    receipt[key(text)] = _row(key(text))
+    for order, index in (("forward", 1), ("reverse", 0)):
+        tapes[order]["wla2"][index]["text"] = text
+    seal = driver.run(*args)
+    raw = driver.reader.store.locked(args[0] / "lp200-float32" / "summary.json", seal)
+    d = driver.reader.store.record(raw, "summary")
+    assert not any(d["order_changes"].values())
+    assert d["veto_any"] and d["veto"] == dict(base=False, wla1=False, wla2=True)
+
+
+def test_reader_threads_rejected_before_loading_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("MKL_NUM_THREADS", "2")
+    with pytest.raises(Invalid, match="lp200_threads"):
+        driver._source(tmp_path, tmp_path / "router", "float32")
+
+
+def test_cli_rebuild_and_verify_without_exposing_unknown_errors(
+    study, capsys, monkeypatch
+):
+    args = list(map(str, study[0]))
+    assert driver.main(args) == 0
+    seal = capsys.readouterr().out.strip()
+    assert native.lab.digest(seal)
+    assert driver.main([*args, "--verify", seal]) == 0
+    assert capsys.readouterr().out.strip() == seal
+    assert driver.main(args) == 2
+    assert capsys.readouterr().err == "lp200_exists\n"
+    assert driver.main([*args, "--verify", "a" * 64]) == 2
+    assert capsys.readouterr().err == "lp200_invalid\n"
+    with pytest.raises(SystemExit) as exc:
+        driver.main([*args, "--verify", seal, "--prefix", seal])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("bad", ("contrasts", "seals"))
+def test_verify_rejects_even_a_rehashed_modified_report(study, bad):
+    args = study[0]
+    seal = driver.run(*args)
+    path = args[0] / "lp200-float32" / "summary.json"
+    raw = driver.reader.store.locked(path, seal)
+    report = driver.reader.store.record(raw, "summary")
+    report[bad] = {}
+    damaged = encode(report)
+    path.write_bytes(damaged)
+    with pytest.raises(
+        Invalid, match="lp200_seals" if bad == "seals" else "lp200_verify"
+    ):
+        driver.run(*args, verify=sha(damaged))
 
 
 def test_scores_alone_can_block_equivalence(study):

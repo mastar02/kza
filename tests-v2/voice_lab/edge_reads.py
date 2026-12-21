@@ -16,7 +16,7 @@ import resume_reads as cpu
 from voice_design_capture import BAD
 
 PLAN = "3e3bc58c3dcd48608c440c5c8bb6b3e53b8464881206c01a108e0ab859ccfd03"
-GRID = "PENDINGGRID"
+GRID = "33daf3491272a003ebac95e46d0009085e5548a5612a2ed6082393f9d20dfabf"
 FLAGS = dict(
     **cpu.FLAGS, changed_native_starts_only=True, native_closure_observed=False
 )
@@ -39,6 +39,7 @@ def _source(root, binary, compute):
         and source["archive"] == identity["reader"]
         and replay.PINS == fixture.BASELINES
         and fixture.reader is reader is cpu.ct
+        and cpu.ARMS == reader.ARMS == ("base", "wla1", "wla2")
         and cpu.SCHEDULE == reader.SCHEDULE
         and cpu.cpu.reads is bank.ct2_reads is reader.reads
         and fixture.prior.observer is cpu.catalog.outcome
@@ -174,7 +175,10 @@ def run(root, binary, compute, verify=None, prefix=()):
     else:
         require(not os.path.lexists(folder), "lp200_exists")
     groups, pcm, grid = bank.inventory(root)
-    require(sha(encode(grid)) == GRID, "lp200_grid")
+    require(
+        sha(encode(grid)) == GRID and bank.fingerprint(groups, pcm) == grid,
+        "lp200_grid",
+    )
     header = dict(**FLAGS, source=initial[1], inventory=grid, experiment="lp200")
     tapes, loads, peaks, seals = cpu._traverse(root, header, pcm, folder, prefix)
     result = _evaluate(root, binary, groups, pcm, tapes, loads, peaks)
@@ -212,7 +216,29 @@ def main(argv=None):
         print(
             run(args.root, args.binary, args.compute, args.verify, tuple(args.prefix))
         )
-    except (Invalid, *BAD, RuntimeError, OSError, ImportError):
+    except Invalid as exc:
+        # Only protocol labels from this module may reach stderr.
+        allowed = {
+            "lp200_threads",
+            "lp200_reader",
+            "lp200_files",
+            "lp200_model",
+            "lp200_changed",
+            "lp200_args",
+            "lp200_seals",
+            "lp200_exists",
+            "lp200_grid",
+            "lp200_recheck",
+            "lp200_verify",
+            "lp200_written",
+        }
+        label = exc.args[0] if len(exc.args) == 1 else None
+        print(
+            label if type(label) is str and label in allowed else "lp200_invalid",
+            file=sys.stderr,
+        )
+        return 2
+    except (*BAD, RuntimeError, OSError, ImportError):
         print("lp200_invalid", file=sys.stderr)
         return 2
     return 0

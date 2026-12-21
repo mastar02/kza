@@ -83,6 +83,14 @@ def _inputs(root, suite, origin):
         "lp200_targets",
     )
     result = replay.effects.compare(suite, slots, events, left, right)
+    # LP157 omits empty delta lists. Confirm the drift indicator independently
+    # and bind the complete sparse report below, including missing keys.
+    changes = result["changes"]
+    require(
+        result["matches_historical_projection"]
+        is (not changes.get("historical_drift")),
+        "lp200_drift",
+    )
     exact = encode(
         dict(
             result,
@@ -93,18 +101,33 @@ def _inputs(root, suite, origin):
         )
     )
     require(replay.ft97._sealed(c, report)[1] == exact, "lp200_contrast")
-    return slots, left, right, result["changes"]
+    return slots, left, right, changes
 
 
 def _select(root, suite, pcm, origin):
     slots, left, right, changes = _inputs(root, suite, origin)
     rows = selector.select(suite, slots, left, right, pcm)
     ids = [i for i, _, _ in rows]
+    # A suite with no changes is allowed. Cross-check the enabled arms
+    # independently of both the selector and the sparse report.
+    different = [
+        i
+        for i, (a, b) in enumerate(zip(left, right, strict=True))
+        if a is not None and encode(a["arms"][1]) != encode(b["arms"][1])
+    ]
     require(
-        ids == changes.get("candidate_vs_current", [])
+        ids == different == changes.get("candidate_vs_current", [])
         and not set(ids).intersection(changes.get("historical_drift", [])),
         "lp200_selection",
     )
+    for i, _, views in rows:
+        for name, records in (("current", left), ("candidate", right)):
+            clip = records[i]["arms"][1]["clips"][0]
+            view = views[name]
+            require(
+                (view["start"], view["end"]) == (clip["start"], clip["end"]),
+                "lp200_arm",
+            )
     return tuple((i, slots[i], tags, views) for i, tags, views in rows)
 
 
@@ -127,9 +150,14 @@ def fingerprint(groups, pcm):
             for part in parts.values():
                 key = part["key"]
                 ct2_reads._signal(key, pcm[key])
-                span = (part["start"], part["end"], None)
-                expected = selector.intervals._put({}, wave, span, native=True)
-                require(encode(part) == encode(expected), "lp200_signal")
+                start, end = part["start"], part["end"]
+                require(
+                    type(start) is type(end) is int
+                    and 0 <= start < end <= wave.size
+                    and part == dict(start=start, end=end, key=key, closed=None)
+                    and wave[start:end].tobytes() == pcm[key].tobytes(),
+                    "lp200_signal",
+                )
                 keys[key] = None
             column.append(
                 (i, sha(encode(case)), sha(wave), sha(encode(marks)), tags, parts)
@@ -156,6 +184,8 @@ def inventory(root):
         and selector.effects is replay.effects
         and selector.frames is replay.frames
         and selector.wire is replay.wire
+        and Path(selector.intervals.__file__).resolve()
+        == exp.LAB / "fresh_intervals.py"
         and Path(ct2_reads.__file__).resolve() == exp.LAB / "ct2_reads.py",
         "lp200_scope",
     )
