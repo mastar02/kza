@@ -295,3 +295,89 @@ async fn vf144_same_paused_imperatives_need_the_operation_grant_and_unique_owner
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn pa189_adjacent_comma_preserves_one_local_on_and_the_same_limits() -> Result {
+    use Boundary::*;
+    let compact = "Nexa,prendé la luz.";
+    for other in ["Nexa, prendé la luz.", "Nexa prende la luz"] {
+        for pair in [(other, compact), (compact, other)] {
+            at_boundary(pair, Inclusive).await?;
+        }
+    }
+    at_boundary(
+        ("Nexa,encendé las luces.", "Nexa encende las luces"),
+        Inclusive,
+    )
+    .await?;
+    for limit in [
+        Inclusive, Wake, Late, Logprob, Silence, Cut, Contested, Ambiguous,
+    ] {
+        at_boundary((compact, compact), limit).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pa189_compact_switch_requires_the_grant_and_unique_room_before_admission() -> Result {
+    verify_switch_policy("Nexa,prendé la luz.", "Nexa, prende la luz.", true).await?;
+    verify_switch_policy("Nexa apaga la luz", "Nexa,apagá la luz.", false).await
+}
+
+#[tokio::test]
+async fn pa189_adjacent_comma_is_not_a_general_wake_boundary() -> Result {
+    let (mut h, ha) = setup_fixture(Mode::Healthy, true, 1, true).await?;
+    let mut events = room_events(&mut h).await?;
+    for (index, (compact, other)) in [
+        (
+            "Nexa,apagá la luz del escritorio.",
+            "Nexa, apagá la luz del escritorio.",
+        ),
+        ("Nexa,prendé el escritorio.", "Nexa, prendé el escritorio."),
+        ("Nexa,poné la luz amarilla.", "Nexa, poné la luz amarilla."),
+        ("Nexa,¿qué hora es?", "Nexa, ¿qué hora es?"),
+        ("Nexa,¿cómo está la luz?", "Nexa, ¿cómo está la luz?"),
+        ("Nexa,prendé la luz?", "Nexa, prendé la luz."),
+        ("Nexa,podés apagar la luz.", "Nexa, podés apagar la luz."),
+        (
+            "Nexa,apagá la luz, por favor.",
+            "Nexa, apagá la luz, por favor.",
+        ),
+        ("Nexa,apagá la.", "Nexa, apagá la."),
+        ("Nexa,prendé luz.", "Nexa, prendé luz."),
+        ("Nexa,prendé, la luz.", "Nexa, prendé la luz."),
+        ("Nexa,,apagá la luz.", "Nexa, apagá la luz."),
+        ("Nexa.prendé la luz.", "Nexa, prendé la luz."),
+        ("Nexa,prendé la luz!", "Nexa, prendé la luz."),
+        ("Nexa,apagá la luz...", "Nexa, apagá la luz."),
+        (
+            "Nexa,apagá la luz y prendé la tele.",
+            "Nexa, apagá la luz y prendé la tele.",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (side, (a, b)) in [(compact, other), (other, compact), (compact, compact)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("pa189-{index}-{side}");
+            h.capture_clip(a, multi_rate_clip(&h, &id, b)).await?;
+            verify_turn(&mut events, &id, false).await?;
+        }
+    }
+    // These two spellings are valid separately. Neither may license
+    // the other reader to combine the new boundary with a different pause.
+    let compact = "Nexa,prendé la luz.";
+    let paused = "Nexa… prendé la luz.";
+    for (id, a, b) in [("first", compact, paused), ("second", paused, compact)] {
+        h.capture_clip(a, multi_rate_clip(&h, id, b)).await?;
+        verify_turn(&mut events, id, false).await?;
+    }
+    assert!(h.tail.requests.lock().await.is_empty());
+    verify_lamp(&mut h, false).await?;
+    assert!(h.spoken.try_recv().is_err() && h.queries.try_recv().is_err());
+    h.stop().await?;
+    verify_posts(&ha, &[]).await
+}
