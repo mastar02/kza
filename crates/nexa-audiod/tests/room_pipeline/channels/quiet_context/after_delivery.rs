@@ -7,6 +7,15 @@ const BODY: usize = 16;
 const END: usize = W0 + 1 + BODY + 8;
 
 async fn sequence(wake: impl WakeEngine + 'static, secondary: bool, cut: bool) -> [usize; 2] {
+    with_gap(wake, secondary, cut, GAP).await
+}
+
+async fn with_gap(
+    wake: impl WakeEngine + 'static,
+    secondary: bool,
+    cut: bool,
+    first_gap: usize,
+) -> [usize; 2] {
     let (_, service) = services();
     let mut stream = subscribe(&service, false).await;
     let (stop, shutdown) = watch::channel(false);
@@ -44,9 +53,9 @@ async fn sequence(wake: impl WakeEngine + 'static, secondary: bool, cut: bool) -
 
     let mut kept = [0; 2];
     for (n, width) in kept.iter_mut().enumerate() {
-        // 6.4 s of fresh quiet input, then an entire independent lookback.
-        frames(&tx, GAP, 0.001).await;
-        sent += GAP as u64;
+        let gap = if n == 0 { first_gap } else { GAP };
+        frames(&tx, gap, 0.001).await;
+        sent += gap as u64;
         wait_for_frames(&service, sent).await;
         let mut levels = [0.0; END + 4];
         for (i, level) in levels.iter_mut().enumerate() {
@@ -115,6 +124,21 @@ async fn sequence(wake: impl WakeEngine + 'static, secondary: bool, cut: bool) -
     worker.await.unwrap().unwrap();
     assert!(stream.next().now_or_never().is_none());
     kept
+}
+
+#[tokio::test]
+async fn a_complete_pcm_ring_does_not_imply_full_guard_retirement() {
+    // The secondary ends on frame 57 (49 voiced or earlier + 8 quiet).
+    // Three fresh frames, the gap and 24 pre-trigger frames precede W.
+    for (gap, width) in [(32, 15), (33, 18)] {
+        let actual = tokio::time::timeout(
+            Duration::from_secs(5),
+            with_gap(SecondView::default(), true, false, gap),
+        )
+        .await
+        .unwrap();
+        assert_eq!(actual, [width, 18], "gap={gap}");
+    }
 }
 
 #[tokio::test]
