@@ -45,6 +45,43 @@ fn projection_adds_only_the_four_ordered_pairs_to_command_origin() {
 }
 
 #[test]
+fn shared_inner_rms_constrains_all_ordered_phase_pairs_on_each_trial() {
+    // Rows and columns 0..2 share an inner floor. The other six do not.
+    let labels = [
+        "both_floor",
+        "inner_floor",
+        "outer_floor",
+        "below",
+        "under_two",
+        "under_four",
+        "under_eight",
+        "eight_up",
+    ];
+    for i in 0..4 {
+        for (left, before) in labels.iter().enumerate() {
+            for (right, after) in labels.iter().enumerate() {
+                let mut r = contrasted();
+                r["phase_contrast"][i] = json!([before, after]);
+                let result = page(json!({"rows":[r]}));
+                if (left < 2) == (right < 2) {
+                    assert_eq!(
+                        result.unwrap()["rows"][0]["phase_contrast"][i],
+                        json!([before, after]),
+                        "{i} {before} {after}"
+                    );
+                } else {
+                    assert!(
+                        result.is_err(),
+                        "trial {i} accepted contradictory labels {before} and {after}"
+                    );
+                    assert_bad_upstream(result);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn each_pair_requires_its_own_signal_and_a_sustained_reference() {
     for i in 0..4 {
         for state in ["done", "unavailable"] {
@@ -76,6 +113,11 @@ fn each_pair_requires_its_own_signal_and_a_sustained_reference() {
         r["pair_available"] = json!(false);
         r["trial_coverage"][i] = trial("pending", "none", "unknown");
         assert_bad_upstream(page(json!({"rows":[r]})));
+        if i != 0 {
+            r["phase_contrast"][i] = Value::Null;
+            let result = page(json!({"rows":[r]})).unwrap();
+            assert_eq!(result["rows"][0]["phase_contrast"], r["phase_contrast"]);
+        }
         r["phase_contrast"] = json!([null, null, null, null]);
         assert!(page(json!({"rows":[r]})).is_ok());
     }
@@ -141,6 +183,7 @@ fn wrong_lengths_types_and_unknown_labels_reject_the_entire_page() {
             json!([]),
             json!(["below"]),
             json!(["below", "below", "below"]),
+            json!(["unknown", "unknown"]),
             json!({"before":"below","after":"below"}),
             json!("below"),
         ] {

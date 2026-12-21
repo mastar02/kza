@@ -52,18 +52,16 @@ struct ReadCoverage<'a> {
 // Neutral, other neutral, peak and HP100, each in before/after order.
 type PhaseContrast<'a> = [Option<[&'a str; 2]>; 4];
 
-fn phase_label(label: &str) -> bool {
-    matches!(
-        label,
-        "both_floor"
-            | "inner_floor"
-            | "outer_floor"
-            | "below"
-            | "under_two"
-            | "under_four"
-            | "under_eight"
-            | "eight_up"
-    )
+fn phase_pair_valid([before, after]: [&str; 2]) -> bool {
+    // Both edges compare against the same inner RMS.
+    let inner_floor = |label: &str| match label {
+        "both_floor" | "inner_floor" => Some(true),
+        "outer_floor" | "below" | "under_two" | "under_four" | "under_eight" | "eight_up" => {
+            Some(false)
+        }
+        _ => None,
+    };
+    matches!((inner_floor(before), inner_floor(after)), (Some(left), Some(right)) if left == right)
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -119,7 +117,7 @@ impl Row<'_> {
             && phase.iter().zip(&self.trial_coverage).all(|(pair, trial)| {
                 pair.is_none_or(|labels| {
                     matches!(trial.trial_signal, "quiet" | "brief" | "sustained")
-                        && labels.into_iter().all(phase_label)
+                        && phase_pair_valid(labels)
                 })
             })
     }

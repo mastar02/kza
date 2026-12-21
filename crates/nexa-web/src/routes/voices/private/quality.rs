@@ -245,6 +245,25 @@ fn phase_requires_exactly_the_origin_chain_and_forwards_only_brain_extensions() 
 }
 
 #[test]
+fn explicit_false_or_null_never_preserves_an_older_negotiation() {
+    let mut request =
+        json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
+    // Include the bare request, each partial prefix, and read coverage.
+    for prefix in 0..=CAPABILITIES.len() {
+        let mut old = request.clone();
+        assert!(take_panel(&mut old).is_ok() && query(&old).is_ok());
+        for value in [json!(false), Value::Null] {
+            let mut invalid = request.clone();
+            invalid["phase_contrast"] = value;
+            assert!(take_panel(&mut invalid).is_err(), "prefix {prefix}");
+        }
+        if let Some(&next) = CAPABILITIES.get(prefix) {
+            request[next] = json!(true);
+        }
+    }
+}
+
+#[test]
 fn ordinary_filters_reject_private_keys_even_in_otherwise_ignored_metadata() {
     // Unlike the private query, the ordinary filter accepts arbitrary
     // metadata here. Change just the key, keeping its value and nesting.
@@ -314,6 +333,31 @@ fn project(r: &Value, panel: Panel) -> Option<Value> {
 fn reject(r: &Value) {
     for panel in PANELS {
         assert!(project(r, panel).is_none(), "{panel:?}");
+    }
+}
+
+#[test]
+fn otherwise_valid_text_rows_reject_even_an_empty_phase_contrast() {
+    let original = row();
+    for panel in PANELS
+        .into_iter()
+        .chain([Panel::LiteralProbe, Panel::CapLevels])
+    {
+        assert_eq!(project(&original, panel), Some(json!({"rows":[original]})));
+        for phase in [
+            Value::Null,
+            json!([null, null, null, null]),
+            json!([
+                ["both_floor", "inner_floor"],
+                ["below", "outer_floor"],
+                ["under_two", "under_four"],
+                ["under_eight", "eight_up"]
+            ]),
+        ] {
+            let mut extra = original.clone();
+            extra["phase_contrast"] = phase;
+            assert!(project(&extra, panel).is_none(), "{panel:?}");
+        }
     }
 }
 
