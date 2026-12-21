@@ -86,7 +86,7 @@ def _snapshot(root, paths, wt, binary):
             plan=plan,
         ),
         sha(encode(code)),
-        exp.stamps(dict(binary=binary, evaluator=me, reader=driver)),
+        reader._stamps(plan, binary=binary, evaluator=me, reader=driver),
         stamps,
     )
 

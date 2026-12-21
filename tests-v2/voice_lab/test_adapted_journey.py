@@ -128,8 +128,12 @@ async def test_wt190_revalidates_binary_and_protocol_before_serving(bench, monke
     monkeypatch.setattr(driver, "PJ68", driver.REVISION)
     monkeypatch.setattr(driver, "REVISION", "e" * 40)
     with pytest.raises(Invalid, match="^fj_binary$"):
-        await driver.acquire(b.root, b.folder, *b.args)
+        await driver.acquire(b.root, b.folder, *b.args, pin=legacy)
     monkeypatch.setattr(driver, "PJ68_BINARY", driver.BINARY)
+    with monkeypatch.context() as m:
+        m.setattr(driver, "PJ68_PLAN", driver.PLAN)
+        with pytest.raises(Invalid, match="^wt190_plan$"):
+            await driver.acquire(b.root, b.folder, *b.args, pin=legacy)
     with pytest.raises(Invalid, match="^wt136_plan$"):
         await driver.acquire(b.root, b.folder, *b.args, pin=legacy)
     assert not b.reads and not b.folder.exists()
@@ -142,6 +146,40 @@ async def test_wt190_revalidates_binary_and_protocol_before_serving(bench, monke
     with pytest.raises(Invalid, match="^wt190_plan$"):
         driver.verified(b.root, b.folder, seal, *b.args)
     assert len(b.reads) == 1
+
+
+def test_wt191_rejects_missing_indirect_or_invalid_sources(bench, monkeypatch):
+    b = bench
+    folder = b.root / "protocol"
+    folder.mkdir()
+    link = folder / "indirect"
+    link.symlink_to(b.wt, target_is_directory=True)
+    for wt in (folder / "missing", b.binary, link, folder.relative_to(b.root)):
+        with pytest.raises(Invalid, match="^wt190_checkout$"):
+            driver._target(wt, b.binary)
+    source = run.ROOT / "ADAPTED_CAPTURE.md"
+    monkeypatch.setattr(driver, "PJ68", driver.REVISION)
+    monkeypatch.setattr(run, "ROOT", folder)
+    doc = folder / source.name
+    with pytest.raises(Invalid, match="^wt190_plan$"):
+        driver._target(b.wt, b.binary)
+    doc.symlink_to(source)
+    with pytest.raises(Invalid, match="^wt190_plan$"):
+        driver._target(b.wt, b.binary)
+    doc.unlink()
+    doc.mkdir()
+    with pytest.raises(Invalid, match="^wt190_plan$"):
+        driver._target(b.wt, b.binary)
+    doc.rmdir()
+    doc.write_bytes(source.read_bytes())
+    monkeypatch.setattr(
+        driver.src,
+        "target",
+        lambda *args: dict(test=driver.src.TEST, git=driver.PJ68, sha256="e" * 64),
+    )
+    with pytest.raises(Invalid, match="^wt136_target$"):
+        driver._target(b.wt, b.binary)
+    assert not b.reads and not b.folder.exists()
 
 
 @pytest.mark.asyncio

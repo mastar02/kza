@@ -93,14 +93,18 @@ def _location(root, folder):
 def _target(wt, binary):
     """Bind a single profile before starting the native client or any model."""
     require(
-        isinstance(wt, Path) and wt.is_absolute() and wt.resolve(strict=True) == wt,
+        isinstance(wt, Path)
+        and wt.is_absolute()
+        and wt.is_dir()
+        and wt.resolve(strict=True) == wt,
         "wt190_checkout",
     )
     revision = src.git(wt, "rev-parse", "HEAD")
     if revision == PJ68:
         document = run.ROOT / "ADAPTED_CAPTURE.md"
         require(
-            document == document.resolve(strict=True)
+            document.is_file()
+            and document == document.resolve(strict=True)
             and exp.digest(document) == PJ68_PLAN,
             "wt190_plan",
         )
@@ -116,6 +120,13 @@ def _target(wt, binary):
         "wt136_target",
     )
     return target, plan
+
+
+def _stamps(plan, **files):
+    files["protocol"] = run.ROOT / "ADAPTED_JOURNEY.md"
+    if plan == PJ68_PLAN:
+        files["capture"] = run.ROOT / "ADAPTED_CAPTURE.md"
+    return exp.stamps(files)
 
 
 def _freeze(root, wt, binary, engine, options):
@@ -135,7 +146,7 @@ def _freeze(root, wt, binary, engine, options):
         code=code,
         plan=plan,
     )
-    return cases, order, fixed, (stamps, exp.stamps({"binary": binary}))
+    return cases, order, fixed, (stamps, _stamps(plan, binary=binary))
 
 
 def _check(rows, calls, identity):

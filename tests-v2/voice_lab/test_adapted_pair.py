@@ -157,6 +157,9 @@ def test_wt190_only_pairs_same_native_and_order(trial, order):
     for other in ("lp134" + label, "pj67" + label, "pj68" if label else "pj68-reverse"):
         with pytest.raises(Invalid, match="^wt136_original$"):
             lab.build(trial.root, **dict(args, before=trial.specs[other]))
+    other = trial.acquire("base", "pj68" if label else "pj68-reverse")
+    with pytest.raises(Invalid, match="^wt136_origin$"):
+        lab.build(trial.root, **dict(args, after=other))
 
 
 @pytest.mark.parametrize("trial", ["pj68"], indirect=True)
@@ -166,6 +169,25 @@ def test_wt190_rechecks_producer_and_pair_protocol_separately(trial, monkeypatch
     )
     data = json.loads(lab.build(trial.root, **config))
     assert data["before"]["engine"] == "base" and data["after"]["engine"] == "wla1"
+
+    def mismatched(rows, calls, index):
+        index["journey"]["binary"].update(git=demo.QUIET_GIT, sha256=demo.QUIET_PIN)
+        index["preflight"] = sha(
+            encode({k: v for k, v in index.items() if k not in ("native", "preflight")})
+        )
+
+    for side, engine in (("before", "base"), ("after", "wla1")):
+        swapped = trial.acquire(engine, mutate=mismatched)
+        with pytest.raises(Invalid, match="^wt136_origin$"):
+            lab.build(trial.root, **{**config, side: swapped})
+    with monkeypatch.context() as patch:
+        patch.setattr(lab, "PJ68_BINARY", reader.BINARY)
+        with pytest.raises(Invalid, match="^wt190_source$"):
+            lab.build(trial.root, **config)
+    with monkeypatch.context() as patch:
+        patch.setitem(lab.pj.CANDIDATES, demo.PJ68_GIT, "e" * 64)
+        with pytest.raises(Invalid, match="^wt190_source$"):
+            lab.build(trial.root, **config)
     with monkeypatch.context() as patch:
         patch.setattr(lab, "PJ68_PLAN", reader.PLAN)
         with pytest.raises(Invalid, match="^wt190_source$"):
