@@ -201,13 +201,21 @@ fn a_drop_in_the_last_block_of_either_frame_can_still_meet_both_growth_bounds() 
         if lag == 17 {
             prior_vote(&mut p, 17);
         }
-        // For i=7 cross in W-16 itself. A crossing in W-17 would require
-        // block 4 >= CROSS and a final level above CROSS. The penultimate
-        // block is louder in magnitude, independent of the polarity.
-        p[24 - 17].0[0] = Q / 2.;
+        // For W-16, keep the first period of W-17 well below the
+        // overall growth limit. Isolate the bridge at the last period.
+        if lag == 16 {
+            p[24 - 17].0[0] = Q / 2.;
+        }
         p[24 - lag].0 = [Q / 2., -CROSS, 2. * CROSS, -CROSS];
         accept(p, lag == 17);
         p[24 - lag].0[3] = -CROSS.next_down();
+        reject(p);
+        // Isolate the growth bound while both last periods clear the bridge.
+        let start = 1.25 * Q;
+        let last = 1.5 * start;
+        p[24 - lag].0 = [start, -CROSS, 2. * CROSS, -last];
+        accept(p, lag == 17);
+        p[24 - lag].0[3] = -last.next_down();
         reject(p);
     }
 }
@@ -263,7 +271,8 @@ fn every_background_frame_rms_sets_both_contrast_bounds() {
     for i in 0..7 {
         let mut p = with_margin();
         p[..7].fill(([Q; 4], 0.1));
-        p[i] = ([0.004; 4], 0.1);
+        p[i] = ([0.; 4], 0.1);
+        p[i].0[i % 4] = -0.008; // 80 ms RMS .004, peak .008, mean magnitude .002.
         // Isolate 3x at W-14 and 1.5x at the crossing's last block.
         for (lag, factor) in [(14, 3.), (16, 1.5)] {
             let mut trial = p;

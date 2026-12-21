@@ -16,7 +16,7 @@ const _: () = {
 #[derive(Clone, Copy)]
 enum Signal {
     Live([i16; 4]),
-    Bipolar,
+    Bipolar([i16; 4]),
     PeerOnly,
 }
 
@@ -45,8 +45,8 @@ impl CaptureSource for Periods {
 
 fn levels(end: usize, signal: Signal) -> Vec<[i16; 2]> {
     let edge = match signal {
-        Signal::Live(levels) => levels,
-        Signal::Bipolar | Signal::PeerOnly => RISE,
+        Signal::Live(levels) | Signal::Bipolar(levels) => levels,
+        Signal::PeerOnly => RISE,
     };
     (0..(end + 4) * 4)
         .map(|period| {
@@ -111,7 +111,7 @@ fn totals(stats: ChannelComparison, active: usize, pairs: &[[i16; 2]], start: us
 async fn delivered(active: usize, frames: usize, signal: Signal, enabled: bool) -> usize {
     let end = BASE + frames;
     let periods = levels(end, signal);
-    let bipolar = matches!(signal, Signal::Bipolar);
+    let bipolar = matches!(signal, Signal::Bipolar(_));
     let (_, service) = services();
     let mut plain = subscribe(&service, false).await;
     let mut review = subscribe(&service, true).await;
@@ -261,7 +261,15 @@ async fn flat_step_detached_rise_opt_out_and_pair_budget_keep_fifteen() {
 async fn only_the_live_rms_edge_counts_even_when_its_mean_is_zero() {
     tokio::time::timeout(Duration::from_secs(5), async {
         for active in [0, 1] {
-            assert_eq!(delivered(active, 47, Signal::Bipolar, true).await, 50);
+            let edge = Signal::Bipolar(RISE);
+            assert_eq!(delivered(active, 47, edge, true).await, 50);
+            assert_eq!(delivered(active, 47, edge, false).await, 47);
+            for levels in [[230; 4], [200, 225, 275, 299]] {
+                assert_eq!(
+                    delivered(active, 47, Signal::Bipolar(levels), true).await,
+                    47
+                );
+            }
             assert_eq!(delivered(active, 47, Signal::PeerOnly, true).await, 47);
         }
     })
