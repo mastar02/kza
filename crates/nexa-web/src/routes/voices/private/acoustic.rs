@@ -49,6 +49,23 @@ struct ReadCoverage<'a> {
     third: &'a str,
 }
 
+// Neutral, other neutral, peak and HP100, each in before/after order.
+type PhaseContrast<'a> = [Option<[&'a str; 2]>; 4];
+
+fn phase_label(label: &str) -> bool {
+    matches!(
+        label,
+        "both_floor"
+            | "inner_floor"
+            | "outer_floor"
+            | "below"
+            | "under_two"
+            | "under_four"
+            | "under_eight"
+            | "eight_up"
+    )
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Row<'a> {
@@ -69,6 +86,8 @@ struct Row<'a> {
     command_origin: Option<&'a str>,
     #[serde(borrow, skip_serializing_if = "Option::is_none")]
     read_coverage: Option<ReadCoverage<'a>>,
+    #[serde(borrow, skip_serializing_if = "Option::is_none")]
+    phase_contrast: Option<PhaseContrast<'a>>,
 }
 
 impl Row<'_> {
@@ -79,9 +98,30 @@ impl Row<'_> {
             (Panel::ReadCoverage, Some(Value::Object(_)), Some(read)) => [read.second, read.third]
                 .into_iter()
                 .all(|state| matches!(state, "pending" | "done" | "unavailable")),
-            (Panel::AcousticOnly | Panel::CommandOrigin, None, None) => true,
+            (Panel::AcousticOnly | Panel::CommandOrigin | Panel::PhaseContrast, None, None) => true,
             _ => false,
         }
+    }
+
+    fn phase_valid(&self, raw: &Value, panel: Panel) -> bool {
+        let Some(phase) = &self.phase_contrast else {
+            return panel != Panel::PhaseContrast && raw.get("phase_contrast").is_none();
+        };
+        if panel != Panel::PhaseContrast {
+            return false;
+        }
+        // Measurements can be absent even with voice evidence. Only a
+        // sustained neutral reference can anchor any of the other pairs.
+        if phase[0].is_none() {
+            return phase.iter().all(Option::is_none);
+        }
+        self.trial_coverage[0].trial_signal == "sustained"
+            && phase.iter().zip(&self.trial_coverage).all(|(pair, trial)| {
+                pair.is_none_or(|labels| {
+                    matches!(trial.trial_signal, "quiet" | "brief" | "sustained")
+                        && labels.into_iter().all(phase_label)
+                })
+            })
     }
 
     // Origin is a stored delivery class. Neither trial availability nor
@@ -139,6 +179,7 @@ pub(super) fn page(raw: &Value, mut cursor: PageCursor<'_>, panel: Panel) -> Res
             || raw[i].get("command_origin").is_some() != with_origin
             || !row.origin_valid(with_origin)
             || !row.coverage_valid(&raw[i], panel)
+            || !row.phase_valid(&raw[i], panel)
             || !raw[i]["trial_coverage"]
                 .as_array()
                 .is_some_and(|trials| trials.iter().all(Value::is_object))
