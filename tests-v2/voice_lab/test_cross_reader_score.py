@@ -225,6 +225,8 @@ def test_initial_exact_tokens_and_typed_proposal_are_distinct(panel):
     b, readers = cell["baseline"], cell["reviewers"]
     assert b["exact"] == b["named_values"] == b["named_values_full"] == 2
     assert b["named_values_full_closed"] == 2
+    assert b["read"] == b["initial_nexa"] == b["accepted_named_proposal_closed"] == 2
+    assert b["initial_nexa_without_address"] == 0
     assert readers["ctces"]["tokens"] == b
     assert readers["rnnte"]["proposal"] == b
     assert readers["rnnte"]["tokens"]["exact"] == 0
@@ -245,6 +247,8 @@ def test_veto_rival_and_lost_negation_are_never_granted_credit(panel):
     b = cell["baseline"]
     assert b["accepted_named_proposal"] == b["veto_required"] == 3
     assert b["rival_to_nexa"] == b["named_without_address"] == 2
+    assert b["read"] == b["initial_nexa"] == b["accepted_named_proposal_closed"] == 3
+    assert b["initial_nexa_without_address"] == 2
     assert (
         b["accepted_named_proposal_partial"]
         == b["accepted_named_proposal_on_rival"]
@@ -255,7 +259,15 @@ def test_veto_rival_and_lost_negation_are_never_granted_credit(panel):
     reviewed = cell["reviewers"]["ctces"]
     assert reviewed["initial"]["accepted_named_proposal_lost_marker"] == 1
     assert reviewed["proposal"]["accepted_named_proposal_lost_marker"] == 0
-    assert reviewed["tokens"]["veto_required"] == 1
+    retained = reviewed["tokens"]
+    assert retained["veto_required"] == retained["accepted_named_proposal_closed"] == 1
+    assert (
+        retained["read"]
+        == retained["initial_nexa"]
+        == retained["initial_nexa_without_address"]
+        == 1
+    )
+    assert reviewed["proposal"] == retained
     rival = groups["missed/control/other_name"]["forward"]
     assert rival["short"]["base"]["reviewers"]["ctces"]["proposal"]["partial"] == 1
     assert rival["pause"]["base"]["baseline"]["accepted_named_proposal_closed"] == 0
@@ -354,3 +366,78 @@ def test_identical_negatives_are_not_a_proposal():
     assert not row["accepted"] and not row["proposal"]
     masks = lab._masks({"x": NEG}, {key(NEG): row}, {"x": _item(NEG)}, {key(NEG): row})
     assert masks == dict(initial={"x"}, tokens={"x"}, proposal=set())
+
+
+@pytest.mark.parametrize("direction", ["swap", "forward", "reverse"])
+def test_reject_wrong_order_even_with_identical_items(fixture, direction):
+    _, pcm, _, _, receipts, original, alternate = fixture
+    readings = deepcopy(original)
+    # Truncated on every crop in both passes. Dict equality hides the change.
+    forward, reverse = readings["q17"]
+    if direction == "swap":
+        readings["q17"] = (reverse, forward)
+    else:
+        column = forward if direction == "forward" else reverse
+        first, second, *rest = column.items()
+        column.clear()
+        column.update((second, first, *rest))
+    assert readings == original
+    with pytest.raises(Invalid, match="^cr187_order$"):
+        lab._validate(pcm, readings, alternate, receipts)
+
+
+def test_same_text_token_count_drift_is_per_position(fixture):
+    slots, pcm, layout, tapes, receipts, original, alternate = fixture
+    readings = deepcopy(original)
+    crop = layout[NEAR]["native"]["key"]
+    for col, count in zip(readings["q17"], (6, 7), strict=True):
+        col[crop].update(status="ok", tokens=count)
+    g = lab.report(slots, pcm, layout, tapes, receipts, readings, alternate)["groups"][
+        "off_literal"
+    ]
+    for view, n in (("native", 1), ("short", 0), ("pause", 2)):
+        assert g["views"][view]["reviewer_item_changed"]["q17"] == n
+        assert g["views"][view]["ct2_text_changed"]["base"] == 0
+        for order in lab.ORDERS:
+            reviewer = g[order][view]["base"]["reviewers"]["q17"]
+            assert reviewer["tokens"]["read"] == n
+
+
+def test_proposal_requires_reviewer_initial_even_when_both_receipts_are_named():
+    a, b = _receipt(PREAMBLE), _receipt(OFF)
+    assert lab.typed.same(a, b)
+    # A named router receipt does not locate the name in CT2's text.
+    assert lab._masks(
+        {"k": PREAMBLE}, {key(PREAMBLE): a}, {"k": _item(OFF)}, {key(OFF): b}
+    ) == dict(initial={"k"}, tokens=set(), proposal={"k"})
+    assert lab._masks(
+        {"k": OFF}, {key(OFF): b}, {"k": _item(PREAMBLE)}, {key(PREAMBLE): a}
+    ) == dict(initial=set(), tokens=set(), proposal=set())
+
+
+@pytest.mark.parametrize("side", ["ct2", "reviewer"])
+@pytest.mark.parametrize("field", ["accepted", "proposal"])
+def test_unilateral_gate_loss_fails_validation_and_cannot_match(side, field):
+    a, b = _receipt(OFF), _receipt(SAME)
+    changed = a if side == "ct2" else b
+    changed[field] = False
+    # FT58 rejects this inconsistent command before scoring. Also exercise
+    # the mask directly to isolate its veto, including identical typed facts.
+    with pytest.raises(Invalid, match="^ft58i_class$"):
+        lab.observer.route._receipt(changed["key"], changed)
+    assert lab._masks(
+        {"x": OFF}, {key(OFF): a}, {"x": _item(SAME)}, {key(SAME): b}
+    ) == dict(initial={"x"}, tokens={"x"}, proposal=set())
+
+
+@pytest.mark.parametrize(
+    "function,reason", [("_validate", "cr187_input"), ("_score", "cr187_score")]
+)
+def test_diagnostic_stage_is_closed(fixture, monkeypatch, function, reason):
+    def fail(*args):
+        raise KeyError("invented private detail")
+
+    monkeypatch.setattr(lab, function, fail)
+    with pytest.raises(Invalid, match=f"^{reason}$") as caught:
+        lab.report(*fixture)
+    assert caught.value.__suppress_context__ and caught.value.__cause__ is None
