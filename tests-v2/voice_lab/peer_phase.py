@@ -323,12 +323,14 @@ def _bind_quiet(base, baseline):
         )
     else:
         require(children in ({tickets}, {tickets, tests / "rise.rs"}), "hf6_raw")
-    # _bind_capped requires a complete matching inventory for either layout.
+    # _bind_capped requires a complete matching inventory for each layout.
     for path in (module, parent, *sorted(children)):
         baseline[path.relative_to(exp.ROOT).as_posix()] = _raw_pin(path)
 
 
 def _bind_joint(base, baseline):
+    # Bind three arbiter test parents and the two branches below them.
+    # Other siblings under arbiter/tests are outside this inventory.
     tests = base / "arbiter/tests"
     closing, trigger = tests / "closing_frame", tests / "trigger_phase"
     origin = trigger / "origin"
@@ -409,12 +411,16 @@ def _bind_capped(base, baseline, after_cut, *, hf65):
 
 
 def _source():
+    base = exp.ROOT / "crates/nexa-audiod/src"
+    # HF5 already reads files under crates, and the raw pins below read
+    # runtime children before the handoff check. Reject redirects first.
+    for folder in (base.parent.parent, base.parent, base, base / "runtime"):
+        require(not folder.is_symlink(), "hf6_raw")
     source = hf._source()
     require(
         exp.digest(exp.LAB / "PEER_PHASE.md") == PROTOCOL and ev.TAIL == 256,
         "hf6_protocol",
     )
-    base = exp.ROOT / "crates/nexa-audiod/src"
     paths = [
         base / n
         for n in (

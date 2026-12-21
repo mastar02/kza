@@ -1551,6 +1551,108 @@ def test_hf160_cannot_inherit_an_orphan_joint_branch(monkeypatch, name):
         study._source()
 
 
+def test_hf168_rejects_missing_linked_dangling_or_edited_leaves(scoped_tree, tmp_path):
+    # Exercise the actual directory listings and pin checks for all 19 files,
+    # including late_window (quiet_context) and the three arbiter test parents.
+    for name in JOINT:
+        path = tmp_path / _key(name)
+        saved = path.rename(tmp_path / "saved")
+        with pytest.raises(Invalid, match="^hf6_raw$"):
+            study._source()
+        for target in (saved, tmp_path / "absent"):
+            path.symlink_to(target)
+            assert path.is_symlink() and path.exists() == (target == saved)
+            with pytest.raises(Invalid, match="^hf6_raw$"):
+                study._source()
+            path.unlink()
+        path.write_bytes(saved.read_bytes() + b"\n")
+        with pytest.raises(Invalid, match="^hf6_raw$"):
+            study._source()
+        saved.replace(path)
+        assert study._source()["hf6"] == scoped_tree
+
+
+@pytest.mark.parametrize("name", NEW_ROOTS)
+def test_hf160_absent_branches_reject_even_dangling_links(
+    scoped_tree, tmp_path, monkeypatch, name
+):
+    path = tmp_path / _key(name)
+    directory = path.is_dir()
+    saved = path.rename(tmp_path / "saved")
+    _view(monkeypatch, BEFORE_HF168)
+    prior = study._source()["hf6"]
+    assert _full_signature(prior) == GIT_INVENTORIES[HF160]
+    for target in (saved, tmp_path / "absent"):
+        path.symlink_to(target, target_is_directory=directory)
+        # Prove that the simulated omission doesn't swallow the actual link.
+        assert path.is_symlink() and path in path.parent.iterdir()
+        assert path.exists() == (target == saved)
+        with pytest.raises(Invalid, match="^hf6_raw$"):
+            study._source()
+        path.unlink()
+        assert study._source()["hf6"] == prior
+
+
+@pytest.mark.parametrize("ref,overlay", [(HF160, BEFORE_HF168), (HF168, {})])
+def test_joint_ancestors_cannot_redirect_source_reads(
+    scoped_tree, tmp_path, monkeypatch, ref, overlay
+):
+    _view(monkeypatch, overlay)
+    before = study._source()["hf6"]
+    assert _full_signature(before) == GIT_INVENTORIES[ref]
+    base = tmp_path / NATIVE
+    digest = study.exp.digest
+    reads = []
+
+    def observe(path):
+        reads.append(path)
+        return digest(path)
+
+    def observe_hf5():
+        # Record the runner path that HF5 would digest, without opening it.
+        reads.append(base.parent / "tests/voice_lab.rs")
+        return {}
+
+    monkeypatch.setattr(study.exp, "digest", observe)
+    monkeypatch.setattr(hf, "_source", observe_hf5)
+    common = ("runtime", *QUIET_DIRS, "arbiter", "arbiter/tests", CLOSING, TRIGGER)
+    branches = (
+        common
+        if ref == HF160
+        else (*common, *(n for n in JOINT_DIRS if n not in common))
+    )
+    for folder in (
+        base.parent.parent,
+        base.parent,
+        base,
+        *(base / n for n in branches),
+    ):
+        saved = folder.rename(tmp_path / "saved")
+        for target in (saved, tmp_path / "absent"):
+            folder.symlink_to(target, target_is_directory=True)
+            reads.clear()
+            with pytest.raises(Invalid, match="^hf6_raw$"):
+                study._source()
+            assert not any(path.is_relative_to(folder) for path in reads), folder
+            if folder == base / "runtime":
+                # Exercise both guards independently of the earlier rejection.
+                for bind in (study._bind_handoff, study._bind_quiet):
+                    with pytest.raises(Invalid, match="^hf6_raw$"):
+                        bind(base, before.copy())
+            folder.unlink()
+        saved.rename(folder)
+        assert study._source()["hf6"] == before
+
+
+def test_joint_allows_unrelated_arbiter_test_siblings(scoped_tree, tmp_path):
+    # Only the selected test parents and their branches belong to this pin.
+    tests = tmp_path / _key("arbiter/tests")
+    (tests / "arrival.rs").write_bytes(b"mod multipeer;")
+    (tests / "arrival").mkdir()
+    (tests / "arrival/multipeer.rs").touch()
+    assert study._source()["hf6"] == scoped_tree
+
+
 def test_joint_scope_closes_each_directory_and_rejects_inversions(
     scoped_tree, tmp_path
 ):
