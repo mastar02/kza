@@ -5,7 +5,7 @@ from dataclasses import replace
 import os
 from pathlib import Path
 import sys
-from types import SimpleNamespace as Obj
+from types import MethodType, SimpleNamespace as Obj
 
 import numpy as np
 import pytest
@@ -85,6 +85,29 @@ def test_exact_offline_open(package, monkeypatch, compute):
     assert model.model.device_index == [0] and model.model.compute_type == compute
 
 
+def test_offline_source_guard_can_veto_a_valid_directory(package, monkeypatch):
+    path, events, _ = package
+    offline, _ = lab._context(loading=False)
+    directory = lab._directory
+    checks = []
+
+    def checked(p):
+        identity = directory(p)
+        checks.append(("directory", p))
+        return identity
+
+    def deny(source):
+        checks.append(("offline", source))
+        raise Invalid("synthetic canary")
+
+    monkeypatch.setattr(lab, "_directory", checked)
+    monkeypatch.setattr(offline, "reject_remote_source", deny)
+    with pytest.raises(Invalid, match="^cr195_open$"):
+        lab.open_model(path, TYPES[0])
+    assert checks == [("directory", path), ("offline", str(path))]
+    assert not events
+
+
 @pytest.mark.parametrize(
     "kind", ["string", "relative", "missing", "file", "alias", "parent", "dots"]
 )
@@ -137,6 +160,7 @@ def test_fail_closed_throughout_open(package, monkeypatch, kind, capsys):
     module.WhisperModel = bad
     with pytest.raises(Invalid, match="^cr195_open$") as failed:
         lab.open_model(path, TYPES[0])
+    assert failed.value.__context__ is None and failed.value.__cause__ is None
     assert failed.value.__suppress_context__ and len(events) == int(
         kind not in {"imported_online", "asset"}
     )
@@ -182,6 +206,21 @@ def test_worker_and_timing_agree_exactly_with_dt1_a_under_inert_engines(
         assert without is False and options == OPTIONS
         assert (row["worker_ms"], row["cpu_ns"], row["wall_ns"]) == (5, 100, 10_000_000)
     assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("text", ["  ", np.str_("  uno  ")])
+def test_worker_acceptance_and_aggregation_remain_identical_to_a(text):
+    pcm = _pcm(np.ones(100, dtype="<f4"))
+    model, reference = _cpu(), Model()
+    # Only the aggregate is subject to the wire bounds on logprob and silence.
+    model.segments = reference.segments = lambda _: [
+        _segment(text, prob=0.25, silence=1.25),
+        _segment("  ", prob=-0.5, silence=0.25),
+    ]
+    (row,) = lab.read(model, pcm, "forward", TYPES[0])
+    (expected,) = lab.reads.read(reference, pcm, "forward")
+    for field in ("text", "compression_ratio", "avg_logprob", "no_speech_prob"):
+        assert row[field] == expected[field]
 
 
 @pytest.mark.parametrize("compute", [None, True, "float16", "int8", "INT8_FLOAT32"])
@@ -270,7 +309,13 @@ def test_missing_or_changed_worker_contract_aborts(monkeypatch, what):
     elif what == "timestamps":
         model.info.transcription_options.without_timestamps = True
     elif what == "defaults":
-        model.transcribe = lambda x, without_timestamps=True: None
+
+        def default_on(self, audio, *, without_timestamps=True, **kwargs):
+            return Model.transcribe(
+                self, audio, without_timestamps=without_timestamps, **kwargs
+            )
+
+        model.transcribe = MethodType(default_on, model)
     elif what == "offline":
         monkeypatch.setenv("HF_HUB_OFFLINE", "0")
     with pytest.raises(Invalid, match="^cr195_read$"):
@@ -278,6 +323,110 @@ def test_missing_or_changed_worker_contract_aborts(monkeypatch, what):
     assert len(model.calls) == int(
         what in {"twice", "wrong_id", "language", "timestamps"}
     )
+
+
+@pytest.mark.parametrize(
+    "kind", ["foreign", "unbound", "replaced_during_call", "rebound"]
+)
+def test_transcribe_must_belong_to_the_validated_cpu_model(monkeypatch, kind):
+    model, other = _cpu(), _cpu()
+    slot = lab.factor._worker()
+    invoke = slot.transcribe_blocking
+
+    def unbound(audio, *, without_timestamps=False, **kwargs):
+        return other.transcribe(audio, without_timestamps=without_timestamps, **kwargs)
+
+    def swap(*args):
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                model,
+                "transcribe",
+                MethodType(unbound, model) if kind == "rebound" else other.transcribe,
+            )
+            return invoke(*args)
+
+    if kind in ("replaced_during_call", "rebound"):
+        monkeypatch.setattr(slot, "transcribe_blocking", swap)
+    else:
+        model.transcribe = other.transcribe if kind == "foreign" else unbound
+    with pytest.raises(Invalid, match="^cr195_read$"):
+        lab.read(model, _pcm(np.zeros(3, dtype="<f4")), "forward", TYPES[0])
+    assert not model.calls and not other.calls
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "copy_retry",
+        "options_retry",
+        "arity_retry",
+        "duplicate",
+        "raise",
+        "language",
+        "timestamps",
+        "lazy",
+        "score",
+        "text",
+        "unconsumed",
+        "replaced_by_empty",
+    ],
+)
+def test_worker_cannot_hide_failed_or_repeated_calls(monkeypatch, fault, capsys):
+    slot = lab.factor._worker()
+    invoke = slot.transcribe_blocking
+    model = _cpu()
+
+    def fail(_):
+        raise Invalid("synthetic canary")
+
+    def lazy(x):
+        yield _segment()
+        fail(x)
+
+    if fault == "raise":
+        model.segments = fail
+    elif fault == "lazy":
+        model.segments = lazy
+    elif fault == "score":
+        model.segments = lambda _: [_segment(prob=float("nan"))]
+    elif fault == "text":
+        model.segments = lambda _: [_segment(text=None)]
+    elif fault == "language":
+        model.info.language = "en"
+    elif fault == "timestamps":
+        model.info.transcription_options.without_timestamps = True
+
+    def swallow(proxy, x, opts, model_id):
+        fallback = slot.Transcription("", 0.0, 0.0, 1.0, 0, model_id)
+        if fault == "unconsumed":
+            proxy.transcribe(x, **OPTIONS)
+            return fallback
+        if fault == "replaced_by_empty":
+            model.segments = lambda _: [_segment()]
+            invoke(proxy, x, opts, model_id)
+            return fallback
+        if fault == "duplicate":
+            fallback = invoke(proxy, x, opts, model_id)
+        try:
+            if fault == "arity_retry":
+                proxy.transcribe()
+            else:
+                audio = x.copy() if fault == "copy_retry" else x
+                attempt = (
+                    replace(opts, beam_size=1) if fault == "options_retry" else opts
+                )
+                invoke(proxy, audio, attempt, model_id)
+        except (Invalid, TypeError, ValueError, AttributeError):
+            if fault.endswith("_retry"):
+                return invoke(proxy, x, opts, model_id)
+            return fallback
+        pytest.fail("expected the worker to intercept a rejected call")
+
+    monkeypatch.setattr(slot, "transcribe_blocking", swallow)
+    with pytest.raises(Invalid, match="^cr195_read$"):
+        lab.read(model, _pcm(np.zeros(3, dtype="<f4")), "forward", TYPES[0])
+    assert len(model.calls) == int(not fault.endswith("_retry"))
+    assert capsys.readouterr() == ("", "")
 
 
 @pytest.mark.parametrize(
@@ -334,6 +483,7 @@ def test_lazy_last_signal_cannot_change_the_run(what, monkeypatch, capsys):
     model.segments = stream
     with pytest.raises(Invalid, match="^cr195_read$") as err:
         lab.read(model, pcm, "forward", TYPES[0])
+    assert err.value.__context__ is None and err.value.__cause__ is None
     assert err.value.__suppress_context__ and len(model.calls) == 2
     assert capsys.readouterr() == ("", "")
 
