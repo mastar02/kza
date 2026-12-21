@@ -100,10 +100,39 @@ def _inventory(root, suite):
     return slots, events, activity
 
 
-def _case(slot, event, activity):
+def _missing(suite, i, marks):
+    # VD54 loses the whole entry. VD86 retains the failed mix and its
+    # assigned profile even though no PCM or observation was produced.
+    if suite == "vd54":
+        return marks is None
+    if suite != "vd86" or type(marks) is not dict:
+        return False
+    fields = (
+        "samples",
+        "onset",
+        "end",
+        "active_onset",
+        "active_end",
+        "sha256",
+        "pcm_sha256",
+    )
+    return (
+        type(marks.get("slot")) is int
+        and marks["slot"] == i
+        and marks.get("status")
+        in (
+            "native_unavailable",
+            "background_unavailable",
+            *ft97.fresh.audio.synth.mixer.MIX_FAILURES,
+        )
+        and all(k in marks and marks[k] is None for k in fields)
+    )
+
+
+def _case(suite, i, slot, event, activity):
     _, pcm, marks = slot
     if pcm is None:
-        require(event is activity is marks is None, "cr192_hole")
+        require(event is activity is None and _missing(suite, i, marks), "cr192_hole")
         return None
     voice._validate(pcm)
     scores = tuple(v for v, _ in activity["activity"])
@@ -118,13 +147,15 @@ def _case(slot, event, activity):
 
 
 def single(suite, slots, events, activity):
-    views = [_case(*row) for row in zip(slots, events, activity, strict=True)]
+    views = [
+        _case(suite, i, *row)
+        for i, row in enumerate(zip(slots, events, activity, strict=True))
+    ]
     trials, holes = [], []
     for i, (slot, event, cuts) in enumerate(zip(slots, events, views, strict=True)):
         case, _, marks = slot
         groups = tuple(ft97._groups(suite, i, slot))
         if cuts is None:
-            require(suite == "vd54", "cr192_missing")
             holes.append(groups)
             continue
         require(type(event["clips"]) is list, "cr192_event")
