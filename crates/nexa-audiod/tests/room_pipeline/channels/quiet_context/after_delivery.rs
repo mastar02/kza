@@ -176,8 +176,7 @@ async fn both_independent_primaries_keep_their_fresh_history_after_delivery() {
 // LP179. Stop at the secondary's actual endpoint (frame 57). In particular,
 // neither synthetic_candidate's three trailing frames nor W0 precede a near wake.
 struct HeldVerifier {
-    entered: Arc<Notify>,
-    release: std::sync::mpsc::Receiver<()>,
+    hold: Option<(Arc<Notify>, std::sync::mpsc::Receiver<()>)>,
     check: ExtraVerifier,
 }
 
@@ -187,10 +186,12 @@ impl ShadowStt for HeldVerifier {
     }
 
     fn transcribe(&mut self, samples: &[f32]) -> Result<String, AudioError> {
-        self.entered.notify_one();
-        self.release
-            .recv_timeout(Duration::from_secs(4))
-            .map_err(|_| AudioError::Unavailable)?;
+        if let Some((entered, release)) = self.hold.take() {
+            entered.notify_one();
+            release
+                .recv_timeout(Duration::from_secs(4))
+                .map_err(|_| AudioError::Unavailable)?;
+        }
         self.check.transcribe(samples)
     }
 }
@@ -278,8 +279,12 @@ async fn near(timing: Timing, since_secondary: usize) -> usize {
     let superseded = Arc::new(Notify::new());
     let reporter = tracing_subscriber::registry().with(Superseded(superseded.clone()));
     let verifier = HeldVerifier {
-        entered: entered.clone(),
-        release,
+        // The paused-clock matrix needs only a published receipt. Reserve the
+        // blocking handshake for the real-time before/after-claim comparison.
+        hold: match timing {
+            Timing::Spent { .. } => None,
+            Timing::BeforeClaim | Timing::AfterClaim => Some((entered.clone(), release)),
+        },
         check: ExtraVerifier(calls.clone()),
     };
     let worker = tokio::spawn(
@@ -302,11 +307,9 @@ async fn near(timing: Timing, since_secondary: usize) -> usize {
     for (n, x) in [(24, 0.001), (10, 0.04), (1, 0.3), (14, 0.04), (8, 0.001)] {
         frames(&tx, n, x).await;
     }
-    entered.notified().await;
     let mut ids = Vec::new();
     let mut fresh = 0;
     if let Timing::Spent { gap } = timing {
-        allow.send(()).unwrap();
         ids.push(checked_receipt(stream.next().await.unwrap().unwrap()));
         let mut first = vec![0.0008; gap];
         first.push(0.75);
@@ -321,6 +324,8 @@ async fn near(timing: Timing, since_secondary: usize) -> usize {
         check_primary(&clip, &first, 0);
         ids.push(clip.utterance_id);
         fresh = first.len();
+    } else {
+        entered.notified().await;
     }
 
     // The next primary has a full new ring with a W-16 rise. Count every
@@ -386,6 +391,7 @@ async fn near(timing: Timing, since_secondary: usize) -> usize {
 async fn lp179_the_open_primary_supersedes_the_verifier_before_it_can_issue_a_receipt() {
     tokio::time::timeout(Duration::from_secs(10), async {
         assert_eq!(near(Timing::BeforeClaim, 59).await, 15);
+        assert_eq!(near(Timing::BeforeClaim, 60).await, 18);
         assert_eq!(near(Timing::AfterClaim, 59).await, 18);
     })
     .await
