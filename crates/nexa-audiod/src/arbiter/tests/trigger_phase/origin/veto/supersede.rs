@@ -176,3 +176,15 @@ fn a_third_room_supersedes_standby_without_borrowing_an_indirect_cut() {
     // Even a delayed copy cannot renew evidence at the original deadline.
     assert_eq!(replacement(true, 4960, 5461), (true, false, false));
 }
+
+#[test]
+fn a_direct_cut_survives_replacement_one_ms_after_the_blocker_retires() {
+    // C's W0 is precisely A's complete frame #62, from 4880 to 4960.
+    // B ended at 2960, so B cannot be an acoustic bridge to C.
+    // Move C's decision across A's rejection, keeping both claims inside
+    // the original reserve deadline. A's own cut must accompany its voice.
+    let before = replacement(true, 4960, 5050);
+    let after = replacement(true, 4960, 5052);
+    assert_eq!(before, (false, true, true));
+    assert_eq!(after, before, "lost a direct veto on the same queued frame");
+}
