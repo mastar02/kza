@@ -91,6 +91,7 @@ def measure(watch, channel, allowed, *, now=time.monotonic_ns, wait=time.sleep):
     )
     aligned = {r: voice.Alignment() for r in meter.ROOMS}
     blocks = {r: _Blocks() for r in meter.ROOMS}
+    result = None
     n = 0
 
     def accept(levels):
@@ -117,7 +118,16 @@ def measure(watch, channel, allowed, *, now=time.monotonic_ns, wait=time.sleep):
         )
         study._require(allowed() is True)
         return result
+    except ValueError:
+        failure = ValueError("room_energy_invalid")
+    except OSError:
+        failure = OSError("room_energy_transport")
+    except Exception:
+        failure = RuntimeError("room_energy_unavailable")
     finally:
+        # The last permission check can revoke an already computed report.
+        # Drop it even from locals reachable through an exception traceback.
+        del result
         for v in aligned.values():
             v.abort()
         for b in blocks.values():
@@ -125,3 +135,4 @@ def measure(watch, channel, allowed, *, now=time.monotonic_ns, wait=time.sleep):
         aligned.clear()
         blocks.clear()
         del accept
+    raise failure
