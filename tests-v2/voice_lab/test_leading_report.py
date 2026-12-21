@@ -2,6 +2,8 @@
 
 from copy import deepcopy
 import os
+import runpy
+import sys
 
 import pytest
 
@@ -17,9 +19,11 @@ trial, lab = images.trial, wire.lab
 
 
 @pytest.fixture
-def plan(monkeypatch, trial, lab):
+def plan(monkeypatch, trial, lab, request):
     t = trial
-    suite, slots, pcm, layout, tapes, receipts = scores._bank(monkeypatch)
+    suite, slots, pcm, layout, tapes, receipts = scores._bank(
+        monkeypatch, getattr(request, "param", "vd54")
+    )
     t.suite = suite
     t.parts = (slots, pcm, layout)
     t.worker = lab
@@ -155,7 +159,14 @@ def test_foreign_preflight_cannot_load_a_model(plan, fault):
     if fault == "stored":
         t.geometry.write_bytes(b"{}")
         pin = sha(b"{}")
-    with pytest.raises(Invalid, match=r"cv163(r_index|s_wave|r_identity|r_manifest)"):
+    why = {
+        "wave": "cv163s_wave",
+        "role": "cv163r_identity",
+        "scope": "cv163r_manifest",
+        "stored": "cv163r_manifest",
+        "position": "cv163r_manifest",
+    }.get(fault, "cv163r_index")
+    with pytest.raises(Invalid, match=f"^{why}$"):
         run.run(*t.read, pin, "forward", "base")
     assert not t.calls and not t.file("forward", "base").exists()
 
@@ -203,7 +214,15 @@ def test_six_exact_authentic_readings_required_before_router(sealed, fault):
         raw = encode(doc)
         path.write_bytes(raw)
         t.tapes[-1] = sha(raw)
-    with pytest.raises(Invalid):
+    why = {
+        "empty": "wt102u_count",
+        "partial": "wt102u_count",
+        "old": "wt102u_duplicate",
+        "misordered": "ac7_seal",
+        "rows": "wt102_row",
+        "telemetry": "wt102r_telemetry",
+    }.get(fault, "cv163r_binding")
+    with pytest.raises(Invalid, match=f"^{why}$"):
         report.run(*t.compare, t.pin, t.tapes)
     assert not t.worker.calls and not t.result.exists()
 
@@ -259,7 +278,17 @@ def test_drift_during_evaluation_leaves_no_report(sealed, fault, monkeypatch):
         return doc
 
     monkeypatch.setattr(run.observer, "report", altered)
-    with pytest.raises(Invalid):
+    why = {
+        "wave": "cv163s_wave",
+        "label": "cv163r_drift",
+        "layout": "cv163s_crop",
+        "counts": "cv163u_totals",
+        "tape": "wt102_count",
+        "root": "cv163r_drift",
+        "geometry": "ac7_seal",
+        "telemetry": "ac7_seal",
+    }.get(fault, "cv163u_drift")
+    with pytest.raises(Invalid, match=f"^{why}$"):
         report.run(*t.compare, t.pin, t.tapes)
     assert t.worker.calls and not t.result.exists()
 
@@ -289,7 +318,13 @@ def test_drift_or_invalid_policy_never_publishes_a_tape(plan, monkeypatch, fault
         t.metadata["ft97"] = "0" * 64
     if fault == "bad_source":
         monkeypatch.setitem(run.read.FLAGS, "independent_validation", True)
-    with pytest.raises(Invalid):
+    why = {
+        "pre": "cv163r_identity",
+        "stage": "ac7_seal",
+        "bad_frames": "cv163r_index",
+        "bad_source": "cv163r_source",
+    }.get(fault, "cv163r_drift")
+    with pytest.raises(Invalid, match=f"^{why}$"):
         run.run(*t.read, pin, "forward", "wla1")
     assert not t.file("forward", "wla1").exists()
     assert bool(t.calls) == (fault not in ("pre", "bad_source"))
@@ -297,7 +332,7 @@ def test_drift_or_invalid_policy_never_publishes_a_tape(plan, monkeypatch, fault
 
 def test_options_do_not_echo_arguments_and_restore_mask(plan, capsys):
     t = plan
-    mask = os.umask(0o077)
+    mask = os.umask(0o027)
     try:
         for tail in (
             ["CANARY"],
@@ -307,7 +342,117 @@ def test_options_do_not_echo_arguments_and_restore_mask(plan, capsys):
             assert run.main([str(t.root), t.suite, *tail]) == 1
             captured = capsys.readouterr()
             assert not captured.out and captured.err == "cv163r_invalid\n"
-            assert os.umask(0o077) == 0o077
+            assert os.umask(0o027) == 0o027
+        assert (
+            report.main(
+                [
+                    str(t.root),
+                    str(t.worker.binary),
+                    t.suite,
+                    "CANARY",
+                    *(["a" * 64] * 6),
+                ]
+            )
+            == 1
+        )
+        captured = capsys.readouterr()
+        assert not captured.out and captured.err == "cv163u_invalid\n"
+        assert os.umask(0o027) == 0o027
         assert not t.calls
     finally:
         os.umask(mask)
+
+
+@pytest.mark.parametrize("target", ["manifest", "recording", "comparison"])
+@pytest.mark.parametrize("fault", ["pin", "missing", "write"])
+def test_verification_requires_the_same_artifact(sealed, target, fault):
+    t = sealed
+    if target == "comparison":
+        pin = report.run(*t.compare, t.pin, t.tapes)
+        path = t.result
+        fn = report.run
+        args = (*t.compare, t.pin, t.tapes)
+    elif target == "recording":
+        pin = t.tapes[0]
+        path = t.file(*run.SCHEDULE[0])
+        fn = run.run
+        args = (*t.read, t.pin, *run.SCHEDULE[0])
+    else:
+        pin = t.pin
+        path = t.geometry
+        fn = run.run
+        args = t.read
+    if fault == "pin":
+        pin = "9" * 64
+    if fault == "missing":
+        path.unlink()
+    if fault == "write":
+        path.write_bytes(b"{}")
+    before = list(t.worker.calls)
+    with pytest.raises(
+        Invalid, match="^ft97_files$" if fault == "missing" else "^ac7_seal$"
+    ):
+        fn(*args, verify=pin)
+    assert t.worker.calls == before and len(t.calls) == 6
+
+
+@pytest.mark.parametrize("plan", ["ba1", "vd86"], indirect=True)
+def test_room_requires_the_original_room_reference(sealed, plan):
+    t = sealed
+    assert t is plan
+    report.run(*t.compare, t.pin, t.tapes)
+    doc = run.store.record(t.result.read_bytes(), "study")
+    expected = t.suite == "ba1"
+    assert doc["room_scored"] is doc["paired"]["room_scored"] is expected
+    assert doc["paired"]["reverse"]["by_view"]["bounded"]["base"]["all"][
+        "target_eligible"
+    ] == (2 if expected else 0)
+    for body in (t.result.read_bytes(), t.geometry.read_bytes()):
+        for token in (
+            b"Nexia",
+            b"CANARY",
+            b"escritorio",
+            b"apag",
+            sha(scores.WAVE).encode(),
+        ):
+            assert token not in body
+    # Tapes contain synthetic ASR outputs by design. They may never include
+    # source labels, room metadata, whole-input digests or untouched controls.
+    for o, a in run.SCHEDULE:
+        raw = t.file(o, a).read_bytes()
+        assert not any(
+            k in raw
+            for k in (b"CANARY", b"Nexia", b"escritorio", sha(scores.WAVE).encode())
+        )
+
+
+def test_replaced_but_identical_tape_cannot_verify(sealed, monkeypatch):
+    t = sealed
+    original = run.readback
+
+    def replaced(*args):
+        stamp, rows, telemetry = original(*args)
+        return (stamp[0], {}), rows, telemetry
+
+    monkeypatch.setattr(run, "readback", replaced)
+    with pytest.raises(Invalid, match="^cv163r_replaced$"):
+        run.run(*t.read, t.pin, *run.SCHEDULE[0], verify=t.tapes[0])
+
+
+def test_real_entrypoint_uses_the_file_even_as_main(plan, monkeypatch, capsys):
+    t = plan
+    # Re-enter the actual CLI under __main__ with the small export fixture.
+    # Keep the normal module identity and executable path checks intact.
+    saved = run.read._scope
+
+    def fake_weights(root, suite, baseline, exported):
+        stamp, meta = saved(root, suite, baseline, run.EXPORTED)
+        return stamp, dict(meta, exported=exported)
+
+    monkeypatch.setattr(run.read, "_scope", fake_weights)
+    monkeypatch.setattr(sys, "argv", [run.__file__, str(t.root), t.suite])
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_path(run.__file__, run_name="__main__")
+    assert stopped.value.code == 0
+    assert capsys.readouterr().out == sha(t.geometry.read_bytes()) + "\n"
+    assert not t.calls
