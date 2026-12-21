@@ -115,8 +115,9 @@ impl MlClient for Measured {
         if mode == SttMode::SignalTrial
             && OLD.matches(SIGNAL, samples)
             && let History::Trial(fault) = self.1
+            && let Some(error) = fault.inject(&mut out)
         {
-            fault.inject(&mut out);
+            return Err(error);
         }
         Ok(out)
     }
@@ -422,6 +423,9 @@ async fn observe_history(
             }
             first.map(|c| (c.start - arrival).as_millis())
         };
+        if fast && matches!(history, History::Trial(_)) {
+            assert_eq!(first_cpu_ms, Some(7000));
+        }
         eprintln!(
             "RW80 gap_ms={gap_ms} pressure={pressure} bytes={budget} at_45s={before:?} first_cpu_ms={first_cpu_ms:?} expired={} pending={} evicted_pending={} history={history:?} views_45s={views:?} pairs_45s={pairs}",
             old.rows,

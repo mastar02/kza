@@ -240,6 +240,16 @@ impl Series {
         self.views.iter().flatten().map(|v| v.check)
     }
 
+    // Only for the expiry of an unrelated conversation. A rejected text
+    // needs its own replay, validated against the trial model and duration.
+    // An ordinary success keeps its existing semantics without optional data.
+    pub(super) fn settled_trials(&self) -> bool {
+        self.views
+            .iter()
+            .flatten()
+            .all(|v| v.check == Check::Done || (v.replay.is_some() && v.check.settled_text()))
+    }
+
     // A missing view alone could still have an offer in flight. Reject
     // impossible origins even before an opposite-channel read completes.
     pub(super) fn live_only(&self) -> bool {
@@ -783,5 +793,45 @@ impl Archive {
                 views.other = Attachment::Measured(measurement);
             }
         }
+    }
+}
+
+#[test]
+fn rw188_a_settled_sibling_cannot_vouch_for_another_trial() {
+    let mut series = Series::new(Attachment::Disabled);
+    for view in series.views.iter_mut().flatten() {
+        view.check = Check::Done;
+    }
+    // Ordinary success has never required an optional replay.
+    assert!(series.settled_trials());
+    let valid = TranscribeResponse {
+        model_id: MODEL.into(),
+        wake_replay: Some(nexa_proto::v1::WakeReplay {
+            recipe: "oww-p12-v1".into(),
+            primary_peak: Some(0.0),
+            primary_frame: 1,
+            probe_peak: Some(0.0),
+            probe_frame: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let neutral = series.views[0].as_mut().expect("neutral");
+    neutral.check = Check::Failed(Failure::Empty);
+    neutral.replay = replay(&valid, 1600);
+    assert!(series.settled_trials());
+    for check in [
+        Check::Ready,
+        Check::Running,
+        Check::Failed(Failure::AllFilters),
+    ] {
+        series.views[3].as_mut().expect("hp100").check = check;
+        assert!(!series.settled_trials());
+    }
+    series.views[3].as_mut().expect("hp100").replay = replay(&valid, 1600);
+    assert!(series.settled_trials());
+    for cause in [Failure::Storage, Failure::Quality] {
+        series.views[3].as_mut().expect("hp100").check = Check::Failed(cause);
+        assert!(!series.settled_trials());
     }
 }

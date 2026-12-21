@@ -6,10 +6,15 @@ use super::*;
 pub(super) enum Fault {
     Empty,
     Quality(u8),
+    TooLong,
+    MissingReplay,
+    BadFrame,
+    WrongModel,
+    Operation,
 }
 
 impl Fault {
-    pub(super) fn inject(self, reply: &mut TranscribeResponse) {
+    pub(super) fn inject(self, reply: &mut TranscribeResponse) -> Option<Status> {
         match self {
             Self::Empty => {
                 // Whisper's empty segment list.
@@ -30,7 +35,24 @@ impl Fault {
                     reply.compression_ratio = 2.5;
                 }
             }
+            // This passes the transport limit. The trial rejects it *after*
+            // validating replay, so a replay alone cannot clear RC1 code 8.
+            Self::TooLong => reply.text = "a".repeat(513),
+            Self::MissingReplay => {
+                reply.no_speech_prob = 0.9;
+                reply.wake_replay = None;
+            }
+            Self::BadFrame => {
+                reply.no_speech_prob = 0.9;
+                reply.wake_replay.as_mut().unwrap().primary_frame = 0;
+            }
+            Self::WrongModel => {
+                reply.text.clear();
+                reply.model_id = "wrong-model".into();
+            }
+            Self::Operation => return Some(Status::unavailable("synthetic trial failure")),
         }
+        None
     }
 
     pub(super) fn verify(self, brain: &Brain) {
@@ -45,6 +67,14 @@ impl Fault {
         let page: Value = serde_json::from_str(&page).unwrap();
         let rows = page["rows"].as_array().unwrap();
         assert_eq!(rows.len(), HISTORY);
+        let (cause, code, replay) = match self {
+            Self::Empty => ("empty", None, true),
+            Self::Quality(mask) => ("quality", Some(mask), true),
+            Self::TooLong => ("quality", Some(8), true),
+            Self::MissingReplay | Self::BadFrame => ("quality", Some(1), false),
+            Self::WrongModel => ("empty", None, false),
+            Self::Operation => ("operation", None, false),
+        };
         for row in rows {
             assert_eq!(row["kind"], "conversation");
             assert_eq!(row["check"], "done");
@@ -55,17 +85,9 @@ impl Fault {
                 let view = &views[name];
                 assert_eq!(view["status"], "unavailable");
                 assert_eq!(view.get("text"), Some(&Value::Null));
-                assert!(view["replay"].is_object());
-                match self {
-                    Self::Empty => {
-                        assert_eq!(view["failure"], "empty");
-                        assert!(view.get("quality").is_none());
-                    }
-                    Self::Quality(mask) => {
-                        assert_eq!(view["failure"], "quality");
-                        assert_eq!(view["quality"], mask);
-                    }
-                }
+                assert_eq!(view["failure"], cause);
+                assert_eq!(view.get("quality"), code.map(Value::from).as_ref());
+                assert_eq!(view["replay"].is_object(), replay);
             }
         }
     }
@@ -87,5 +109,29 @@ async fn rw188_filtered_trial_with_replay_allows_progress_before_eviction() -> R
         observe_history(history, 18_000, true).await?,
     ];
     assert_eq!(calls, [[2, 2, 7]; 2], "at 45 s without and with pressure");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw188_all_filter_combinations_remain_failed_but_settled() -> Result<(), BrainError> {
+    for mask in 2..=7 {
+        let calls = observe_history(History::Trial(Fault::Quality(mask)), 14_000, false).await?;
+        assert_eq!(calls, [2, 2, 7], "mask {mask}");
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw188_invalid_or_unverified_trials_keep_the_full_reservation() -> Result<(), BrainError> {
+    for fault in [
+        Fault::TooLong,
+        Fault::MissingReplay,
+        Fault::BadFrame,
+        Fault::WrongModel,
+        Fault::Operation,
+    ] {
+        let calls = observe_history(History::Trial(fault), 14_000, false).await?;
+        assert_eq!(calls, [2, 0, 0], "{fault:?}");
+    }
     Ok(())
 }

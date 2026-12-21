@@ -222,3 +222,22 @@ async fn rw80_observers_preserve_privacy_notices_and_the_interruption_limit()
     }
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn rw188_trial_rejection_keeps_observer_and_privacy_interrupts_distinct()
+-> Result<(), BrainError> {
+    let history = History::Trial(rw188::Fault::Empty);
+    for reader in [
+        Reader::Snapshot,
+        Reader::Page,
+        Reader::PauseThenSnapshot,
+        Reader::PageThenErase,
+    ] {
+        assert_eq!(
+            race_with(reader, false, history).await?,
+            race(reader, false).await?,
+            "{reader:?}"
+        );
+    }
+    Ok(())
+}
