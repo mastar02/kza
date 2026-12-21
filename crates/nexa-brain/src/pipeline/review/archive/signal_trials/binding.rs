@@ -78,6 +78,10 @@ fn ac182_binds_powers_to_row_slot_attempt_and_both_observed_lengths() {
 #[test]
 fn ac182_failed_render_clears_the_old_buffer_and_entire_measurement() {
     let (mut t, _, p) = checked(FULL);
+    let live = 0.125_f32.to_le_bytes().repeat(FULL as usize);
+    let other = 4096_i16.to_le_bytes().repeat(FULL as usize);
+    t.pair = PairMeasurement::measure(&live, &other);
+    assert!(t.levels.is_some() && t.pair.is_some());
     let mut carried = Some(p);
     let mut bad = TranscribeRequest {
         sample_rate: 16_000,

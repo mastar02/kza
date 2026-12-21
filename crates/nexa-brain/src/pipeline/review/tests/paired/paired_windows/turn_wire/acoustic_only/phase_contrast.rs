@@ -232,6 +232,34 @@ async fn ac181_late_power_cannot_be_reused_across_retries() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn ac184_cannot_bind_a_siblings_power_to_a_valid_peak_reply() {
+    let (_dir, r) = opened(true).await;
+    let q = staged(&r).await;
+    complete(&r, take(&r), &reply(4));
+    let mut other = take(&r);
+    assert!(other.ticket.pair_candidate());
+    let wrong = other.power.take().unwrap();
+    complete(&r, other, &reply(4));
+    let mut peak = take(&r);
+    assert!(!peak.ticket.pair_candidate());
+    // Same recording, sample count and attempt number. Only the slot
+    // differs. The valid neutral anchor must survive this mix-up.
+    peak.power = Some(wrong);
+    complete(&r, peak, &reply(4));
+    let phases = read(&r, &q);
+    assert_eq!(
+        phases,
+        json!([["eight_up", "under_four"], null, null, null])
+    );
+    assert_eq!(
+        page(&r, &q)["rows"][0]["trial_coverage"][2]["trial_signal"],
+        "sustained"
+    );
+    complete(&r, take(&r), &reply(4));
+    assert_eq!(read(&r, &q)[3], json!(["eight_up", "under_four"]));
+}
+
+#[tokio::test(start_paused = true)]
 async fn ac182_absent_neutral_reply_precludes_even_a_valid_secondary() {
     let (_dir, r) = opened(true).await;
     let q = staged(&r).await;
@@ -292,7 +320,7 @@ async fn ac182_each_view_needs_its_own_voice_but_not_its_own_sustained_interval(
     assert_eq!(phases[0], json!(["eight_up", "under_four"]));
     assert_eq!(phases[1], Value::Null);
     assert_eq!(phases[2], phases[0]);
-    assert!(phases[3].is_array());
+    assert_eq!(phases[3], json!(["eight_up", "under_four"]));
     let card = page(&r, &q);
     let trials = card["rows"][0]["trial_coverage"].as_array().unwrap();
     assert_eq!(
