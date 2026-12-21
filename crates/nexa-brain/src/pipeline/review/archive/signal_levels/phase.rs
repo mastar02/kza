@@ -3,7 +3,7 @@
 //! An interior span includes any gaps between its first and last detection.
 
 use super::{BLOCK_SAMPLES, MAX_SAMPLES};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub(in crate::pipeline::review::archive) mod contrast;
 
@@ -13,15 +13,33 @@ const CAPACITY: usize = MAX_SAMPLES / FRAME_SAMPLES;
 const MIN_REGION: u8 = 3;
 const MAX_POWER: u64 = BLOCK_SAMPLES as u64 * 32_768 * 32_768;
 
-pub(in crate::pipeline::review::archive) struct Level {
-    pub(in crate::pipeline::review::archive) frames: u8,
-    pub(in crate::pipeline::review::archive) rms_floor: u16,
+struct Level<'a> {
+    frames: u8,
+    power: &'a u64,
 }
 
+impl Level<'_> {
+    fn samples(&self) -> u64 {
+        u64::from(self.frames) * FRAME_SAMPLES as u64
+    }
+}
+
+// Reuse the attempt's only allocation. Just the first three cells hold
+// sums, borrowed until reduction to a one-byte contrast or early return.
 pub(in crate::pipeline::review::archive) struct Phases {
-    pub(in crate::pipeline::review::archive) before: Option<Level>,
-    pub(in crate::pipeline::review::archive) during: Option<Level>,
-    pub(in crate::pipeline::review::archive) after: Option<Level>,
+    frames: [Option<u8>; 3],
+    sums: Box<Zeroizing<[u64; CAPACITY]>>,
+}
+
+impl Phases {
+    fn levels(&self) -> [Option<Level<'_>>; 3] {
+        std::array::from_fn(|i| {
+            Some(Level {
+                frames: self.frames[i]?,
+                power: &self.sums[i],
+            })
+        })
+    }
 }
 
 // Keep the series at one address across moves of the worker future. A bad
@@ -67,29 +85,33 @@ impl Accumulator {
         first: u8,
         last: u8,
     ) -> Option<Phases> {
-        let frames = &self.powers.as_ref()?[..self.expected / BLOCKS_PER_FRAME];
+        let mut powers = self.powers?;
+        let frames = &powers[..self.expected / BLOCKS_PER_FRAME];
         let (first, last) = (usize::from(first), usize::from(last));
         if self.seen != self.expected || first == 0 || first > last || last > frames.len() {
             return None;
         }
+        let regions = [
+            &frames[..first - 1],
+            &frames[first - 1..last],
+            &frames[last..],
+        ];
+        let mut sums = Zeroizing::new([0_u64; 3]);
+        let mut lengths = [None; 3];
+        for (i, region) in regions.into_iter().enumerate() {
+            if region.len() >= usize::from(MIN_REGION) {
+                // At most 87 * 1280 * 32768², with no division or rounding.
+                sums[i] = region.iter().sum();
+                lengths[i] = Some(region.len() as u8);
+            }
+        }
+        powers[..].zeroize();
+        powers[..3].copy_from_slice(&*sums);
         Some(Phases {
-            before: level(&frames[..first - 1]),
-            during: level(&frames[first - 1..last]),
-            after: level(&frames[last..]),
+            frames: lengths,
+            sums: powers,
         })
     }
-}
-
-fn level(frames: &[u64]) -> Option<Level> {
-    if frames.len() < usize::from(MIN_REGION) {
-        return None;
-    }
-    // At most 87 * 1280 * 32768², with a single division over the entire phase.
-    let mean = frames.iter().sum::<u64>() / (frames.len() * FRAME_SAMPLES) as u64;
-    Some(Level {
-        frames: frames.len() as u8,
-        rms_floor: mean.isqrt() as u16,
-    })
 }
 
 #[cfg(test)]
