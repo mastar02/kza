@@ -190,18 +190,27 @@ def test_non_overlapping_or_unbound_reference_is_never_counted(grid, bad):
 @pytest.mark.parametrize(
     "source,code", [(True, "cr195_interval"), (False, "wt102_pcm")]
 )
-def test_fingerprint_rejects_dtype_metadata_alone(grid, source, code):
+@pytest.mark.parametrize("metadata", [{}, {"synthetic": True}])
+def test_fingerprint_rejects_dtype_metadata_alone(grid, source, code, metadata):
     data, pcm, items = grid
-    lab.fingerprint({"vd54": items}, pcm)
+    baseline = lab.fingerprint({"vd54": items}, pcm)
     case, wave, marks = items[0].source
     key = next(iter(pcm))
     original = wave if source else pcm[key]
-    tagged = original.view(np.dtype("<f4", metadata={"synthetic": True}))
+    plain = original.view(np.dtype("<f4"))
+    tagged = original.view(np.dtype("<f4", metadata=metadata))
+    assert plain.base is tagged.base and not plain.flags.owndata
+    assert not tagged.flags.owndata and plain.dtype.metadata is None
+    if source:
+        data[0][0] = (case, plain, marks)
+        lab._population("vd54", data, {})
+        items = (replace(items[0], source=data[0][0]), *items[1:])
+    else:
+        pcm[key] = plain
+    assert lab.fingerprint({"vd54": items}, pcm) == baseline
     # NumPy dtype equality ignores metadata. Keep even the sample bytes unchanged.
     assert tagged.dtype.str == original.dtype.str == "<f4"
-    assert original.dtype.metadata is None and tagged.dtype.metadata == {
-        "synthetic": True
-    }
+    assert original.dtype.metadata is None and tagged.dtype.metadata == metadata
     assert tagged.shape == original.shape and tagged.strides == original.strides
     assert not tagged.flags.writeable and np.shares_memory(original, tagged)
     assert tagged.tobytes() == original.tobytes()
