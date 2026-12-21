@@ -1,6 +1,6 @@
 //! Two coarse RMS ratios over the same complete three-region observation.
 //! Keep the two buckets only. Zero-floor categories reveal which regions
-//! have an integer RMS below one S16 unit, including sub-unit signals.
+//! have RMS below one S16 unit, including sub-unit signals.
 
 use std::num::NonZeroU8;
 
@@ -23,34 +23,50 @@ const _: () = {
     assert!(size_of::<Option<Contrast>>() == 1);
 };
 
-fn bucket(inside: u16, outside: u16) -> u8 {
-    match (u32::from(inside), u32::from(outside)) {
-        (0, 0) => 0,
-        (0, _) => 1,
-        (_, 0) => 2,
-        (i, o) if i < o => 3,
-        (i, o) if i < 2 * o => 4,
-        (i, o) if i < 4 * o => 5,
-        (i, o) if i < 8 * o => 6,
-        _ => 7,
+fn bucket(inside: &super::Level<'_>, outside: &super::Level<'_>) -> u8 {
+    match (
+        *inside.power < inside.samples(),
+        *outside.power < outside.samples(),
+    ) {
+        (true, true) => return 0,
+        (true, false) => return 1,
+        (false, true) => return 2,
+        (false, false) => {}
+    }
+    // Compare squared ratios. The common sample count per frame cancels.
+    let i = u128::from(*inside.power) * u128::from(outside.frames);
+    let o = u128::from(*outside.power) * u128::from(inside.frames);
+    if i < o {
+        3
+    } else if i < 4 * o {
+        4
+    } else if i < 16 * o {
+        5
+    } else if i < 64 * o {
+        6
+    } else {
+        7
     }
 }
 
 impl Contrast {
     pub(in crate::pipeline::review::archive) fn from_phases(p: super::Phases) -> Option<Self> {
-        let levels = [p.before?, p.during?, p.after?];
+        let [Some(before), Some(during), Some(after)] = p.levels() else {
+            return None;
+        };
+        let levels = [&before, &during, &after];
         let frames: u16 = levels.iter().map(|v| u16::from(v.frames)).sum();
         if usize::from(frames) > super::CAPACITY
-            || levels
-                .iter()
-                .any(|v| v.frames < super::MIN_REGION || v.rms_floor > i16::MIN.unsigned_abs())
+            || levels.iter().any(|v| {
+                v.frames < super::MIN_REGION
+                    || *v.power > v.samples() * u64::from(i16::MIN.unsigned_abs()).pow(2)
+            })
         {
             return None;
         }
-        let [before, during, after] = levels.map(|v| v.rms_floor);
         // Two three-bit codes, offset by one to keep two zero floors
         // distinct from an unavailable observation.
-        let code = (bucket(during, before) << 3) | bucket(during, after);
+        let code = (bucket(&during, &before) << 3) | bucket(&during, &after);
         NonZeroU8::new(code + 1).map(Self)
     }
 
@@ -62,20 +78,17 @@ impl Contrast {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Accumulator, Level, Phases};
+    use super::super::{Accumulator, CAPACITY, FRAME_SAMPLES, Phases, Zeroizing};
     use super::Contrast;
 
     fn phases(frames: [u8; 3], rms: [u16; 3]) -> Phases {
-        let level = |i: usize| {
-            Some(Level {
-                frames: frames[i],
-                rms_floor: rms[i],
-            })
-        };
+        let mut sums = Box::new(Zeroizing::new([0; CAPACITY]));
+        for i in 0..3 {
+            sums[i] = u64::from(frames[i]) * FRAME_SAMPLES as u64 * u64::from(rms[i]).pow(2);
+        }
         Phases {
-            before: level(0),
-            during: level(1),
-            after: level(2),
+            frames: frames.map(Some),
+            sums,
         }
     }
 
@@ -131,7 +144,7 @@ mod tests {
     fn all_three_regions_are_required_and_bounded_independently() {
         for i in 0..3 {
             let mut p = phases([4; 3], [1; 3]);
-            *[&mut p.before, &mut p.during, &mut p.after][i] = None;
+            p.frames[i] = None;
             assert_eq!(Contrast::from_phases(p), None);
             for short in 0..3 {
                 let mut frames = [5; 3];
@@ -141,6 +154,9 @@ mod tests {
             let mut rms = [0; 3];
             rms[i] = 32_769;
             assert_eq!(labels(rms), None);
+            let mut p = phases([3, 81, 3], [32_768; 3]);
+            p.sums[i] += 1;
+            assert_eq!(Contrast::from_phases(p), None);
         }
         assert!(Contrast::from_phases(phases([3, 81, 3], [0; 3])).is_some());
         for frames in [[3, 82, 3], [255, 7, 3], [255; 3]] {
@@ -168,7 +184,12 @@ mod tests {
             panic!("within nine whole frames")
         };
         // Even one loud tail block would move the second bucket to below.
-        assert_eq!(phases.after.as_ref().map(|v| v.rms_floor), Some(512));
+        let [_, _, Some(after)] = phases.levels() else {
+            panic!("three full frames after the anchor")
+        };
+        assert_eq!(after.frames, 3);
+        assert_eq!(*after.power, 3 * 1_280 * 512_u64.pow(2));
+        assert_eq!((*after.power / after.samples()).isqrt(), 512);
         assert_eq!(
             Contrast::from_phases(phases).map(Contrast::labels),
             Some(["under_eight", "under_four"])
