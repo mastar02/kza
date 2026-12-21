@@ -1,5 +1,7 @@
 //! FT56-D. Compare the same published words in a fresh, private room.
 //! No previous voice turn, acoustic interpretation or model supplies a route.
+#[path = "pa189.rs"]
+mod pa189;
 #[path = "vf141.rs"]
 mod vf141;
 
@@ -34,14 +36,21 @@ fn variants(body: &str) -> [(&'static str, String); 5] {
     ]
 }
 
-async fn probe(first: &str, second: Option<&str>, expected: Option<Goal>) -> Result<bool> {
-    let (mut h, ha, mut events) = lit_desk().await?;
+async fn capture_probe(
+    first: &str,
+    second: Option<&str>,
+    cut: bool,
+    tail: v1::CommandTailState,
+) -> Result<(Harness, MockServer, Events, Value)> {
+    let (h, ha, mut events) = lit_desk().await?;
     let mut clip = match second {
         None => primary(&h, "probe", ""),
         Some(other) => multi_rate_clip(&h, "probe", other),
     };
     clip.wake_score = 0.91;
     clip.rms = 0.08;
+    clip.leading_speech_cut = cut;
+    h.tail.answer("probe", tail).await;
     let kind = clip.kind();
     h.capture_scripted(
         clip,
@@ -57,6 +66,12 @@ async fn probe(first: &str, second: Option<&str>, expected: Option<Goal>) -> Res
     .await?;
     let row = turn(&mut events, "probe").await?;
     assert_eq!(row["kind"], kind.as_str_name());
+    Ok((h, ha, events, row))
+}
+
+async fn probe(first: &str, second: Option<&str>, expected: Option<Goal>) -> Result<bool> {
+    let (mut h, ha, events, row) =
+        capture_probe(first, second, false, v1::CommandTailState::Quiet).await?;
     let admitted = row["admitted"].as_bool().ok_or("missing verdict")?;
     if admitted {
         let Some(goal) = expected else {
@@ -73,6 +88,7 @@ async fn probe(first: &str, second: Option<&str>, expected: Option<Goal>) -> Res
         }
         let (path, reply) = match goal {
             Goal::Off => {
+                assert_eq!(h.tail.requests.lock().await.len(), 1);
                 confirmed_off(h, ha, events, row).await?;
                 return Ok(true);
             }
@@ -91,9 +107,15 @@ async fn probe(first: &str, second: Option<&str>, expected: Option<Goal>) -> Res
         if expected.is_some() {
             // Only this specific failure counts as a pattern miss.
             assert_eq!(row["multi_rate_gate"], "outside_pattern");
+            assert!(h.tail.requests.lock().await.is_empty());
         }
     }
 
+    check_unchanged(h, ha, events).await?;
+    Ok(admitted)
+}
+
+async fn check_unchanged(mut h: Harness, ha: MockServer, events: Events) -> Result {
     let history = h
         .client
         .list_ha_actions(v1::ListHaActionsRequest {
@@ -111,7 +133,7 @@ async fn probe(first: &str, second: Option<&str>, expected: Option<Goal>) -> Res
     h.stop().await?;
     // Includes all model calls and Cosmos. Only the panel seed may appear.
     assert_eq!(sent(&ha).await, ["light/turn_on"]);
-    Ok(admitted)
+    Ok(())
 }
 
 #[tokio::test]
