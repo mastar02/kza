@@ -139,6 +139,8 @@ mod tests {
     };
     use std::time::Duration;
 
+    mod fallback;
+
     fn after(t: AmbientStamp, n: u64) -> AmbientStamp {
         let ms = n * 80;
         AmbientStamp {
