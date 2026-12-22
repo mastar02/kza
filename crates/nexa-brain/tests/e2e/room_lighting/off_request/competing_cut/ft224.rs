@@ -1,72 +1,149 @@
 //! FT224-S. The election precedes recognition. Only the winning waveform
 //! reaches Brain. A missing name below the acoustic exception does not prove
 //! what a recognizer would have heard on the discarded channel.
+#[path = "ft224/hall.rs"]
+mod hall;
+
 use super::*;
 use nexa_audiod::arbiter::ArbitrationOutcome;
 use std::time::Instant;
 
 const UNNAMED: &str = "Apagá la luz";
 
+async fn competing_turn(
+    h: &mut Harness,
+    events: &mut Events,
+    hall_gain: f32,
+    winner: &str,
+    ambiguous: bool,
+    text: &str,
+) -> Result<Value> {
+    // Same floor and trigger. Both claims are active before either
+    // endpoint closes. Only the sustained speech level differs.
+    let level = |room: &str, i| {
+        let gain = if room == "hall" { hall_gain } else { 1. };
+        match i {
+            53..57 => VOICE * gain,
+            57 => TRIGGER,
+            58..64 => BODY * gain,
+            _ => Q,
+        }
+    };
+    let pair = elect(h, &["hall", "escritorio"], level);
+    let (clip, tail) = tokio::time::timeout(Duration::from_secs(5), pair).await??;
+    assert_eq!(clip.room_id, winner);
+    let suffix: Vec<_> = (53..72)
+        .flat_map(|i| level(winner, i).to_le_bytes().repeat(FRAME_SAMPLES))
+        .collect();
+    assert!(clip.pcm_f32le.ends_with(&suffix));
+    assert_eq!(clip.ambiguous_source, ambiguous, "hall gain {hall_gain}");
+    assert!(!clip.uncontested_wake && !clip.leading_speech_cut);
+    assert_eq!(clip.wake_score, 0.90);
+    assert!(clip.parakeet_shadow_text.is_empty() && clip.follow_up_of.is_empty());
+    let id = clip.utterance_id.clone();
+    let request = wait(&clip);
+    submit(h, clip, tail, text).await?;
+    let event = event(events, Event::Turn, &id).await?;
+    assert_eq!(event.room_id, winner);
+    let row: Value = serde_json::from_str(&event.payload_json)?;
+    assert_eq!(row["kind"], Kind::Command.as_str_name());
+    assert_eq!(row["path"], "PATH_TYPE_FAST_DOMOTICS");
+    assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+    let tails = h.tail.requests.lock().await;
+    if text == VOSEO {
+        assert_eq!(row["admitted"], true);
+        assert_eq!(*tails, [request]);
+    } else {
+        assert_eq!(text, UNNAMED);
+        assert_eq!(row["admitted"], false);
+        assert_eq!(row["reason"], "unverified_wake");
+        assert!(tails.is_empty());
+    }
+    Ok(row)
+}
+
+async fn reply_in(h: &mut Harness, room: &str, expected: &str) -> Result {
+    assert_eq!(receive(&mut h.spoken).await?, expected);
+    let frames = h.playback().await?;
+    let zone = format!("zone_{room}");
+    assert!(!frames.is_empty() && frames.iter().all(|f| f.zone_id == zone));
+    Ok(())
+}
+
+async fn receipts(h: &mut Harness) -> Result<Vec<v1::HomeActionReceipt>> {
+    Ok(h.client
+        .list_ha_actions(v1::ListHaActionsRequest {
+            actor: Some(actor(Role::Operator, &[P::DiagnosticsRead])),
+            limit: 10,
+        })
+        .await?
+        .into_inner()
+        .receipts)
+}
+
+async fn stop_without_more_audio(mut h: Harness, events: Events, expected_tails: usize) -> Result {
+    // TailScript appends every request. Check again after shutdown in case
+    // a second request arrived after the initial decision.
+    let requests = h.tail.requests.clone();
+    let mut spoken = std::mem::replace(&mut h.spoken, mpsc::unbounded_channel().1);
+    let mut played = std::mem::replace(&mut h.played, mpsc::unbounded_channel().1);
+    drop(events);
+    h.stop().await?;
+    assert_eq!(requests.lock().await.len(), expected_tails);
+    assert!(spoken.try_recv().is_err() && played.try_recv().is_err());
+    Ok(())
+}
+
 #[tokio::test]
-async fn hall_claims_first_but_only_a_clear_local_winner_can_switch() -> Result {
+async fn desk_only_fixture_distinguishes_wake_rejection_from_an_unavailable_hall_light() -> Result {
     for (hall_gain, winner, ambiguous, text) in [
         (0.25, "escritorio", false, VOSEO),
         // Adjacent levels around 1/sqrt(2) with the same measured floor.
         (90. / 128., "escritorio", false, VOSEO),
         (91. / 128., "escritorio", true, VOSEO),
+        (91. / 128., "escritorio", true, UNNAMED),
         (1., "hall", true, VOSEO),
+        (1., "hall", true, UNNAMED),
         (2., "hall", false, UNNAMED),
+        (2., "hall", false, VOSEO),
     ] {
         let (mut h, ha, mut events) = lit_desk().await?;
-        // Same floor and trigger. Both claims are active before either
-        // endpoint closes. Only the sustained speech level differs.
-        let level = |room: &str, i| {
-            let gain = if room == "hall" { hall_gain } else { 1. };
-            match i {
-                53..57 => VOICE * gain,
-                57 => TRIGGER,
-                58..64 => BODY * gain,
-                _ => Q,
+        let row = competing_turn(&mut h, &mut events, hall_gain, winner, ambiguous, text).await?;
+        if text == VOSEO {
+            if ambiguous {
+                assert_eq!(row["reason"], "ask_explicit_room");
+                reply_in(
+                    &mut h,
+                    winner,
+                    "Repetí mi nombre y el pedido con la habitación.",
+                )
+                .await?;
+            } else if winner == "escritorio" {
+                confirmed_off(h, ha, events, row).await?;
+                continue;
+            } else {
+                // The request was admitted. No permitted hall light exists
+                // in lit_desk, and the desk must not act in its place.
+                assert_eq!(winner, "hall");
+                let room = h
+                    .config
+                    .rooms
+                    .rooms
+                    .iter()
+                    .find(|r| r.room_id == winner)
+                    .ok_or("missing hall microphone")?;
+                assert!(room.default_light.is_none());
+                for target in ["light.hall", "light.grupo_hall"] {
+                    assert!(!h.config.ha_controls.allows(target, "turn_off"));
+                }
+                reply_in(&mut h, winner, "No pude enviar la orden.").await?;
             }
-        };
-        let pair = elect(&h, &["hall", "escritorio"], level);
-        let (clip, tail) = tokio::time::timeout(Duration::from_secs(5), pair).await??;
-        assert_eq!(clip.room_id, winner);
-        let suffix: Vec<_> = (53..72)
-            .flat_map(|i| level(winner, i).to_le_bytes().repeat(FRAME_SAMPLES))
-            .collect();
-        assert!(clip.pcm_f32le.ends_with(&suffix));
-        assert_eq!(clip.ambiguous_source, ambiguous, "hall gain {hall_gain}");
-        assert!(!clip.uncontested_wake && !clip.leading_speech_cut);
-        assert_eq!(clip.wake_score, 0.90);
-        assert!(clip.parakeet_shadow_text.is_empty() && clip.follow_up_of.is_empty());
-        let id = clip.utterance_id.clone();
-        let request = wait(&clip);
-        submit(&h, clip, tail, text).await?;
-        let row = turn(&mut events, &id).await?;
-        let tails = h.tail.requests.lock().await.clone();
-        assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
-        if winner == "escritorio" && !ambiguous {
-            assert_eq!(tails, [request]);
-            confirmed_off(h, ha, events, row).await?;
-            continue;
         }
-        assert_eq!(row["admitted"], ambiguous);
-        if ambiguous {
-            assert_eq!(row["reason"], "ask_explicit_room");
-            assert_eq!(tails, [request]);
-            assert_eq!(
-                receive(&mut h.spoken).await?,
-                "Repetí mi nombre y el pedido con la habitación."
-            );
-            h.playback().await?;
-        } else {
-            assert_eq!(row["reason"], "unverified_wake");
-            assert!(tails.is_empty());
-        }
-        assert!(h.spoken.try_recv().is_err());
-        drop(events);
-        h.stop().await?;
+        let actions = receipts(&mut h).await?;
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].request_id, "seed");
+        assert_eq!(actions[0].entity_id, LIGHT);
+        stop_without_more_audio(h, events, usize::from(text == VOSEO)).await?;
         assert_eq!(sent(&ha).await, ["light/turn_on"]);
     }
     Ok(())
