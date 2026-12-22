@@ -12,7 +12,8 @@ import test_native_p12_series as fixtures
 import test_prompt_pair as demo
 
 
-def _controls(tmp_path, monkeypatch):
+@pytest.fixture
+def control_site(tmp_path, monkeypatch):
     # Use PJ87's full grid without materializing request ramps or control WAVs.
     cases, info = demo.fj._matrix(
         [row for split in demo.fj.SPLITS for row in demo._manifest(split)]
@@ -26,6 +27,11 @@ def _controls(tmp_path, monkeypatch):
         return {}
 
     monkeypatch.setattr(journey_crops, "_tracks", no_tracks)
+    return s
+
+
+def _controls(s):
+    cases = s.cases
     native = dict(
         wall_ns=10,
         clock="monotonic",
@@ -56,13 +62,14 @@ def _controls(tmp_path, monkeypatch):
                     s, policy, rows, demo.server(), dict(options=opts, native=native)
                 )
             )
-    return s, specs
+    return specs
 
 
 def test_cli_controls_rebinds_all_pages_without_any_added_exposure(
-    tmp_path, monkeypatch, capsys
+    control_site, capsys
 ):
-    s, specs = _controls(tmp_path, monkeypatch)
+    s = control_site
+    specs = _controls(s)
     keys = [k for k, case in s.cases.items() if case["cohort"] == "control"]
     pins = [spec.split("=")[1] for spec in specs]
     assert len(keys) == 982 and len(set(pins)) == 26
@@ -84,11 +91,15 @@ def test_cli_controls_rebinds_all_pages_without_any_added_exposure(
     out = s.root / "wk475-score-controls"
     duplicate = specs.copy()
     duplicate[-1] = duplicate[-1].split("=")[0] + "=" + pins[0]
-    with pytest.raises(Invalid, match="^wk497_unique$"):
-        report._plan(s.root, dict(control=duplicate))
     swapped = specs.copy()
     swapped[0], swapped[1] = swapped[1], swapped[0]
-    for invalid in (duplicate, swapped, specs[:-1]):
+    for invalid, reason in (
+        (duplicate, "wk497_unique"),
+        (swapped, "wt136_origin"),
+        (specs[:-1], "wk497_count"),
+    ):
+        with pytest.raises(Invalid, match=f"^{reason}$"):
+            report.build(s.root, s.wt, s.binary, dict(control=invalid))
         assert report.main([*args, *invalid]) == 1
         assert capsys.readouterr() == ("", "wk497_failure\n")
         assert not out.exists()
@@ -97,10 +108,17 @@ def test_cli_controls_rebinds_all_pages_without_any_added_exposure(
     raw = (out / report.REPORT).read_bytes()
     assert capsys.readouterr() == (sha(raw) + "\n", "")
     data = json.loads(raw)
-    assert data["schema"] == report.SCHEMA and data["synthetic_only"]
-    assert (
-        not data["production_authorized_by_report"] and not data["may_measure_controls"]
-    )
+    assert data["schema"] == report.SCHEMA and data["synthetic_only"] is True
+    for flag in (
+        "independent_validation",
+        "physical_actions_measured",
+        "production_authorized_by_report",
+        "permission_check_instants_observed",
+        "follow_up_openings_observed",
+        "audible_latency_measured",
+        "may_measure_controls",
+    ):
+        assert data[flag] is False
     assert data["cohorts"].keys() == {"control"}
     panel = data["cohorts"]["control"]
     assert panel["runs"].keys() == {"ordinary", "probe"}
@@ -134,7 +152,15 @@ def test_cli_controls_rebinds_all_pages_without_any_added_exposure(
         "played",
         "contact",
     }
-    assert all(not any(d.values()) for d in dimensions.values())
+    for counts in dimensions.values():
+        assert counts.keys() == {
+            "before",
+            "after",
+            "gained",
+            "lost",
+            "increased_multiple",
+        }
+        assert all(type(n) is int and n == 0 for n in counts.values())
     paired = panel["crops"]["orders"]["forward"]["groups"]["all"]
     for side in ("before", "after"):
         assert paired[side]["no_command"] == 982
@@ -147,3 +173,43 @@ def test_cli_controls_rebinds_all_pages_without_any_added_exposure(
         audit = leg["forward"]["observation"]
         assert audit["no_delivery"] == 982 and audit["no_reference_receipt"] == 0
     assert data["blockers"] == [] and data["discard"] is False
+
+
+def test_absent_control_command_only_excuses_a_clean_observation(control_site):
+    # Keep the same silent row. A one-microsecond shift can cross WT307's
+    # bracket while remaining in the same admissible FJ2 millisecond.
+    s = control_site
+    key = next(k for k, c in s.cases.items() if c["cohort"] == "control")
+    rows, calls = demo._batch((s.cases, {}), key, kind=None)
+    (row,) = rows
+    end = (row["end_ms"] - row["origin_ms"]) * 1000
+    event = dict(event="excluded_mode", body=2, us=end - 1)
+    row["events"].extend(
+        [
+            dict(
+                event="feed_end",
+                us=end - 2,
+                body=dict(end_before_us=end, end_after_us=end),
+            ),
+            event,
+        ]
+    )
+    for offset, fault in ((-1, None), (0, "observation_tie"), (1, "observation_late")):
+        event["us"] = end + offset
+        (item,) = report.prompt.analyze(s.root, s.cases, rows, calls)
+        assert item["clock"]["reasons"] == ["no_command"]
+        assert item["clock"]["session_ok"] is True
+        reading = report.pj._reading(s.cases[key], row, item, report._guides(s.cases))
+        bracket = report.wk.driver.adapted_bracket.check(row)
+        assert bracket["historical_excess"] == 0
+        assert bracket["has_after"] is (offset > 0)
+        assert bracket["has_uncertain"] is (offset == 0)
+        checked, _ = report.pair._bounded(row, item, reading, bracket)
+        assert checked["clock"]["reasons"] == (
+            ["no_command", fault] if fault else ["no_command"]
+        )
+        assert checked["clock"]["clock_ok"] is False
+        assert not any(
+            checked["bits"][k] for k in ("command", "exposure", "success", "risky")
+        )
+        assert report._clock_absent(row, checked) is (fault is None)
