@@ -292,9 +292,14 @@ def test_undetected_control_is_not_a_lost_request(cases, quiet):
     assert result["orders"]["forward"]["bits"]["detected"]["lost"] == 1
 
 
-def test_existing_blocker_cannot_take_the_wt376_name(cases, quiet, monkeypatch):
+@pytest.mark.parametrize("expands", [False, True])
+def test_existing_blocker_cannot_take_the_wt376_name(
+    cases, quiet, monkeypatch, expands
+):
     k = next(iter(quiet))
     admitted = quiet | {k: controls._read(cases, k, admitted=1, reason=None)}
+    if not expands:
+        admitted = quiet
     flags = lab._flags
 
     def collision(wave, control, repeat):
@@ -336,6 +341,16 @@ def test_no_veto_collision_or_bad_tally_from_wt376(cases, quiet, monkeypatch, ba
     monkeypatch.setattr(lab.control_expansion, "report", altered)
     with pytest.raises(Invalid, match="^wk475_expansion$"):
         lab.report(cases, "control", series)
+
+
+def test_missing_goal_does_not_escape_the_inventory_contract(cases):
+    series = _series(cases)
+    k = next(iter(series["ordinary"]["forward"]))
+    altered = dict(cases)
+    altered[k] = {key: value for key, value in cases[k].items() if key != "goal"}
+    # FJ2 rejects the incomplete case before goal subgrouping.
+    with pytest.raises(Invalid, match="^fj2_malformed$"):
+        lab.report(altered, "reference", series)
 
 
 @pytest.mark.parametrize(

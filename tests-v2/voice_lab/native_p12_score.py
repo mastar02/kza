@@ -121,6 +121,8 @@ def _pair(cases, left, right, union, *, control=False, repeat=False):
         and routes["repeat_hidden_divergence"] == ("repeat_hidden_divergence" in veto),
         "wk475_blockers",
     )
+    # Reserve this name even when WT376 emits no expansion for the pair.
+    require("control_expansion" not in veto, "wk475_expansion")
     expansion = control_expansion.report(cases, routes) if control else {}
     if control:
         extra = expansion.get("veto") if type(expansion) is dict else None
