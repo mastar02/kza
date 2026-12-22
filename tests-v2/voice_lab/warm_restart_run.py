@@ -38,6 +38,17 @@ def _source():
         ),
         "hf415_cpu",
     )
+    import warm_restart_score as score
+
+    for module, name in (
+        (score, FILES[1]),
+        (twins, FILES[2]),
+        (sys.modules[__name__], FILES[3]),
+        (prior, "continuity_run.py"),
+        (twins.c, "continuity_twins.py"),
+        (twins.t, "quiet_tones.py"),
+    ):
+        require(Path(module.__file__) == exp.LAB / name, "hf415_module")
     sources = {}
     for name in FILES:
         p = exp.LAB / name

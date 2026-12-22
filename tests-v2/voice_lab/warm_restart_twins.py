@@ -14,6 +14,18 @@ ARMS = ("0", "26", "15")
 
 def observe(pcm, prefix, workers):
     stream, heads = workers
+    require(
+        type(prefix) is int
+        and prefix in (0, 15, 26)
+        and pcm.ndim == 1
+        and pcm.dtype == np.dtype("<f4")
+        and pcm.size % F == 0
+        and pcm.size >= 8 * F
+        and np.isfinite(pcm).all()
+        and heads.keys() == c.COUNTS.keys()
+        and all(heads[h].window == k + 1 for h, k in c.COUNTS.items()),
+        "hf415_input",
+    )
     n = pcm.size // F + prefix
     require(n == 8 or n >= 16, "hf415_length")
     if n == 8:
@@ -52,7 +64,13 @@ def observe(pcm, prefix, workers):
 
 
 def apply(cell, prefix, spans, records, prior, counts):
-    require(type(records) is list and len(records) == len(spans), "hf415_sessions")
+    require(
+        type(records) is list
+        and len(records) == len(spans) == len(prior)
+        and str(prefix) not in cell
+        and all(0 <= a < b <= len(cell["reset"]["vad"]) for a, b in spans),
+        "hf415_sessions",
+    )
     traces = {h: cell["reset"][h].copy() for h in c.COUNTS}
     for (start, stop), rec, ref in zip(spans, records, prior, strict=True):
         require(type(rec) is dict and rec.keys() == c.COUNTS.keys(), "hf415_head")
