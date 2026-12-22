@@ -425,3 +425,7 @@ async fn a_loud_preroll_can_reverse_the_recording_or_leave_four_yields() {
         }
     }
 }
+
+#[cfg(feature = "voice-lab")]
+#[path = "probe.rs"]
+mod probe;
