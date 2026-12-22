@@ -260,7 +260,7 @@ enum Address {
 }
 
 // A courtesy can introduce another assistant or a whole quoted request.
-// Distinguish a quote after a modal from a direct quote: a named question
+// Distinguish a quote after a preamble from a direct quote: a named question
 // about a quotation may still receive an ordinary non-actionable answer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Prefix {
@@ -298,10 +298,12 @@ fn prefix(text: &str) -> Prefix {
                 // Skip only the pair, never a free preposition ("por casa").
                 let next = tail.trim_start_matches(boundary);
                 if tail[..tail.len() - next.len()].contains(QUOTES) {
-                    return if modal {
-                        Prefix::QuotedRequest
-                    } else {
+                    // A quoted object of "por" can be an ordinary subject
+                    // of conversation. Never promote the quote to an action.
+                    return if next.split(boundary).next().is_some_and(other_assistant) {
                         Prefix::Other
+                    } else {
+                        Prefix::QuotedRequest
                     };
                 }
                 let Some(courtesy @ ("favor" | "fa")) = next.split(boundary).next() else {
@@ -1423,7 +1425,7 @@ impl Brain {
         let conflicting_address =
             (protected && shadow_name == Address::Other) || (rival && checks_recipient);
         // A legacy secondary conflict already has its own diagnostic.
-        // A quotation after a modal cannot be applied or read out, even
+        // A quotation after a preamble cannot be applied or read out, even
         // when the other reading drops every quote. A general chat about
         // it is still possible without a model action window.
         let disputed_request = (!protected && shadow_name == Address::Other)
