@@ -1,4 +1,4 @@
-"""WK497. Four sealed reference batches, all fabricated from PJ87 test ramps.
+"""WK497. Sealed reference and variant batches built from PJ87 test ramps.
 
 The two arms intentionally publish identical commands. This tests the wire,
 order and crop comparison without running a recognizer or a native process.
@@ -63,47 +63,65 @@ def _assets(root, wt, patch):
 @pytest.fixture
 def series_native(series, tmp_path, monkeypatch):
     """Use fresh evidence per test, keeping the source ramps and PJ68 files intact."""
-    source, source_cases, originals = series
-    cases = deepcopy(source_cases)
+    cases = deepcopy(series[1])
     wt = tmp_path.resolve() / "tree"
     root = tmp_path.resolve() / "bank"
     root.mkdir(mode=0o700)
-    for key, case in cases.items():
-        if case["cohort"] == "reference":
-            path = root / case["split"] / (key + ".wav")
-            path.parent.mkdir(mode=0o700, exist_ok=True)
-            copyfile(source / case["split"] / path.name, path)
 
     def bank(folder):
         assert folder == root
         return cases
 
     monkeypatch.setattr(wk.src, "bank", bank)
-    binary = _assets(root, wt, monkeypatch)
+    s = SimpleNamespace(
+        root=root, wt=wt, binary=_assets(root, wt, monkeypatch), cases=cases
+    )
+    s.specs = _acquisitions(series, s, "reference", "pj68")
+    return s
+
+
+def add_variants(series, series_native):
+    """Build the eight variant specs alongside the four untouched reference specs."""
+    return _acquisitions(series, series_native, "variant", "variant134")
+
+
+def _acquisitions(series, s, cohort, build):
+    source, _, originals = series
+    for key, case in s.cases.items():
+        if case["cohort"] == cohort:
+            path = s.root / case["split"] / (key + ".wav")
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            copyfile(source / case["split"] / path.name, path)
+
     specs = []
     for policy, order in RUNS:
-        name = "pj68" if order == "forward" else "pj68-reverse"
-        ((path, pin),) = demo.p._inputs(source, originals[name])
-        _, rows, calls, old = wk.run.verified(source, path, pin, cases)
-        _bracket(rows, calls, old)
-        options = wk._options(policy, "reference", order, 0)
-        _, schedule, fixed, _ = wk._freeze(root, wt, binary, policy, options)
-        assert [row["case"] for row in rows] == schedule
-        calls["identity"] = fixed["service"]
-        label = f"reference-{policy}-{order}"
-        perf = dict(old["native"], stdout_sha256=sha(encode(label)))
-        raw, reads = b"".join(map(encode, rows)), encode(calls)
-        body = wk.driver._index(fixed, perf, raw, reads)
-        wk.storage.store_new(
-            root,
-            root / ("wk475-" + label),
-            {wk.RECEIPTS: raw, wk.ASR: reads, wk.INDEX: body},
-        )
-        specs.append(label + "=" + sha(body))
-    return SimpleNamespace(root=root, wt=wt, binary=binary, cases=cases, specs=specs)
+        name = build if order == "forward" else build + "-reverse"
+        pages = demo.p._inputs(source, originals[name])
+        assert len(pages) == wk.driver.BATCHES[cohort]
+        for batch, (path, pin) in enumerate(pages):
+            _, rows, calls, old = wk.run.verified(source, path, pin, s.cases)
+            _bracket(rows, calls, old)
+            options = wk._options(policy, cohort, order, batch)
+            assert old["options"] == options
+            _, schedule, fixed, _ = wk._freeze(s.root, s.wt, s.binary, policy, options)
+            assert [row["case"] for row in rows] == schedule
+            calls["identity"] = fixed["service"]
+            label = f"{cohort}-{policy}-{order}"
+            if len(pages) > 1:
+                label += f"-{batch}"
+            perf = dict(old["native"], stdout_sha256=sha(encode(label)))
+            raw, reads = b"".join(map(encode, rows)), encode(calls)
+            body = wk.driver._index(fixed, perf, raw, reads)
+            wk.storage.store_new(
+                s.root,
+                s.root / ("wk475-" + label),
+                {wk.RECEIPTS: raw, wk.ASR: reads, wk.INDEX: body},
+            )
+            specs.append(label + "=" + sha(body))
+    return specs
 
 
-def _read(s, spec, policy, order):
+def _read(s, spec, policy, order, cohort="reference", batch=0):
     label, pin = spec.split("=")
     return wk.verified(
         s.root,
@@ -112,9 +130,9 @@ def _read(s, spec, policy, order):
         s.wt,
         s.binary,
         policy,
-        "reference",
+        cohort,
         order,
-        0,
+        batch,
     )
 
 
@@ -173,3 +191,25 @@ def test_crossed_arm_or_order_is_not_a_new_acquisition(series_native):
     _, other = s.specs[1].split("=")
     with pytest.raises(Invalid, match="^ac7_seal$"):
         _read(s, label + "=" + other, "ordinary", "forward")
+
+
+def test_variant_pages_keep_their_order_alongside_references(series, series_native):
+    s = series_native
+    references = s.specs.copy()
+    specs = add_variants(series, s)
+    assert s.specs == references
+    assert len(specs) == len({spec.split("=")[1] for spec in specs}) == 8
+    keys = [key for key, c in s.cases.items() if c["cohort"] == "variant"]
+    assert len(keys) == 142
+    for n, (policy, order) in enumerate(RUNS):
+        ids = []
+        for batch, size in enumerate((80, 62)):
+            spec = specs[2 * n + batch]
+            cases, rows, _, index = _read(s, spec, policy, order, "variant", batch)
+            assert cases == s.cases and len(rows) == size
+            assert index["journey"]["options"]["batch"] == batch
+            ids.extend(row["case"]["id"] for row in rows)
+        assert ids == (keys if order == "forward" else keys[::-1])
+    with pytest.raises(Invalid, match="^wt136_origin$"):
+        _read(s, specs[1], "ordinary", "forward", "variant", 0)
+    _read(s, references[0], "ordinary", "forward")
