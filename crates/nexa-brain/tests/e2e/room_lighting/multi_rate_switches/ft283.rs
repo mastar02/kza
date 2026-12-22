@@ -169,6 +169,25 @@ async fn an_ellipsis_cannot_supply_an_address_object_or_missing_agreement() -> R
             verify_turn(&mut events, &id, false).await?;
         }
     }
+    // The compact pause on one side must not make an incompatible
+    // punctuation exception on the other side look like a normal pair.
+    for (i, (a, b)) in [
+        ("Nexa…Prendé la luz.", "Nexa,prendé la luz."),
+        ("Nexa...Prendé la luz.", "Nexa,prendé la luz."),
+        ("Nexa…Prendé la luz.", "Nexa...Prendé la luz."),
+        ("Nexa…Prendé la luz.", "Nexa… prendé la luz."),
+        ("Nexa...Prendé la luz.", "Nexa... prendé la luz."),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (side, (first, second)) in [(a, b), (b, a)].into_iter().enumerate() {
+            let id = format!("mixed-{i}-{side}");
+            h.capture_clip(first, multi_rate_clip(&h, &id, second))
+                .await?;
+            verify_turn(&mut events, &id, false).await?;
+        }
+    }
     let first = "Nexa…Prendé la luz.";
     for (i, other) in [
         "Nexa, apagá la luz.",
