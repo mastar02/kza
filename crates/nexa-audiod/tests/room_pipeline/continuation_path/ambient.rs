@@ -28,7 +28,7 @@ enum FrameInput {
     Sample(f32),
     // Return the actual demand seen at the producer. Acknowledging without
     // an additional push separates subscription edges from fresh samples.
-    Demand(bool, tokio::sync::oneshot::Sender<Option<u64>>),
+    Demand(tokio::sync::oneshot::Sender<Option<u64>>),
 }
 
 struct Buffered(mpsc::Receiver<FrameInput>);
@@ -47,15 +47,8 @@ impl CaptureSource for Buffered {
             let next = self.0.recv().await.ok_or(AudioError::Unavailable)?;
             let sample = match next {
                 FrameInput::Sample(sample) => sample,
-                FrameInput::Demand(enabled, ack) => {
-                    loop {
-                        let current = producer.comparison_generation();
-                        if current.is_some() == enabled {
-                            ack.send(current).unwrap();
-                            break;
-                        }
-                        tokio::task::yield_now().await;
-                    }
+                FrameInput::Demand(ack) => {
+                    let _ = ack.send(producer.comparison_generation());
                     continue;
                 }
             };
@@ -85,13 +78,24 @@ impl Input {
         }
     }
 
-    async fn demand(&self, enabled: bool) -> Option<u64> {
+    async fn demand(&self) -> Option<u64> {
         let (ack, fence) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(FrameInput::Demand(enabled, ack))
-            .await
-            .unwrap();
+        self.tx.send(FrameInput::Demand(ack)).await.unwrap();
         fence.await.unwrap()
+    }
+
+    async fn changed(&self, enabled: bool, before: Option<u64>) -> Option<u64> {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let value = self.demand().await;
+                if value.is_some() == enabled && value != before {
+                    return value;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap()
     }
 }
 
@@ -214,17 +218,18 @@ async fn exercise(case: Case) {
         input.feed(&marked::<9>(3_000)).await;
         input.feed(&[0.004]).await;
         held.await.unwrap();
+        let before = input.demand().await;
+        assert_eq!(before.is_some(), case != Case::Grant);
         input.feed(&[0.005, 0.006]).await;
         // Same FIFO as push. Both queued frames arrived under the old demand.
-        let before = input.demand(review.is_some()).await;
-        assert_eq!(before.is_some(), case != Case::Grant);
+        assert_eq!(input.demand().await, before);
         drop(review.take());
         if !matches!(case, Case::Revoke | Case::Regrant) {
             review = Some(subscribe(&service, true).await);
         }
         resume.send(()).unwrap();
         wait_for_frames(&service, input.count).await;
-        let after = input.demand(review.is_some()).await;
+        let after = input.changed(review.is_some(), before).await;
         assert_ne!(before, after);
         if case == Case::Regrant {
             // Drain the old recording and enough marked, unauthorized
@@ -233,11 +238,11 @@ async fn exercise(case: Case) {
             input.feed(&marked::<11>(5_000)).await;
             input.feed(&marked::<10>(260)).await;
             wait_for_frames(&service, input.count).await;
-            assert_eq!(input.demand(false).await, None);
+            assert_eq!(input.demand().await, None);
             review = Some(subscribe(&service, true).await);
-            // A frame already queued when the consumer notices renewed
-            // demand is ineligible even if the subscriber has returned.
-            assert_ne!(input.demand(true).await, before);
+            // This arm drained the ineligible history. Await the new
+            // generation before sending even the first eligible frame.
+            assert_ne!(input.changed(true, after).await, before);
         }
     }
 
