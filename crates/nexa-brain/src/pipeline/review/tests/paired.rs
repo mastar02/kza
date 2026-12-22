@@ -381,7 +381,7 @@ async fn two_silent_tickets(r: &Review, session: &mut Session) -> [ReviewFetch; 
 }
 
 #[tokio::test(start_paused = true)]
-async fn silent_tickets_can_still_cost_an_offer_between_expiry_and_the_next_poll() {
+async fn silent_tickets_allow_replacement_between_expiry_and_the_next_poll() {
     use futures_util::FutureExt;
     use tokio::time::advance;
 
@@ -399,19 +399,115 @@ async fn silent_tickets_can_still_cost_an_offer_between_expiry_and_the_next_poll
     advance(Duration::from_millis(499)).await;
     assert!(session.next().now_or_never().is_none());
     advance(Duration::from_millis(2)).await;
-    // During that branch neither next() nor renew() runs. The command
-    // is stored but its optional offer is dropped and never retried.
+    // Neither next() nor renew() runs between expiry and the two new
+    // arrivals. Only the first of them can claim the one freed permit.
     timed_attempt(&r, 2_001);
-    assert!(session.next().now_or_never().is_none());
-    assert_eq!(r.status(14_101).await.saved_requests, 3);
     advance(Duration::from_millis(1)).await;
     timed_attempt(&r, 2_002);
+    assert_eq!(r.status(14_102).await.saved_requests, 4);
     let replacement = session.next().now_or_never().unwrap().unwrap();
-    assert_eq!(replacement.captured_at_unix_ms, 14_002);
+    assert_eq!(replacement.captured_at_unix_ms, 14_001);
     for ticket in [&live, &replacement] {
         assert!(session.accept(pair::seal(ticket, payload()).unwrap(), &clear, 14_102));
     }
     assert!(!session.accept(pair::seal(&expired, payload()).unwrap(), &clear, 14_102));
+    // Even after both live permits return, never replay the discarded offer.
+    assert!(session.next().now_or_never().is_none());
+    timed_attempt(&r, 2_003);
+    let fresh = session.next().now_or_never().unwrap().unwrap();
+    assert_eq!(fresh.captured_at_unix_ms, 14_003);
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_tickets_all_four_rooms_replace_only_expired_offers_at_equality() {
+    use futures_util::FutureExt;
+    use tokio::time::advance;
+
+    const ROOMS: [&str; 4] = ["living", "hall", "escritorio", "cocina"];
+    // Both queued, one in flight per room, or all eight already in flight.
+    for issued in 0..=2 {
+        let (_dir, r) = open_rooms(true, ROOMS.map(String::from).into()).await;
+        let clear = AmbientControlStatus::default();
+        let mut session = r.pair_session(0, 10_001, clear).unwrap();
+        let burst = |batch: u8, ms: u64| {
+            for (i, room) in ROOMS.into_iter().enumerate() {
+                let mut u = turn();
+                u.room_id = room.into();
+                u.utterance_id = format!("f6ac0499-e3fb-44c8-9f79-30578185{batch:02x}{i:02x}");
+                u.captured_at_unix_ms += ms;
+                u.audio_start_bound_unix_ms += ms;
+                r.attempt(&u, 12_100 + ms);
+            }
+        };
+        burst(0, 0);
+        burst(1, 0);
+        for _ in 0..issued * ROOMS.len() {
+            let old = session.next().now_or_never().unwrap().unwrap();
+            assert_eq!(old.captured_at_unix_ms, 12_000);
+        }
+        advance(Duration::from_millis(1_999)).await;
+        burst(2, 1_999);
+        advance(Duration::from_millis(1)).await;
+        for batch in 3..=5 {
+            burst(batch, 2_000);
+        }
+        assert_eq!(r.status(14_100).await.saved_requests, 24);
+        let mut replies = Vec::new();
+        for batch in 3..=4 {
+            for (i, room) in ROOMS.into_iter().enumerate() {
+                let next = session.next().now_or_never();
+                assert!(
+                    next.is_some(),
+                    "missing batch {batch} room {i} issued {issued}"
+                );
+                let request = next.unwrap().unwrap();
+                assert_eq!(request.room_id, room);
+                assert!(
+                    request
+                        .utterance_id
+                        .ends_with(&format!("{batch:02x}{i:02x}"))
+                );
+                replies.push(pair::seal(&request, payload()).unwrap());
+            }
+        }
+        for reply in replies.into_iter().rev() {
+            assert!(session.accept(reply, &clear, 14_100));
+        }
+        // Neither the early third offer nor the ninth fresh one can surface.
+        assert!(session.next().now_or_never().is_none());
+        burst(6, 2_000);
+        for (i, room) in ROOMS.into_iter().enumerate() {
+            let next = session.next().now_or_never().unwrap().unwrap();
+            assert_eq!(next.room_id, room);
+            assert!(next.utterance_id.ends_with(&format!("06{i:02x}")));
+        }
+        assert!(session.next().now_or_never().is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_tickets_late_reply_cannot_release_a_replacement_before_polling() {
+    use futures_util::FutureExt;
+    use tokio::time::advance;
+
+    let (_dir, r) = opened(true).await;
+    let clear = AmbientControlStatus::default();
+    let mut session = r.pair_session(0, 10_001, clear).unwrap();
+    let [expired, live] = two_silent_tickets(&r, &mut session).await;
+    advance(Duration::from_millis(1_920)).await;
+    timed_attempt(&r, 2_000);
+    // Probe the session directly: the transport closes on a rejected reply.
+    assert!(!session.accept(pair::seal(&expired, payload()).unwrap(), &clear, 14_100));
+    advance(Duration::from_millis(1)).await;
+    timed_attempt(&r, 2_001);
+    let replacement = session.next().now_or_never().unwrap().unwrap();
+    assert_eq!(replacement.captured_at_unix_ms, 14_000);
+    assert!(session.next().now_or_never().is_none());
+    assert!(session.accept(pair::seal(&live, payload()).unwrap(), &clear, 14_101));
+    timed_attempt(&r, 2_002);
+    let _pause = r.register_change().unwrap();
+    assert!(matches!(session.next().now_or_never(), Some(None)));
+    assert!(!session.accept(pair::seal(&replacement, payload()).unwrap(), &clear, 14_102));
 }
 
 #[tokio::test(start_paused = true)]
