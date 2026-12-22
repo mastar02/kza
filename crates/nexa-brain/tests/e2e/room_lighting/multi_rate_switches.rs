@@ -566,7 +566,11 @@ async fn vf106_two_readings_cannot_restore_a_missing_guard() -> Result {
         (short, short_plain),
         (short_plain, short),
         (paused, status),
+        (status, paused),
+        (paused, paused),
         (personal, personal_plain),
+        (personal_plain, personal),
+        (personal, personal),
     ]
     .into_iter()
     .enumerate()
@@ -587,7 +591,11 @@ async fn vf106_two_readings_cannot_restore_a_missing_guard() -> Result {
         (status, ask),
         (short, short),
         (paused, status),
+        (status, paused),
+        (paused, paused),
         (personal, personal_plain),
+        (personal_plain, personal),
+        (personal, personal),
         ("Nexa, ¿podrías apagar la luz?", unmarked),
         (unmarked, "Nexa, ¿podrías apagar la luz?"),
     ]
