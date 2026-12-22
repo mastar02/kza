@@ -331,17 +331,25 @@ struct Driver {
 type Service = AudioService<Ma1260, Simulation>;
 
 impl Driver {
-    fn spawn(id: usize, input: Input, service: Arc<Service>, arbiter: WakeArbiter) -> Self {
-        Self::spawn_with(
+    fn spawn(
+        id: usize,
+        input: Input,
+        service: Arc<Service>,
+        arbiter: WakeArbiter,
+        quiet_context: bool,
+    ) -> Self {
+        Self::spawn_configured(
             id,
             input,
             service,
             arbiter,
             std::convert::identity,
             Arc::new(SharedShadow::new(DisabledShadow)),
+            quiet_context,
         )
     }
 
+    #[cfg(feature = "voice-lab")]
     fn spawn_with<W: WakeEngine + 'static, S: nexa_audiod::traits::ShadowStt + 'static>(
         id: usize,
         input: Input,
@@ -349,6 +357,18 @@ impl Driver {
         arbiter: WakeArbiter,
         wake: impl FnOnce(TimedWake) -> W,
         shadow: Arc<SharedShadow<S>>,
+    ) -> Self {
+        Self::spawn_configured(id, input, service, arbiter, wake, shadow, false)
+    }
+
+    fn spawn_configured<W: WakeEngine + 'static, S: nexa_audiod::traits::ShadowStt + 'static>(
+        id: usize,
+        input: Input,
+        service: Arc<Service>,
+        arbiter: WakeArbiter,
+        wake: impl FnOnce(TimedWake) -> W,
+        shadow: Arc<SharedShadow<S>>,
+        quiet_context: bool,
     ) -> Self {
         let room = RoomDefinition {
             room_id: ROOMS[id].into(),
@@ -404,6 +424,11 @@ impl Driver {
         )
         .with_arbiter(arbiter)
         .with_follow_up_window(Duration::ZERO);
+        let pipe = if quiet_context {
+            pipe.with_quiet_context()
+        } else {
+            pipe
+        };
         let worker = tokio::spawn(async move {
             pipe.run(service, shadow, stop).await.unwrap();
         });
@@ -480,7 +505,18 @@ async fn replay_with(
     profile: &Profile,
     inputs: [Input; 4],
     arbiter: WakeArbiter,
+    before_frame: impl FnMut(usize),
+) -> Value {
+    replay_observed(t, profile, inputs, arbiter, before_frame, None).await
+}
+
+async fn replay_observed(
+    t: &Trial,
+    profile: &Profile,
+    inputs: [Input; 4],
+    arbiter: WakeArbiter,
     mut before_frame: impl FnMut(usize),
+    alternate: Option<&dyn measured::alternate::Observer>,
 ) -> Value {
     let mut order = t.order;
     order.sort_unstable();
@@ -493,14 +529,23 @@ async fn replay_with(
         .into_inner();
     let mut signals = BTreeMap::new();
     let measured = inputs[0].feed.is_some();
-    let witnesses = measured::witness::Streams::optional(&inputs, t.rotation);
+    let witnesses = match alternate {
+        Some(_) => None,
+        None => measured::witness::Streams::optional(&inputs, t.rotation),
+    };
     let frames = inputs.iter().map(|v| v.voiced.len()).max().unwrap();
     let mut iter = inputs.into_iter().enumerate();
     let mut drivers: [Driver; 4] = std::array::from_fn(|_| {
         let (role, input) = iter.next().unwrap();
         let id = (t.rotation + role) % 4;
         signals.insert(ROOMS[id], input.levels());
-        Driver::spawn(id, input, service.clone(), arbiter.clone())
+        Driver::spawn(
+            id,
+            input,
+            service.clone(),
+            arbiter.clone(),
+            alternate.is_some(),
+        )
     });
     for d in &mut drivers {
         assert_eq!(d.ready.recv().await, Some(0));
@@ -564,6 +609,13 @@ async fn replay_with(
         });
         if let Some(streams) = &witnesses {
             event["witness"] = streams.observe(&u.room_id, &u.pcm_f32le);
+        }
+        if let Some(streams) = alternate {
+            streams.publication(
+                &u,
+                &mut event,
+                counts[&u.room_id]["detected"].as_u64().unwrap(),
+            );
         }
         published.push(event);
     }
@@ -629,6 +681,45 @@ async fn synthetic_array_onnx() {
     let observed = BufWriter::new(File::create_new(path("NEXA_ARRAY_RESULTS")).unwrap());
     let probe = env::var_os("NEXA_ARRAY_PROBE").map(|f| OpenWakeWord::open(Path::new(&f)).unwrap());
     measured::run(&plan, &pcm, vad, wake, probe, traces, observed).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[tokio::test]
+#[ignore = "AR226-N. Synthetic primary only. Offline, no alternate publication."]
+async fn synthetic_array_alternate() {
+    let plan: Plan = serde_json::from_reader(File::open(path("NEXA_ARRAY_PLAN")).unwrap()).unwrap();
+    measured::alternate::validate(&plan);
+    let bank = path("NEXA_ARRAY_BANK");
+    let pcm: Vec<_> = plan.samples.iter().map(|s| s.load(&bank)).collect();
+    primary_replay(&plan, &pcm, false).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[tokio::test]
+#[ignore = "AR231-N. Synthetic holdout only. Offline, no alternate publication."]
+async fn synthetic_array_reserve() {
+    let plan =
+        measured::alternate::reserve::read_plan(File::open(path("NEXA_ARRAY_PLAN")).unwrap());
+    let bank = path("NEXA_ARRAY_BANK");
+    let pcm: Vec<_> = plan.samples.iter().map(|s| s.load_wave(&bank)).collect();
+    primary_replay(&plan, &pcm, true).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+async fn primary_replay(plan: &Plan, pcm: &[Vec<f32>], reserve: bool) {
+    use nexa_audiod::hw::onnx::{OpenWakeWord, Silero, init_cpu};
+
+    let models = path("NEXA_ARRAY_MODELS");
+    init_cpu().unwrap();
+    let vad = Silero::open(&models.join("vad/silero_vad.onnx")).unwrap();
+    let wake = OpenWakeWord::open(&models.join("wakeword/nexa.onnx")).unwrap();
+    let traces = BufWriter::new(File::create_new(path("NEXA_ARRAY_TRACES")).unwrap());
+    let results = BufWriter::new(File::create_new(path("NEXA_ARRAY_RESULTS")).unwrap());
+    if reserve {
+        measured::alternate::reserve::run(plan, pcm, vad, wake, traces, results).await;
+    } else {
+        measured::alternate::run(plan, pcm, vad, wake, traces, results).await;
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "hardware"))]
