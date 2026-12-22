@@ -49,18 +49,23 @@ struct ReadCoverage<'a> {
     third: &'a str,
 }
 
-// Neutral, other neutral, peak and HP100, each in before/after order.
+// Both panels order cells as neutral, other neutral, peak and HP100.
+// Phase needs both edges of the same inner region. Onset only needs the first.
 type PhaseContrast<'a> = [Option<[&'a str; 2]>; 4];
+type OnsetContrast<'a> = [Option<&'a str>; 4];
 
-fn phase_pair_valid([before, after]: [&str; 2]) -> bool {
-    // Both edges compare against the same inner RMS.
-    let inner_floor = |label: &str| match label {
+fn inner_floor(label: &str) -> Option<bool> {
+    match label {
         "both_floor" | "inner_floor" => Some(true),
         "outer_floor" | "below" | "under_two" | "under_four" | "under_eight" | "eight_up" => {
             Some(false)
         }
         _ => None,
-    };
+    }
+}
+
+fn phase_pair_valid([before, after]: [&str; 2]) -> bool {
+    // Both edges compare against the same inner RMS.
     matches!((inner_floor(before), inner_floor(after)), (Some(left), Some(right)) if left == right)
 }
 
@@ -86,6 +91,8 @@ struct Row<'a> {
     read_coverage: Option<ReadCoverage<'a>>,
     #[serde(borrow, skip_serializing_if = "Option::is_none")]
     phase_contrast: Option<PhaseContrast<'a>>,
+    #[serde(borrow, skip_serializing_if = "Option::is_none")]
+    onset_contrast: Option<OnsetContrast<'a>>,
 }
 
 impl Row<'_> {
@@ -96,28 +103,48 @@ impl Row<'_> {
             (Panel::ReadCoverage, Some(Value::Object(_)), Some(read)) => [read.second, read.third]
                 .into_iter()
                 .all(|state| matches!(state, "pending" | "done" | "unavailable")),
-            (Panel::AcousticOnly | Panel::CommandOrigin | Panel::PhaseContrast, None, None) => true,
+            (
+                Panel::AcousticOnly
+                | Panel::CommandOrigin
+                | Panel::PhaseContrast
+                | Panel::OnsetContrast,
+                None,
+                None,
+            ) => true,
             _ => false,
         }
     }
 
-    fn phase_valid(&self, raw: &Value, panel: Panel) -> bool {
-        let Some(phase) = &self.phase_contrast else {
-            return panel != Panel::PhaseContrast && raw.get("phase_contrast").is_none();
-        };
-        if panel != Panel::PhaseContrast {
+    fn contrasts_valid(&self, raw: &Value, panel: Panel) -> bool {
+        // Even an explicit null on a sibling panel is invalid.
+        if raw.get("phase_contrast").is_some() != (panel == Panel::PhaseContrast)
+            || raw.get("onset_contrast").is_some() != (panel == Panel::OnsetContrast)
+        {
             return false;
         }
-        // Measurements can be absent even with voice evidence. Only a
-        // sustained neutral reference can anchor any of the other pairs.
-        if phase[0].is_none() {
-            return phase.iter().all(Option::is_none);
+        match panel {
+            Panel::PhaseContrast => self
+                .phase_contrast
+                .as_ref()
+                .is_some_and(|cells| self.anchored(cells, phase_pair_valid)),
+            Panel::OnsetContrast => self
+                .onset_contrast
+                .as_ref()
+                .is_some_and(|cells| self.anchored(cells, |label| inner_floor(label).is_some())),
+            _ => true,
+        }
+    }
+
+    fn anchored<T: Copy>(&self, cells: &[Option<T>; 4], valid: fn(T) -> bool) -> bool {
+        // A signal can lack a measurement. A measurement always needs its
+        // own signal and the sustained neutral reference.
+        if cells[0].is_none() {
+            return cells.iter().all(Option::is_none);
         }
         self.trial_coverage[0].trial_signal == "sustained"
-            && phase.iter().zip(&self.trial_coverage).all(|(pair, trial)| {
-                pair.is_none_or(|labels| {
-                    matches!(trial.trial_signal, "quiet" | "brief" | "sustained")
-                        && phase_pair_valid(labels)
+            && cells.iter().zip(&self.trial_coverage).all(|(cell, trial)| {
+                cell.is_none_or(|labels| {
+                    matches!(trial.trial_signal, "quiet" | "brief" | "sustained") && valid(labels)
                 })
             })
     }
@@ -177,7 +204,7 @@ pub(super) fn page(raw: &Value, mut cursor: PageCursor<'_>, panel: Panel) -> Res
             || raw[i].get("command_origin").is_some() != with_origin
             || !row.origin_valid(with_origin)
             || !row.coverage_valid(&raw[i], panel)
-            || !row.phase_valid(&raw[i], panel)
+            || !row.contrasts_valid(&raw[i], panel)
             || !raw[i]["trial_coverage"]
                 .as_array()
                 .is_some_and(|trials| trials.iter().all(Value::is_object))

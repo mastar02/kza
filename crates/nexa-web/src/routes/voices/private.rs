@@ -40,6 +40,7 @@ pub(super) enum Panel {
     CommandOrigin,
     ReadCoverage,
     PhaseContrast,
+    OnsetContrast,
     SpanishPair,
 }
 
@@ -51,7 +52,7 @@ impl Panel {
     fn supports_origin(self) -> bool {
         matches!(
             self,
-            Self::CommandOrigin | Self::ReadCoverage | Self::PhaseContrast
+            Self::CommandOrigin | Self::ReadCoverage | Self::PhaseContrast | Self::OnsetContrast
         )
     }
 
@@ -129,6 +130,9 @@ impl Panel {
         if self == Self::PhaseContrast {
             body["phase_contrast"] = json!(true);
         }
+        if self == Self::OnsetContrast {
+            body["onset_contrast"] = json!(true);
+        }
         body.to_string()
     }
 }
@@ -162,6 +166,7 @@ pub(super) fn take_panel(body: &mut Value) -> Result<Panel> {
     for (name, required, panel) in [
         ("read_coverage", Panel::CommandOrigin, Panel::ReadCoverage),
         ("phase_contrast", Panel::CommandOrigin, Panel::PhaseContrast),
+        ("onset_contrast", Panel::CommandOrigin, Panel::OnsetContrast),
         ("spanish_pair", Panel::SignalBands, Panel::SpanishPair),
         ("literal_probe", Panel::SignalBands, Panel::LiteralProbe),
         ("cap_levels", Panel::LiteralProbe, Panel::CapLevels),
@@ -950,6 +955,10 @@ mod tests {
         phase["phase_contrast"] = json!(true);
         assert!(authorize_query(&actor, false, &phase).is_err());
         assert_eq!(take_panel(&mut phase).ok(), Some(Panel::PhaseContrast));
+        let mut onset = coverage.clone();
+        onset["onset_contrast"] = json!(true);
+        assert!(authorize_query(&actor, false, &onset).is_err());
+        assert_eq!(take_panel(&mut onset).ok(), Some(Panel::OnsetContrast));
         coverage["read_coverage"] = json!(true);
         assert!(authorize_query(&actor, false, &coverage).is_err());
         assert_eq!(take_panel(&mut coverage).ok(), Some(Panel::ReadCoverage));
@@ -976,6 +985,7 @@ mod tests {
         assert_eq!(pair, req);
         assert_eq!(coverage, req);
         assert_eq!(phase, req);
+        assert_eq!(onset, req);
         // Without negotiation each extra key must fail on its own, even
         // with a complete grant and an otherwise admissible base query.
         assert_eq!(
@@ -985,6 +995,7 @@ mod tests {
         for (name, value) in [
             ("read_coverage", json!(true)),
             ("phase_contrast", json!(true)),
+            ("onset_contrast", json!(true)),
             ("second", json!("pending")),
             ("third", json!("done")),
         ] {
@@ -998,7 +1009,7 @@ mod tests {
                 "{name}"
             );
         }
-        for normalized in [&req, &capped, &pair, &coverage, &phase] {
+        for normalized in [&req, &capped, &pair, &coverage, &phase, &onset] {
             assert!(authorize_query(&actor, false, normalized).is_ok());
             assert_eq!(
                 authorize_query(&actor, true, normalized).err().map(|e| e.0),
