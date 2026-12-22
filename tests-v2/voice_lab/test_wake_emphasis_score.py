@@ -139,16 +139,25 @@ def test_a_literal_gain_also_counts_as_one_reference_gain():
 
 def test_count_retains_all_four_native_055_outcomes():
     t = _fixture()
-    # The lower threshold and prior delivery remain fixed while the
-    # second threshold flips. Every row here has a native 0.40 vote.
-    rows = [
-        r
-        for k, r in t[5].items()
-        if t[0][k]["cohort"] == "reference" and r["primary40"] == [0]
-    ]
-    assert len(rows) >= 4
-    for r in rows:
-        r["emphasized55"] = []
+    # Control the entire reference bucket, including the two gains
+    # outside the four already-published waves under comparison.
+    cases, _, _, requests, _, waves, _ = t
+    rows, unseen = [], []
+    for name, row in waves.items():
+        if cases[name]["cohort"] != "reference":
+            continue
+        row.update(primary55=[], emphasized55=[])
+        if row["emphasized40"] != [0]:
+            continue
+        meter = requests["rows"][name]["sessions"]["base-forward"]["desk"]
+        counts = dict(zip(requests["fields"], meter, strict=True))
+        if counts["published"] and row["primary40"] == [0]:
+            rows.append(row)
+        elif not counts["primary_high"] and not counts["extra_high"]:
+            unseen.append(row)
+    assert len(rows) >= 4 and len(unseen) >= 2
+    for row in unseen[:2]:
+        row["emphasized55"] = [0]
     for i, (native, extra) in enumerate(
         ((True, True), (True, False), (False, True), (False, False))
     ):
@@ -161,8 +170,25 @@ def test_count_retains_all_four_native_055_outcomes():
 
 
 def test_no_unseen_publication():
-    with pytest.raises(Invalid, match="wa592_publication"):
-        w._count(Counter(), _row(), dict(published=1, primary_high=0, extra_high=0))
+    t = _fixture()
+    _, _, _, _, controls, waves, _ = t
+    name, meter = next(
+        (name, meter)
+        for name, meter in controls["rows"].items()
+        if not any(meter["sessions"]["base-forward"]["desk"])
+    )
+    before = _run(t)["groups"]["control"]["absent"]
+    _set(meter, extra_high=1, detected=1, selected=1, published=1)
+    assert _run(t)["groups"]["control"]["absent"] == before - 1
+
+    # Removing only the supporting crossing trips WK562 before WA592.
+    _set(meter, extra_high=0)
+    with pytest.raises(Invalid, match="^wk562_funnel$"):
+        _run(t)
+    desk = meter["sessions"]["base-forward"]["desk"]
+    counts = dict(zip(controls["fields"], desk, strict=True))
+    with pytest.raises(Invalid, match="^wa592_publication$"):
+        w._count(Counter(), waves[name], counts)
 
 
 def test_extra_only_or_primary_control_crossing_is_not_new():
