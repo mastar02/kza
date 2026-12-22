@@ -78,6 +78,7 @@ def _controls(cell):
 def report(cases, arms):
     """Count gains and losses left to right, separately in each direction."""
     reference = metrics.report(cases, arms)
+    metrics.fields(reference["pairs"], "af_bf ar_br af_ar bf_br")
     groups = {
         group: keys
         for group, keys in metrics._layout(cases)[0].items()
@@ -94,13 +95,14 @@ def report(cases, arms):
             controls=dict(total=_controls(original["controls"]["total"])),
         )
 
+    def pair(name, cell):
+        left, right = name.split("_")
+        return view(cell, data[left], data[right])
+
     return dict(
         schema="nexa-synthetic-vd253-transitions-v1",
         **metrics.score._SCOPES,
         population=reference["population"],
         arms={name: view(cell, data[name]) for name, cell in reference["arms"].items()},
-        pairs={
-            name: view(cell, *(data[side] for side in name.split("_")))
-            for name, cell in reference["pairs"].items()
-        },
+        pairs={name: pair(name, cell) for name, cell in reference["pairs"].items()},
     )
