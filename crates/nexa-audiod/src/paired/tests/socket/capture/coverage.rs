@@ -77,8 +77,8 @@ pub(super) async fn view(
         .private_coverage
 }
 
-const MODES: [&str; 10] = [
-    "pc1", "pc2", "hf4", "hf5", "hf6", "hf9", "hf10", "hf12", "hf16", "hf18",
+const MODES: [&str; 11] = [
+    "pc1", "pc2", "am1", "hf4", "hf5", "hf6", "hf9", "hf10", "hf12", "hf16", "hf18",
 ];
 
 pub(super) async fn verify_absent(service: &Service, socket: &UnixStream) {
@@ -159,6 +159,10 @@ pub(super) async fn verify_headers(service: &Service, socket: &UnixStream) {
     assert!(view(service, owner(), &[]).await.is_none());
     // These checks run with a complete private block and a live listener,
     // both on the mono service and on each orientation of the stereo source.
+    let am1 = view(service, owner(), &["am1"]).await.unwrap();
+    let mut common = am1;
+    assert!(common.ambient.take().unwrap().unknown > 0);
+    assert_eq!(Some(common), view(service, owner(), &["pc1"]).await);
     let hf12 = view(service, owner(), &["hf12"]).await;
     let hf16 = view(service, owner(), &["hf16"]).await;
     let hf18 = view(service, owner(), &["hf18"]).await;
@@ -186,8 +190,13 @@ pub(super) async fn verify_headers(service: &Service, socket: &UnixStream) {
                 .is_some()
         );
         assert_eq!(extended, previous);
-        for mode in MODES.into_iter().filter(|mode| *mode != "hf18") {
+        assert!(pairs.ambient.is_none());
+        for mode in MODES
+            .into_iter()
+            .filter(|mode| !matches!(*mode, "hf18" | "am1"))
+        {
             let legacy = view(service, owner(), &[mode]).await.unwrap();
+            assert!(legacy.ambient.is_none(), "{mode}");
             assert!(
                 legacy.channel_floor.is_none_or(
                     |f| f.voice_pairs.is_none() && (mode == "hf16" || f.mixed_voice.is_none())
@@ -212,6 +221,12 @@ pub(super) async fn verify_headers(service: &Service, socket: &UnixStream) {
     for invalid in [
         "",
         "other",
+        "AM1",
+        " am1",
+        "am1 ",
+        "am1,pc1",
+        "pc1,am1",
+        "am1,am1",
         "HF4",
         "hf4 ",
         " hf4",
@@ -264,15 +279,15 @@ pub(super) async fn verify_headers(service: &Service, socket: &UnixStream) {
             "{invalid}"
         );
     }
-    let values = [
-        "pc1", "pc2", "hf4", "hf5", "hf6", "hf9", "hf10", "hf12", "hf16", "hf18", "other",
-    ];
-    for one in values {
-        for two in values {
+    let values = || MODES.into_iter().chain(["hf20", "other"]);
+    for one in values() {
+        for two in values() {
             assert!(
                 view(service, owner(), &[one, two]).await.is_none(),
                 "{one}/{two}"
             );
         }
     }
+    // Missing credentials and malformed modes failed while the grant was live.
+    assert_eq!(view(service, owner(), &["am1"]).await, Some(am1));
 }

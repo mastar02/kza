@@ -43,7 +43,7 @@ fn live([known, quiet, sustained, peer_known, peer_quiet, both]: [u64; 6]) -> Pr
 // Three runs of 125 low frames, eight soft windows and a 12+13 mixed
 // window. The ninth late peer assessment is positive with unknown live
 // VAD, so it cannot be spent by *any* of the three late reset rows.
-fn report() -> PrivateWakeCoverage {
+pub(super) fn report() -> PrivateWakeCoverage {
     PrivateWakeCoverage {
         measured_frames: 750,
         starts: Some(Default::default()),

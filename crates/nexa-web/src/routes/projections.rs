@@ -615,7 +615,8 @@ mod reliability_tests {
     #[test]
     fn private_wake_totals_never_reach_the_web_projection() -> Result<()> {
         use nexa_proto::v1::{
-            PrivateChannelFloor, PrivatePeerVoice, PrivateWakeCoverage, PrivateWakeStarts,
+            PrivateAmbientCoverage, PrivateChannelFloor, PrivatePeerVoice, PrivateWakeCoverage,
+            PrivateWakeStarts,
         };
 
         let public = |microphone| {
@@ -635,6 +636,11 @@ mod reliability_tests {
         let mic = &ordinary["microphones"][0];
         for key in [
             "private_coverage",
+            "ambient",
+            "cooldown_voice",
+            "vad_rejected",
+            "level_rejected",
+            "near_minimum",
             "starts",
             "channel_floor",
             "peer_voice",
@@ -663,6 +669,25 @@ mod reliability_tests {
             censored_probe: 1,
             censored_both: 4,
             ..Default::default()
+        };
+        let am1 = PrivateWakeCoverage {
+            ambient: Some(PrivateAmbientCoverage {
+                unknown: 2,
+                excluded: 450,
+                cooldown: 50,
+                cooldown_voice: 10,
+                vad_rejected: 90,
+                level_rejected: 80,
+                opened: 5,
+                ongoing: 73,
+                too_short: 1,
+                near_minimum: 1,
+                published: 1,
+                unsent: 1,
+                interrupted: 1,
+                censored: 1,
+            }),
+            ..pc1
         };
         let pc2 = PrivateWakeCoverage {
             starts: Some(PrivateWakeStarts {
@@ -814,6 +839,7 @@ mod reliability_tests {
         for counts in [
             pc1,
             pc2,
+            am1,
             hf4,
             hf5,
             hf6,
@@ -832,6 +858,10 @@ mod reliability_tests {
             with_starts(hf16),
             with_starts(hf18),
             with_starts(hf20),
+            PrivateWakeCoverage {
+                ambient: am1.ambient,
+                ..with_starts(hf20)
+            },
         ] {
             row.private_coverage = Some(counts);
             assert_eq!(public(row.clone())?, ordinary);
