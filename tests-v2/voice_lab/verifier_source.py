@@ -12,13 +12,14 @@ import sys
 import adapted_pair as wt
 import experiment as exp
 from experiment import require
+import hybrid_run
 from hybrid_run import encode, sha
 import journey_join
 import profile_stage as stage
 
 PLAN = "3845b67532082f480365f3db22c8d8123c6ea837870632dabd4cae023b836632"
 ORIGINAL = "ec117db73177247384b7e71f3ff71788559f9aac"
-# SHA256 of 'label SP sha256 LF' for each comparison in the three signed
+# SHA256 of 'label SP sha256 LF' for each comparison in the three sealed
 # inventories, in protocol order, without local installation paths.
 REPORTS = "138fa70427e644e619a709cd65bbb786f9421f0f380d9ab860678fc8433f3b6e"
 COHORTS = ("reference", "variant")
@@ -197,6 +198,8 @@ def _positions(cases, columns):
             if clip is not None:
                 require(
                     encode(clip["entry"]) == encode(entry)
+                    and type(entry["kind"]) is int
+                    and entry["kind"] in (1, 5)
                     and entry["complete"] is True,
                     "wt453_interval",
                 )
@@ -217,10 +220,14 @@ def _driver():
 
     parent = Path(__file__).parent
     files = [Path(__file__), Path(verifier_clip.__file__)]
+    origin = [Path(m.__file__) for m in (wt, exp, journey_join, hybrid_run, stage)]
+    plan = parent / "VERIFIER_REPLAY.md"
     require(
         all(p == p.resolve() and p.parent == parent for p in files)
         and parent != exp.LAB
-        and exp.digest(parent / "VERIFIER_REPLAY.md") == PLAN
+        and all(p == p.resolve() and p.parent == exp.LAB for p in origin)
+        and plan == plan.resolve()
+        and exp.digest(plan) == PLAN
         and exp.source()["git"] == ORIGINAL,
         "wt453_path",
     )
@@ -239,7 +246,10 @@ def build(root, original, binary):
             for c in cases.values()
             if c["expected"] in ("ask_climate", "ask_scene")
         }
-        require(len(guides) == 2, "wt453_guides")
+        require(
+            len(guides) == 2 and set(guides.values()) == {"climate", "scene"},
+            "wt453_guides",
+        )
         cols = {
             k: _column(root, cases, guides, original, binary, v)
             for k, v in sides.items()
@@ -274,6 +284,7 @@ def run(root, original, binary, verify=None):
     stage.private(root, folder=True)
     if verify is not None:
         require(wt.identity.digest(verify), "wt453_pin")
+        stage.private(folder, folder=True)
         stage.locked(folder / FILE, verify)
     raw = build(root, original, binary)
     if verify is None:
