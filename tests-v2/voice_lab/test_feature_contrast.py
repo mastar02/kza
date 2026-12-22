@@ -117,17 +117,33 @@ def test_bad_cells_do_not_produce_an_outcome(series, monkeypatch, change):
             d["metadata"] = {}
         elif change == "cross":
             d = json.loads((root / "cp223-cpu-reverse" / "summary.json").read_bytes())
+            d["payload"]["load_ns"] += 1
         else:
             assert change == "encoding"
         raw = encode(d) + (b" " if change == "encoding" else b"")
         target.write_bytes(raw)
         pins[0] = sha(raw)
-    with pytest.raises(Invalid):
+    if change == "cross":
+        assert len(set(pins)) == len(pins)
+    reasons = {
+        "cross": "wt102_row",
+        "extra": "cp225_header",
+        "order": "cp225_header",
+        "producer": "cp225_origin",
+        "engine": "cp225_origin",
+        "grid": "cp225_origin",
+        "encoding": "cp225_origin",
+        "score": "cp225_result",
+        "bool": "cp225_result",
+        "duplicate": "cp225_unique",
+        "changed": "cp225_changed",
+    }
+    with pytest.raises(Invalid, match=reasons.get(change)):
         compare.run(root, pins)
     assert len(calls) == 8 and not (root / compare.OUT).exists()
 
 
-@pytest.mark.parametrize("mode", ["ok", "missing", "diverged", "changed"])
+@pytest.mark.parametrize("mode", ["ok", "missing", "duplicate", "diverged", "changed"])
 def test_only_an_unchanged_producer_can_supply_the_identity(lab, monkeypatch, mode):
     root, _, _ = lab
     info = copy.deepcopy(simulated._source())
@@ -142,6 +158,8 @@ def test_only_an_unchanged_producer_can_supply_the_identity(lab, monkeypatch, mo
         names = sorted("tests-v2/voice_lab/" + p for p in info["modules"])
         if cmd == "ls-files":
             assert args == ("--", *names)
+            if mode == "duplicate":
+                return "\n".join([names[1], *names[1:]])
             return "\n".join(names[:-1] if mode == "missing" else names)
         assert (cmd, *args) == (
             "diff",

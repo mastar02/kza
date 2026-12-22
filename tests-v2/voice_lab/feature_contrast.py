@@ -38,12 +38,13 @@ def _environment(root):
         and git(runner, "merge-base", PRODUCER, "HEAD") == PRODUCER,
         "cp225_runner",
     )
-    # Compare the tracked paths as well as each measured on-disk SHA in
-    # the receipts. Additional tests, docs and scorer files are separate.
+    # _scope requires a clean checkout with this top-level directory.
+    # Also bind the exact inventory of producer modules before reconciling
+    # the on-disk SHA values with each receipt. The scorer is separate.
     paths = sorted(f"tests-v2/voice_lab/{k}" for k in info["modules"])
     require(
         len(paths) == 15
-        and len(git(runner, "ls-files", "--", *paths).splitlines()) == 15
+        and sorted(git(runner, "ls-files", "--", *paths).splitlines()) == paths
         and not git(runner, "diff", "--name-only", PRODUCER, "HEAD", "--", *paths),
         "cp225_parent",
     )
@@ -154,9 +155,17 @@ def main(argv=None):
     p.add_argument("--verify", action="append")
     args = p.parse_args(argv)
     try:
-        (pin,) = args.verify or [None]
-        result = run(args.root, args.pins, pin)
-    except Exception:
+        require(not args.verify or len(args.verify) == 1, "cp225_options")
+        result = run(args.root, args.pins, args.verify[0] if args.verify else None)
+    except (
+        exp.Invalid,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        RecursionError,
+        OverflowError,
+    ):
         print("cp225_invalid", file=sys.stderr)
         return 1
     print(result)
