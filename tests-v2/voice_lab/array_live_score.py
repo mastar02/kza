@@ -141,7 +141,8 @@ def _position(row):
         },
         full_lost=any(old["full"] and not new["full"] for old, new in pairs)
         or any(e["full"] for e in a[len(b) :]),
-        full_gained=any(not old["full"] and new["full"] for old, new in pairs),
+        full_gained=any(not old["full"] and new["full"] for old, new in pairs)
+        or any(e["full"] for e in b[len(a) :]),
         later_start=any(old["start"] < new["start"] for old, new in pairs),
         earlier_end=any(_end(old) > _end(new) for old, new in pairs),
         source_gained=single and a[0]["role"] != 0 and b[0]["role"] == 0,
@@ -173,6 +174,7 @@ def _variation(block, axis):
     # discrepancy on one pair cannot cancel a resolved one on another.
     before, after, added, removed = set(), set(), set(), set()
     role_pair_changed = False
+    disappeared = False
     for x, y in combinations(block, 2):
         if axis == "order":
             if x["rotation"] != y["rotation"]:
@@ -188,7 +190,16 @@ def _variation(block, axis):
             if new > old:
                 added.add(k)
             elif old > new:
-                removed.add(k)
+                # A truncated pair may no longer exhibit the old difference.
+                # Do not award greater stability for missing evidence.
+                if k == "count":
+                    missing = any(len(r["after"]) < len(r["before"]) for r in (x, y))
+                else:
+                    missing = any(i >= len(r["after"]) for r in (x, y))
+                if missing:
+                    disappeared = True
+                else:
+                    removed.add(k)
             elif k == "role":
                 # Both role pairs disagree at this ordinal. Substitution or
                 # reversal changes their identity, not the size of the gap.
@@ -198,6 +209,7 @@ def _variation(block, axis):
     result = {
         axis + "_compared": axis == "order" or len(block) > 2,
         axis + "_role_pair_changed": role_pair_changed,
+        axis + "_disappeared": disappeared,
     }
     for name, fields in (
         ("before", before),

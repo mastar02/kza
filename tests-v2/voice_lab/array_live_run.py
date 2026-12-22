@@ -1,4 +1,4 @@
-"""AR429. Sealed AR369 controls and two independent live-peak trials.
+"""AR429. Sealed AR369 controls and two live-peak replays of the same inputs.
 
 Only replay synthetic lab evidence. Nothing here decodes speech, changes the
 selected clip, requests device access or assigns permission to a recording.
@@ -190,6 +190,33 @@ def _pairs(grid, base, candidate):
     return rows, changes
 
 
+def _diagnostics(changes, metrics):
+    receipts, counters, events = [], [], []
+    for row in changes:
+        i, a, b = row["index"], row["before"], row["after"]
+        if a["events"] != b["events"]:
+            events.append(i)
+        elif a["counts"] != b["counts"]:
+            counters.append(i)
+        # Compare each unchanged ordinal independently, even if a later
+        # publication moved or was lost.
+        if any(
+            e == f and a["receipts"][j] != b["receipts"][j]
+            for j, (e, f) in enumerate(zip(a["events"], b["events"], strict=False))
+        ):
+            receipts.append(i)
+    require(events == metrics["changed"], "ar429_alignment")
+    report = metrics.copy()
+    veto = list(report.pop("veto"))
+    if receipts:
+        veto.append("receipt_drift")
+    if counters:
+        veto.append("counter_drift")
+    return dict(
+        receipt_drift=receipts, counter_drift=counters, report=report, veto=veto
+    )
+
+
 def _compare(root, base, candidate):
     signature, cases = lab._scope(root)
     grid = lab.plan(cases)
@@ -204,23 +231,12 @@ def _compare(root, base, candidate):
     trials, right = _panel(root, grid, candidate[events], primary)
     rows, changes = _pairs(grid, controls, trials)
     report = score.report(rows, reserve=False)
-    more = [
-        r["index"]
-        for r in changes
-        if r["before"]["events"] == r["after"]["events"]
-        and r["before"]["receipts"] != r["after"]["receipts"]
-    ]
-    veto = list(report["veto"])
-    if more:
-        veto.append("receipt_drift")
     require(lab._scope(root) == (signature, cases), "ar429_mutation")
     return dict(
         base=left,
         live=right,
         changes=changes,
-        receipt_drift=more,
-        report=report,
-        veto=veto,
+        **_diagnostics(changes, report),
     )
 
 
@@ -235,7 +251,8 @@ def run(root, acquisition, *, verify=None):
         saved = store.locked(folder / NAME, bank._pin(verify))
     source = _source()
     inventory = _inventory(root)
-    index = store.locked(root / INDEX, bank._pin(acquisition))
+    acquisition = bank._pin(acquisition)
+    index = store.locked(root / INDEX, acquisition)
     pins = _index(index)
     comparison = _compare(root, *_read(root, pins))
     raw = encode(

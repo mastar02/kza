@@ -160,6 +160,33 @@ def test_reject_drift_in_earlier_stages(mutate):
         lab._pairs(grid, [a], [b])
 
 
+def test_unchanged_ordinal_receipt_is_still_bound_if_another_changes():
+    grid, a, b = _example()
+    for z in (a, b):
+        z["events"].append(dict(z["events"][0], role=2))
+        z["receipts"].append(dict(kind=1))
+    b["events"][1].update(role=3)
+    b["receipts"][0]["score"] = 0.76
+    rows, changes = lab._pairs(grid, [a], [b])
+    result = lab._diagnostics(changes, dict(veto=["duplicate"], changed=[0]))
+    assert result["receipt_drift"] == [0] and result["counter_drift"] == []
+    assert result["veto"] == ["duplicate", "receipt_drift"]
+    assert "veto" not in result["report"]
+
+
+def test_unexplained_counters_with_no_selection_are_visible_and_vetoed():
+    grid, a, b = _example()
+    for z in (a, b):
+        z.update(events=[], receipts=[])
+    b["counts"][2]["yielded"] = 0
+    _, changes = lab._pairs(grid, [a], [b])
+    result = lab._diagnostics(changes, dict(veto=[], changed=[]))
+    assert result["counter_drift"] == [0] and result["receipt_drift"] == []
+    assert result["veto"] == ["counter_drift"]
+    with pytest.raises(Invalid, match="ar429_alignment"):
+        lab._diagnostics(changes, dict(veto=[], changed=[0]))
+
+
 def _root(path, monkeypatch):
     root = path.resolve()
     root.chmod(0o700)

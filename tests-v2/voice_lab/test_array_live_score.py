@@ -298,6 +298,29 @@ def test_publication_count_gap_grows_and_unmatched_full_suffix_is_lost(tune):
     assert out["reasons"]["publication_lost"] == [1, 2]
 
 
+def test_missing_publication_does_not_resolve_a_role_gap():
+    rows = _grid()
+    _set(rows, 0, [_event(1)], [])
+    _set(rows, 1, [_event(2)], [_event(2)])
+    _set(rows, 2, [], [_event(2)])
+    _set(rows, 3, [], [_event(2, full=False)])
+    result = score.report(rows, reserve=False)
+    assert result["reasons"].get("order_role_reduced", []) == []
+    panel = result["profiles"]["clear"]["requests"]["mixtures"]
+    assert panel["order_reduced"] == panel["order_role_reduced"] == 0
+    assert panel["order_disappeared"] == 1
+    assert result["reasons"]["full_gained"] == [2]
+
+
+def test_removing_only_the_longer_suffix_does_not_resolve_count_gap():
+    rows = _grid()
+    _set(rows, 0, [_event(1)], [])
+    result = score.report(rows, reserve=False)
+    panel = result["profiles"]["clear"]["requests"]["mixtures"]
+    assert panel["order_after"] == 0 and panel["order_reduced"] == 0
+    assert panel["order_disappeared"] == 1
+
+
 def test_role_substitution_and_inversion_do_not_magnify_order_gaps(tune):
     # Controls isolate categorical variation from the request source veto.
     for i, (old, new) in enumerate(
