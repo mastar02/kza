@@ -148,10 +148,32 @@ def test_single_policy_still_requires_all_views_and_no_offer_opens_nothing(
         del rows[0]["views"][policy]
         rows[0]["choices"][policy] = dict(reason=reason, start=None, end=None)
     assert list(lab.rebuild(root, rows, entries)) == list(expected)[:3]
+    # Even the policy that found a span using only web1 must read sp12
+    # on the identical interval. A partial measurement is not a pair.
+    del rows[0]["views"]["web1"]["sp12"]
+    with pytest.raises(Invalid, match="hf211b_views"):
+        lab.rebuild(root, rows, entries)
     rows[0]["choices"] = rows[1]["choices"]
     rows[0]["views"] = {}
     monkeypatch.setattr(lab.stage, "locked", lambda *_: pytest.fail("unexpected read"))
     assert lab.rebuild(root, rows, entries) == {}
+
+
+@pytest.mark.parametrize("level", ("type", "root", "bank", "forward", "reverse"))
+def test_require_private_input_tree_at_every_level(trial, level):
+    root, rows, entries, _ = trial
+    if level == "type":
+        with pytest.raises(Invalid, match="hf211b_root"):
+            lab.rebuild(str(root), rows, entries)
+        return
+    folder = root / lab.FOLDER
+    path = {"root": root, "bank": folder}.get(level, folder / level)
+    path.chmod(0o750)
+    try:
+        with pytest.raises(Invalid, match="ac7_private"):
+            lab.rebuild(root, rows, entries)
+    finally:
+        path.chmod(0o700)
 
 
 @pytest.mark.parametrize(

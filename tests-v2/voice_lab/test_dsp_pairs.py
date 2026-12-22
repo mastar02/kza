@@ -83,7 +83,34 @@ def test_real_score_retains_groups_and_denominators_when_every_key_is_shared(stu
     assert panel["off_literal"]["paired"]["n"] == 1
     assert panel["profile/far/control"]["paired"]["n"] == 1
     assert not calls and encode(rows) == before
-    assert tapes["reverse"]["base"][0]["text"].encode() not in encode(result)
+    for k, (text, _) in column.items():
+        assert text and text.encode() not in encode(result)
+        assert k.encode() not in encode(result)
+    for receipt in receipts:
+        assert receipt.encode() not in encode(result)
+
+
+def test_one_reader_disagrees_on_aligned_views_and_a_boundary_is_cut(study):
+    _, groups, pcm, _, tapes, receipts, _ = study
+    i, (case, wave, marks), _, views = groups["ba1"][0]
+    slot = dict(case, split="design"), wave, marks
+    tags = tuple(ft97._groups("vd54", i, slot))
+    column = lp.fixture.prior.observer._columns(pcm, tapes, receipts)["forward"]["base"]
+    assert len(column) == 2
+    k = views["current"]["key"]
+    column[k] = ("", True)
+    # Give a second signal its own lookup on the same nominal interval.
+    # No sample acquisition is involved in this scoring test.
+    parts = {v: views["candidate"].copy() for v in VIEWS}
+    parts["sp12"]["key"] = k
+    row = lp._score((i, slot, tags, parts), column, receipts)
+    summary = report((row,))
+    assert summary["sp12"]["veto"] and not summary["web1"]["veto"]
+    assert summary["sp12"]["groups"]["all"]["paired"]["lost_hit_rows"] == 1
+    for v in parts.values():
+        v["start"] = marks["onset"] + 1280
+    cut = report((lp._score((i, slot, tags, parts), column, receipts),))
+    assert cut["veto"] and cut["nominal_cut"] == [i]
 
 
 def test_even_empty_controls_veto_and_cuts_keep_their_original_slot_numbers():
