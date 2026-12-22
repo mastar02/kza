@@ -37,15 +37,53 @@ def _metrics(obj):
     )
 
 
+def _groups():
+    # All keys come from the fixed grid, including groups with no observations.
+    return {name for name, _ in gain_pairs._group_indices(())}
+
+
+def _veto(report):
+    names = {
+        level + "_" + reason
+        for level in capture.LEVELS
+        for reason in (
+            "drift",
+            "lost_published",
+            "lost_first_complete",
+            "lost_first_complete_quiet",
+            "added_control",
+            "added_multiple",
+            "added_rails",
+            "added_saturated",
+        )
+    } | {"weak_tune_no_gain", "weak_holdout_no_gain"}
+    return (
+        type(report) is dict
+        and report.keys() == set(capture.PROFILES[1:])
+        and all(
+            type(row) is dict
+            and row.keys() <= names
+            and all(type(n) is int and 0 < n <= SIZES["all"] for n in row.values())
+            for row in report.values()
+        )
+    )
+
+
 def _summary(cases, runs):
     report = gain_pairs.report(cases, runs)
     require(
-        _metrics(report)
+        type(report) is dict
+        and _metrics(report)
         and report.keys() == {"groups", "veto"}
-        and set(report["veto"]) == set(capture.PROFILES[1:])
+        and _veto(report["veto"])
+        and type(report["groups"]) is dict
+        and report["groups"].keys() == _groups()
         and all(
-            g in report["groups"] and report["groups"][g]["n"] == n
-            for g, n in SIZES.items()
+            type(row) is dict
+            and type(row.get("n")) is int
+            and row["n"] <= SIZES["all"]
+            and (g not in SIZES or row["n"] == SIZES[g])
+            for g, row in report["groups"].items()
         ),
         "ag350_totals",
     )

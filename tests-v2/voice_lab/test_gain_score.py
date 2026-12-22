@@ -14,8 +14,8 @@ g = score.capture
 
 def _report():
     return dict(
-        groups={k: dict(n=n) for k, n in score.SIZES.items()},
-        veto={"local": {}, "global": dict(added_control=1)},
+        groups={k: dict(n=score.SIZES.get(k, 0)) for k in score._groups()},
+        veto={"local": {}, "global": dict(native_added_control=1)},
     )
 
 
@@ -126,9 +126,73 @@ def test_incomplete_inventory_is_never_published(inventory, fault, monkeypatch):
             return table, meta
 
         monkeypatch.setattr(g, "_load", alter)
-    with pytest.raises(Invalid):
+    reason = {
+        "pin": "ag350_pins",
+        "repeat": "ag350_pins",
+        "empty": "ag350_pins",
+        "order": "ac7_seal",
+        "file": "ac7_seal",
+        "alter": "ac7_seal",
+        "drift": "ag350_rerender",
+        "weak": "ag350_weak",
+    }[fault]
+    with pytest.raises(Invalid, match=reason):
         score.run(root, root, root, pins)
     assert not (root / score.RESULT).exists()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "not_mapping",
+        "bad_groups",
+        "bad_veto",
+        "bad_reason",
+        "no_reason",
+        "unknown",
+        "missing_group",
+        "bad_group",
+        "missing_count",
+        "too_many",
+        "no_members",
+        "unknown_group",
+    ],
+)
+def test_malformed_counts_fail_before_publishing(monkeypatch, fault):
+    p = _report()
+    groups = p["groups"]
+    if fault == "not_mapping":
+        p = 0
+    elif fault == "bad_groups":
+        p["groups"] = 1
+    elif fault == "bad_veto":
+        p["veto"] = 0
+    elif fault == "bad_reason":
+        p["veto"]["local"] = 1
+    elif fault == "no_reason":
+        p["veto"]["local"] = {"native_added_control": 0}
+    elif fault == "unknown":
+        p["veto"]["local"] = {"new_reason": 1}
+    elif fault == "missing_group":
+        del groups["all"]
+    elif fault == "bad_group":
+        groups["all"] = 0
+    elif fault == "missing_count":
+        groups["all"] = {}
+    elif fault == "too_many":
+        groups["holdout"]["n"] = 1205
+    elif fault == "no_members":
+        p["veto"] = {}
+    elif fault == "unknown_group":
+        groups["extra"] = {"n": 0}
+    monkeypatch.setattr(score.gain_pairs, "report", lambda *_: p)
+    with pytest.raises(Invalid, match="ag350_totals"):
+        score._summary({}, {})
+
+
+def test_full_grid_is_checked_against_fixed_denominators():
+    assert len(score._groups()) == 36
+    assert score.SIZES.keys() <= score._groups()
 
 
 @pytest.mark.parametrize(
