@@ -62,6 +62,10 @@ INTEGRATED = {
         "15ac51117d34eb5ba141ed41ae85bf9b7e41bc44",
         "400da54fd29d7467e5906724685751e020b90307011f8a840e5a6b55fb9935fa",
     ),
+    "79": (
+        "1b0e07506c9d84dde8110321d0f978be4bfc3ea6",
+        "be38d4aab416f9218665777856412f6b41577a02643aeb986744e678b167a944",
+    ),
 }
 RECENT = tuple(version for version in INTEGRATED if version != "65")
 BUILDS = {
