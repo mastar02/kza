@@ -2334,6 +2334,26 @@ def _check_playback_ancestors(monkeypatch, runtime, current):
         assert _full_signature(study._source()["hf6"]) == GIT_INVENTORIES[LP138]
 
 
+def _permutation_view(patch, overlay):
+    """Only synthetic pins vary within one exhaustive permutation matrix."""
+    from functools import cache
+
+    # Cache the disk digest *under* _view, never its mutable pin lookup.
+    patch.setattr(study.exp, "digest", cache(study.exp.digest))
+    pins, _ = _view(patch, overlay)
+    for name in ("exists", "is_file", "is_dir", "is_symlink"):
+        patch.setattr(Path, name, cache(getattr(Path, name)))
+
+    listing = Path.iterdir
+
+    @cache
+    def children(path):
+        return tuple(listing(path))
+
+    patch.setattr(Path, "iterdir", lambda path: iter(children(path)))
+    return pins
+
+
 @pytest.mark.parametrize(
     "overlay",
     (
@@ -2364,28 +2384,45 @@ def _check_playback_ancestors(monkeypatch, runtime, current):
     ),
 )
 def test_lp131_rejects_permuted_modules(monkeypatch, overlay):
+    from math import factorial
+
     monkeypatch.setattr(hf, "_source", dict)
-    pins, _ = _view(monkeypatch, overlay)
+    ref, files = _LAYOUTS[frozenset(overlay.items())]
     modules = QUIET_MODULES if overlay == BEFORE_LP138 else (*QUIET_MODULES, RISE)
-    _, files = _LAYOUTS[frozenset(overlay.items())]
     modules = (*modules, *(name for name in (LATE, *EDGE) if name in files))
     paths = tuple(study.exp.ROOT / _key(name) for name in modules)
-    digests = tuple(map(study.exp.digest, paths))
-    # Keep the seven-module permutations and swap the new leaf with each
-    # companion separately, avoiding a factorial increase for each new leaf.
-    if SOFT_TEST in files:
-        soft = study.exp.ROOT / _key(SOFT_TEST)
-        for path, pin in zip(paths, digests, strict=True):
-            with monkeypatch.context() as patch:
-                patch.setitem(pins, path, study.exp.digest(soft))
-                patch.setitem(pins, soft, pin)
+
+    def uncached():
+        with monkeypatch.context() as direct:
+            _view(direct, overlay)
+            return study._source()["hf6"]
+
+    original = uncached()
+    assert _full_signature(original) == GIT_INVENTORIES[ref]
+    with monkeypatch.context() as view:
+        pins = _permutation_view(view, overlay)
+        digests = tuple(map(study.exp.digest, paths))
+        assert len(set(digests)) == len(paths)
+        assert study._source()["hf6"] == original
+        # Keep the seven-module permutations and swap the new leaf with each
+        # companion separately, avoiding a factorial increase for each new leaf.
+        if SOFT_TEST in files:
+            soft = study.exp.ROOT / _key(SOFT_TEST)
+            for path, pin in zip(paths, digests, strict=True):
+                with monkeypatch.context() as patch:
+                    patch.setitem(pins, path, study.exp.digest(soft))
+                    patch.setitem(pins, soft, pin)
+                    with pytest.raises(Invalid, match="^hf6_raw$"):
+                        study._source()
+        rejected = 0
+        for order in permutations(digests):
+            if order != digests:
+                pins.update(zip(paths, order, strict=True))
                 with pytest.raises(Invalid, match="^hf6_raw$"):
                     study._source()
-    for order in permutations(digests):
-        if order != digests:
-            pins.update(zip(paths, order, strict=True))
-            with pytest.raises(Invalid, match="hf6_raw"):
-                study._source()
+                rejected += 1
+        assert rejected == factorial(len(paths)) - 1
+    assert uncached() == original
 
 
 @pytest.mark.parametrize("name", QUIET_DIRS)
