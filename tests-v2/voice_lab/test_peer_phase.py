@@ -1387,8 +1387,10 @@ def test_missing_handoff_tree_rejects_linked_runtime_parent(monkeypatch, overlay
         ),
         (
             AM1,
-            "f626851394236fb4e6357c34e9b90877170e3db65da56a5a679e772c56a8b964",
-            "6d1694652b974158ca740ff765242fe33d1a55fef8cddb853ea4b9f5336b0b58",
+            # Inventory at 796074cc, changing only the child to c00130aa
+            # or restoring its parent to the last version without that child.
+            "6de3e9b78ebc92db453485d34ed7f31f9bcb085889e0a28712f05fcd3740f375",
+            "203b0cf95647491daa10620107e1e1b6d67df9e2fed504845a2e39162caa3a67",
         ),
     ],
     ids=(
