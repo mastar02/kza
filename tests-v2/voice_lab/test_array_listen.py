@@ -2,6 +2,7 @@
 
 import copy
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -140,30 +141,260 @@ def test_bad_plan_fails_closed(batch, args):
     assert not calls
 
 
-def test_bank_identity_is_mandatory(batch, monkeypatch, inventory=lab._inventory):
-    root, calls, source, pcm = batch
-    monkeypatch.setattr(lab, "_source", lambda path: source)
-    monkeypatch.setattr(lab.capture, "_inspect", lambda *args: (b"", [{}] * 1392, pcm))
-    with pytest.raises(Invalid, match="ar228_bank"):
-        inventory(root)
-
-
-@pytest.mark.parametrize("field", ["parent", "existing", "cwd"])
-def test_reject_different_producer_or_changed_files_before_loading(
-    tmp_path, monkeypatch, field
-):
+@pytest.fixture
+def acoustic(tmp_path, monkeypatch):
+    """Real AR228 binding and AR226 receipt reconstruction. No native or CT2 run."""
     root = tmp_path.resolve()
     root.chmod(0o700)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setattr(lab.reader, "_acquire", lambda *args: pytest.fail("decoder"))
+    producer = "1af0b4044adebcf9e5c946a2444fe18b873c7ce2"
+    git = {
+        ("git", "merge-base", producer, "HEAD"): producer,
+        (
+            "git",
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "--diff-filter=a",
+            producer,
+            "HEAD",
+            "--",
+        ): "",
+        ("git", "rev-parse", "--show-toplevel"): str(lab.exp.ROOT),
+    }
+    monkeypatch.setattr(lab.exp, "version", lambda argv: git[tuple(argv)])
 
-    def git(argv):
-        if argv[1] == "merge-base":
-            return "0" * 40 if field == "parent" else lab.PRODUCER
-        if argv[1] == "diff":
-            assert "--diff-filter=a" in argv and "--no-renames" in argv
-            return "changed.py" if field == "existing" else ""
-        assert argv[1] == "rev-parse"
-        return "/wrong"
+    # Four peers per publication, one repeated signal. Vary lengths so a
+    # reordering of the layout is observable independently of the count.
+    sample = examples._Fixture()
+    for i in range(66):
+        sample.add(
+            i, [str(min(4 * i + j, 262)) for j in range(4)], size=(i % 4 + 1) * 640
+        )
+    cases, slots, pcm, _ = sample.inputs()
+    for key, case in cases.items():
+        case["sha256"] = sha(key.encode())
+    assert len(slots) == 1392 and len(pcm) == 263
+    monkeypatch.setattr(lab, "TAPE", sha(encode(list(pcm))))
+    state = dict(
+        source=dict(git="a" * 40, runners={"array_lab.rs": sha(b"rust")}),
+        protocol=lab.capture.PROTOCOL,
+        **lab.capture.FLAGS,
+    )
+    original = copy.deepcopy(state)
+    original["source"]["git"] = producer
+    monkeypatch.setattr(lab.capture, "_scope", lambda folder: (state, cases))
+    meta = dict(
+        source=dict(checkout=state["source"]["git"], options=lab.reader.reads._WORKER),
+        binaries={a: sha(a.encode()) for a in lab.reader.ARMS},
+    )
 
-    monkeypatch.setattr(lab.exp, "version", git)
-    with pytest.raises(Invalid, match="ar228_parent"):
-        lab._source(root)
+    def weights(path, suite, pin, exported):
+        assert (path, suite, pin, exported) == (root, "vd54", lab.ANCHOR, lab.EXPORTED)
+        return ("weights",), meta
+
+    monkeypatch.setattr(lab.reader, "_scope", weights)
+    folder = root / lab.capture.OUTPUT
+    grid = lab.capture.plan(cases)
+    trace = dict(pcm_sha256=sha(b"test"), vad=[0], primary=[0])
+    files = {
+        "plan.json": encode(grid),
+        "trajectories.jsonl": encode(trace),
+        "observed.jsonl": b"{}\n" * 1392,
+    }
+    lab.STORE.store_new(root, folder, files)
+
+    def population(path, plan, rows, cache):
+        assert path == root and plan == grid and len(rows) == 1392
+        assert cache == {trace["pcm_sha256"]: [0.0]}
+        return slots, pcm
+
+    monkeypatch.setattr(lab.capture, "_population", population)
+    receipt, _, _ = lab.capture._inspect(root, folder, original, cases, lab.BINARY)
+    lab.STORE.publish(folder / "summary.json", receipt)
+    monkeypatch.setattr(lab, "ACOUSTIC", sha(receipt))
+    return SimpleNamespace(
+        root=root,
+        folder=folder,
+        git=git,
+        state=state,
+        original=original,
+        cases=cases,
+        slots=slots,
+        pcm=pcm,
+        receipt=receipt,
+        meta=meta,
+    )
+
+
+def test_source_inventory_and_layout_bind_the_two_revisions(acoustic):
+    t = acoustic
+    snaps, header, info, data = lab._inventory(t.root)
+    files = {
+        name: lab.exp.LAB / name
+        for name in (
+            "array_listen.py",
+            "array_alternate_score.py",
+            "ct2_cost.py",
+            "measure.py",
+            "corpus.py",
+        )
+    }
+    assert snaps == (
+        lab.capture.bank._snapshot(t.folder),
+        t.receipt,
+        t.state,
+        t.cases,
+        ("weights",),
+        lab.exp.stamps(files),
+    )
+    assert header == t.original and t.state["source"]["git"] == "a" * 40
+    assert info == dict(
+        acoustic=sha(t.receipt),
+        native=lab.BINARY,
+        producer=lab.PRODUCER,
+        tape=sha(encode(list(t.pcm))),
+        scorer="a" * 40,
+        protocol=lab.capture.PROTOCOL,
+        weights=t.meta,
+        files={name: sha(p.read_bytes()) for name, p in files.items()},
+    )
+    assert data[0] is t.cases and data[1] is t.slots and data[2] is t.pcm
+    pin = lab.run(t.root, [])
+    expected = encode(
+        dict(
+            schema="nexa-synthetic-ar226-layout-v1",
+            **lab.FLAGS,
+            source=info,
+            sizes=[x.size for x in t.pcm.values()],
+            schedule=lab.reader.SCHEDULE,
+        )
+    )
+    assert pin == sha(expected) and lab.run(t.root, [], pin) == pin
+    assert (t.root / "ar226-ct2-layout" / "summary.json").read_bytes() == expected
+
+
+@pytest.mark.parametrize(
+    "fault", ["receipt", "slots-", "slots+", "pcm-", "pcm+", "order"]
+)
+def test_bank_identity_is_mandatory(acoustic, monkeypatch, fault):
+    t = acoustic
+    rebuilt, slots, pcm = t.receipt, t.slots.copy(), t.pcm.copy()
+    if fault == "receipt":
+        rebuilt = encode(dict(json.loads(rebuilt), runner="0" * 64))
+    elif fault == "slots-":
+        slots.pop()
+    elif fault == "slots+":
+        slots.append(slots[-1])
+    elif fault == "pcm-":
+        pcm.popitem()
+    elif fault == "pcm+":
+        extra = -next(iter(pcm.values()))
+        extra.flags.writeable = False
+        pcm[sha(extra.tobytes())] = extra
+    else:
+        pcm = dict(reversed(pcm.items()))
+        assert pcm.keys() == t.pcm.keys()
+    if fault.startswith("pcm"):
+        # A wrong inventory size must fail even if its own order is pinned.
+        monkeypatch.setattr(lab, "TAPE", sha(encode(list(pcm))))
+    lab.reader.reads._plan(pcm, "forward")
+    assert (
+        sum(
+            (
+                rebuilt != t.receipt,
+                len(slots) != 1392,
+                len(pcm) != 263,
+                sha(encode(list(pcm))) != lab.TAPE,
+            )
+        )
+        == 1
+    )
+    monkeypatch.setattr(lab.capture, "_inspect", lambda *args: (rebuilt, slots, pcm))
+    with pytest.raises(Invalid, match="^ar228_bank$"):
+        lab._inventory(t.root)
+
+
+@pytest.mark.parametrize(
+    ("command", "answer"),
+    [("merge-base", "0" * 40), ("diff", "changed.rs"), ("rev-parse", "/wrong")],
+)
+def test_reject_different_producer_or_changed_files_before_loading(
+    acoustic, monkeypatch, command, answer
+):
+    t = acoustic
+    argv = next(argv for argv in t.git if argv[1] == command)
+    t.git[argv] = answer
+    monkeypatch.setattr(lab.capture, "_scope", lambda *_: pytest.fail("late check"))
+    with pytest.raises(Invalid, match="^ar228_parent$"):
+        lab._source(t.root)
+
+
+@pytest.mark.parametrize(
+    ("fault", "why"),
+    [
+        ("extra", "ar228_inventory"),
+        ("missing", "ar228_inventory"),
+        ("summary", "ac7_seal"),
+        ("artifact", "ar228_bank"),
+        ("permissions", "ac7_private"),
+        ("checkout", "ar228_reader"),
+        ("options", "ar228_reader"),
+        ("reader", "ar228_code"),
+        ("location", "ar228_local"),
+    ],
+)
+def test_original_files_and_reader_bindings_are_mandatory(
+    acoustic, monkeypatch, fault, why
+):
+    t = acoustic
+    path = t.folder / "observed.jsonl"
+    if fault == "extra":
+        lab.STORE.publish(t.folder / "extra", b"extra")
+    elif fault == "missing":
+        path.unlink()
+    elif fault == "summary":
+        (t.folder / "summary.json").write_bytes(t.receipt + b"\n")
+    elif fault == "artifact":
+        path.write_bytes(path.read_bytes().replace(b"{}", b"{ }", 1))
+    elif fault == "permissions":
+        path.chmod(0o644)
+    elif fault in ("checkout", "options"):
+        t.meta["source"][fault] = "0" * len(t.meta["source"][fault])
+    elif fault == "reader":
+        monkeypatch.setattr(lab.ct2_report, "read", object())
+    else:
+        monkeypatch.setattr(lab.score, "__file__", str(path))
+    with pytest.raises(Invalid, match=f"^{why}$"):
+        lab._inventory(t.root)
+
+
+@pytest.mark.parametrize("field", ["sizes", "schedule"])
+def test_resealing_a_reordered_layout_does_not_validate_it(acoustic, field):
+    t = acoustic
+    lab.run(t.root, [])
+    path = t.root / "ar226-ct2-layout" / "summary.json"
+    doc = json.loads(path.read_bytes())
+    doc[field].reverse()
+    raw = encode(doc)
+    assert raw != path.read_bytes()
+    path.write_bytes(raw)
+    with pytest.raises(Invalid, match="^ar228_verify$"):
+        lab.run(t.root, [], sha(raw))
+
+
+def test_final_file_snapshot_before_publishing_layout(acoustic, monkeypatch):
+    t = acoustic
+    preview = lab._preview
+
+    def change(*args):
+        raw = preview(*args)
+        path = t.folder / "observed.jsonl"
+        path.write_bytes(path.read_bytes() + b" ")
+        return raw
+
+    monkeypatch.setattr(lab, "_preview", change)
+    with pytest.raises(Invalid, match="^ar228_changed$"):
+        lab.run(t.root, [])
+    assert not (t.root / "ar226-ct2-layout").exists()
