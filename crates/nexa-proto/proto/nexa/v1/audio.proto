@@ -160,6 +160,9 @@ message PrivateAmbientCoverage {
   uint64 unsent = 12;       // Passed length, publication failed or refused.
   uint64 interrupted = 13;  // Observed change of route during an open segment.
   uint64 censored = 14;     // Lost measurement continuity after an opening.
+  // Disjoint adjacent short closures with >=10 votes combined and 8..12
+  // quiet frames between bursts. Counts only, never inferred user requests.
+  uint64 bridgeable_pairs = 15;
 }
 
 // Same grant, measured frames and block boundaries as PrivateWakeCoverage.
