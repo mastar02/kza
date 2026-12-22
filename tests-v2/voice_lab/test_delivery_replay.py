@@ -41,11 +41,64 @@ def _source_with(current, raw):
     return dict(current, modules=dict(current["modules"], journey_pair=r.sha(raw)))
 
 
-def test_reader_source_accepts_only_the_exact_additions_to_the_fj2_registry(
-    monkeypatch,
+def _before_wk475(current):
+    # Original journey_run.py through 850569f1, including all NATIVES additions.
+    return dict(
+        current,
+        modules=dict(
+            current["modules"],
+            journey_run="25bc106effe7fcaf2991d03947ac613107c9594d39746b564f7fbb4c145ad6fd",
+        ),
+    )
+
+
+@pytest.fixture(scope="module")
+def current():
+    with patch.object(r.offline.exp, "source", return_value={"git": "1" * 40}):
+        return r.offline._source()
+
+
+def test_removing_only_the_two_wk475_additions_recreates_the_full_v60_inventory(
+    current,
 ):
-    monkeypatch.setattr(r.offline.exp, "source", lambda: {"git": "1" * 40})
-    current = r.offline._source()
+    raw = (r.offline.exp.LAB / "journey_run.py").read_bytes()
+    assert r.sha(raw) == current["modules"]["journey_run"]
+    for addition in (
+        b'SUBORDINATE_TEST = "journey::live_synthetic_p12"\n',
+        b'''    return await _launch(binary, runtime, env, count, test)
+
+
+async def subordinate(binary, runtime, env, count):
+    """WK475 uses r1 rows inside a separately attested acquisition index."""
+    return await _launch(binary, runtime, env, count, SUBORDINATE_TEST)
+
+
+async def _launch(binary, runtime, env, count, test):
+    require(type(count) is int and 1 <= count <= 80, "fj_batch")
+    require(
+        type(test) is str and test in (src.TEST, src.MARGIN_TEST, SUBORDINATE_TEST),
+        "fj_binary",
+    )
+''',
+    ):
+        assert raw.count(addition) == 1
+        raw = raw.replace(addition, b"", 1)
+
+    v60 = deepcopy(current)
+    v60["modules"]["journey_run"] = r.sha(raw)
+    assert v60 == _before_wk475(current)
+    # Both inventories use the sealed reader's Git identity for this digest.
+    v60["reader"]["git"] = r.PRODUCER
+    assert r._digest(v60) == (
+        "0a8a2d8016c3bbc285d66b3178f198c875a15a2746891c05b58c467057c16c97"
+    )
+
+
+def test_reader_source_accepts_only_the_exact_additions_to_the_fj2_registry(current):
+    assert current["modules"]["journey_run"] == (
+        "acfe452c13a26be3bf432a80ad534a5fb9ac55145094bde2470482341320f772"
+    )
+    legacy = _before_wk475(current)
     raw = (r.offline.exp.LAB / "journey_pair.py").read_bytes()
     with59 = _without(raw, V60)
     previous = _without(with59, V59)
@@ -75,20 +128,21 @@ def test_reader_source_accepts_only_the_exact_additions_to_the_fj2_registry(
         r._digest(r.offline.SPECS)
         == "3e1997d5745624d320e06dbbe9a227b748f7bebda9521a14eed2a6653d3c7a4d"
     )
-    expected = _source_with(current, producer)
+    expected = _source_with(legacy, producer)
     expected["reader"] = dict(current["reader"], git=r.PRODUCER)
     assert r._digest(expected) == r.SOURCE
     for inventory in (
         current,
-        _source_with(current, with59),
-        _source_with(current, previous),
-        _source_with(current, earlier),
+        legacy,
+        _source_with(legacy, with59),
+        _source_with(legacy, previous),
+        _source_with(legacy, earlier),
         expected,
     ):
         original = deepcopy(inventory)
         assert r._producer_source(inventory) == expected
         assert inventory == original
-        for module in ("journey_pair", "journey_signal", "unlisted"):
+        for module in ("journey_pair", "journey_run", "journey_signal", "unlisted"):
             mutation = deepcopy(inventory)
             mutation["modules"][module] = "0" * 64
             with pytest.raises(Invalid, match="ft59i_source"):
@@ -99,11 +153,37 @@ def test_reader_source_accepts_only_the_exact_additions_to_the_fj2_registry(
             r._producer_source(mutation)
 
 
+def test_wk475_rejects_every_older_registry_and_the_intermediate_runner(current):
+    raw = (r.offline.exp.LAB / "journey_pair.py").read_bytes()
+    for additions in (V60, V59, V58, FJ2):
+        raw = _without(raw, additions)
+        mixed = _source_with(current, raw)
+        assert r._producer_source(_before_wk475(mixed)) == r._producer_source(current)
+        original = deepcopy(mixed)
+        with pytest.raises(Invalid, match="^ft59i_source$"):
+            r._producer_source(mixed)
+        assert mixed == original
+    # bb4be8ba had the full registry but an intermediate launcher.
+    intermediate = deepcopy(current)
+    intermediate["modules"]["journey_run"] = (
+        "a3c9802a062897ae6bc1260c1acaef8e099c1d26daa071cab82767c14eb723c5"
+    )
+    with pytest.raises(Invalid, match="^ft59i_source$"):
+        r._producer_source(intermediate)
+
+
+def _reject_altered_registry(current, raw, altered, full):
+    assert altered != raw
+    legacy = _before_wk475(current)
+    for inventory in (legacy, current) if full else (legacy,):
+        r._producer_source(_source_with(inventory, raw))
+        with pytest.raises(Invalid, match="^ft59i_source$"):
+            r._producer_source(_source_with(inventory, altered))
+
+
 @pytest.mark.parametrize("full", [True, False])
 @pytest.mark.parametrize("added", [FJ2, V58])
-def test_partial_reordered_or_changed_registry_is_rejected(monkeypatch, added, full):
-    monkeypatch.setattr(r.offline.exp, "source", lambda: {"git": "1" * 40})
-    current = r.offline._source()
+def test_partial_reordered_or_changed_registry_is_rejected(current, added, full):
     raw = (r.offline.exp.LAB / "journey_pair.py").read_bytes()
     if not full:
         raw = _without(_without(raw, V60), V59)
@@ -113,9 +193,7 @@ def test_partial_reordered_or_changed_registry_is_rejected(monkeypatch, added, f
     wrong_binary = b.replace(b.split(b'"')[3], a.split(b'"')[3])
     for replacement in (a, b, b + a, a + b + a, a + wrong_binary):
         altered = raw.replace(a + b, replacement)
-        assert altered != raw
-        with pytest.raises(Invalid, match="ft59i_source"):
-            r._producer_source(_source_with(current, altered))
+        _reject_altered_registry(current, raw, altered, full)
 
 
 @pytest.mark.parametrize(
@@ -133,10 +211,8 @@ def test_partial_reordered_or_changed_registry_is_rejected(monkeypatch, added, f
     [(V58, V59, False), (V58, V59, True), (V59, V60, True)],
 )
 def test_last_registry_entry_must_match_the_whole_inventory(
-    monkeypatch, change, previous, current_entry, full
+    current, change, previous, current_entry, full
 ):
-    monkeypatch.setattr(r.offline.exp, "source", lambda: {"git": "1" * 40})
-    current = r.offline._source()
     raw = (r.offline.exp.LAB / "journey_pair.py").read_bytes()
     if not full:
         raw = _without(raw, V60)
@@ -152,16 +228,17 @@ def test_last_registry_entry_must_match_the_whole_inventory(
         "missing_predecessor": entry,
     }[change]
     altered = raw.replace(prior + entry, replacement)
-    assert altered != raw
-    with pytest.raises(Invalid, match="ft59i_source"):
-        r._producer_source(_source_with(current, altered))
+    _reject_altered_registry(current, raw, altered, full)
 
 
 @pytest.fixture
 def archive(monkeypatch, demo):
+    return _archive(monkeypatch, demo, {"reader": {"git": r.PRODUCER}})
+
+
+def _archive(monkeypatch, demo, version):
     root, data = demo
     cases, pcm, ledger, _ = data
-    version = {"reader": {"git": r.PRODUCER}}
     monkeypatch.setattr(r.offline, "_source", lambda: deepcopy(version))
     monkeypatch.setattr(r, "SOURCE", r._digest(version))
     monkeypatch.setattr(r, "LEDGER", r._digest(ledger))
@@ -179,6 +256,27 @@ def archive(monkeypatch, demo):
         pins = {"rnnte": r.offline.run(root, "rnnte")}
     version["reader"]["git"] = "1" * 40
     return root, pins, data, version
+
+
+@pytest.mark.parametrize("first", ["v60", "wk475"])
+@pytest.mark.parametrize("last", ["v60", "wk475"])
+def test_replay_detects_drift_between_equally_authorized_inventories(
+    current, monkeypatch, demo, first, last
+):
+    inventories = {"wk475": current, "v60": _before_wk475(current)}
+    sealed = r._producer_source(deepcopy(current))
+    assert sealed == r._producer_source(deepcopy(inventories["v60"]))
+    root, pins, (cases, _, ledger, baseline), _ = _archive(monkeypatch, demo, sealed)
+    # Copy each snapshot independently even when both reads return equal bytes.
+    snapshots = [deepcopy(inventories[key]) for key in (first, last)]
+    with patch.object(r.offline, "_source", side_effect=snapshots) as read:
+        if first == last:
+            assert r.load(root, pins)[:3] == (cases, ledger, baseline)
+        else:
+            with pytest.raises(Invalid, match="^ft59i_version$"):
+                r.load(root, pins)
+    assert read.call_count == 2
+    assert snapshots == [inventories[first], inventories[last]]
 
 
 def test_exact_same_native_observation_vs_two_orders(archive):
