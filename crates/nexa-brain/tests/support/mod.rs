@@ -60,6 +60,7 @@ impl TestClock {
     }
 
     pub fn advance_ms(&self, milliseconds: i64) {
+        assert!(self.2.is_none(), "cannot advance a system clock");
         self.0.fetch_add(milliseconds, Ordering::SeqCst);
     }
 
@@ -69,6 +70,9 @@ impl TestClock {
     #[allow(dead_code)]
     pub fn start_ticking(&self) -> Result<i64> {
         use std::time::{Instant, SystemTime, UNIX_EPOCH};
+        if self.2.is_some() {
+            return Err("system clock already advancing".into());
+        }
         let value = self.now();
         let wall = SystemTime::now().duration_since(UNIX_EPOCH)?;
         self.1

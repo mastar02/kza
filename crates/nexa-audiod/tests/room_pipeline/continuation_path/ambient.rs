@@ -9,6 +9,7 @@ enum Case {
     Renew,
     Grant,
     Revoke,
+    Regrant,
     NoReceipt,
     LastOnset,
 }
@@ -23,12 +24,14 @@ async fn subscribe(service: &Service, include_ambient: bool) -> Stream {
         .into_inner()
 }
 
-// The source acknowledges the sentinel after push, not merely after
-// dequeuing it. This also fences the preceding pushes in the same ring.
-struct Buffered {
-    rx: mpsc::Receiver<Result<f32, AudioError>>,
-    queued: Option<tokio::sync::oneshot::Sender<()>>,
+enum FrameInput {
+    Sample(f32),
+    // Return the actual demand seen at the producer. Acknowledging without
+    // an additional push separates subscription edges from fresh samples.
+    Demand(bool, tokio::sync::oneshot::Sender<Option<u64>>),
 }
+
+struct Buffered(mpsc::Receiver<FrameInput>);
 
 impl CaptureSource for Buffered {
     async fn start(&mut self) -> Result<(), AudioError> {
@@ -41,13 +44,23 @@ impl CaptureSource for Buffered {
         _: Arc<CaptureCounters>,
     ) -> Result<(), AudioError> {
         loop {
-            let sample = self.rx.recv().await.ok_or(AudioError::Unavailable)??;
-            match producer.push(&[sample; FRAME_SAMPLES]).await {
-                Ok(()) => {
-                    if sample.to_bits() == 0.006_f32.to_bits() {
-                        self.queued.take().unwrap().send(()).unwrap();
+            let next = self.0.recv().await.ok_or(AudioError::Unavailable)?;
+            let sample = match next {
+                FrameInput::Sample(sample) => sample,
+                FrameInput::Demand(enabled, ack) => {
+                    loop {
+                        let current = producer.comparison_generation();
+                        if current.is_some() == enabled {
+                            ack.send(current).unwrap();
+                            break;
+                        }
+                        tokio::task::yield_now().await;
                     }
+                    continue;
                 }
+            };
+            match producer.push(&[sample; FRAME_SAMPLES]).await {
+                Ok(()) => (),
                 Err(PushError::Closed) => return Ok(()),
                 Err(PushError::Full) => return Err(AudioError::Unavailable),
             }
@@ -60,16 +73,25 @@ impl CaptureSource for Buffered {
 }
 
 struct Input {
-    tx: mpsc::Sender<Result<f32, AudioError>>,
+    tx: mpsc::Sender<FrameInput>,
     count: u64,
 }
 
 impl Input {
     async fn feed(&mut self, levels: &[f32]) {
         for &level in levels {
-            self.tx.send(Ok(level)).await.unwrap();
+            self.tx.send(FrameInput::Sample(level)).await.unwrap();
             self.count += 1;
         }
+    }
+
+    async fn demand(&self, enabled: bool) -> Option<u64> {
+        let (ack, fence) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(FrameInput::Demand(enabled, ack))
+            .await
+            .unwrap();
+        fence.await.unwrap()
     }
 }
 
@@ -103,17 +125,13 @@ async fn exercise(case: Case) {
     };
     let (stop, shutdown) = watch::channel(false);
     let (tx, rx) = mpsc::channel(1);
-    let (queued, fence) = tokio::sync::oneshot::channel();
     let mut input = Input { tx, count: 0 };
     let (arrived, held) = tokio::sync::oneshot::channel();
     let (resume, resume_rx) = std::sync::mpsc::channel();
     let calls = Arc::new(AtomicUsize::new(0));
     let pipeline = RoomPipeline::new(
         &room(DESK),
-        Buffered {
-            rx,
-            queued: Some(queued),
-        },
+        Buffered(rx),
         Detector,
         BoundaryDetector {
             arrived: Some(arrived),
@@ -187,26 +205,45 @@ async fn exercise(case: Case) {
         exact_pcm(&follow, &quiet[end - 4..end], &speech);
     }
 
-    if matches!(case, Case::Renew | Case::Grant | Case::Revoke) {
+    if matches!(
+        case,
+        Case::Renew | Case::Grant | Case::Revoke | Case::Regrant
+    ) {
         // Hold inference over an audience change with two later frames
         // already in the ring. None may enter a newly authorized clip.
         input.feed(&marked::<9>(3_000)).await;
         input.feed(&[0.004]).await;
         held.await.unwrap();
         input.feed(&[0.005, 0.006]).await;
-        fence.await.unwrap();
-        assert_eq!(review.is_some(), case != Case::Grant);
+        // Same FIFO as push. Both queued frames arrived under the old demand.
+        let before = input.demand(review.is_some()).await;
+        assert_eq!(before.is_some(), case != Case::Grant);
         drop(review.take());
-        if case != Case::Revoke {
+        if !matches!(case, Case::Revoke | Case::Regrant) {
             review = Some(subscribe(&service, true).await);
         }
         resume.send(()).unwrap();
         wait_for_frames(&service, input.count).await;
+        let after = input.demand(review.is_some()).await;
+        assert_ne!(before, after);
+        if case == Case::Regrant {
+            // Drain the old recording and enough marked, unauthorized
+            // frames to occupy the entire history before granting again.
+            assert!(review.is_none());
+            input.feed(&marked::<11>(5_000)).await;
+            input.feed(&marked::<10>(260)).await;
+            wait_for_frames(&service, input.count).await;
+            assert_eq!(input.demand(false).await, None);
+            review = Some(subscribe(&service, true).await);
+            // A frame already queued when the consumer notices renewed
+            // demand is ineligible even if the subscriber has returned.
+            assert_ne!(input.demand(true).await, before);
+        }
     }
 
     let gap = match case {
         Case::Released(n) => n,
-        Case::Renew | Case::Grant | Case::Revoke => 2,
+        Case::Renew | Case::Grant | Case::Revoke | Case::Regrant => 2,
         _ => 0,
     };
     let fresh = marked::<7>(110);
@@ -279,6 +316,7 @@ async fn release_cannot_replace_ambient_opt_in_or_bridge_a_change_of_audience() 
         exercise(Case::Renew).await;
         exercise(Case::Grant).await;
         exercise(Case::Revoke).await;
+        exercise(Case::Regrant).await;
     })
     .await
     .unwrap();

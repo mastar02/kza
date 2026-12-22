@@ -257,7 +257,7 @@ async fn inspect(
     audio: &Audio,
     u: &v1::AudioUtterance,
     first: bool,
-    expected: v1::CommandTailState,
+    expected: Option<v1::CommandTailState>,
 ) -> Result<Step> {
     let reply = lab.h.tail.hold(&u.utterance_id).await;
     let requests = lab.h.tail.requests.clone();
@@ -280,9 +280,14 @@ async fn inspect(
         }
     };
     let req = tokio::select! {
-        step = &mut observation => return step,
+        step = &mut observation => {
+            let step = step?;
+            assert!(expected.is_none() && !step.tail);
+            return Ok(step);
+        },
         req = pending => req,
     };
+    let expected = expected.ok_or("unexpected command tail request")?;
     assert_eq!(req, request(u));
     let verdict = audio
         .wait_for_command_tail(Request::new(req))
@@ -344,7 +349,7 @@ async fn trial(case: Case) -> Result {
     check_capture(&lab, case, &first, true);
     assert!(first.follow_up_of.is_empty() && first.parakeet_shadow_text.is_empty());
     if case == Case::Follow {
-        let on = inspect(&mut lab, &audio, &first, true, Quiet).await?;
+        let on = inspect(&mut lab, &audio, &first, true, Some(Quiet)).await?;
         assert!(on.switch(DESK, true) && on.completed && !on.permit);
     } else {
         declined(&mut lab, &audio, case, &first).await?;
@@ -363,10 +368,10 @@ async fn trial(case: Case) -> Result {
     );
     assert!(second.audio_start_bound_unix_ms > first.captured_at_unix_ms);
     let mut events = room_events(&mut lab.h).await?;
-    let tail = if case == Case::MoreSpeech {
-        Continued
-    } else {
-        Quiet
+    let tail = match case {
+        Case::MoreSpeech => Some(Continued),
+        Case::Primary | Case::Bank | Case::Follow => Some(Quiet),
+        Case::Conflict | Case::Unnamed | Case::Omitted | Case::Late => None,
     };
     let off = inspect(&mut lab, &audio, &second, false, tail).await?;
     if case.second() == Kind::MultiRateWake {
