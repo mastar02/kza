@@ -13,13 +13,45 @@ def _s16(pcm):
     return (pcm * np.float32(32768)).astype("<i2")
 
 
+def _window(vad, raw, pcm):
+    try:
+        reply = front.window(vad, raw)
+    except Exception:
+        raise Invalid("nv686_vad") from None
+    require(type(reply) is tuple and len(reply) == 2, "nv686_vad")
+    first, window = reply
+    frames = pcm.size // front.FRAME
+    require(first is None or type(first) is int and 0 <= first < frames, "nv686_vad")
+    if first is None or first + front.AFTER >= frames:
+        require(window is None, "nv686_vad")
+        return None
+
+    tick = first + front.AFTER + 1
+    left = max(0, first - front.BEFORE)
+    source = pcm[left * front.FRAME : tick * front.FRAME]
+    # WN4 returns an independent allocation. Check exact bits (including
+    # positive zero padding) before any S16 conversion or score-based veto.
+    require(
+        type(window) is np.ndarray
+        and window.dtype == pcm.dtype
+        and window.dtype.metadata is None
+        and window.shape == (front.FRAMES * front.FRAME,)
+        and window.flags.owndata
+        and window.flags.c_contiguous
+        and window.tobytes() == source.tobytes().rjust(window.nbytes, b"\0"),
+        "nv686_vad",
+    )
+    return left, tick, window
+
+
 def candidate(
     pcm: np.ndarray, scores: tuple[float, ...], vad
 ) -> tuple[int, bytes] | None:
     """Return the one-based closing tick and exact S16LE of the first WN4 window.
 
     Validate the full input, but use only scores through that tick to select.
-    P12 has its original continuous history, including eleven warm-up zeros.
+    P12 scores are native floats exactly representable in f32 and include
+    the eleven warm-up zeros of the continuous history.
     """
     require(
         type(pcm) is np.ndarray
@@ -39,18 +71,17 @@ def candidate(
     require(
         type(scores) is tuple
         and len(scores) == pcm.size // front.FRAME
-        and all(type(s) is float and 0 <= s <= 1 for s in scores)
+        and all(
+            type(s) is float and 0 <= s <= 1 and float(np.float32(s)) == s
+            for s in scores
+        )
         and not any(scores[:11]),
         "nv686_scores",
     )
-    try:
-        first, window = front.window(vad, samples.tobytes())
-    except Exception:
-        raise Invalid("nv686_vad") from None
-    if window is None:
+    result = _window(vad, samples.tobytes(), restored)
+    if result is None:
         return None
-    tick = first + front.AFTER + 1
-    left = max(0, first - front.BEFORE)
+    left, tick, window = result
     if max(scores[:tick]) >= _HIGH or max(scores[left:tick]) < _LOW:
         return None
     return tick, _s16(window).tobytes()

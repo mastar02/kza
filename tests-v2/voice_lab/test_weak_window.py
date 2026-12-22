@@ -5,6 +5,7 @@ import pytest
 
 from experiment import Invalid
 from test_wake_address_front import Vad
+import weak_window
 from weak_window import candidate, completion
 
 FRAME = 1280
@@ -54,11 +55,12 @@ def test_exact_19_frames_with_only_left_padding_and_final_frame_eligible(block, 
     [
         ([(12, LOW)], False),  # Immediately before f-3.
         ([(13, LOW)], True),
-        ([(13, 0.55)], False),  # Binary64 0.55 is below the binary32 gate.
+        ([(13, np.nextafter(LOW, np.float32(1)))], True),
         ([(31, np.nextafter(LOW, np.float32(0)))], False),
         ([(22, np.nextafter(HIGH, np.float32(0)))], True),
         ([(11, HIGH), (15, LOW)], False),  # Strong P12 before the window.
         ([(15, LOW), (31, HIGH)], False),
+        ([(31, np.nextafter(HIGH, np.float32(1)))], False),
         ([(32, LOW)], False),
         ([(32, HIGH)], False),
     ],
@@ -68,6 +70,16 @@ def test_weak_band_and_strong_veto_at_their_float32_edges(updates, eligible):
     result = candidate(pcm, _scores(33, *updates), Vad(40))  # f=16
     expected = (32, raw[13 * FRAME * 2 : 32 * FRAME * 2])
     assert result == (expected if eligible else None)
+
+
+@pytest.mark.parametrize("value", [0.55, 0.89999995, 0.9])
+def test_inexact_scores_are_invalid_before_silero_even_at_the_gates(value):
+    # Rounding can turn a miss into a proposal or a proposal into a P12 veto.
+    assert float(np.float32(value)) != value
+    session = Vad(40)
+    with pytest.raises(Invalid, match="^nv686_scores$"):
+        candidate(_wave(33)[0], _scores(33, (13, value)), session)
+    assert not session.seen
 
 
 def test_first_complete_prefix_is_invariant_to_later_audio_and_p12():
@@ -134,7 +146,7 @@ def test_invalid_tail_is_not_ignored_after_an_early_match(value):
         [0.0] * 18,
         (0.0,) * 17,
         (0.0,) * 19,
-        _scores(18, (10, 0.01)),
+        _scores(18, (10, 0.125)),
         *(
             (0.0,) * 17 + (x,)
             for x in (0, True, np.float32(0), -0.1, 1.1, np.nan, np.inf)
@@ -154,6 +166,42 @@ def test_invalid_vad_is_a_closed_failure(session):
         candidate(_wave(20)[0], _scores(20, (11, LOW)), session)
     assert error.value.__cause__ is None
     assert error.value.__context__ is None or error.value.__suppress_context__
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        lambda x: [3, x],
+        lambda x: (None, x),
+        lambda x: (True, np.concatenate((np.zeros(2 * FRAME, "<f4"), x[: 17 * FRAME]))),
+        lambda x: (3.0, x),
+        lambda x: (-1, None),
+        lambda x: (20, None),
+        lambda x: (4, None),  # Exactly enough audio, so a window is mandatory.
+        lambda x: (5, x),  # One frame short, so no window is possible.
+        lambda x: (3, x[:-1].copy()),
+        lambda x: (3, np.append(x, x[0])),
+        lambda x: (3, x.reshape(19, FRAME).copy()),
+        lambda x: (3, x.astype("f8")),
+        lambda x: (3, x.astype(np.dtype("<f4", metadata={"test": 1}), copy=True)),
+        lambda x: (3, np.append(x, x[0])[:-1]),  # Tail behind a view.
+        lambda x: (3, np.roll(x, 1).copy()),
+        lambda x: (3, np.full_like(x, np.finfo(np.float32).max)),
+        lambda x: (
+            0,
+            np.concatenate((np.full(3 * FRAME, -0.0, "<f4"), x[: 16 * FRAME])),
+        ),
+    ],
+)
+def test_inconsistent_wn4_replies_fail_before_conversion_or_band_filter(
+    monkeypatch, reply
+):
+    pcm, _ = _wave(20)
+    response = reply(pcm[: 19 * FRAME].copy())
+    monkeypatch.setattr(weak_window.front, "window", lambda vad, raw: response)
+    for s in (0.0, LOW):
+        with pytest.raises(Invalid, match="^nv686_vad$"):
+            candidate(pcm, _scores(20, (11, s)), None)
 
 
 @pytest.mark.parametrize(
