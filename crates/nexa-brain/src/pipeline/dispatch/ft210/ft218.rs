@@ -442,3 +442,5 @@ async fn a_separately_exclaimed_switch_with_a_shadow_must_not_go_to_chat() -> Re
     assert!(escaped.is_empty(), "{escaped:?}");
     Ok(())
 }
+
+mod ft234;
