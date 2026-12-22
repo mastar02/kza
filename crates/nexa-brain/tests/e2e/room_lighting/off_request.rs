@@ -7,6 +7,8 @@ mod competing_cut;
 mod cut_independent;
 #[path = "off_request/fidelity.rs"]
 mod fidelity;
+#[path = "off_request/ft440.rs"]
+mod ft440;
 #[path = "off_request/grant_prefix.rs"]
 mod grant_prefix;
 #[path = "off_request/unbacked.rs"]
