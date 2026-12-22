@@ -7,6 +7,7 @@ import pytest
 
 from experiment import Invalid
 import literal_complement_collect as f
+from test_delivery_replay import _without_wk475
 
 BLOCKS = ["a=" + "a" * 64, "b=" + "b" * 64]
 PINS = ["1" * 64, "2" * 64]
@@ -70,8 +71,31 @@ def work(monkeypatch):
     return calls, bank
 
 
-def test_registered_sources_and_bindings():
-    assert f._frozen() in (ORIGINAL[1], WK482[1])
+def test_registered_sources_and_bindings(monkeypatch):
+    assert f._frozen() == WK482[1]
+    read = Path.read_bytes
+    target = f.exp.LAB / "journey_run.py"
+    counts = []
+
+    def historical(path):
+        raw = read(path)
+        if path == target:
+            counts.append(path)
+            assert f.sha(raw) == WK482[0]
+            raw = _without_wk475(raw)
+            assert f.sha(raw) == ORIGINAL[0]
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", historical)
+    assert f.inputs.source() == ORIGINAL[1]
+    assert counts == [target]
+
+
+@pytest.mark.parametrize("missing", [None, "", 0, b""])
+def test_recheck_requires_the_acquisition_source(work, missing):
+    with pytest.raises(Invalid, match="^wn15f_version$"):
+        f.recheck(ROOT, BLOCKS, work[1], missing)
+    assert work[0] == []
 
 
 @pytest.mark.parametrize("pair", [ORIGINAL, WK482])
@@ -86,22 +110,30 @@ def test_only_the_matching_closure_can_open(work, monkeypatch, pair):
     assert "open" not in work[0]
 
 
-@pytest.mark.parametrize("phase", ["load", "produce", "recheck"])
+@pytest.mark.parametrize("phase", ["load", "produce", "verified", "recheck"])
 @pytest.mark.parametrize("before,after", [(ORIGINAL, WK482), (WK482, ORIGINAL)])
 def test_registered_switch_never_returns_a_pin(work, monkeypatch, phase, before, after):
     _sources(monkeypatch, *before)
-    owner = f.reader if phase == "produce" else f.inputs
+    owner = f.reader if phase in ("produce", "verified") else f.inputs
     run = getattr(owner, phase)
 
-    def switch(*args):
-        result = run(*args)
+    def switch(*args, **kwargs):
+        result = run(*args, **kwargs)
         _sources(monkeypatch, *after)
         return result
 
     monkeypatch.setattr(owner, phase, switch)
     with pytest.raises(Invalid, match="^wn15f_version$"):
-        f.collect(ROOT, BLOCKS, 1)
-    assert work[0][-1] == {"load": "open", "produce": 1, "recheck": "close"}[phase]
+        if phase == "verified":
+            f.collect(ROOT, BLOCKS, verify=PINS)
+        else:
+            f.collect(ROOT, BLOCKS, 1)
+    assert (
+        work[0][-1]
+        == {"load": "open", "produce": 1, "verified": "verify", "recheck": "close"}[
+            phase
+        ]
+    )
 
 
 def test_single_byte_change_in_real_closure_is_rejected(monkeypatch):

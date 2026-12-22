@@ -58,11 +58,7 @@ def current():
         return r.offline._source()
 
 
-def test_removing_only_the_two_wk475_additions_recreates_the_full_v60_inventory(
-    current,
-):
-    raw = (r.offline.exp.LAB / "journey_run.py").read_bytes()
-    assert r.sha(raw) == current["modules"]["journey_run"]
+def _without_wk475(raw):
     for addition in (
         b'SUBORDINATE_TEST = "journey::live_synthetic_p12"\n',
         b'''    return await _launch(binary, runtime, env, count, test)
@@ -84,8 +80,16 @@ async def _launch(binary, runtime, env, count, test):
         assert raw.count(addition) == 1
         raw = raw.replace(addition, b"", 1)
 
+    return raw
+
+
+def test_removing_only_the_two_wk475_additions_recreates_the_full_v60_inventory(
+    current,
+):
+    raw = (r.offline.exp.LAB / "journey_run.py").read_bytes()
+    assert r.sha(raw) == current["modules"]["journey_run"]
     v60 = deepcopy(current)
-    v60["modules"]["journey_run"] = r.sha(raw)
+    v60["modules"]["journey_run"] = r.sha(_without_wk475(raw))
     assert v60 == _before_wk475(current)
     # Both inventories use the sealed reader's Git identity for this digest.
     v60["reader"]["git"] = r.PRODUCER

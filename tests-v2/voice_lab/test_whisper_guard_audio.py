@@ -278,9 +278,17 @@ def test_unrelated_seal_or_modified_output(lab):
         "6e99b55f95d88ed8d5a8cd4f8ba02fca3e2e40e0903c4da848dd2e75693bf735",
     ],
 )
-def test_partial_runner_cannot_reconstruct_a_historical_source(helper):
+def test_partial_runner_cannot_reconstruct_a_historical_source(
+    helper, lab, monkeypatch
+):
     with pytest.raises(Invalid, match="wla7a_runner"):
         g._origin(_current(helper), g.PRODUCER)
+    pin = _store(lab)
+    monkeypatch.setattr(g.exp, "source", lambda: _current(helper))
+    with pytest.raises(Invalid, match="wla7a_runner"):
+        g.load(lab.root, pin)
+    lab.ba.assert_not_called()
+    lab.vd.assert_not_called()
 
 
 def test_unknown_runner_or_live_checkout_drift(lab, monkeypatch):
@@ -292,6 +300,34 @@ def test_unknown_runner_or_live_checkout_drift(lab, monkeypatch):
     monkeypatch.setattr(g.exp, "source", lambda: next(versions))
     with pytest.raises(Invalid, match="wla7a_drift"):
         g.load(lab.root, pin)
+
+
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        (a, b)
+        for a in (g.ORIGINAL, g.WIRE, g.TIMED)
+        for b in (g.ORIGINAL, g.WIRE, g.TIMED)
+        if a != b
+    ],
+)
+def test_drift_between_known_helpers_during_panel_replay(
+    lab, monkeypatch, before, after
+):
+    pin = _store(lab)
+    source = _current(before)
+    monkeypatch.setattr(g.exp, "source", lambda: deepcopy(source))
+
+    # Isolate the outer receipt from the independent inner FT67 checks.
+    def read(root, current):
+        assert (root, current) == (lab.root, _current(before))
+        source["runners"][g.SUPPORT] = after
+        return lab.ba.return_value
+
+    monkeypatch.setattr(g, "_ba1", read)
+    with pytest.raises(Invalid, match="^wla7a_drift$"):
+        g.load(lab.root, pin)
+    assert lab.vd.called
 
 
 @pytest.mark.parametrize("index", [0, 1, 2, 3, 4])

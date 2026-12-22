@@ -190,9 +190,8 @@ def test_no_ba15_arm_can_cancel_another(root, ba15):
     assert not doc["passes"]["forward"]["observe"]["score"]["discard"]
 
 
-@pytest.mark.parametrize(
-    "size,pair", [(142, ORIGINAL), (222, ORIGINAL), (1204, ORIGINAL), (222, WK482)]
-)
+@pytest.mark.parametrize("pair", [ORIGINAL, WK482])
+@pytest.mark.parametrize("size", [142, 222, 1204])
 def test_canonical_fj_receipts_per_wave_and_partial_veto(
     root, monkeypatch, ba15, size, pair
 ):
@@ -247,14 +246,32 @@ def test_canonical_fj_receipts_per_wave_and_partial_veto(
     assert q.discard(ref, doc)
 
 
-def test_wk482_cannot_relabel_original_wn15_receipts(root, monkeypatch):
-    bank, kwargs, _ = _fixture(root, monkeypatch, 2)
-    _sources(monkeypatch, *WK482)
-    updated = _bound(bank, kwargs["blocks"], WK482)
+@pytest.mark.parametrize("before,after", [(ORIGINAL, WK482), (WK482, ORIGINAL)])
+def test_receipts_cannot_be_relabelled(root, monkeypatch, before, after):
+    bank, kwargs, _ = _fixture(root, monkeypatch, 2, pair=before)
+    _sources(monkeypatch, *after)
+    updated = _bound(bank, kwargs["blocks"], after)
     assert updated.seal != bank.seal
     monkeypatch.setattr(f.inputs, "load", lambda *_: updated)
     with pytest.raises(Invalid, match="^wn15r_rebuild$"):
         q.evaluate(root, **kwargs)
+    assert not (root / "wn15-fj1-142.json").exists()
+
+
+@pytest.mark.parametrize("before,after", [(ORIGINAL, WK482), (WK482, ORIGINAL)])
+def test_switch_during_verification_never_publishes(root, monkeypatch, before, after):
+    _, kwargs, calls = _fixture(root, monkeypatch, 2, pair=before)
+    verify = f.reader.verified
+
+    def switch(*args, **options):
+        votes = verify(*args, **options)
+        _sources(monkeypatch, *after)
+        return votes
+
+    monkeypatch.setattr(f.reader, "verified", switch)
+    with pytest.raises(Invalid, match="^wn15f_version$"):
+        q.evaluate(root, **kwargs)
+    assert calls == ["load"]
     assert not (root / "wn15-fj1-142.json").exists()
 
 

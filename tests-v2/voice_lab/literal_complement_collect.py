@@ -18,7 +18,7 @@ READER = "16ea57a30a9771a8c2a83d1a0ca2c17c600e1d2f4a9fcb789849920b11a85d1e"
 
 
 # The only changed leaf of the 274-module input closure is journey_run.
-# WK482 adds a launch path. LP5 rechecks existing receipts without launching.
+# WK482 completes the WK475 launcher. LP5 rechecks existing receipts without launching.
 # The reader is common to both, and the actual closure stays in the bank seal.
 _INVENTORIES = (
     (
@@ -32,10 +32,10 @@ _INVENTORIES = (
 )
 
 
-def _frozen(expected=None):
+def _frozen():
     source = inputs.source()
     require(
-        (expected is None or source == expected)
+        type(source) is str
         and (exp.digest(exp.LAB / "journey_run.py"), source) in _INVENTORIES
         and reader.source() == READER
         and reader.store is inputs.lp5.storage
@@ -45,19 +45,23 @@ def _frozen(expected=None):
     return source
 
 
+def _same(source):
+    require(type(source) is str and source == _frozen(), "wn15f_version")
+
+
 def load(root, blocks):
     reader.store.private(root, folder=True)
     source = _frozen()
     bank = inputs.load(root, blocks)
-    _frozen(source)
+    _same(source)
     require(len(bank.forward) == {2: 142, 3: 222, 16: 1204}[len(blocks)], "wn15f_size")
     return bank, source
 
 
 def recheck(root, blocks, bank, source):
-    _frozen(source)
+    _same(source)
     inputs.recheck(root, blocks, bank)
-    _frozen(source)
+    _same(source)
 
 
 def collect(root, blocks, replica=None, verify=None):
