@@ -392,6 +392,37 @@ mod tests {
     }
 
     #[test]
+    fn a_closing_mark_after_a_repair_may_finish_exactly_one_exclamation() {
+        for text in [
+            "Nexa, ¡poné la luz al 40%, perdón! Cancelá.",
+            "Nexa, ¡poné la luz al 40%, perdón! ¡Cancelá!",
+        ] {
+            assert!(withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+        for text in [
+            "Nexa, apagá la luz. ¡Perdón!",
+            "Nexa, apagá el escritorio, ¡digo!",
+            "Nexa, ¡poné la luz al 40%, perdón!",
+        ] {
+            assert!(
+                incomplete_light_correction(&normalize_utterance(text)),
+                "{text}"
+            );
+        }
+        for text in [
+            "Nexa, apagá la luz. ¡Perdón.",
+            "Nexa, apagá la luz. Código.",
+            "Nexa, poné la luz al 40%perdón.",
+            "Nexa, ¡poné la luz al 40%, ¡perdón!",
+        ] {
+            assert!(
+                !incomplete_light_correction(&normalize_utterance(text)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn one_closing_bang_cannot_close_two_openings() {
         for text in [
             "Nexa, por fa apagá la luz. ¡Perdón, ¡Cancelá!",
