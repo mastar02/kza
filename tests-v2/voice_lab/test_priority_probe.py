@@ -30,6 +30,24 @@ class _Kernel:
         self.scans = 0
         self.after = None
         self.ignore = False
+        self.loader = None
+        self.polls = 0
+        self.remaining = 0
+        self.elapsed_ns = 0
+
+    def stat(self, path):
+        assert path == f"/proc/self/task/{self.loader}"
+        assert threading.current_thread() is threading.main_thread()
+        self.polls += 1
+        if not self.remaining:
+            self.tasks.pop(self.loader, None)
+            raise FileNotFoundError(_SECRET)
+        self.remaining -= 1
+        return object()
+
+    def sleep(self, seconds):
+        assert 0 < seconds <= 0.001
+        self.elapsed_ns += round(seconds * 1e9)
 
     def getpid(self):
         return self.main
@@ -60,6 +78,8 @@ def kernel(monkeypatch):
     k = _Kernel()
     monkeypatch.setattr(lab, "os", k)
     monkeypatch.setattr(lab, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(lab, "monotonic_ns", lambda: k.elapsed_ns)
+    monkeypatch.setattr(lab, "sleep", k.sleep)
     return k
 
 
@@ -74,8 +94,8 @@ class _Model:
         self.loader = threading.current_thread()
         k = self.kernel
         k.tasks[k.fresh] = k.getpriority(k.PRIO_PROCESS, 0)
-        # Simulate the loader's exit when the caller enumerates live tasks.
-        k.after = lambda: k.tasks.pop(self.loader.native_id, None)
+        k.loader = self.loader.native_id
+        k.tasks[k.loader] = k.tasks[k.fresh]
         return self
 
     def unload_model(self):
@@ -194,7 +214,6 @@ def test_failed_postcondition_unloads_exactly_once(
         elif problem == "transient":
 
             def change():
-                kernel.tasks.pop(model.loader.native_id, None)
                 if kernel.scans == 4:
                     kernel.tasks[kernel.fresh + 1] = 19
 
@@ -211,7 +230,7 @@ def test_failed_postcondition_unloads_exactly_once(
         else:
             kernel.tasks.pop(kernel.fresh)
             if problem == "loader_only":
-                kernel.after = None
+                kernel.remaining = 1000
             elif problem == "unload_failure":
 
                 def unload():
@@ -441,3 +460,110 @@ def test_failed_native_thread_start_has_no_external_diagnostic(kernel, monkeypat
         lab.load(model.create, 19)
     assert err.value.__context__ is None
     assert model.loader is None and model.unloads == 0 and not kernel.sets
+
+
+@pytest.mark.parametrize("target", (13, 19))
+def test_wait_only_for_own_transient_tid_then_take_both_censuses(kernel, target):
+    model = _Model(kernel)
+    kernel.remaining = 3
+    got, receipt = lab.load(model.create, target)
+    assert got is model and kernel.polls == 4 and kernel.elapsed_ns == 3_000_000
+    assert kernel.scans == 4 and receipt["new"] == 1
+    assert kernel.loader not in kernel.tasks
+    assert kernel.sets == ([(model.loader, 0, 0, 19)] if target == 19 else [])
+    assert model.unloads == 0
+    got.model.unload_model()
+    assert model.unloads == 1
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    (
+        ("persists", "loader"),
+        ("forbidden", "loader"),
+        ("reappears", "workers"),
+        ("flickers", "unstable"),
+        ("other_task", "unstable"),
+    ),
+)
+def test_transient_wait_never_filters_or_retries_bad_samples(
+    kernel, monkeypatch, capsys, fault, reason
+):
+    model = _Model(kernel)
+    kernel.remaining = 1000 if fault == "persists" else 2
+    if fault == "forbidden":
+
+        def denied(_):
+            raise PermissionError(_SECRET)
+
+        monkeypatch.setattr(kernel, "stat", denied)
+
+    def after():
+        if kernel.scans == 3 and fault == "reappears":
+            kernel.tasks[kernel.loader] = 19
+        if kernel.scans == 4 and fault == "flickers":
+            kernel.tasks[kernel.loader] = 19
+        if kernel.scans == 4 and fault == "other_task":
+            kernel.tasks[kernel.fresh + 1] = 19
+
+    kernel.after = after
+    with pytest.raises(Invalid, match=f"^rv422_{reason}$") as err:
+        lab.load(model.create, 19)
+    assert model.unloads == 1
+    assert kernel.scans == (2 if fault in {"persists", "forbidden"} else 4)
+    if fault == "persists":
+        assert kernel.elapsed_ns == 20_000_000 and 1 < kernel.polls <= 21
+    assert err.value.__context__ is None
+    assert capsys.readouterr() == ("", "")
+
+
+def test_invalid_concurrent_entry_latches_failure_while_decoder_runs_unlocked(kernel):
+    entered = threading.Event()
+    release = threading.Event()
+    resumed = []
+
+    def decode(x, stop):
+        entered.set()
+        resumed.append(release.wait(4))
+        return _OK
+
+    reader = lab.wrap(decode, 19)
+    with opened(reader) as probe:
+        ticket = probe.start(
+            signal(), threading.Event(), monotonic_ns() + 10_000_000_000
+        )
+        try:
+            assert ticket is not None and entered.wait(4)
+            with pytest.raises(Invalid, match="^rv422_read$"):
+                reader(signal(), lambda: False)
+        finally:
+            release.set()
+        settled(probe)
+        assert resumed == [True]
+        assert probe.finish(ticket) is None
+    with pytest.raises(Invalid, match="^rv422_audit$"):
+        reader.check()
+    assert kernel.sets == [(probe._thread, 0, 0, 19)]
+
+
+@pytest.mark.parametrize("delay_ns", (20_000_000, 20_000_001))
+def test_loader_disappearance_must_be_observed_within_budget(
+    kernel, monkeypatch, delay_ns
+):
+    model = _Model(kernel)
+    kernel.remaining = 1
+
+    def delayed_wakeup(seconds):
+        assert seconds == 0.001
+        kernel.elapsed_ns += delay_ns
+
+    monkeypatch.setattr(lab, "sleep", delayed_wakeup)
+    if delay_ns == 20_000_000:
+        got, receipt = lab.load(model.create, 13)
+        assert receipt["new"] == 1 and kernel.scans == 4
+        got.model.unload_model()
+    else:
+        with pytest.raises(Invalid, match="^rv422_loader$"):
+            lab.load(model.create, 13)
+        assert kernel.scans == 2
+    assert model.unloads == 1 and not kernel.sets

@@ -9,6 +9,7 @@ Probe, then call its check() after join, even if a read returned no marks.
 import os
 import sys
 import threading
+from time import monotonic_ns, sleep
 
 from experiment import Invalid, require
 
@@ -69,6 +70,32 @@ def _stable():
     return tasks
 
 
+def _retired(worker, before):
+    # After join the Linux task may briefly outlive the Python thread. Poll
+    # only this TID for up to 20 ms. Never retry or filter a full census.
+    tid = worker.native_id
+    require(
+        not worker.is_alive() and type(tid) is int and tid > 0 and tid not in before,
+        "rv422_loader",
+    )
+    path = f"/proc/self/task/{tid}"
+    deadline = monotonic_ns() + 20_000_000
+    for step in range(21):
+        try:
+            os.stat(path)
+        except FileNotFoundError:
+            if monotonic_ns() <= deadline:
+                return
+            break
+        except OSError:
+            break
+        remaining = deadline - monotonic_ns()
+        if remaining <= 0 or step == 20:
+            break
+        sleep(min(remaining, 1_000_000) / 1e9)
+    raise Invalid("rv422_loader")
+
+
 def _unload(model):
     if model is not None:
         try:
@@ -115,6 +142,7 @@ def load(factory, target: int):
         worker.join()
         require(loaded is not None, "rv422_load")
         _caller()
+        _retired(worker, before)
         after = _stable()
         new = after.keys() - before.keys()
         require(
@@ -167,12 +195,14 @@ class _Reader:
                         "rv422_thread",
                     )
             result = self._decode(pcm, stop)
-            require(_nice() == self._target, "rv422_thread")
-            self._calls += 1
-            return result
+            with self._lock:
+                require(not self._failed and _nice() == self._target, "rv422_thread")
+                self._calls += 1
+                return result
         except BaseException:
             # Probe swallows native exceptions. Latch the failure for check().
-            self._failed = True
+            with self._lock:
+                self._failed = True
         finally:
             del pcm, stop
         raise Invalid("rv422_read")
@@ -180,11 +210,12 @@ class _Reader:
     def check(self) -> int:
         """Require a drained, nonempty, fault-free lane. Return audited calls."""
         _caller()
-        require(
-            not self._failed and self._calls and not self._thread.is_alive(),
-            "rv422_audit",
-        )
-        return self._calls
+        with self._lock:
+            require(
+                not self._failed and self._calls and not self._thread.is_alive(),
+                "rv422_audit",
+            )
+            return self._calls
 
 
 def wrap(decode, target: int):
