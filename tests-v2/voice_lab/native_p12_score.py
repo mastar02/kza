@@ -1,6 +1,8 @@
 """WK475. Paired synthetic FJ2 outcomes from authenticated, aligned readings.
 
-The driver verifies acquisition, crop identity, timing, corrections and WER.
+The caller authenticates the origin, inventory and acquisition of both series
+and checks crop identity, timing, corrections and WER. This module checks the
+scheduled conditions and compares the supplied FJ2 projections only.
 A command bit means a publication occurred. It cannot identify a replaced
 crop or attribute a publication to a particular detector.
 """
@@ -11,7 +13,7 @@ import control_expansion
 import journey_delta as delta
 import journey_inputs as inputs
 import journey_reasons as reasons
-from experiment import Invalid, require
+from experiment import require
 
 _SIZES = {"reference": 80, "variant": 142, "control": 982}
 _ARMS = ("ordinary", "probe")
@@ -45,7 +47,11 @@ def _inventory(cases, cohort, series):
                 "wk475_inventory",
             )
             require(
-                all(readings[c["id"]]["condition"] == c for c in expected),
+                all(
+                    type(readings[c["id"]]) is dict
+                    and readings[c["id"]].get("condition") == c
+                    for c in expected
+                ),
                 "wk475_condition",
             )
     return orders
@@ -105,7 +111,10 @@ def _pair(cases, left, right, union, *, control=False, repeat=False):
     for wave in routes["waves"]:
         for reason in _flags(wave, control, repeat):
             veto[reason] += 1
-            union[reason].add(wave["id"])
+            # Keep FJ2's directional losses in each repetition panel. A change
+            # of traversal alone cannot establish a loss to the probe.
+            if not (repeat and reason.startswith("lost_")):
+                union[reason].add(wave["id"])
     require(
         set(pair["blockers"]) <= veto.keys()
         and routes["repeat_divergence"] == ("repeat_divergence" in veto)
@@ -113,8 +122,21 @@ def _pair(cases, left, right, union, *, control=False, repeat=False):
         "wk475_blockers",
     )
     expansion = control_expansion.report(cases, routes) if control else {}
-    if expansion:
-        veto.update(expansion["veto"])
+    if control:
+        extra = expansion.get("veto") if type(expansion) is dict else None
+        require(
+            type(extra) is dict
+            and veto.keys().isdisjoint(extra)
+            and all(
+                type(k) is str
+                and k == "control_expansion"
+                and type(n) is int
+                and 0 < n <= pair["n"]
+                for k, n in extra.items()
+            ),
+            "wk475_expansion",
+        )
+        veto.update(extra)
     return dict(
         n=pair["n"],
         changed=pair["changed"],
@@ -164,53 +186,56 @@ def _group(keys, series, orders):
 
 
 def report(cases: dict, cohort: str, series: dict) -> dict:
-    """Count unanimous outcomes in groups and all directional losses in veto.
+    """Count unanimous outcomes in groups and arm-to-arm losses in veto.
 
     orders compares ordinary to probe. repetitions compares forward to reverse
     for each arm. changed counts bit changes, routes.changed also covers hidden
-    changes. Veto counts the union of affected positions per reason across all
-    comparisons. WT376 runs once for controls, which have only one traversal.
+    changes. Each veto reason counts distinct positions. Global lost_* counts
+    ordinary-to-probe losses in either pass. Directional repeat losses stay
+    in repetitions, while any repeat divergence and either arm's risks veto
+    globally. WT376 runs once for controls, which have only one traversal.
     """
-    try:
-        orders = _inventory(cases, cohort, series)
-        union = defaultdict(set)
-        comparisons = {}
-        for order in orders:
-            comparisons[order], expansion = _pair(
-                cases,
-                series["ordinary"][order],
-                series["probe"][order],
-                union,
-                control=cohort == "control",
-            )
-        repetitions = {}
-        if cohort != "control":
-            for arm in _ARMS:
-                repetitions[arm], _ = _pair(
-                    cases,
-                    series[arm]["forward"],
-                    series[arm]["reverse"],
-                    union,
-                    repeat=True,
-                )
-        keys = tuple(series["ordinary"]["forward"])
-        groups = {
-            goal: _group(
-                [k for k in keys if goal == "all" or cases[k]["goal"] == goal],
-                series,
-                orders,
-            )
-            for goal in ("all", "f02", "f04")
-        }
-        veto = {k: len(ids) for k, ids in sorted(union.items())}
-        return dict(
-            n=len(keys),
-            groups=groups,
-            orders=comparisons,
-            repetitions=repetitions,
-            control_expansion=expansion,
-            veto=veto | expansion.get("veto", {}),
+    orders = _inventory(cases, cohort, series)
+    union = defaultdict(set)
+    comparisons = {}
+    for order in orders:
+        comparisons[order], expansion = _pair(
+            cases,
+            series["ordinary"][order],
+            series["probe"][order],
+            union,
+            control=cohort == "control",
         )
-    except reasons._ERRORS:
-        pass
-    raise Invalid("wk475_input")
+    repetitions = {}
+    if cohort != "control":
+        for arm in _ARMS:
+            repetitions[arm], _ = _pair(
+                cases,
+                series[arm]["forward"],
+                series[arm]["reverse"],
+                union,
+                repeat=True,
+            )
+    keys = tuple(series["ordinary"]["forward"])
+    groups = {
+        goal: _group(
+            [k for k in keys if goal == "all" or cases[k]["goal"] == goal],
+            series,
+            orders,
+        )
+        for goal in ("all", "f02", "f04")
+    }
+    # Controls have just one comparison, which already includes WT376.
+    veto = (
+        dict(comparisons["forward"]["veto"])
+        if cohort == "control"
+        else {k: len(ids) for k, ids in sorted(union.items())}
+    )
+    return dict(
+        n=len(keys),
+        groups=groups,
+        orders=comparisons,
+        repetitions=repetitions,
+        control_expansion=expansion,
+        veto=veto,
+    )

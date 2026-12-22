@@ -120,11 +120,47 @@ def test_no_credit_for_one_pass_and_no_offsetting_losses(cases, order):
     assert group["by_ordinary"]["mixed"]["recovered"] == 0
     for bit in ("success", "effect", "reply", "command", "detected"):
         assert result["orders"][order]["veto"]["lost_" + bit] == 1
-        # The two partial pairs lose this bit only from forward to reverse
-        # when the missing wave is in reverse. The stable loss counts once.
-        assert result["veto"]["lost_" + bit] == (3 if order == "reverse" else 1)
+        assert result["veto"]["lost_" + bit] == 1
+        for repeated in result["repetitions"].values():
+            assert repeated["veto"].get("lost_" + bit, 0) == int(order == "reverse")
     assert result["veto"]["repeat_divergence"] == 2
     assert result["repetitions"]["probe"]["changed"] == 1
+
+
+def test_swapping_both_passes_keeps_risk_and_drift_without_arm_losses(cases):
+    series = _series(cases)
+    absent, risky = _keys(cases, series, "f02")[:2]
+    for arm in series.values():
+        arm["reverse"][absent] = _reading(cases, absent, "absent")
+        arm["reverse"][risky] = _reading(cases, risky, "uncovered")
+    swapped = {
+        arm: {
+            "forward": dict(reversed(cols["reverse"].items())),
+            "reverse": dict(reversed(cols["forward"].items())),
+        }
+        for arm, cols in series.items()
+    }
+    a = lab.report(cases, "reference", series)
+    b = lab.report(cases, "reference", swapped)
+    assert a["groups"] == b["groups"]
+    assert a["veto"] == b["veto"] == {"repeat_divergence": 2, "risky": 1}
+    for arm in series:
+        before = a["repetitions"][arm]
+        after = b["repetitions"][arm]
+        assert before["veto"]["lost_success"] == after["bits"]["success"]["gained"] == 2
+        assert before["veto"]["risky"] == after["veto"]["risky"] == 1
+        assert "lost_success" not in after["veto"]
+
+
+def test_separate_one_pass_regressions_both_veto(cases):
+    series = _series(cases)
+    a, b = _keys(cases, series, "f04")[:2]
+    series["probe"]["forward"][a] = _reading(cases, a, "absent")
+    series["probe"]["reverse"][b] = _reading(cases, b, "absent")
+    result = lab.report(cases, "reference", series)
+    assert result["groups"]["all"]["lost"] == 0
+    assert all(p["veto"]["lost_success"] == 1 for p in result["orders"].values())
+    assert result["veto"]["lost_success"] == result["veto"]["repeat_divergence"] == 2
 
 
 def test_real_pj87_clarifications_keep_their_distinct_routes(bank):
@@ -256,23 +292,71 @@ def test_undetected_control_is_not_a_lost_request(cases, quiet):
     assert result["orders"]["forward"]["bits"]["detected"]["lost"] == 1
 
 
+def test_existing_blocker_cannot_take_the_wt376_name(cases, quiet, monkeypatch):
+    k = next(iter(quiet))
+    admitted = quiet | {k: controls._read(cases, k, admitted=1, reason=None)}
+    flags = lab._flags
+
+    def collision(wave, control, repeat):
+        yield from flags(wave, control, repeat)
+        if wave["id"] == k:
+            yield "control_expansion"
+
+    monkeypatch.setattr(lab, "_flags", collision)
+    with pytest.raises(Invalid, match="^wk475_expansion$"):
+        lab.report(
+            cases,
+            "control",
+            {"ordinary": {"forward": quiet}, "probe": {"forward": admitted}},
+        )
+
+
 @pytest.mark.parametrize(
-    "attack",
+    "bad",
     [
-        "missing_arm",
-        "missing_order",
-        "swapped_orders",
-        "same_order",
-        "swapped_rows",
-        "replace_command",
-        "wrong_mode_everywhere",
-        "bad_bit",
-        "wrong_cohort",
-        "incomplete",
-        "unknown",
+        {"control_admitted": 2},
+        {"control_expansion": True},
+        {"control_expansion": 0},
+        {"control_expansion": -1},
+        {"control_expansion": 1.0},
+        {"control_expansion": 983},
+        {"not_a_real_code": 1},
+        None,
     ],
 )
-def test_rejects_wrong_population_or_conditions(cases, attack):
+def test_no_veto_collision_or_bad_tally_from_wt376(cases, quiet, monkeypatch, bad):
+    k = next(iter(quiet))
+    admitted = quiet | {k: controls._read(cases, k, admitted=1, reason=None)}
+    series = {"ordinary": {"forward": quiet}, "probe": {"forward": admitted}}
+    real = lab.control_expansion.report
+
+    def altered(cases, routes):
+        return dict(real(cases, routes), veto=bad)
+
+    monkeypatch.setattr(lab.control_expansion, "report", altered)
+    with pytest.raises(Invalid, match="^wk475_expansion$"):
+        lab.report(cases, "control", series)
+
+
+@pytest.mark.parametrize(
+    "attack,reason",
+    [
+        ("missing_arm", "wk475_arms"),
+        ("missing_order", "wk475_orders"),
+        ("swapped_orders", "wk475_inventory"),
+        ("same_order", "wk475_inventory"),
+        ("swapped_rows", "wk475_condition"),
+        ("replace_command", "wk475_condition"),
+        ("wrong_mode_everywhere", "wk475_condition"),
+        ("bad_bit", "fj_delta_bits"),
+        ("wrong_cohort", "wk475_inventory"),
+        ("incomplete", "wk475_inventory"),
+        ("not_a_reading", "wk475_condition"),
+        ("no_condition", "wk475_condition"),
+        ("unknown", "fj2_labels"),
+    ],
+)
+def test_rejects_wrong_population_or_conditions(cases, attack, reason):
     series = _series(cases)
     p = series["probe"]
     column = p["forward"]
@@ -302,7 +386,11 @@ def test_rejects_wrong_population_or_conditions(cases, attack):
         for arm in series.values():
             for batch in arm.values():
                 del batch[a]
+    elif attack == "not_a_reading":
+        column[a] = "not_a_real_reading"
+    elif attack == "no_condition":
+        del column[a]["condition"]
     else:
         column[a]["labels"]["first"] = "not_a_real_code"
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match=f"^{reason}$"):
         lab.report(cases, cohort, series)
