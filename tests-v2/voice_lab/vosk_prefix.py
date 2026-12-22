@@ -8,7 +8,7 @@ from pathlib import Path
 import resource
 import sys
 from time import perf_counter_ns, process_time_ns
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import numpy as np
 
@@ -56,6 +56,26 @@ BINDINGS = {
 }
 
 
+# These codes describe the stage that failed. Never pass a native diagnostic
+# through the generic scorers, even if the exception type is Invalid.
+OBSERVER_ERRORS = frozenset(
+    {
+        "vk658_amplitude",
+        "vk658_decoder",
+        "vk658_fields",
+        "vk658_final",
+        "vk658_json",
+        "vk658_loss",
+        "vk658_pcm",
+        "vk658_raw",
+        "vk658_word",
+        "vk663_aborted",
+        "vk663_frame",
+        "vk664_parity",
+    }
+)
+
+
 def _tokens(raw, final):
     key = "text" if final else "partial"
     require(type(raw) is str, "vk658_raw")
@@ -88,11 +108,11 @@ class _CrossCheck:
     """Advance P12 independently, then check it against the original stream."""
 
     def __init__(self, root):
-        import p12_frame
-        import wake_contrast as wake
-
-        assets = root / "assets"
         try:
+            import p12_frame
+            import wake_contrast as wake
+
+            assets = root / "assets"
             before = wake.fixed_inputs(assets, False)
             paths = before[0]
             self.reader = p12_frame.Reader(root)
@@ -133,9 +153,17 @@ class Observer:
         self.cpu_ns = 0
 
     def _advance(self, decoder, frame):
-        final = decoder.AcceptWaveform(_pack(frame))
+        payload = _pack(frame)
+        try:
+            final = decoder.AcceptWaveform(payload)
+        except Exception:
+            raise Invalid("vk658_decoder") from None
         require(type(final) in (int, bool) and final in (0, 1), "vk658_final")
-        words = _tokens(decoder.Result() if final else decoder.PartialResult(), final)
+        try:
+            raw = decoder.Result() if final else decoder.PartialResult()
+        except Exception:
+            raise Invalid("vk658_decoder") from None
+        words = _tokens(raw, final)
         prefix = next((p for p in self.prefixes if words[: len(p)] == p), None)
         return prefix, bool(final and words)
 
@@ -146,9 +174,10 @@ class Observer:
             result = self._read(pcm)
         except Invalid as error:
             tag = error.args[0] if error.args else None
-            if type(tag) is str and tag in ("vk663_frame", "vk664_parity"):
-                self.failure = tag
-            raise
+            self.failure = (
+                tag if type(tag) is str and tag in OBSERVER_ERRORS else "vk658_invalid"
+            )
+            raise Invalid(self.failure) from None
         self.aborted = False
         return result
 
@@ -166,11 +195,17 @@ class Observer:
         frames = pcm.reshape(-1, FRAME)
         cpu = process_time_ns()
         start = perf_counter_ns()
-        decoder = self.factory()
+        try:
+            decoder = self.factory()
+        except Exception:
+            raise Invalid("vk658_decoder") from None
         init = perf_counter_ns() - start
         require(decoder is not None, "vk658_decoder")
         self.build_ns.append(init)
-        step = None if self.joint is None else self.joint.start()
+        try:
+            step = None if self.joint is None else self.joint.start()
+        except Exception:
+            raise Invalid("vk663_frame") from None
         require(self.joint is None or callable(step), "vk663_frame")
         previous = hit = first = None
         combined = step is not None
@@ -196,9 +231,12 @@ class Observer:
                 continue
             # Both decisions are defined on the same closed frame. Charge
             # its complete serial cost even when Vosk is first in that frame.
-            value = step(frame)
-            if first is None and value >= self.joint.gate:
-                first = tick
+            try:
+                value = step(frame)
+                if first is None and value >= self.joint.gate:
+                    first = tick
+            except Exception:
+                raise Invalid("vk663_frame") from None
             if combined:
                 combined = hit is None and first is None
                 self.combined_ns.append(
@@ -259,8 +297,10 @@ def _assets(root):
     from importlib.util import find_spec
     import segmental_transfer as transfer
 
-    source = transfer._scope(root)
     try:
+        source = transfer._scope(root)
+        observer = exp.digest(Path(__file__))
+        p12 = exp.digest(exp.LAB / "p12_frame.py")
         spec = find_spec("vosk")
         require(
             spec is not None and type(spec.origin) is str and spec.origin, "vk658_setup"
@@ -278,13 +318,13 @@ def _assets(root):
         raise Invalid("vk658_setup") from None
     try:
         _model_files(root)
-    except OSError:
+    except (OSError, BadZipFile):
         raise Invalid("vk658_archive") from None
     source.update(
-        observer=exp.digest(Path(__file__)),
+        observer=observer,
         plan=PLAN,
         joint_plan=JOINT,
-        p12=exp.digest(exp.LAB / "p12_frame.py"),
+        p12=p12,
         cores=1,
         model=MODEL,
         archive=ARCHIVE,
@@ -324,17 +364,23 @@ def _pass(root, mode, reverse):
     import segmental_ba1
     import segmental_grid
     import segmental_transfer as transfer
-    import vosk
 
-    start = perf_counter_ns()
-    vosk.SetLogLevel(-1)
-    model = vosk.Model(str(root / "assets" / "candidates" / MODEL))
-    cost = dict(load_ns=perf_counter_ns() - start)
-    require(
-        all(model.vosk_model_find_word(k) == -1 for k in ("nexa", "Nexa"))
-        and all(model.vosk_model_find_word(k) >= 0 for k in WORDS),
-        "vk658_dictionary",
-    )
+    try:
+        import vosk
+
+        start = perf_counter_ns()
+        vosk.SetLogLevel(-1)
+        model = vosk.Model(str(root / "assets" / "candidates" / MODEL))
+        cost = dict(load_ns=perf_counter_ns() - start)
+    except Exception:
+        raise Invalid("vk658_model") from None
+    try:
+        valid = all(
+            model.vosk_model_find_word(k) == -1 for k in ("nexa", "Nexa")
+        ) and all(model.vosk_model_find_word(k) >= 0 for k in WORDS)
+    except Exception:
+        raise Invalid("vk658_dictionary") from None
+    require(valid, "vk658_dictionary")
     grammar = json.dumps(GRAMMAR, ensure_ascii=False)
     groups = {}
     joint = _CrossCheck(root)
@@ -388,8 +434,11 @@ def _compare(a, b):
 
 
 def _source(root):
-    identity = _assets(root)
-    plan = exp.digest(exp.LAB / "VOSK_FIRST_FRAME.md")
+    try:
+        identity = _assets(root)
+        plan = exp.digest(exp.LAB / "VOSK_FIRST_FRAME.md")
+    except (ImportError, OSError, ValueError):
+        raise Invalid("vk658_setup") from None
     require(
         plan == "e0a22e63c05fa4e24ac33cd062bb4b6a9b6cefe6b3dc2fda19850bf94337cb78",
         "vk658_setup",
@@ -406,7 +455,13 @@ def run(root):
     b = _pass(root, "broad", False)
     c = _pass(root, "broad", True)
     d = _pass(root, "strict", True)
-    require(source == _source(root), "vk658_changed")
+    # If the inventory no longer passes its own preflight, the run changed
+    # just as surely as when the final digests differ.
+    try:
+        final = _source(root)
+    except Invalid:
+        raise Invalid("vk658_changed") from None
+    require(source == final, "vk658_changed")
     return dict(
         schema="nexa-synthetic-vosk-prefix-v3",
         cpu_ns=process_time_ns() - cpu,
@@ -436,9 +491,7 @@ def main(argv=None):
         allowed = {
             "vk658_setup",
             "vk663_models",
-            "vk663_aborted",
-            "vk663_frame",
-            "vk664_parity",
+            *OBSERVER_ERRORS,
             "vk658_archive",
             "vk658_model",
             "vk658_dictionary",
