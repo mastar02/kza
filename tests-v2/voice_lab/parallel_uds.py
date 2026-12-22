@@ -256,7 +256,7 @@ async def _exercise(stub, agenda, overlap):
     return rows
 
 
-async def worker(root: Path, samples, replica, model):
+async def worker(root: Path, samples, replica, model, *, target=None):
     agenda = uds._agenda(samples, replica)
     runtime = prior._runtime(root, prior.ReviewLiteralProbe(root / "assets" / "char"))
     real = runtime.review.transcribe
@@ -271,7 +271,12 @@ async def worker(root: Path, samples, replica, model):
         log.addHandler(quiet)
         log.propagate = False
         meter = _Meter(model)
-        probe = Probe(meter)
+        reader = meter
+        if target is not None:
+            import priority_probe
+
+            reader = priority_probe.wrap(meter, target)
+        probe = Probe(reader)
         overlap = _Overlap(real, probe)
         runtime.review.transcribe = overlap.transcribe
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="rv394-") as directory:
@@ -306,5 +311,10 @@ async def worker(root: Path, samples, replica, model):
             finally:
                 if probe is not None:
                     probe.join()
+                    if target is not None:
+                        require(
+                            reader.check() == len(meter.reads),
+                            "rv416_count",
+                        )
     require(not overlap.broken, "rv394_contract")
     return rows, meter.attach(agenda, rows, overlap.windows)

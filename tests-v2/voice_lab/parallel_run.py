@@ -177,7 +177,7 @@ def _offline():
     offline.assert_offline_effective()
 
 
-def _measure(root, samples, replica):
+def _measure(root, samples, replica, target=None):
     _offline()
     from faster_whisper import WhisperModel
     import parallel_uds
@@ -186,15 +186,24 @@ def _measure(root, samples, replica):
     require(
         folder.resolve(strict=True) == folder and folder.is_absolute(), "rv394_local"
     )
+
+    def factory():
+        return WhisperModel(
+            str(folder),
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=4,
+            num_workers=1,
+            local_files_only=True,
+        )
+
     t, c = time.monotonic_ns(), time.process_time_ns()
-    model = WhisperModel(
-        str(folder),
-        device="cpu",
-        compute_type="int8",
-        cpu_threads=4,
-        num_workers=1,
-        local_files_only=True,
-    )
+    if target is None:
+        model = factory()
+    else:
+        import priority_probe
+
+        model, audit = priority_probe.load(factory, target)
     try:
         load = time.monotonic_ns() - t
         load_cpu = time.process_time_ns() - c
@@ -203,7 +212,9 @@ def _measure(root, samples, replica):
             "rv394_cpu",
         )
         t, c = time.monotonic_ns(), time.process_time_ns()
-        rows, native = asyncio.run(parallel_uds.worker(root, samples, replica, model))
+        rows, native = asyncio.run(
+            parallel_uds.worker(root, samples, replica, model, target=target)
+        )
         cost = dict(
             load_ns=load,
             load_cpu_ns=load_cpu,
@@ -211,7 +222,9 @@ def _measure(root, samples, replica):
             cpu_ns=time.process_time_ns() - c,
             max_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         )
-        return rows, native, cost
+        if target is None:
+            return rows, native, cost
+        return rows, native, cost, audit
     finally:
         model.model.unload_model()
 
@@ -242,22 +255,23 @@ def _contrast(first, second):
     )
 
 
-def run(root, paths, series, replica, pins):
+def run(root, paths, series, replica, pins, *, target=None):
     old = os.umask(0o077)
     try:
         _offline()
-        result = _run(root, paths, series, replica, pins)
+        result = _run(root, paths, series, replica, pins, target)
         _offline()
         return result
     finally:
         os.umask(old)
 
 
-def _run(root, paths, series, replica, pins):
+def _run(root, paths, series, replica, pins, target=None):
     require(
         type(series) is str
         and re.fullmatch("[a-z][a-z0-9]{0,23}", series)
         and len(paths) == 4
+        and (target is None or (type(target) is int and target in (13, 19)))
         and all(type(p) is str and re.fullmatch("[0-9a-f]{64}", p) for p in pins)
         and (
             (type(replica) is int and replica in (1, 2) and len(pins) <= 1)
@@ -265,7 +279,11 @@ def _run(root, paths, series, replica, pins):
         ),
         "rv394_arguments",
     )
-    folder = root / f"rv394-{series}"
+    prioritized = target is not None
+    if prioritized:
+        import priority_result
+
+    folder = root / (f"rv416-{series}-{target}" if prioritized else f"rv394-{series}")
     nodes = {p: store.private(p, folder=True) for p in (root, folder)}
 
     def location(i):
@@ -278,7 +296,11 @@ def _run(root, paths, series, replica, pins):
         )
         return folder / f"pass-{i}.json"
 
-    current = _identity(root, paths)
+    def bind():
+        held = _identity(root, paths)
+        return priority_result.bind(held, target) if prioritized else held
+
+    current = bind()
 
     def verify(i, pin):
         raw = store.locked(location(i), pin)
@@ -287,21 +309,32 @@ def _run(root, paths, series, replica, pins):
             type(doc) is dict and doc.keys() >= {"rows", "native", "cost"}, "rv394_json"
         )
         new = _receipt(current, i, doc["rows"], doc["native"], doc["cost"])
+        if prioritized:
+            new = priority_result.augment(new, doc.get("audit"))
         require(encode(new) == raw, "rv394_verify")
         return new
 
     if replica is None:
-        result = (
-            encode(_contrast(verify(1, pins[0]), verify(2, pins[1]))).decode().strip()
-        )
+        first, second = verify(1, pins[0]), verify(2, pins[1])
+        contrast = _contrast(first, second)
+        if prioritized:
+            contrast = priority_result.pair(contrast, first, second)
+        result = encode(contrast).decode().strip()
     elif pins:
         verify(replica, pins[0])
         result = pins[0]
     else:
         require(not os.path.lexists(location(replica)), "rv394_existing")
-        raw = encode(_receipt(current, replica, *_measure(root, current[0], replica)))
+        if prioritized:
+            rows, native, cost, audit = _measure(root, current[0], replica, target)
+            saved = _receipt(current, replica, rows, native, cost)
+            raw = encode(priority_result.augment(saved, audit))
+        else:
+            raw = encode(
+                _receipt(current, replica, *_measure(root, current[0], replica))
+            )
         require(
-            len(raw) <= store.LIMIT and current == _identity(root, paths),
+            len(raw) <= store.LIMIT and current == bind(),
             "rv394_source_drift",
         )
         store.publish(location(replica), raw)
@@ -316,6 +349,7 @@ def main(argv=None):
     parser.add_argument("root", type=Path)
     parser.add_argument("--paths", type=Path, nargs=4, required=True)
     parser.add_argument("--series", required=True)
+    parser.add_argument("--priority", type=int, choices=(13, 19))
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--replica", type=int, choices=(1, 2))
     group.add_argument("--compare", nargs=2)
@@ -329,6 +363,7 @@ def main(argv=None):
             args.series,
             args.replica,
             args.compare or args.verify or [],
+            target=args.priority,
         )
         print(result)
         return 0
