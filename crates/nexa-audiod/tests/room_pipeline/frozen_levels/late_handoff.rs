@@ -13,6 +13,7 @@ enum Mark {
     Primary(u64, u64, bool),
     Complete(u64),
     NoSpeech(u64),
+    Unexpected(&'static str),
 }
 use Mark::*;
 
@@ -21,7 +22,7 @@ struct Fields {
     kept: Option<u64>,
     votes: Option<u64>,
     cut: Option<bool>,
-    secondary: bool,
+    secondary: Option<bool>,
     dropped: bool,
     provisional: bool,
     threshold: bool,
@@ -46,7 +47,7 @@ impl Visit for Fields {
     fn record_bool(&mut self, field: &Field, value: bool) {
         match field.name() {
             "leading_speech_cut" => self.cut = Some(value),
-            "multi_rate" => self.secondary = value,
+            "multi_rate" => self.secondary = Some(value),
             "wake_dropped" => self.dropped = value,
             _ => (),
         }
@@ -54,6 +55,7 @@ impl Visit for Fields {
 
     fn record_str(&mut self, field: &Field, value: &str) {
         match field.name() {
+            "decision" => self.end = Some(value.to_owned()),
             "stage" => self.provisional = value == "provisional",
             "cause" => self.threshold = value == "primary_threshold_met",
             _ => (),
@@ -61,8 +63,8 @@ impl Visit for Fields {
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "decision" {
-            self.end = Some(format!("{value:?}"));
+        if matches!(field.name(), "decision" | "stage" | "cause") {
+            self.record_str(field, &format!("{value:?}"));
         }
     }
 }
@@ -77,32 +79,38 @@ impl<S: tracing::Subscriber> Layer<S> for Witness {
         let mark = match meta.target() {
             "nexa_audiod::runtime" if has("preroll_voiced_frames") => {
                 event.record(&mut f);
-                let (kept, votes) = (f.kept.unwrap(), f.votes.unwrap());
-                if f.secondary {
-                    assert!(f.cut.is_none());
-                    Secondary(kept, votes)
-                } else {
-                    Primary(kept, votes, f.cut.unwrap())
+                // Primary has a cut field and no multi_rate field. Record
+                // malformed events for checks after the subscriber detaches.
+                match (f.kept, f.votes, f.secondary, f.cut) {
+                    (Some(k), Some(v), Some(true), None) if !has("leading_speech_cut") => {
+                        Secondary(k, v)
+                    }
+                    (Some(k), Some(v), None, Some(cut)) if !has("multi_rate") => Primary(k, v, cut),
+                    _ => Unexpected("trigger"),
                 }
             }
             "nexa_audiod::wake_drop" if has("wake_dropped") => {
                 event.record(&mut f);
-                assert!(f.dropped && f.provisional && f.threshold);
-                Superseded
+                if f.dropped && f.provisional && f.threshold {
+                    Superseded
+                } else {
+                    Unexpected("drop")
+                }
             }
             "nexa_audiod::runtime" if has("vad_voice_ms") => {
                 event.record(&mut f);
-                assert_eq!((f.voice, f.vad_voice), (Some(0), Some(0)));
-                let ms = f.duration.unwrap();
-                match f.end.as_deref() {
-                    Some("Complete") => Complete(ms),
-                    Some("NoSpeech") => NoSpeech(ms),
-                    _ => panic!("unexpected endpoint"),
+                match (f.end.as_deref(), f.duration, f.voice, f.vad_voice) {
+                    (Some("Complete"), Some(ms), Some(0), Some(0)) => Complete(ms),
+                    (Some("NoSpeech"), Some(ms), Some(0), Some(0)) => NoSpeech(ms),
+                    _ => Unexpected("endpoint"),
                 }
             }
             _ => return,
         };
-        self.0.lock().unwrap().push(mark);
+        self.0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(mark);
     }
 }
 
@@ -127,9 +135,14 @@ fn check_pcm(slot: &Slot, u: &AudioUtterance) {
     // interval binds the complete payload to a unique input slice. Also
     // check every raw little-endian sample against the intended stimulus.
     let (start, end) = interval(slot, u);
-    assert!(start <= 20 * FRAME_SAMPLES && end >= 27 * FRAME_SAMPLES);
+    assert!(u.rms.is_finite() && u.rms > 0.0);
+    assert!(start <= 20 * FRAME_SAMPLES && end >= 28 * FRAME_SAMPLES);
+    assert_eq!(start % FRAME_SAMPLES, 0);
     assert_eq!(end % FRAME_SAMPLES, 0);
-    for (i, frame) in u.pcm_f32le.chunks_exact(4 * FRAME_SAMPLES).enumerate() {
+    assert_eq!(u.pcm_f32le.len(), (end - start) * 4);
+    let (frames, tail) = u.pcm_f32le.as_chunks::<{ 4 * FRAME_SAMPLES }>();
+    assert!(tail.is_empty());
+    for (i, frame) in frames.iter().enumerate() {
         let n = start / FRAME_SAMPLES + i;
         let expected = match n {
             20..=26 => (1000 + n) as f32,
@@ -139,7 +152,7 @@ fn check_pcm(slot: &Slot, u: &AudioUtterance) {
         };
         let bytes = (expected / 32768.).to_le_bytes();
         assert!(
-            frame.chunks_exact(4).all(|x| x == bytes),
+            frame.as_chunks::<4>().0.iter().all(|x| *x == bytes),
             "PCM at frame {n}"
         );
     }
@@ -212,18 +225,23 @@ fn an_unopposed_secondary_can_finish_on_the_same_speech() {
 fn quiet_context_changes_an_eligible_prefix_on_the_same_input() {
     replay(async {
         tokio::time::pause();
-        // At W=35 the first loud frame is W-15. Only this positive control
-        // can add three quiet frames. Neither arm enables a different verifier.
-        let slot = scene(Some(35), false, 0.01);
-        for (enabled, start) in [(false, 20), (true, 17)] {
-            let (result, marks) = observe(slot.clone(), enabled).await;
-            assert_eq!(result["detected"], 1);
-            assert_eq!(result["dropped"], 0);
-            published(&result, UtteranceKind::Command, start, 51, 0.9);
-            assert_eq!(
-                marks,
-                [Primary(15, 7, false), Complete((51 - start as u64) * 80)]
-            );
+        // At W=35 the first loud frame is W-15. An open provisional
+        // recording interrupts the quiet history even if preempted.
+        for bank in [false, true] {
+            let slot = scene(Some(35), bank, 0.01);
+            for enabled in [false, true] {
+                let start = if enabled && !bank { 17 } else { 20 };
+                let (result, marks) = observe(slot.clone(), enabled).await;
+                assert_eq!(result["detected"], 1 + usize::from(bank));
+                assert_eq!(result["dropped"], usize::from(bank));
+                published(&result, UtteranceKind::Command, start, 51, 0.9);
+                let mut expected = Vec::new();
+                if bank {
+                    expected.extend([Secondary(24, 7), Superseded]);
+                }
+                expected.extend([Primary(15, 7, false), Complete((51 - start as u64) * 80)]);
+                assert_eq!(marks, expected);
+            }
         }
     });
 }

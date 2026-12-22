@@ -1,5 +1,6 @@
 //! CP375. Isolate one pre-roll VAD vote from the actual samples. The
 //! synthetic bursts carry no words, speaker identity or evidence of intent.
+//! Characterize a cut flag on published audio. No downstream action is tested.
 use super::*;
 use nexa_audiod::dsp::frame_rms;
 use tracing::field::{Field, Visit};
@@ -13,6 +14,10 @@ const END: usize = WAKE + 1 + 15;
 
 // Local synthetic fixture only, never an input to the sealed bank reader.
 fn scene(end: usize, prior: &[i16], first: usize, weak: Option<(usize, f32)>) -> Arc<Slot> {
+    assert!(prior.len() <= end && end <= first && first < WAKE);
+    if let Some((n, score)) = weak {
+        assert!((end..first).contains(&n) && (0.0..=1.0).contains(&score));
+    }
     let mut pcm = Vec::new();
     let mut scores = Vec::new();
     for n in 0..90 {
@@ -61,9 +66,12 @@ impl Visit for Trigger {
 
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "initial_prefix_cause" {
-            self.cause = ["none", "connected", "clause"]
-                .into_iter()
-                .find(|&s| s == value);
+            self.cause = Some(match value {
+                "none" => "none",
+                "connected" => "connected",
+                "clause" => "clause",
+                _ => "unexpected",
+            });
         }
     }
 
@@ -85,6 +93,20 @@ impl<S: tracing::Subscriber> Layer<S> for Witness {
     }
 }
 
+fn exact_clip(u: &AudioUtterance, expected: &[f32], rms: f32) -> bool {
+    let (words, remainder) = u.pcm_f32le.as_chunks::<4>();
+    u.sample_rate == 16_000
+        && rms.is_finite()
+        && rms > 0.0
+        && u.rms.to_bits() == rms.to_bits()
+        && remainder.is_empty()
+        && words.len() == expected.len()
+        && words
+            .iter()
+            .zip(expected)
+            .all(|(bytes, x)| *bytes == x.to_le_bytes())
+}
+
 async fn check(slot: Arc<Slot>, enabled: bool, votes: u64, cause: &'static str) {
     let cut = cause != "none";
     // Keep callsite interest mixed even under parallel tests. run polls the
@@ -94,12 +116,19 @@ async fn check(slot: Arc<Slot>, enabled: bool, votes: u64, cause: &'static str) 
     );
     let seen = Arc::new(Mutex::new(Vec::new()));
     let reporter = tracing_subscriber::registry().with(Witness(seen.clone()));
-    let result = tokio::time::timeout(
-        Duration::from_secs(6),
-        run(slot.clone(), enabled).with_subscriber(reporter),
-    )
-    .await
-    .unwrap();
+    // The expected interval is fixed before observing the publication.
+    // Measure RMS separately from byte order, sign and length.
+    let expected = &slot.pcm[START * F..END * F];
+    let rms = frame_rms(expected);
+    let mut inspected = 0;
+    let run = run_inspected(slot.clone(), enabled, |u| {
+        assert!(exact_clip(u, expected, rms));
+        inspected += 1;
+    });
+    let result = tokio::time::timeout(Duration::from_secs(6), run.with_subscriber(reporter))
+        .await
+        .unwrap();
+    assert_eq!(inspected, 1);
     assert_eq!(
         *seen.lock().unwrap(),
         [Trigger {
@@ -109,9 +138,6 @@ async fn check(slot: Arc<Slot>, enabled: bool, votes: u64, cause: &'static str) 
             cause: Some(cause),
         }]
     );
-    // clip() binds all samples to this unique interval. The input has no
-    // zeros, so an exact finite f32 match also fixes the sign bit.
-    let rms = frame_rms(&slot.pcm[START * F..END * F]);
     assert_eq!(
         result,
         json!({
@@ -124,6 +150,35 @@ async fn check(slot: Arc<Slot>, enabled: bool, votes: u64, cause: &'static str) 
             }]
         })
     );
+}
+
+#[test]
+fn unchanged_energy_does_not_hide_altered_samples_or_invalid_rms() {
+    let slot = scene(18, &[1024; 4], 55, None);
+    let expected = &slot.pcm[START * F..END * F];
+    let rms = frame_rms(expected);
+    let mut u = AudioUtterance {
+        sample_rate: 16_000,
+        pcm_f32le: expected.iter().flat_map(|s| s.to_le_bytes()).collect(),
+        rms,
+        ..Default::default()
+    };
+    assert!(exact_clip(&u, expected, rms));
+    for byte in [3, u.pcm_f32le.len() - 1] {
+        u.pcm_f32le[byte] ^= 0x80;
+        assert!(!exact_clip(&u, expected, rms));
+        u.pcm_f32le[byte] ^= 0x80;
+    }
+    u.pcm_f32le.push(0);
+    assert!(!exact_clip(&u, expected, rms));
+    u.pcm_f32le.pop();
+    for bad in [0.0, f32::NAN, f32::INFINITY] {
+        u.rms = bad;
+        assert!(!exact_clip(&u, expected, bad));
+    }
+    u.rms = rms;
+    u.pcm_f32le.truncate(u.pcm_f32le.len() - 4);
+    assert!(!exact_clip(&u, expected, rms));
 }
 
 #[test]
@@ -148,7 +203,7 @@ fn moving_one_quiet_vote_changes_the_clause_mark_on_the_same_publication() {
 }
 
 #[test]
-fn clause_requires_sustained_audibility_and_both_vetoes_can_survive_the_shift() {
+fn clause_requires_sustained_audibility_and_both_marks_can_survive_the_shift() {
     replay(async {
         tokio::time::pause();
         let weak = Some((49, 0.35));
@@ -162,12 +217,36 @@ fn clause_requires_sustained_audibility_and_both_vetoes_can_survive_the_shift() 
         .await;
         check(scene(18, &[1024; 3], 55, weak), true, 6, "none").await;
         check(scene(18, &[1024, 1024, 32, 32], 55, weak), true, 6, "none").await;
-        // Acoustic controls only. A separated introduction could be a
-        // quotation, a short connected burst a negation. Preserve both vetoes.
-        for i in [49, 50] {
-            let vote = Some((i, 0.35));
-            check(scene(36, &[1024; 4], 55, vote), true, 6, "clause").await;
-            check(scene(45, &[1024; 3], 51, vote), true, 10, "connected").await;
+        // Four VAD votes need three audible frames, including a split pattern.
+        check(scene(18, &[1024, 32, 1024, 32], 55, weak), true, 6, "none").await;
+        check(
+            scene(18, &[1024, 32, 1024, 1024], 55, weak),
+            true,
+            6,
+            "clause",
+        )
+        .await;
+        // With no weak vote a gap of seven frames connects, eight does not.
+        check(scene(44, &[1024; 3], 51, None), true, 9, "connected").await;
+        check(scene(43, &[1024; 3], 51, None), true, 9, "none").await;
+        for enabled in [false, true] {
+            for vote in [None, Some((49, 0.35)), Some((50, 0.35))] {
+                let extra = u64::from(vote.is_some());
+                check(
+                    scene(36, &[1024; 4], 55, vote),
+                    enabled,
+                    5 + extra,
+                    "clause",
+                )
+                .await;
+                check(
+                    scene(45, &[1024; 3], 51, vote),
+                    enabled,
+                    9 + extra,
+                    "connected",
+                )
+                .await;
+            }
         }
     });
 }
