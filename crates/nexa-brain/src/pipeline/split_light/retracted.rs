@@ -170,6 +170,55 @@ mod tests {
     use nexa_nlu::normalize::normalize_utterance;
 
     #[test]
+    fn a_retracted_separated_courtesy_cannot_get_a_success_claim() {
+        for request in [
+            "¡Nexa! ¡Porfa! ¡Apágame la luz!",
+            "¡Nexa! ¡Porfa, prendé la luz!",
+            "Nexa, por fa apagame la luz",
+            "Nexa, por fa encéndeme la luz.",
+        ] {
+            for end in [
+                " Mejor no.",
+                " Cancelá.",
+                " Cancela, por favor!",
+                ", cancelá",
+            ] {
+                let text = normalize_utterance(&format!("{request}{end}"));
+                assert!(withdrawn_switch(&text), "{text}");
+                assert!(!incomplete_light_correction(&text));
+            }
+            for end in [" Perdón.", " Digo…"] {
+                let text = normalize_utterance(&format!("{request}{end}"));
+                assert!(!withdrawn_switch(&text));
+                assert!(incomplete_light_correction(&text), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_spoken_withdrawal_requires_a_separate_clause_and_a_complete_request() {
+        for text in [
+            "Nexa, por fa apágame la luzcancelá.",
+            "Nexa, por fa «apagá la luz». Mejor no.",
+            "¡Nexa! ¡Porfa! «¡Apágame la luz!» Cancelá.",
+            "Nexa, por fa, ella dijo apágame la luz. Mejor no.",
+            "Nexa, por fa apagame la luz. ¿Mejor no?",
+            "Nexa, por fa apagame la luz, cancelá la alarma.",
+            "¡Nexa! ¡Porfa! ¡Apágame la luz! Mejor no, prendela.",
+            "¡Nexa! ¡Porfa! ¡Apágame la luz! Perdón, la del hall.",
+            "Nexa, por fa porfa apagame la luz. Mejor no.",
+            "Nexa, por fa apagame la. Cancelá.",
+            "¡Nexa! ¡Porfa, prendé la luz. Mejor no.",
+            "¡Alexa! ¡Porfa! ¡Apágame la luz! Cancelá.",
+            "Nexa, por fa apagó la luz. Cancelá.",
+        ] {
+            let body = normalize_utterance(text);
+            assert!(!withdrawn_switch(&body), "{text}");
+            assert!(!incomplete_light_correction(&body), "{text}");
+        }
+    }
+
+    #[test]
     fn a_dangling_repair_only_vetoes_a_whole_named_request() {
         for text in [
             "Nexa, prende el escritorio. Perdón.",
