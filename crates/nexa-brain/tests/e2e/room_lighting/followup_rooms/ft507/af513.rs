@@ -250,17 +250,17 @@ async fn declined(lab: &mut Lab, audio: &Audio, case: Case, first: &v1::AudioUtt
     Ok(())
 }
 
-// Hold before forwarding the unmodified capture. Only answer if Brain
-// actually asks for the tail; never substitute the mock's default Quiet.
+// Hold before forwarding. Only the positive arm waits for a request. Lab::observe
+// drains the wire log after each turn and checks its length and all three fields.
 async fn inspect(
     lab: &mut Lab,
     audio: &Audio,
     u: &v1::AudioUtterance,
     first: bool,
     expected: Option<v1::CommandTailState>,
+    observed: &mut Vec<v1::WaitForCommandTailRequest>,
 ) -> Result<Step> {
     let reply = lab.h.tail.hold(&u.utterance_id).await;
-    let requests = lab.h.tail.requests.clone();
     let before = lab.state();
     if first {
         lab.h
@@ -269,33 +269,28 @@ async fn inspect(
     } else {
         lab.h.capture.send(Ok(u.clone())).await?;
     }
-    let observation = lab.observe(u, first, before);
-    tokio::pin!(observation);
-    let pending = async {
-        loop {
-            if let Some(req) = requests.lock().await.first().cloned() {
+    if let Some(state) = expected {
+        let req = loop {
+            if let Some(req) = lab.h.tail.requests.lock().await.first().cloned() {
                 break req;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    };
-    let req = tokio::select! {
-        step = &mut observation => {
-            let step = step?;
-            assert!(expected.is_none() && !step.tail);
-            return Ok(step);
-        },
-        req = pending => req,
-    };
-    let expected = expected.ok_or("unexpected command tail request")?;
-    assert_eq!(req, request(u));
-    let verdict = audio
-        .wait_for_command_tail(Request::new(req))
-        .await?
-        .into_inner();
-    assert_eq!(verdict.state(), expected);
-    reply.send(Ok(verdict)).map_err(|_| "tail abandoned")?;
-    observation.await
+        };
+        assert_eq!(req, request(u));
+        observed.push(req.clone());
+        let verdict = audio
+            .wait_for_command_tail(Request::new(req))
+            .await?
+            .into_inner();
+        assert_eq!(verdict.state(), state);
+        reply.send(Ok(verdict)).map_err(|_| "tail abandoned")?;
+    } else {
+        // No default Quiet for an unexpected call, even after this step ends.
+        drop(reply);
+    }
+    let step = lab.observe(u, first, before).await?;
+    assert_eq!(step.tail, expected.is_some());
+    Ok(step)
 }
 
 async fn trial(case: Case) -> Result {
@@ -348,8 +343,9 @@ async fn trial(case: Case) -> Result {
     let first = stream.next().await.ok_or("missing first")??;
     check_capture(&lab, case, &first, true);
     assert!(first.follow_up_of.is_empty() && first.parakeet_shadow_text.is_empty());
+    let mut observed = Vec::new();
     if case == Case::Follow {
-        let on = inspect(&mut lab, &audio, &first, true, Some(Quiet)).await?;
+        let on = inspect(&mut lab, &audio, &first, true, Some(Quiet), &mut observed).await?;
         assert!(on.switch(DESK, true) && on.completed && !on.permit);
     } else {
         declined(&mut lab, &audio, case, &first).await?;
@@ -373,7 +369,7 @@ async fn trial(case: Case) -> Result {
         Case::Primary | Case::Bank | Case::Follow => Some(Quiet),
         Case::Conflict | Case::Unnamed | Case::Omitted | Case::Late => None,
     };
-    let off = inspect(&mut lab, &audio, &second, false, tail).await?;
+    let off = inspect(&mut lab, &audio, &second, false, tail, &mut observed).await?;
     if case.second() == Kind::MultiRateWake {
         let msg = event(&mut events, Event::Turn, &second.utterance_id).await?;
         let turn: Value = serde_json::from_str(&msg.payload_json)?;
@@ -410,6 +406,14 @@ async fn trial(case: Case) -> Result {
             silent(&lab, &duplicate, "duplicate_captures", 0);
         }
     }
+    // Count only UDS calls from Brain. The explicit first-tail probe in
+    // declined() goes directly to the live pipeline, outside this log.
+    let expected = match case {
+        Case::Follow => vec![request(&first), request(&second)],
+        Case::Bank | Case::Primary | Case::MoreSpeech => vec![request(&second)],
+        Case::Conflict | Case::Unnamed | Case::Omitted | Case::Late => vec![],
+    };
+    let requests = lab.h.tail.requests.clone();
     let releases = lab.h.tail.releases.clone();
     stop.send_replace(true);
     worker.await??;
@@ -420,6 +424,9 @@ async fn trial(case: Case) -> Result {
         calls.lock().map_err(|_| "witness poisoned")?.as_slice(),
     );
     lab.close().await?;
+    // Include requests arriving after the last drain, through UDS shutdown.
+    observed.append(&mut *requests.lock().await);
+    assert_eq!(observed, expected, "{case:?}");
     assert_eq!(
         releases.lock().await.len(),
         usize::from(case != Case::Follow)

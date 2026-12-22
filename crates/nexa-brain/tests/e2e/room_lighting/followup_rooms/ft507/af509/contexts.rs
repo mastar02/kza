@@ -131,25 +131,67 @@ async fn an_unrelated_denial_spends_only_the_preexisting_same_room_opportunity()
 
 #[tokio::test]
 async fn the_surviving_local_permission_cannot_switch_a_different_room() -> Result {
-    let mut lab = Lab::open([true; 4]).await?;
-    let start = packet(&lab.h, ORIGIN, Kind::Command, "");
-    lab.h
-        .capture_synthetic_wire(
-            start.clone(),
-            vec![read(OFF), read(BARE), read("Apagá la luz del living")],
-        )
-        .await?;
-    let off = lab.observe(&start, false, [true; 4]).await?;
-    assert!(off.switch(DESK, false) && off.completed);
-    let denied = interrupt(&mut lab, OTHER, "", false, "unverified_wake").await?;
-    let child = packet(&lab.h, CHILD, Kind::FollowUp, ORIGIN);
-    let mut watch = room_events(&mut lab.h).await?;
-    let step = deliver(&mut lab, child.clone(), false).await?;
-    silent(&lab, &step, "voice_rejected", 1);
-    turn(&mut watch, &child, "unverified_light_followup", false).await?;
-    drop(watch);
-    assert_eq!((lab.posts, lab.receipts), (1, 1));
-    close(lab, Some(&denied)).await
+    const LOCAL: &str = "Prendé la luz del escritorio";
+    const AWAY_OFF: &str = "Apagá la luz del living";
+    for attempt in [
+        Some(AWAY_OFF),
+        Some("Prendé la luz del living"),
+        Some(LOCAL),
+        None,
+    ] {
+        let mut initial = [true; 4];
+        // A wrong-room switch would change the simulated lamp in both directions.
+        initial[OTHER] = attempt == Some(AWAY_OFF);
+        let mut lab = Lab::open(initial).await?;
+        let start = packet(&lab.h, ORIGIN, Kind::Command, "");
+        let mut reads = vec![read(OFF), read(BARE)];
+        if let Some(text) = attempt {
+            reads.push(read(text));
+        }
+        reads.push(read(LOCAL));
+        lab.h.capture_synthetic_wire(start.clone(), reads).await?;
+        let off = lab.observe(&start, false, initial).await?;
+        assert!(off.switch(DESK, false) && off.completed && !off.permit);
+        let confirmed_at = lab.h.clock.now();
+        let denied = interrupt(&mut lab, OTHER, "", false, "unverified_wake").await?;
+        let child = packet(&lab.h, CHILD, Kind::FollowUp, ORIGIN);
+        if let Some(text) = attempt {
+            let mut watch = room_events(&mut lab.h).await?;
+            let step = deliver(&mut lab, child.clone(), text != AWAY_OFF).await?;
+            if text == LOCAL {
+                assert!(step.hit(DESK, true));
+                turn(&mut watch, &child, "confirmed_light_followup", true).await?;
+            } else {
+                silent(&lab, &step, "voice_rejected", 1);
+                turn(&mut watch, &child, "unverified_light_followup", false).await?;
+                assert_eq!((lab.posts, lab.receipts), (1, 1));
+            }
+        }
+
+        // A second native continuation would already be spent at audiod.
+        // Probe Brain separately with a fresh ID and the original parent.
+        // One gap frame, 14 captured and eight trimmed quiet frames keep
+        // the retry inside eight seconds. With no attempt it must work.
+        let mut retry = child;
+        retry.utterance_id = LAST.into();
+        retry.pcm_f32le.truncate(14 * 1280 * 4);
+        retry.audio_start_bound_unix_ms = lab.h.clock.now() as u64 + 80;
+        retry.captured_at_unix_ms = retry.audio_start_bound_unix_ms + 5 * 80;
+        lab.h.clock.advance_ms((1 + 14 + 8) * 80);
+        assert_eq!(lab.h.clock.now() - confirmed_at, 7_840);
+        let step = deliver(&mut lab, retry, true).await?;
+        if attempt.is_none() {
+            assert!(step.hit(DESK, true));
+        } else {
+            silent(&lab, &step, "expired_followups", 0);
+        }
+        let sent = 1 + usize::from(attempt.is_none() || attempt == Some(LOCAL));
+        assert_eq!((lab.posts, lab.receipts), (sent, sent));
+        let pending = lab.h.tail.requests.clone();
+        close(lab, Some(&denied)).await?;
+        assert!(pending.lock().await.is_empty());
+    }
+    Ok(())
 }
 
 #[tokio::test]
