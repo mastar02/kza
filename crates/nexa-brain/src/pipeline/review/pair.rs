@@ -10,7 +10,6 @@ use nexa_proto::{
     v1::{AmbientControlStatus, ReviewFetch, ReviewGrant, ReviewSealed},
 };
 use std::{
-    cell::RefCell,
     collections::VecDeque,
     sync::{Arc, Weak},
     time::Duration,
@@ -44,19 +43,14 @@ struct Offer {
     request: ReviewFetch,
 }
 
-struct Inbox {
-    offers: VecDeque<Offer>,
-    capacity: [[Weak<Permit>; pair::IN_FLIGHT_PER_ROOM]; MAX_ROOMS],
-}
-
 pub(super) struct Sink {
     id: [u8; 16],
     since: u64,
     epoch: u64,
     cancelled: CancellationToken,
-    // Only accessed under Review's existing state lock. The producer has
-    // a shared reference to Sink and never waits for the transport.
-    inbox: RefCell<Inbox>,
+    // Both ends access the queue under Review's existing state lock.
+    offers: VecDeque<Offer>,
+    capacity: [[Weak<Permit>; pair::IN_FLIGHT_PER_ROOM]; MAX_ROOMS],
     ready: Arc<Notify>,
 }
 
@@ -69,7 +63,7 @@ impl Drop for Sink {
 
 impl Sink {
     pub(super) fn offer(
-        &self,
+        &mut self,
         archive: &mut archive::Archive,
         room: usize,
         u: &AudioUtterance,
@@ -85,17 +79,14 @@ impl Sink {
         let Some(index) = ROOMS.iter().position(|id| *id == u.room_id) else {
             return;
         };
-        let Ok(mut inbox) = self.inbox.try_borrow_mut() else {
-            return;
-        };
         // Expire queued offers and reclaim this room's seat even if the
         // consumer is between polls. No access to pending transport keys.
         let clock = Instant::now();
-        inbox.offers.retain(|o| o.permit.until > clock);
-        if inbox.offers.len() >= MAX_EXCHANGES {
+        self.offers.retain(|o| o.permit.until > clock);
+        if self.offers.len() >= MAX_EXCHANGES {
             return;
         }
-        let Some(seat) = inbox.capacity[index]
+        let Some(seat) = self.capacity[index]
             .iter_mut()
             .find(|seat| seat.upgrade().is_none_or(|p| p.until <= clock))
         else {
@@ -109,7 +100,7 @@ impl Sink {
             until: clock + TRANSIT,
         });
         *seat = Arc::downgrade(&permit);
-        inbox.offers.push_back(Offer {
+        self.offers.push_back(Offer {
             permit,
             request: ReviewFetch {
                 session: self.id.to_vec(),
@@ -196,10 +187,8 @@ impl Review {
             since: now,
             epoch,
             cancelled: cancelled.clone(),
-            inbox: RefCell::new(Inbox {
-                offers: VecDeque::with_capacity(MAX_EXCHANGES),
-                capacity: Default::default(),
-            }),
+            offers: VecDeque::with_capacity(MAX_EXCHANGES),
+            capacity: Default::default(),
             ready: Arc::clone(&ready),
         });
         Some(Session {
@@ -275,8 +264,7 @@ impl Session {
                 if !self.current(&state) {
                     return None;
                 }
-                let inbox = state.pair.as_mut()?.inbox.get_mut();
-                if let Some(offer) = inbox.offers.pop_front() {
+                if let Some(offer) = state.pair.as_mut()?.offers.pop_front() {
                     return Some(offer);
                 }
             }

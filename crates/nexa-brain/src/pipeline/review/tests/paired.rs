@@ -331,6 +331,57 @@ fn timed_attempt(r: &Review, ms: u64) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn cancelling_a_notified_wait_preserves_offers_in_order() {
+    use futures_util::FutureExt;
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Wake, Waker},
+    };
+    use tokio::time::Instant;
+
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let mut turns = [turn(), turn()];
+    turns[1].utterance_id = "f6ac0499-e3fb-44c8-9f79-30578185ff30".into();
+    // Resume with or without another notification in the meantime.
+    for offers in [&turns[..1], &turns[..]] {
+        let (_dir, r) = opened(true).await;
+        let clear = AmbientControlStatus::default();
+        let mut session = r.pair_session(0, 10_001, clear).unwrap();
+        let start = Instant::now();
+        {
+            let woke = Arc::new(Woken(AtomicBool::new(false)));
+            let waker = Waker::from(Arc::clone(&woke));
+            let mut wait = std::pin::pin!(session.next());
+            assert!(
+                wait.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            assert!(!woke.0.load(Ordering::Relaxed));
+            r.attempt(&offers[0], 12_100);
+            assert!(woke.0.load(Ordering::Relaxed));
+            // Renewal wins select! after notification, before the next poll.
+        }
+        session.renew(&clear, 12_100).unwrap();
+        for other in &offers[1..] {
+            r.attempt(other, 12_100);
+        }
+        for expected in offers {
+            let fetch = session.next().now_or_never().unwrap().unwrap();
+            assert_eq!(fetch.utterance_id, expected.utterance_id);
+        }
+        assert!(session.next().now_or_never().is_none());
+        assert_eq!(Instant::now(), start);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn silent_tickets_release_one_room_permit_at_each_deadline_while_waiting() {
     use tokio::time::{Instant, sleep_until, timeout_at};
 
