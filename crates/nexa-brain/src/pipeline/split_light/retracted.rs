@@ -35,7 +35,7 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
     else {
         return false;
     };
-    if separated_request(head) {
+    if separated_request(head, closed) {
         return true;
     }
     let head = head.strip_prefix('¡').unwrap_or(head);
@@ -59,14 +59,22 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
 // Share the exact spoken form, including its opening and closing marks,
 // without resolving a destination or creating an operation. A joined
 // suffix is not a second clause.
-fn separated_request(head: &str) -> bool {
+fn separated_request(head: &str, closed: bool) -> bool {
+    let head = if closed {
+        head.strip_suffix('¡').unwrap_or(head)
+    } else {
+        head
+    };
     let trimmed = head.trim_end();
-    let request = match trimmed.strip_suffix([',', ';', '…']) {
+    let request = match trimmed
+        .strip_suffix("...")
+        .or_else(|| trimmed.strip_suffix([',', ';', '…']))
+    {
         Some(clause) => clause.trim_end(),
         None if head.len() != trimmed.len() || trimmed.ends_with(['.', '!']) => trimmed,
         None => return false,
     };
-    super::separated_clause(request).is_some()
+    super::separated_light_request(request)
 }
 
 // This check sees only the complete clause before the withdrawal. It can
@@ -123,7 +131,8 @@ pub(in crate::pipeline) fn incomplete_light_correction(text: &str) -> bool {
         .or_else(|| body.strip_suffix("perdon"))
         .or_else(|| body.strip_suffix("digo"))
         .is_some_and(|head| {
-            separated_request(head) || named_light_request(head.strip_prefix('¡').unwrap_or(head))
+            separated_request(head, text.ends_with('!'))
+                || named_light_request(head.strip_prefix('¡').unwrap_or(head))
         })
 }
 

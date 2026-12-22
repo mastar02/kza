@@ -481,21 +481,40 @@ fn requested_switch<'a>(
 /// A separated "porfa" can occupy its own exclamation or share the
 /// request's pair of marks. Keep both boundaries and the full imperative.
 /// The two-word spelling is local to this grammar, never an address filler.
-fn separated_clause(text: &str) -> Option<(&str, Operation)> {
-    let core = if let Some(body) = text.strip_prefix("¡nexa! ¡porfa") {
+fn separated_body(text: &str) -> Option<&str> {
+    if let Some(body) = text.strip_prefix("¡nexa! ¡porfa") {
         body.strip_prefix("! ¡")
             .or_else(|| body.strip_prefix(", "))?
-            .strip_suffix('!')?
+            .strip_suffix('!')
     } else {
         let body = text.strip_prefix("nexa, por fa ")?;
-        body.strip_suffix('.').unwrap_or(body)
-    };
-    let op = match core.strip_suffix(" la luz")? {
-        "apagá" | "apágame" => Operation::Off,
-        "prendé" | "préndeme" | "encendé" | "encéndeme" => Operation::On,
-        verb => direct_switch(verb)?,
-    };
-    Some((core, op))
+        Some(body.strip_suffix('.').unwrap_or(body))
+    }
+}
+
+fn separated_operation(verb: &str) -> Option<Operation> {
+    match verb {
+        "apagá" | "apágame" => Some(Operation::Off),
+        "prendé" | "préndeme" | "encendé" | "encéndeme" => Some(Operation::On),
+        verb => direct_switch(verb),
+    }
+}
+
+fn separated_clause(text: &str) -> Option<(&str, Operation)> {
+    let core = separated_body(text)?;
+    Some((core, separated_operation(core.strip_suffix(" la luz")?)?))
+}
+
+/// Veto only. If the typed route could not verify this complete request,
+/// do not invite the model to invent a receipt. Recognizing an explicit
+/// place here never makes the request eligible for the local switch.
+pub(super) fn separated_light_request(text: &str) -> bool {
+    separated_clause(text).is_some()
+        || separated_body(text)
+            .and_then(|core| core.split_once(" la luz "))
+            .is_some_and(|(verb, place)| {
+                separated_operation(verb).is_some() && Brain::names_light_location(place)
+            })
 }
 
 fn separated_courtesy(text: &str, room: &str) -> Option<HomeCommand> {

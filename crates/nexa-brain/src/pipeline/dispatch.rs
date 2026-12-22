@@ -1535,6 +1535,14 @@ impl Brain {
             Some("ambiguous_source")
         } else if admitted
             && notice.is_none()
+            && matches!(routed.route, Route::SlowLlm)
+            && super::split_light::separated_light_request(&routed.decision.normalized_text)
+        {
+            // The local route already had its chance. Even without an
+            // action window, a generated reply could announce success.
+            Some("unverified_light_courtesy")
+        } else if admitted
+            && notice.is_none()
             && name == Address::Nexa
             && matches!(routed.route, Route::SlowLlm)
             && super::split_light::incomplete_light_correction(&routed.decision.normalized_text)
