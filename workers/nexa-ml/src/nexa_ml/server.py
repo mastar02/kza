@@ -333,20 +333,30 @@ class _ProbeTally:
         wake: ml_pb2.WakeReplay,
         grant: threading.Event,
         *,
+        samples: int,
         spanish: bool,
     ) -> None:
         # Count opportunities with valid rates, not requests or delivered results.
         # Do not trust a stage to opt a client into an additional reader.
-        if not wake.HasField("rates"):
+        if not wake.HasField("rates") or replay.revoked is not grant or grant.is_set():
             return
-        literal_present = wake.HasField("literal_probe")
-        spanish_present = spanish and wake.HasField("spanish_pair")
         remaining = replay.remaining()
-        if remaining is None or not remaining > 0 or replay.revoked is not grant or grant.is_set():
+        if (
+            type(remaining) not in (float, int)
+            or not 0 < remaining <= 18.0
+            or replay.revoked is not grant
+            or grant.is_set()
+            or not replay._private_probes(samples)
+        ):
             return
-        self._add(self._literal, "literal", replay.literal_stage, literal_present)
-        if spanish and replay.revoked is grant and not grant.is_set():
-            self._add(self._spanish, "spanish", replay.spanish_stage, spanish_present)
+        self._add(self._literal, "literal", replay.literal_stage, wake.HasField("literal_probe"))
+        if (
+            spanish is True
+            and replay.revoked is grant
+            and not grant.is_set()
+            and replay._spanish_requested(samples)
+        ):
+            self._add(self._spanish, "spanish", replay.spanish_stage, wake.HasField("spanish_pair"))
 
 
 class MlServicer(ml_pb2_grpc.MlServiceServicer):
@@ -567,7 +577,11 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                     # A failed metric must never change the result of an RPC.
                     with contextlib.suppress(Exception):
                         self._probes.record(
-                            replay, response.wake_replay, revoked, spanish=recipe == _SPANISH_RECIPE
+                            replay,
+                            response.wake_replay,
+                            revoked,
+                            samples=samples,
+                            spanish=recipe == _SPANISH_RECIPE,
                         )
                 # A cancelled or replaced grant also revokes fields already
                 # written while the two independent probes were serialized.
