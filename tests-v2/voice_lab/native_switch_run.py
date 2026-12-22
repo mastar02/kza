@@ -267,6 +267,8 @@ def run(root: Path, binary: Path, suite, comparison, verify=None):
             "wt277_verify",
             "wt277_saved",
             "wt277_limit",
+            "wt277_ft59",
+            "wt277_drift",
         )
         code = next((s for s in allowed if exc.args == (s,)), "wt277_invalid")
     except Exception:
