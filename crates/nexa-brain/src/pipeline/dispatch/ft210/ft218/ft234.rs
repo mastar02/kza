@@ -86,7 +86,12 @@ async fn inspect(
         .prepare_voice(&u, brain.active.followups.generation())
         .await?;
     assert_eq!(script.reads.load(Ordering::Relaxed), 1);
-    assert_eq!(events.try_recv()?.kind(), LiveEventKind::Wake);
+    let wake = events.try_recv()?;
+    assert_eq!(wake.kind(), LiveEventKind::Wake);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&wake.payload_json)?,
+        serde_json::json!({"event": "acoustic_wake"})
+    );
     let turn = events.try_recv()?;
     assert_eq!(turn.kind(), LiveEventKind::Turn);
     assert_eq!(
@@ -96,8 +101,11 @@ async fn inspect(
     assert!(events.is_empty());
     let payload: serde_json::Value = serde_json::from_str(&turn.payload_json)?;
     let admitted = payload["admitted"].as_bool().ok_or("missing admission")?;
-    if !admitted || source == Additional {
+    if !admitted || source == Additional || prepared.as_ref().is_some_and(|(p, _)| p.private_turn) {
         assert!(payload["transcript"].is_null() && payload["normalized"].is_null());
+    }
+    if source == Additional && !admitted {
+        assert_eq!(payload["reason"], "unverified_multi_rate_wake");
     }
     let mut spy = Spy {
         reason: payload["reason"].as_str().map(str::to_owned),
@@ -116,22 +124,39 @@ async fn inspect(
         );
         // A notice takes precedence over the route in respond(). The path
         // in the Turn event alone does not establish access to a model.
+        assert!(p.joint.is_none());
+        if spy.reason.as_deref() == Some("withdrawn_light_switch") {
+            assert!(admitted && p.private_turn);
+            assert_eq!(p.notice, Some(crate::events::NO_CHANGE_PROMPT));
+            assert!(p.model_window.is_none() && p.light.is_none());
+            assert!(matches!(p.routed.route, Route::RefusalOnly));
+        }
         if admitted && p.notice.is_none() {
-            assert!(p.joint.is_none());
             match &p.routed.route {
                 Route::SlowLlm => spy.model_route = true,
                 Route::Domotics(cmd) => spy.light(&brain, cmd)?,
                 Route::Compound(plan) => {
+                    assert!(!plan.parts.is_empty());
                     for part in &plan.parts {
                         assert!(!part.security_refusal && part.intent.is_none());
                         spy.light(&brain, part.command.as_ref().ok_or("missing device")?)?;
                     }
                 }
-                route => assert!(!requests_effect(route) && !matches!(route, Route::Media(_))),
+                Route::Household(intent) => {
+                    assert_eq!(intent.family, HouseholdFamily::Compound);
+                    assert_eq!(intent.operation, HouseholdOperation::Clarify);
+                    assert!(intent.parts.is_empty());
+                    assert!(matches!(
+                        spy.reason.as_deref(),
+                        Some("unparsed_part" | "conflicting_parts")
+                    ));
+                }
+                route => panic!("unexpected route in {label}: {route:?}"),
             }
         }
     } else {
         assert!(!admitted);
+        assert_ne!(spy.reason.as_deref(), Some("withdrawn_light_switch"));
     }
     eprintln!(
         "FT234 {label} {source:?} private={private} admitted={admitted} reason={:?} model={} lights={} tails={}",
@@ -271,9 +296,8 @@ async fn a_discussion_can_reach_chat_without_an_action_window() -> Result<(), Br
 async fn explicit_cancellation_after_a_repair_must_not_reach_generation() -> Result<(), BrainError>
 {
     // This is a completed withdrawal, not a dangling "perdón" or a
-    // replacement instruction. A silent veto or a local notice is fine.
+    // replacement instruction. Only the primary can give a local notice.
     const REPAIR: &str = "Nexa, apagá la luz. Perdón, cancelá.";
-    let mut escaped = Vec::new();
     for private in [false, true] {
         for source in [Shadow, Additional] {
             for (heard, pair) in [
@@ -282,13 +306,16 @@ async fn explicit_cancellation_after_a_repair_must_not_reach_generation() -> Res
                 ("secondary", (PLAIN, REPAIR)),
             ] {
                 let s = inspect(heard, pair, source, private).await?;
-                assert!(s.lights.is_empty());
-                if s.model_route {
-                    escaped.push((private, source, heard));
-                }
+                s.no_intervention();
+                let expected = match (source, heard) {
+                    (Additional, _) => "unverified_multi_rate_wake",
+                    (Shadow, "secondary") => "conflicting_action_evidence",
+                    (Shadow, _) => "withdrawn_light_switch",
+                    (Primary, _) => unreachable!(),
+                };
+                assert_eq!(s.reason.as_deref(), Some(expected));
             }
         }
     }
-    assert!(escaped.is_empty(), "generative route: {escaped:?}");
     Ok(())
 }
