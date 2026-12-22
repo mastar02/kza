@@ -2,6 +2,8 @@
 
 import importlib.metadata
 import importlib.util
+from pathlib import Path
+import sys
 from types import SimpleNamespace
 from zipfile import ZipFile
 
@@ -12,6 +14,7 @@ from experiment import Invalid
 import p12_frame
 import segmental_transfer
 import test_p12_frame as fake
+import test_vosk_joint as joint
 import vosk_prefix as vk
 
 lab = fake.lab
@@ -89,12 +92,95 @@ def test_native_failure_stops_loading_without_disclosing_details(
 def test_reference_inference_error_is_not_reported_as_a_miss(lab, monkeypatch, index):
     pair = vk._CrossCheck(lab.root)
 
-    def fail(*args):
-        raise RuntimeError("native-detail")
-
-    monkeypatch.setattr(lab.opened[index], "run", fail)
+    monkeypatch.setattr(lab.opened[index], "run", _failed_session)
     with pytest.raises(Invalid, match="^vk663_frame$") as exc:
         pair.verify(np.frombuffer(bytes(12 * 1280 * 4), "<f4"), None)
+    assert exc.value.__context__ is None or exc.value.__suppress_context__
+
+
+def _failed_session(*args):
+    raise RuntimeError("native-detail")
+
+
+def test_live_session_error_aborts_wave_and_all_partial_timings(lab, monkeypatch):
+    pair = vk._CrossCheck(lab.root)
+    monkeypatch.setattr(lab.opened[2], "run", _failed_session)
+    probe = vk.Observer(lambda: joint.Fake(None), "strict", pair)
+    with pytest.raises(Invalid, match="^vk663_frame$"):
+        probe(joint._wave(18))
+    # Only the live frontend advanced, through its first P12 decision.
+    assert [len(s.calls) for s in lab.opened] == [12, 12, 0, 0, 0, 0]
+    with pytest.raises(Invalid, match="^vk658_coverage$"):
+        probe.timing(1)
+    with pytest.raises(Invalid, match="^vk663_aborted$"):
+        probe(joint._wave(18))
+
+
+@pytest.mark.parametrize(
+    "reverse,wrapper", [(False, "wk266a_observer"), (True, "wk264_observer")]
+)
+@pytest.mark.parametrize(
+    "fault,reason,frames",
+    [
+        ("p12", "vk663_frame", 12),
+        ("factory", "vk658_decoder", 0),
+        ("decode", "vk658_decoder", 0),
+        ("scorer", None, 18),
+    ],
+)
+def test_pass_restores_only_attributed_reader_errors(
+    lab, monkeypatch, reverse, wrapper, fault, reason, frames
+):
+    import segmental_ba1
+    import segmental_grid
+
+    def model(_):
+        return SimpleNamespace(
+            vosk_model_find_word=lambda word: 0 if word in vk.WORDS else -1
+        )
+
+    def decoder(*args):
+        if fault == "factory":
+            return None
+        if fault == "decode":
+            return SimpleNamespace(AcceptWaveform=_failed_session)
+        return joint.Fake(None)
+
+    vosk = SimpleNamespace(
+        SetLogLevel=lambda _: None, Model=model, KaldiRecognizer=decoder
+    )
+    monkeypatch.setitem(sys.modules, "vosk", vosk)
+    wrapped = []
+
+    def evaluate(root, *args):
+        # Substitute only the bank. The actual frame reader and exception
+        # translation in the first scorer reached in each direction run here.
+        name, observe, direction = args if reverse else ("ba1", *args)
+        assert root == lab.root and direction is reverse
+        assert name == ("wn4" if reverse else "ba1")
+        if fault == "p12":
+            monkeypatch.setattr(lab.opened[2], "run", _failed_session)
+        raw = bytes(18 * 1280 * 2)
+        try:
+            if reverse:
+                segmental_grid._observe(raw, observe)
+            else:
+                pair = observe.joint
+                segmental_ba1._pair(raw, observe, pair.stream, pair.head)
+            if fault == "scorer":
+                # This failure follows a successful wave, outside Observer.
+                raise Invalid(wrapper)
+        except Invalid as error:
+            wrapped.append(str(error))
+            raise
+        pytest.fail("the observer error was lost")
+
+    monkeypatch.setattr(segmental_ba1, "evaluate", evaluate)
+    monkeypatch.setattr(segmental_grid, "evaluate", evaluate)
+    with pytest.raises(Invalid, match=f"^{reason or wrapper}$") as exc:
+        vk._pass(lab.root, "broad", reverse)
+    assert wrapped == [wrapper]
+    assert len(lab.opened[0].calls) == frames
     assert exc.value.__context__ is None or exc.value.__suppress_context__
 
 
@@ -164,6 +250,51 @@ def inventory(tmp_path, monkeypatch):
     monkeypatch.setattr(importlib.util, "find_spec", spec)
     monkeypatch.setattr(importlib.metadata, "version", version)
     return inv
+
+
+@pytest.fixture
+def sources(inventory, monkeypatch):
+    plan = vk.exp.LAB / "VOSK_FIRST_FRAME.md"
+    plan.write_bytes(Path(__file__).with_name(plan.name).read_bytes())
+    observer = vk.exp.LAB / "vosk_prefix.py"
+    _make(observer)
+    monkeypatch.setattr(vk, "__file__", str(observer))
+    files = dict(first_frame=plan, p12=vk.exp.LAB / "p12_frame.py", observer=observer)
+    source = vk._source(inventory.root)
+    assert all(source[k] == vk.exp.digest(path) for k, path in files.items())
+    return files
+
+
+@pytest.mark.parametrize("name", ["first_frame", "p12", "observer"])
+def test_missing_source_is_a_setup_failure(inventory, sources, name):
+    path = sources[name]
+    path.rename(path.with_suffix(".absent"))
+    with pytest.raises(Invalid, match="^vk658_setup$"):
+        vk._source(inventory.root)
+
+
+@pytest.mark.parametrize("name", ["first_frame", "p12", "observer"])
+@pytest.mark.parametrize("mutation", ["contents", "missing"])
+def test_source_changed_during_last_pass_blocks_report(
+    inventory, sources, monkeypatch, name, mutation
+):
+    visits = []
+
+    def visit(root, mode, reverse):
+        assert root == inventory.root
+        visits.append((mode, reverse))
+        if len(visits) == 4:
+            path = sources[name]
+            if mutation == "missing":
+                path.rename(path.with_suffix(".absent"))
+            else:
+                path.write_bytes(b"changed")
+        return joint._pass()
+
+    monkeypatch.setattr(vk, "_pass", visit)
+    with pytest.raises(Invalid, match="^vk658_changed$"):
+        vk.run(inventory.root)
+    assert len(visits) == 4 and visits[-1] == ("strict", True)
 
 
 def test_single_cpu_inventory_with_both_plans_and_all_bindings(inventory):
