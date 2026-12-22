@@ -135,6 +135,31 @@ message PrivateWakeCoverage {
   PrivateWakeStarts starts = 11;
   // Only with a private floor mode, never with starts or on a public projection.
   PrivateChannelFloor channel_floor = 12;
+  // am1 only. No individual outcomes, wall clock or utterance identifiers.
+  PrivateAmbientCoverage ambient = 13;
+}
+
+// Each measured frame is one opportunity to account for the PREVIOUS
+// route on the same continuous grant. The first one after each gap is
+// unknown. Only openings witnessed here have a counted terminal. These
+// are ambient segments and eligible frames, never a count of user requests.
+message PrivateAmbientCoverage {
+  // Fields 1-3 and 5-8 partition measured_frames.
+  uint64 unknown = 1;       // No preceding measured, contiguous frame.
+  uint64 excluded = 2;      // The ambient branch was not eligible.
+  uint64 cooldown = 3;      // Eligible except for post-publication delay.
+  uint64 cooldown_voice = 4; // Subset of 3 meeting BOTH start gates.
+  uint64 vad_rejected = 5;  // No open segment, insufficient VAD.
+  uint64 level_rejected = 6; // VAD passed, level below the adaptive floor.
+  uint64 opened = 7;
+  uint64 ongoing = 8;       // Already in a segment, includes closing frames.
+  // 9 and 11-14 partition opened, excluding at most one unresolved opening.
+  uint64 too_short = 9;     // Below ten accepted votes when it closed.
+  uint64 near_minimum = 10; // Subset of 9 with seven through nine votes.
+  uint64 published = 11;
+  uint64 unsent = 12;       // Passed length, publication failed or refused.
+  uint64 interrupted = 13;  // Observed change of route during an open segment.
+  uint64 censored = 14;     // Lost measurement continuity after an opening.
 }
 
 // Same grant, measured frames and block boundaries as PrivateWakeCoverage.
