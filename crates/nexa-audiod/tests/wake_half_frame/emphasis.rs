@@ -24,6 +24,9 @@ enum Mode {
     Emphasized,
 }
 
+// The integer bounds below assume exactly 80 ms of 16 kHz S16.
+const _: () = assert!(FRAME == 1_280);
+
 // d = 2*x - previous, so the factor of two cancels in the RMS ratio.
 // Both integer energies fit in 44 bits. |y| <= sqrt(input) < 2^21.
 // Approximate the lower neighbor once, then compare the squared midpoint
@@ -328,6 +331,26 @@ mod tests {
     }
 
     #[test]
+    fn signed_zero_scores_contribute_their_original_bits_in_both_lanes() {
+        let mut models = [[0., -0., 0., -0.], [0., 0., -0., -0.]].map(|scores| Probe {
+            scores: scores.to_vec(),
+            ..Default::default()
+        });
+        let mut out = vec![];
+        write_row(&case(4 * FRAME), &[0.; 4 * FRAME], &mut models, &mut out);
+        let row: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        // Each pair occupies 8 bytes. Only the sign bytes of -0 are nonzero.
+        let mut bytes = [0u8; 32];
+        for i in [11, 23, 27, 31] {
+            bytes[i] = 0x80;
+        }
+        assert_eq!(row["trace_sha256"], hex(digest(&SHA256, &bytes).as_ref()));
+        for key in ["primary40", "primary55", "emphasized40", "emphasized55"] {
+            assert_eq!(row[key], serde_json::json!([]));
+        }
+    }
+
+    #[test]
     fn invalid_clock_samples_or_last_scores_cannot_write_a_partial_row() {
         let reject = |samples: usize, pcm: &[f32], scores: [Vec<f32>; 2]| {
             let mut out = vec![];
@@ -352,6 +375,7 @@ mod tests {
         for side in 0..2 {
             for value in [
                 None,
+                Some(0.0_f32.next_down()),
                 Some(-0.01),
                 Some(1.01),
                 Some(f32::NAN),

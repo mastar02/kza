@@ -845,6 +845,46 @@ mod tests {
         }
     }
 
+    // Mini has three isolated impulses. In units of 4096² the raw energies
+    // are 36+n² and 16. After 2*x-prev they are 180+4*n² and 80+n²,
+    // including the previous frame's last sample in the second frame.
+    fn expected_emphasis(source: &serde_json::Value, n: i16) -> serde_json::Value {
+        let x = f64::from(n);
+        let a = ((36. + x * x) / (180. + 4. * x * x)).sqrt();
+        let b = (16. / (80. + x * x)).sqrt();
+        let mut blocks = [[0_i16; FRAME]; 4];
+        blocks[0][HALF - 1] = 24576;
+        blocks[0][FRAME - 1] = 4096 * n;
+        blocks[1][HALF - 1] = (49152. * a).round_ties_even() as i16;
+        blocks[1][HALF] = (-24576. * a).round_ties_even() as i16;
+        blocks[1][FRAME - 1] = (8192. * x * a).round_ties_even() as i16;
+        blocks[2][HALF - 1] = 16384;
+        blocks[3][0] = (-4096. * x * b).round_ties_even() as i16;
+        blocks[3][HALF - 1] = (32768. * b).round_ties_even() as i16;
+        blocks[3][HALF] = (-16384. * b).round_ties_even() as i16;
+        let pcm: Vec<_> = blocks
+            .as_flattened()
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let scores = [
+            f32::from(n) / 8.,
+            f32::from(blocks[1][FRAME - 1]) / 32768.,
+            0.,
+            0.,
+        ]
+        .map(f32::to_le_bytes);
+        // Marker samples the last position. In both lanes only cases 4..=6
+        // cross .40 and only 5..=6 cross .55, all in the first frame.
+        let upper = if n >= 5 { vec![0] } else { vec![] };
+        serde_json::json!({
+            "id":source["id"], "sha256":source["sha256"], "samples":source["samples"],
+            "silent":[], "bypass":[], "primary40":source["primary40"], "primary55":upper,
+            "emphasized40":source["primary40"], "emphasized55":upper,
+            "pcm_sha256":pin(&pcm), "trace_sha256":pin(scores.as_flattened())
+        })
+    }
+
     #[test]
     fn synthetic_emphasis_brackets_both_orders_and_rejects_a_failed_last_wave() {
         let bank = Mini::new();
@@ -864,17 +904,19 @@ mod tests {
             assert!(body.ends_with('\n'));
             assert_eq!(file.metadata().unwrap().mode() & 0o7777, 0o600);
             if reverse {
-                assert!(body.lines().rev().eq(forward.lines()));
+                assert!(
+                    body.split_inclusive('\n')
+                        .rev()
+                        .eq(forward.split_inclusive('\n'))
+                );
             } else {
                 forward = body;
             }
         }
         assert_eq!(forward.lines().count(), bank.rows.len());
-        for (line, source) in forward.lines().zip(&bank.rows) {
+        for ((line, source), n) in forward.lines().zip(&bank.rows).zip(1_i16..) {
             let row: serde_json::Value = serde_json::from_str(line).unwrap();
-            for key in ["id", "sha256", "samples", "primary40"] {
-                assert_eq!(row[key], source[key]);
-            }
+            assert_eq!(row, expected_emphasis(source, n));
         }
         let file = bank.root.join("wk554-wa587-reject.jsonl");
         let calls = AtomicUsize::default();
@@ -940,6 +982,33 @@ mod tests {
             assert_eq!(fs::read_to_string(out).unwrap(), raw);
         }
         assert_eq!(fs::read(bank.root.join("unrelated")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn emphasis_rechecks_destination_after_loading_before_either_engine_runs() {
+        let bank = Mini::new();
+        for reverse in [false, true] {
+            let file = bank.root.join(format!("wk554-wa587-{reverse}.jsonl"));
+            let models = <[Marker; 2]>::default();
+            let calls = models.each_ref().map(|model| model.calls.clone());
+            let error = rejection(|| {
+                acquire_rows(
+                    &bank.root,
+                    &file,
+                    &bank.ort(),
+                    reverse,
+                    &bank.pins(),
+                    |_| {
+                        fs::write(&file, b"claimed").unwrap();
+                        models
+                    },
+                    emphasis::write_row,
+                )
+            });
+            assert_eq!(error, "output path");
+            assert_eq!(calls.map(|n| n.load(Ordering::Relaxed)), [0, 0]);
+            assert_eq!(fs::read(&file).unwrap(), b"claimed");
+        }
     }
 
     #[test]
