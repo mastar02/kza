@@ -207,7 +207,14 @@ LP203_INVENTORY = "32eb7da364cb24b086959f9b1ca38b10333ebcb74895de15003dd406319e6
 # f9b8fcf2. Bind LP285's soft onset and tests to the exact HF281-C
 # repetition detector. HF6 neither runs these paths nor binds room_pipeline.
 HF287_INVENTORY = "ef5c322dadfc99a6e981f1e264ec96cb35f63d1a2081fd485125f7e0a857d8c4"
-JOINT_RUNTIMES = (HF168_RUNTIME, LP180_RUNTIME)
+# eafc3c36. AM1 changes the coverage core, runtime, gRPC and audio wire
+# together. Its meter and tests must also be present. HF6 replays cold
+# peer windows and cannot measure the ambient route or verify a grant.
+AM1_BASE = "b3b2881d450ac7a1aa0336a727f3cb7252681796ac8ec94e327c3ceb6942bad7"
+AM1_RUNTIME = "9c8b47061f7a551b8343b87525059699fa8e09c6f3170bd451b8b2a8cc933521"
+AM1_INVENTORY = "331ff98980c5452766bd6df1d9977a4b15ca2e1b7aaeff1d189c93438e87867b"
+RETIREMENT_RUNTIMES = (LP180_RUNTIME, AM1_RUNTIME)
+JOINT_RUNTIMES = (HF168_RUNTIME, *RETIREMENT_RUNTIMES)
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
     HF81_RUNTIME: (HF81_INVENTORY, HF84_INVENTORY),
@@ -218,6 +225,7 @@ AFTER_HF65 = {
     HF160_RUNTIME: (HF160_INVENTORY,),
     HF168_RUNTIME: (HF168_INVENTORY,),
     LP180_RUNTIME: (LP180_INVENTORY, LP203_INVENTORY, HF287_INVENTORY),
+    AM1_RUNTIME: (AM1_INVENTORY,),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -298,7 +306,7 @@ def _bind_handoff(base, baseline):
         "hf6_raw",
     )
     pin = _raw_pin(module)
-    if runtime == LP180_RUNTIME:
+    if runtime in RETIREMENT_RUNTIMES:
         require(pin == LP180_HANDOFF, "hf6_raw")
     baseline[module.relative_to(exp.ROOT).as_posix()] = pin
 
@@ -328,7 +336,7 @@ def _bind_quiet(base, baseline):
     runtime = baseline["crates/nexa-audiod/src/runtime.rs"]
     members = set(folder.iterdir())
     edge = folder / "edge.rs"
-    with_edge = runtime == LP180_RUNTIME and edge in members
+    with_edge = runtime in RETIREMENT_RUNTIMES and edge in members
     modules = (parent, edge) if with_edge else (parent,)
     require(
         members == {*modules, tests} and not tests.is_symlink() and tests.is_dir(),
@@ -402,6 +410,19 @@ def _bind_joint(base, baseline):
         baseline[path.relative_to(exp.ROOT).as_posix()] = _raw_pin(path)
 
 
+def _bind_ambient(base, baseline, enabled):
+    module = base / "paired/incomplete/coverage/ambient.rs"
+    folder = module.with_suffix("")
+    require(not module.is_symlink() and not folder.is_symlink(), "hf6_raw")
+    if not enabled:
+        require(not module.exists() and not folder.exists(), "hf6_raw")
+        return
+    test = folder / "tests.rs"
+    require(folder.is_dir() and set(folder.iterdir()) == {test}, "hf6_raw")
+    for path in (module, test):
+        baseline[path.relative_to(exp.ROOT).as_posix()] = _raw_pin(path)
+
+
 def _bind_capped(base, baseline, after_cut, *, hf65):
     require(not (base / "signal_watchdog").is_symlink(), "hf6_raw")
     paths = [base / name for name in TURN_INPUTS]
@@ -437,7 +458,20 @@ def _source():
     base = exp.ROOT / "crates/nexa-audiod/src"
     # HF5 already reads files under crates, and the raw pins below read
     # runtime children before the handoff check. Reject redirects first.
-    for folder in (base.parent.parent, base.parent, base, base / "runtime"):
+    proto = base.parent.parent / "nexa-proto"
+    for folder in (
+        base.parent.parent,
+        base.parent,
+        base,
+        base / "runtime",
+        base / "paired",
+        base / "paired/incomplete",
+        base / "paired/incomplete/coverage",
+        proto,
+        proto / "proto",
+        proto / "proto/nexa",
+        proto / "proto/nexa/v1",
+    ):
         require(not folder.is_symlink(), "hf6_raw")
     source = hf._source()
     require(
@@ -467,7 +501,9 @@ def _source():
         RECHECK_BASE: RESET_FILES,
         CAPPED_BASE: CAPPED_FILES,
         HF65_BASE: HF65_FILES,
+        AM1_BASE: HF65_FILES,
     }
+    hf65 = signature in (HF65_BASE, AM1_BASE)
     if signature in additions:
         files = additions[signature]
         runtime = base / "runtime.rs"
@@ -479,9 +515,9 @@ def _source():
         expected = {base / name: pin for name, pin in files.items()}
         if signature == CAPPED_BASE and _raw_pin(runtime) == AFTER_CUT_RUNTIME:
             expected[runtime] = AFTER_CUT_RUNTIME
-        if signature == HF65_BASE and (revision := _raw_pin(runtime)) in AFTER_HF65:
+        if hf65 and (revision := _raw_pin(runtime)) in AFTER_HF65:
             expected[runtime] = revision
-            if revision == LP180_RUNTIME:
+            if revision in RETIREMENT_RUNTIMES:
                 expected[base / "prefix_guard.rs"] = LP180_GUARD
         for path, pin in expected.items():
             require(_raw_pin(path) == pin, "hf6_raw")
@@ -496,13 +532,14 @@ def _source():
     _bind_handoff(base, baseline)
     _bind_quiet(base, baseline)
     _bind_joint(base, baseline)
-    if signature in (CAPPED_BASE, HF65_BASE):
+    _bind_ambient(base, baseline, signature == AM1_BASE)
+    if signature == CAPPED_BASE or hf65:
         revision = baseline["crates/nexa-audiod/src/runtime.rs"]
         _bind_capped(
             base,
             baseline,
             revision == AFTER_CUT_RUNTIME or revision in AFTER_HF65,
-            hf65=signature == HF65_BASE,
+            hf65=hf65,
         )
     runners = (
         exp.LAB / n
