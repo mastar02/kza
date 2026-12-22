@@ -4,6 +4,8 @@ The caller authenticates the WK366 receipts. All 117 measured rows were
 selected with Parakeet present. No rival, revocation, queue, or actual
 publication is reconstructed here. One witness time is reused in both
 passes. Each hypothetical wait consumes part of the same 1,800 ms budget.
+Contact and exposure are unconditional. Their available_* subsets count
+which of those observations also had a witness within this time bound.
 
 The original veto compares against base-parakeet and remains unconditional.
 Every vs_parakeet count instead changes the witness at fixed primary, on
@@ -69,6 +71,8 @@ _WAIT = (
     *_BOTH,
     "contact",
     "exposure",
+    "available_contact",
+    "available_exposure",
     "hit",
     "complete",
     "common_hit",
@@ -95,7 +99,9 @@ def _column(cases, selected, reads, evidence, scores, arm):
             witness_exact=bool(shadow) and shadow == reference,
             words_agree=bool(shadow) and all(w == shadow for w in words),
             reads_used=all(r["reads_used"] > 0 for r in results),
-            gate_passed=all(r["turn"] and not r["bad_gate"] for r in results),
+            gate_passed=all(
+                r["turn"] and r["reads_used"] > 0 and not r["bad_gate"] for r in results
+            ),
             admitted_any=recorded["admitted"],
             **{f: all(r[f] for r in results) for f in _BOTH},
             **{f: recorded[f] for f in _RECORDED},
@@ -104,7 +110,7 @@ def _column(cases, selected, reads, evidence, scores, arm):
         read = exact and stages["reads_used"]
         gate = read and stages["gate_passed"]
         admitted = gate and stages["admitted"]
-        plan = admitted and stages["plan_confirmed"]
+        plan = admitted and cases[k]["action"] and stages["plan_confirmed"]
         stages.update(
             both_exact=exact,
             exact_read=read,
@@ -129,7 +135,9 @@ def _budget(stages, witness, timely, wait):
         available=available,
         timeout=not missing and not available,
         opened_available=available and timely,
-        **{f: available and stages[f] for f in (*_BOTH, "contact", "exposure")},
+        **{f: available and stages[f] for f in _BOTH},
+        **{f: stages[f] for f in ("contact", "exposure")},
+        **{"available_" + f: available and stages[f] for f in ("contact", "exposure")},
         hit=available and stages["timely_hit"],
         complete=available and stages["timely_complete"],
     )

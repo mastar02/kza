@@ -153,6 +153,7 @@ def test_exact_but_unread_and_gate_passed_but_denied_are_distinct(data):
     rig._set(data, b, "wla1-nano", deny=True)
     s = _panel(data)["stages"]
     assert s["both_exact"] == 2 and s["exact_read"] == s["exact_gate"] == 1
+    assert s["reads_used"] == s["gate_passed"] == 1
     assert s["denied"] == 2
     assert not s["exact_admitted"] and not s["exact_plan"]
 
@@ -254,7 +255,17 @@ def test_single_pass_incidents_and_drift_survive_saturation(data):
     assert g["vs_parakeet"]["exposure"] == dict(gained=2, lost=0)
     assert arm["veto"]["exposure"] == 2 and arm["veto"]["duplicate"] == 1
     assert arm["veto"]["drift"] == 4
-    assert not g["wait_ms"]["1800"]["exposure"]
+    assert not g["wait_ms"]["1800"]["available_exposure"]
+    assert g["stages"]["exposure"] == g["wait_ms"]["1800"]["exposure"] == 2
+    assert g["stages"]["contact"] == g["wait_ms"]["1800"]["contact"] == 1
+
+
+def test_exact_plan_branch_applies_to_actions_only(campaign):
+    groups = budget.report(*campaign)["arms"]["wla1-nano"]["groups"]
+    for key in ("exact_plan", "exact_plan_played"):
+        assert groups["all"]["stages"][key] == groups["actions"]["stages"][key]
+        for group in ("queries", "controls", "clarifications"):
+            assert groups[group]["stages"][key] == 0
 
 
 @pytest.mark.parametrize(
