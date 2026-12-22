@@ -6,6 +6,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
 const MAX_PERIOD: usize = 8;
+const _: () = assert!(MAX_PERIOD <= RUN_FRAMES && RUN_FRAMES <= u8::MAX as usize);
 
 #[derive(Default)]
 pub(super) struct Repetition(Option<Window>);
@@ -30,9 +31,15 @@ impl Repetition {
 struct Window {
     key: RandomState,
     recent: [u64; MAX_PERIOD],
-    used: usize,
-    period: usize,
-    matches: usize,
+    // None before the first frame. Some(0) keeps only the tag needed
+    // to recognize another adjacent duplicate, never a lag candidate.
+    used: Option<u8>,
+    runs: [Run; MAX_PERIOD - 1],
+}
+
+#[derive(Default)]
+struct Run {
+    matches: u8,
     tonal: bool,
 }
 
@@ -46,31 +53,48 @@ impl Window {
             tag.write_u32(sample.to_bits());
         }
         let tag = tag.finish();
-        let lag = self.recent[..self.used]
-            .iter()
-            .position(|&previous| previous == tag)
-            .map_or(0, |index| index + 1);
-        self.recent.copy_within(..MAX_PERIOD - 1, 1);
-        self.recent[0] = tag;
-        self.used = (self.used + 1).min(MAX_PERIOD);
-
-        if self.period != lag {
-            self.period = lag;
-            self.matches = 0;
-            self.tonal = false;
-        }
-        if lag < 2 || self.matches >= RUN_FRAMES {
+        // The caller normally excludes adjacent repeats. Even without
+        // that hint, a tag match may veto a diagnostic, never seed one.
+        if self.used.is_some() && self.recent[0] == tag {
+            self.used = Some(0);
+            self.recent[1..].fill(0);
+            self.runs = Default::default();
             return;
         }
-        self.matches += 1;
-        // Only inspect tone likeness in the final cycle of an otherwise
-        // matching six seconds. Hold the result until the lag changes.
-        if self.matches > RUN_FRAMES - lag && !self.tonal {
-            self.tonal = near_periodic(frame);
+        let used = usize::from(self.used.unwrap_or_default());
+        // In A B A C, A also matches at lag two. Test every lag against
+        // the same history before advancing it. The shortest confirmed
+        // period owns the episode, including its tone veto, so multiples
+        // (e.g. four and eight) cannot announce it again.
+        let mut confirmed = false;
+        let mut tone = None;
+        for (index, run) in self.runs.iter_mut().enumerate() {
+            let lag = index + 2;
+            if lag > used || self.recent[lag - 1] != tag {
+                *run = Run::default();
+                continue;
+            }
+            if usize::from(run.matches) == RUN_FRAMES {
+                confirmed = true;
+                continue;
+            }
+            run.matches += 1;
+            let count = usize::from(run.matches);
+            // Inspect just the final cycle. Several lags can request the
+            // same frame, but its waveform is analyzed at most once.
+            if count > RUN_FRAMES - lag && !run.tonal {
+                run.tonal = *tone.get_or_insert_with(|| near_periodic(frame));
+            }
+            if count == RUN_FRAMES {
+                if !confirmed && !run.tonal {
+                    tracing::debug!(period_frames = lag, "short periodic frame repetition");
+                }
+                confirmed = true;
+            }
         }
-        if self.matches == RUN_FRAMES && !self.tonal {
-            tracing::debug!(period_frames = lag, "short periodic frame repetition");
-        }
+        self.recent.copy_within(..MAX_PERIOD - 1, 1);
+        self.recent[0] = tag;
+        self.used = Some((used + 1).min(MAX_PERIOD) as u8);
     }
 }
 
