@@ -385,26 +385,33 @@ def test_poll_spacing_uses_previous_fetch_end_even_inside_a_block():
     assert len(trial._bounds(opening, samples, closing, 0)["edges"]) == 5
     # Move just the first monotonic reading 1 ns into the required pause.
     # Using either inner endpoint of the two clock brackets would miss it.
-    samples[42] = ((a - 1, wall - 3, b), after, frames)
-    with pytest.raises(ValueError, match="^hf483_invalid$"):
-        trial._bounds(opening, samples, closing, 0)
+    for realtime in (wall - 3, wall):
+        samples[42] = ((a - 1, realtime, b), after, frames)
+        with pytest.raises(ValueError, match="^hf483_invalid$"):
+            trial._bounds(opening, samples, closing, 0)
 
 
-@pytest.mark.parametrize("phase", ["open", "active", "exit"])
+@pytest.mark.parametrize("phase", ["open", "active", "after", "exit"])
 @pytest.mark.parametrize("index", range(3))
 @pytest.mark.parametrize("fault", [OSError, OverflowError])
 def test_clock_fault_at_each_read_rejects_trial(monkeypatch, phase, index, fault):
     rig = Rig(monkeypatch)
     calls = []
+    fetches = []
 
     def read(which):
         if (
             (phase == "open" and not rig.entered)
-            or (phase == "active" and rig.t == 215 and rig.dev.route == (6, 2))
+            or (
+                phase in ("active", "after")
+                and rig.t == 215
+                and rig.dev.route == (6, 2)
+            )
             or (phase == "exit" and rig.closed)
         ):
             calls.append(which)
-            if len(calls) == index + 1:
+            fetches.append(rig.fetches)
+            if len(calls) == index + 1 + (3 if phase == "after" else 0):
                 raise fault
         return getattr(rig, which)()
 
@@ -418,9 +425,12 @@ def test_clock_fault_at_each_read_rejects_trial(monkeypatch, phase, index, fault
     monkeypatch.setattr(trial, "time", clock)
     with pytest.raises(ValueError, match="^hf483_invalid$"):
         rig.run()
-    assert (
-        calls[: index + 1] == ["monotonic_ns", "time_ns", "monotonic_ns"][: index + 1]
-    )
+    order = ["monotonic_ns", "time_ns", "monotonic_ns"]
+    if phase == "after":
+        assert calls == order + order[: index + 1]
+        assert fetches == [fetches[0]] * 3 + [fetches[0] + 1] * (index + 1)
+    else:
+        assert calls[: index + 1] == order[: index + 1]
     if phase == "open":
         assert not rig.entered and not rig.closed and not rig.dev.writes
         assert rig.guards == rig.fetches == 0
