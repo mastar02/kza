@@ -23,26 +23,12 @@ def _fixture():
     for name in names:
         n = runner._COUNTS.get(name, 0)
         panel = dict(n=n, closed=n, arms={}, vs_base={})
-        asks = dict(n=n, closed=n, arms={})
+        asks = runner.cause._panel([], dict.fromkeys(old.lab.ARMS, {}))
+        asks.update(n=n, closed=n)
         for arm in old.lab.ARMS:
             panel["arms"][arm] = dict.fromkeys([*counts, "stable_hit", "timely_hit"], 0)
             if arm != "base":
                 panel["vs_base"][arm] = {"stable_hit": dict(gained=0, lost=0)}
-            row = {
-                k: dict(any=0, both=0, forward_only=0, reverse_only=0) for k in counts
-            }
-            asks["arms"][arm] = dict(
-                v60=row,
-                v81=deepcopy(row),
-                differences={
-                    "changed": dict(any=0, both=0, forward_only=0, reverse_only=0)
-                },
-                across={
-                    "control_reply": dict(
-                        only60=0, only81=0, both=0, same_order=0, opposite_only=0
-                    )
-                },
-            )
         panels[name] = panel
         if name in runner._COUNTS:
             signals[name] = asks
@@ -82,6 +68,9 @@ def paired(tmp_path, monkeypatch):
         ),
     )
     monkeypatch.setattr(runner, "_recover", recover)
+    monkeypatch.setattr(
+        runner, "_eligible", lambda *_: {k: 3 if k == "f12" else 0 for k in old_summary}
+    )
     monkeypatch.setattr(runner, "_provenance", lambda: {"driver": "a" * 40})
     monkeypatch.setattr(runner, "_snapshot", lambda _: 7)
     monkeypatch.setattr(runner.wire, "verify", evaluate)
@@ -200,7 +189,56 @@ def test_reinterpretation_cannot_buy_credit_elsewhere(version, group, metric, co
         after[group] = after.pop(key)
     after[group]["arms"]["reference"][metric] = 1
     with pytest.raises(Invalid, match=code):
-        runner._effects(before, after, version)
+        runner._effects(
+            before,
+            after,
+            version,
+            {k: 3 if k in ("all", "f12", "references") else 0 for k in before},
+        )
+
+
+def test_only_closures_with_a_prompt_are_eligible(monkeypatch):
+    cases = {
+        "a": dict(expected="ask_scene", request=True),
+        "b": dict(expected="ask_climate", request=True),
+        "c": dict(expected="time", request=True),
+        "d": dict(expected="ask_scene", request=False),
+    }
+    entries = [dict(key=k, clip=None if k == "b" else "synthetic") for k in cases]
+    monkeypatch.setattr(old.score, "_groups", lambda _, e: [("one", e), ("two", e[1:])])
+    assert runner._eligible(cases, entries) == {"one": 1, "two": 0}
+
+
+@pytest.mark.parametrize("section", ["vs_base", "arms"])
+def test_too_many_new_hits_in_mixed_group(section):
+    before, _ = _fixture()
+    after = deepcopy(before)
+    arm = after["all"][section]["wla2"]
+    if section == "vs_base":
+        arm["stable_hit"]["lost"] = 4
+    else:
+        arm["stable_hit"] = 4
+    with pytest.raises(Invalid, match="wk340_change"):
+        runner._effects(before, after, 81, dict.fromkeys(before, 3))
+
+
+@pytest.mark.parametrize("key", ["across", "differences", "v60", "v81", "drift"])
+def test_partial_report_never_replaces_full_dimensions(paired, key):
+    root, signals = paired
+    signals["f12"]["arms"]["reference"][key].popitem()
+    with pytest.raises(Invalid, match="wk340_replies"):
+        runner.run(root)
+    assert not (root / runner.DIRECTORY).exists()
+
+
+def test_same_order_cannot_be_described_as_disjoint(paired):
+    root, signals = paired
+    last = signals["f12"]["arms"]["reference"]
+    for v in ("v60", "v81"):
+        last[v]["attempt"].update(any=1, forward_only=1)
+    last["across"]["attempt"].update(both=1, opposite_only=1)
+    with pytest.raises(Invalid, match="wk340_across"):
+        runner.run(root)
 
 
 @pytest.mark.parametrize(

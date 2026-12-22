@@ -138,11 +138,33 @@ def _recover(root, version, provenance, grid, vetoes):
     return batches, summary, {k: stored[k] for k in prior.lab.RECEIPTS}
 
 
-def _effects(before, after, version):
+def _eligible(cases, entries):
+    return {
+        name: sum(
+            e["clip"] is not None
+            and cases[e["key"]]["request"]
+            and cases[e["key"]]["expected"] in ("ask_climate", "ask_scene")
+            for e in group
+        )
+        for name, group in prior.score._groups(cases, entries)
+    }
+
+
+def _movement(a, b, n, paired):
+    if paired:
+        return (
+            type(b) is dict
+            and b.keys() == a.keys() == {"gained", "lost"}
+            and all(abs(b[k] - v) <= n for k, v in a.items())
+        )
+    return type(a) is type(b) is int and abs(a - b) <= n
+
+
+def _effects(before, after, version, eligible):
     require(
         prior._metrics(after)
         and len(before) == 65
-        and after.keys() == before.keys()
+        and after.keys() == before.keys() == eligible.keys()
         and all(after[k]["closed"] == n for k, n in _COUNTS.items()),
         "wk340_population",
     )
@@ -152,19 +174,8 @@ def _effects(before, after, version):
         current = after[label]
         if current == reference:
             continue
-        require(
-            version == 81
-            and label
-            not in (
-                "actions",
-                "controls",
-                "queries",
-                "cancelled",
-                "f02",
-                "f02_variants",
-            ),
-            "wk340_policy",
-        )
+        limit = eligible[label]
+        require(version == 81 and 0 < limit <= reference["closed"], "wk340_policy")
         for section, arms in (
             ("arms", prior.lab.ARMS),
             ("vs_base", prior.lab.ARMS[1:]),
@@ -189,9 +200,8 @@ def _effects(before, after, version):
                             "reverse_hit",
                             "forward_complete",
                             "reverse_complete",
-                            "hit",
-                            "complete",
                         }
+                        and _movement(v, new[k], limit, section == "vs_base")
                         for k, v in old.items()
                     ),
                     "wk340_change",
@@ -203,16 +213,34 @@ def _effects(before, after, version):
         )
 
 
+def _shape(value, template):
+    if type(template) is int:
+        return type(value) is int and value >= 0
+    return (
+        type(value) is dict
+        and value.keys() == template.keys()
+        and all(_shape(value[k], v) for k, v in template.items())
+    )
+
+
 def _replies(groups, effects):
+    wanted = {
+        k
+        for k in effects["60"]
+        if k in cause._GROUPS or k.startswith(("control_", "new_", "cancelled_"))
+    }
+    pattern = cause._panel([], dict.fromkeys(prior.lab.ARMS, {}))
     require(
-        prior._metrics(groups)
-        and _COUNTS.keys() <= groups.keys() <= effects["60"].keys(),
+        type(groups) is dict
+        and _COUNTS.keys() <= groups.keys() == wanted
+        and all(_shape(row, pattern) for row in groups.values()),
         "wk340_replies",
     )
     for key, row in groups.items():
         require(row["arms"].keys() == set(prior.lab.ARMS), "wk340_columns")
         n = row["closed"]
         for arm, column in row["arms"].items():
+            require(all(v <= n for v in column["drift"].values()), "wk340_drift_count")
             for version in POLICY:
                 base = effects[version][key]
                 require(n == base["closed"] and row["n"] == base["n"], "wk340_size")
@@ -240,11 +268,16 @@ def _replies(groups, effects):
                         "wk340_overlap",
                     )
             for metric, d in column["across"].items():
+                left = column["v60"][metric]
+                right = column["v81"][metric]
                 require(
                     d["only60"] + d["both"] == column["v60"][metric]["any"]
                     and d["only81"] + d["both"] == column["v81"][metric]["any"]
                     and d["both"] == d["same_order"] + d["opposite_only"]
-                    and d["only60"] + d["both"] + d["only81"] <= n,
+                    and d["only60"] + d["both"] + d["only81"] <= n
+                    and d["opposite_only"]
+                    <= min(left["forward_only"], right["reverse_only"])
+                    + min(left["reverse_only"], right["forward_only"]),
                     "wk340_across",
                 )
 
@@ -255,10 +288,11 @@ def _build(root, provenance):
     batches = trials["60"][0]
     require(batches == trials["81"][0] and len(batches) == 16, "wk340_batches")
     corrected, rows, scores = {}, {}, {}
+    eligible = _eligible(*grid[:2])
     for v, (_, historical, stored) in trials.items():
         scores[v], rows[v] = wire.verify(*grid, stored, int(v))
         corrected[v] = prior.score.report(*grid[:2], scores[v])["groups"]
-        _effects(historical, corrected[v], int(v))
+        _effects(historical, corrected[v], int(v), eligible)
     replies = cause.report(
         *grid[:2], rows["60"], rows["81"], scores["60"], scores["81"]
     )
