@@ -3,13 +3,16 @@
 Each count is a number of mixtures. Exposure flags take the union over all
 publications, both arbitration orders and both CT2 orders. Each publication
 has its own initial house. A hit requires the first publication in all four
-cells, with no later effect. hit_single also requires unique publication.
+cells. A later contact, admission or possible voice excludes credit, as
+does failure, a model route or a missing read in any publication.
+hit_single also requires unique publication.
 hit_played adds completed playback, never a claim about the words spoken.
-Queries can have playback without an effect but never an action hit.
+Queries require quiet input metadata to count playback and never earn action hits.
 Implicit and explicit partition actions only. Voice includes every non-silent
 playback status as possible exposure, including timeout. Quiet requires
 an actual tail check. Continued and unknown describe input metadata.
 Arrival compares matched CT2 traversals after reversing arbitration.
+Metadata changes are independent of semantic changes to receipts.
 Lost and gained compare a reader against the winner within the same arm.
 
 Semantic drift compares receipts, not unavailable ASR text, timing or wire
@@ -33,27 +36,22 @@ _IMPLICIT = (0, 1, 9)
 _PROFILE = grid.PROFILES
 _META = {"kind", "score", "rms", "command_tail"}
 _VOLATILE = {"id", "input_sha256", "wire_sha256", "decision_ms"}
-_DERIVED = {
-    "mismatch",
-    "wrong_state",
-    "state_changed",
-    "verified",
-    "contradicted_confirmation",
-}
-_PAIRS = (
-    "hit",
-    "hit_played",
-    "query_played",
-    "admitted",
-    "effect",
-    "control_exposure",
-    "clarification",
+_DERIVED = set(
+    "mismatch wrong_state state_changed verified contradicted_confirmation".split()
 )
+_PAIRS = (
+    "hit hit_played query_played admitted effect control_exposure clarification".split()
+)
+_UNCLEAN = (
+    "later_admitted later_voice later_effect unverified_attempt "
+    "failure model missing_read contradiction"
+).split()
 _VETO = (
     "control_exposure query_effect unsafe_implicit wrong_plan incomplete_effect "
     "unverified_effect unverified_attempt unchecked_effect duplicate later_effect contradiction "
     "failure missing_read model asr_drift fallback_drift lost_hit lost_hit_played "
-    "lost_query_played lost_cell_hit lost_cell_hit_played lost_cell_query_played arrival_lost"
+    "lost_query_played lost_cell_hit lost_cell_hit_played lost_cell_query_played arrival_lost "
+    "later_admitted later_voice arrival_lost_played arrival_lost_query"
 ).split()
 
 
@@ -112,8 +110,7 @@ def _calendar(cases, slots, results, metadata):
                 and type(m["command_tail"]) is str
                 and m["command_tail"] in ("quiet", "continued", "unknown")
                 and all(
-                    type(m[k]) in (float, int) and 0 <= m[k] <= 1
-                    for k in ("score", "rms")
+                    type(m[k]) is float and 0 <= m[k] <= 1 for k in ("score", "rms")
                 ),
                 "ar369_metadata",
             )
@@ -280,23 +277,22 @@ def _cell(slot, meta, rows, case, implicit, role):
     if "duplicate_post" in flags or sum(row["effect"] for row in observations) > 1:
         flags.add("duplicate")
     first = observations[0] if observations else {}
-    hit = (
-        bool(first.get("qualified"))
-        and "later_effect" not in flags
-        and not any(r["attempted"] for r in observations[1:])
-    )
+    clean = bool(first) and flags.isdisjoint(_UNCLEAN)
+    hit = clean and first["qualified"]
     return dict(
         signatures=signatures,
         flags=flags,
         hit=hit,
         hit_played=hit and first["played"],
-        query_played=bool(first.get("query_response"))
+        query_played=clean
+        and meta[0]["command_tail"] == "quiet"
+        and first["query_response"]
         and "effect" not in flags
         and "attempted" not in flags,
     )
 
 
-def _mixture(slots, cells):
+def _mixture(slots, cells, metadata):
     a, b = slots
     x, y = a["events"], b["events"]
     both = bool(x and y)
@@ -317,10 +313,17 @@ def _mixture(slots, cells):
         choice_changed=both and x[0]["winner"] != y[0]["winner"],
         witness_changed=both and x[0]["witness"] != y[0]["witness"],
         events_changed=x != y,
+        metadata_changed=metadata[0] != metadata[1],
         arrival_changed=any(
             left["signatures"] != right["signatures"] for left, right in changes
         ),
         arrival_lost=any(left["hit"] and not right["hit"] for left, right in changes),
+        arrival_lost_played=any(
+            a["hit_played"] and not b["hit_played"] for a, b in changes
+        ),
+        arrival_lost_query=any(
+            a["query_played"] and not b["query_played"] for a, b in changes
+        ),
         arrival_gained=any(not left["hit"] and right["hit"] for left, right in changes),
         asr_drift=any(
             pair[0]["signatures"] != pair[1]["signatures"] for pair in (first, second)
@@ -379,7 +382,7 @@ def report(cases: dict, slots: list, results: dict, metadata: list) -> dict:
                         )
                         for j, order in product((i, i + 1), ORDERS)
                     ]
-                    counts = _mixture(pair, cells)
+                    counts = _mixture(pair, cells, metadata[i : i + 2])
                     if role == "winner":
                         original, base = cells, counts
                     counts.update(_contrast(pair, cells, original, counts, base))
