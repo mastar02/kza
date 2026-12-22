@@ -17,7 +17,7 @@ def test_without_publication_no_gap_can_be_explained_by_the_model():
     s = study.score(_input(9, 104), [(START, "D"), (START + 2000, "F")])
     assert s["predicted"] == s["inside"] == s["boundary"] == 0
     assert s["outside"] == s["missing"] == s["longest"] == 95
-    assert s["runs"] == s["full_length"] == 1
+    assert s["runs"] == s["timeout_compatible"] == 1
 
 
 @pytest.mark.parametrize("n", [95, 96])
@@ -31,7 +31,7 @@ def test_observations_at_different_phase(n):
     )
     assert observed["control_n"] == 344 and observed["control_overlap"] == 0
     assert observed["control_predicted"] >= 94
-    assert observed["full_length"] == 1
+    assert observed["timeout_compatible"] == 1
 
 
 @pytest.mark.parametrize("kind", ["F", "D", "P"])
@@ -69,7 +69,7 @@ def test_no_time_series_or_trace_in_result():
     result = study.score(a, b)
     assert (a, b) == frozen
     assert result["runs"] == 2 and result["longest"] == 6
-    assert len(result) == 13 and all(
+    assert len(result) == 14 and all(
         type(v) is int and 0 <= v <= 480 for v in result.values()
     )
 
@@ -118,3 +118,43 @@ def test_reject_discontinuous_or_open_stream(bad):
         data = [(START + stride * i, False) for i in range(480)]
     with pytest.raises(ValueError, match="room_energy_invalid"):
         study.score(data, [])
+
+
+@pytest.mark.parametrize("stride", [280, 330])
+def test_run_bounds_instead_of_a_fixed_number_of_polls(stride):
+    samples = [(START + i * stride, 1920 <= i * stride < 30000) for i in range(480)]
+    s = study.score(samples, [(START, "P")])
+    assert s["longest"] not in (95, 96)
+    assert s["timeout_compatible"] == 1 and s["censored"] == 0
+    assert s["outside"] == s["boundary"] == s["visible_inside"] == 0
+
+
+def test_moving_control_and_partial_windows():
+    samples = _input(0, 12)
+    s = study.score(samples, [(START + 38080, "P")])
+    assert s["control_overlap"] == s["control_missing"] == s["outside"] == 12
+    assert s["censored"] == 1 and s["timeout_compatible"] == 0
+    assert s["inside"] == 0
+
+
+def test_short_burst_can_also_have_95_missing():
+    data = [
+        (START + 10 * min(i, 96) + 340 * max(i - 96, 0), 0 < i < 96) for i in range(480)
+    ]
+    r = study.score(data, [])
+    assert r["longest"] == 95 and r["timeout_compatible"] == 0 and r["censored"] == 0
+
+
+@pytest.mark.parametrize(
+    "marks",
+    [
+        [(START, "P"), (START, "F")],
+        [(START, "F"), (START, "P")],
+        [(START // 1000, "D")],
+        [(START - 36000, "F")],
+        [(START + 170000, "P")],
+    ],
+)
+def test_inconsistent_or_tied_times_rejected(marks):
+    with pytest.raises(ValueError):
+        study.score(_input(), marks)

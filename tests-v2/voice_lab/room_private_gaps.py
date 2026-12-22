@@ -12,13 +12,15 @@ from room_energy_read import _require
 
 
 def _spans(events):
-    """Maximal potential exclusions, not knowledge of the hidden grant.
+    """Estimated exclusions under the hypothesis of unambiguous commands.
 
     P is publication of COMMAND, D is a new primary detection and F a
     follow-up delivery. Not every published command opens a window. In
     particular the source may be ambiguous. A hidden follow-up may run
     past the window, or close before the journal records its publication.
-    This model deliberately leaves any such discrepancy visible.
+    D consumes the previous window even if the detection is later
+    rejected. A new P replaces it. The model only expands nonempty
+    intervals and never infers a grant from overlap.
     """
     _require(type(events) is list and len(events) <= 1024)
     result = []
@@ -29,7 +31,7 @@ def _spans(events):
         stamp, marker = item
         _require(
             type(stamp) is int
-            and last <= stamp < 2**63 - 30000
+            and last < stamp < 2**63 - 30000
             and stamp > 0
             and type(marker) is str
             and marker in ("P", "D", "F")
@@ -51,7 +53,10 @@ def score(samples, events):
     Timestamps are epoch milliseconds measured on the same host. A
     private observation may remain queryable for two seconds from its
     last frame bound. Estimate a one-frame offset at 16 kHz, 1280 samples.
-    Keep a separate ±400 ms band for frame phase, the getter and delivery.
+    Apply a 400 ms band to each nonempty half-open interval for frame
+    phase, getter and delivery. Opening included and closing excluded.
+    The caller must check coverage of the journal and its clock against
+    the sampler. Here we also reject ties and unrelated event times.
     The negative control projects the same windows 40 seconds earlier,
     on all eligible observations. This is descriptive, not an independent
     experiment. Runs use consecutive scheduled samples, not inferred frames.
@@ -70,6 +75,7 @@ def score(samples, events):
         )
         last = stamp
     _require(130000 <= last - samples[0][0] <= 168000)
+    _require(all(samples[0][0] - 35000 <= t <= last + 2000 for t, _ in events))
 
     def model(t, slack=0):
         return any(lo - slack <= t < hi + slack for lo, hi in spans)
@@ -84,7 +90,8 @@ def score(samples, events):
             "visible_inside",
             "runs",
             "longest",
-            "full_length",
+            "timeout_compatible",
+            "censored",
             "control_n",
             "control_missing",
             "control_predicted",
@@ -106,10 +113,21 @@ def score(samples, events):
             stats["control_missing"] += m
             stats["control_predicted"] += model(t + 40000)
             stats["control_overlap"] += m and model(t + 40000)
+    index = 0
     for absent, group in groupby(samples, key=lambda x: x[1]):
+        size = sum(1 for _ in group)
         if absent:
-            size = sum(1 for _ in group)
             stats["runs"] += 1
             stats["longest"] = max(stats["longest"], size)
-            stats["full_length"] += size in (95, 96)
+            stop = index + size
+            if index == 0 or stop == len(samples):
+                stats["censored"] += 1
+            else:
+                # The absence began after the preceding visible poll,
+                # and stopped before or at the next one. The sampled
+                # run alone cannot prove continuity or its cause.
+                lower = samples[stop - 1][0] - samples[index][0]
+                upper = samples[stop][0] - samples[index - 1][0]
+                stats["timeout_compatible"] += lower < 28080 < upper
+        index += size
     return stats
