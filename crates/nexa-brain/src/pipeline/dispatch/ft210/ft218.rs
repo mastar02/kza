@@ -236,7 +236,7 @@ async fn canonical_switches_keep_the_grant_separate_from_the_route() -> Result<(
                     let r = trial(label, op, pair, source, policy, private, Context::Clear).await?;
                     assert!(!r.model);
                     if policy == NoGrant {
-                        assert!(!r.allowed);
+                        assert!(r.direct && !r.allowed);
                     } else {
                         assert!(r.direct && r.allowed);
                     }
@@ -429,6 +429,12 @@ async fn a_separately_exclaimed_switch_with_a_shadow_must_not_go_to_chat() -> Re
                 .await?;
                 if result.model {
                     escaped.push((label, policy, private));
+                } else {
+                    assert!(!result.admitted && !result.direct && !result.allowed);
+                    assert_eq!(
+                        result.reason.as_deref(),
+                        Some("unverified_exclaimed_switch")
+                    );
                 }
             }
         }

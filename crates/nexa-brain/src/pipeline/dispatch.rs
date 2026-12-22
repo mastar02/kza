@@ -1543,6 +1543,9 @@ impl Brain {
             Some("unverified_light_courtesy")
         } else if admitted
             && notice.is_none()
+            // A verified request for an explicit room is answered locally
+            // below, before the model window can be considered.
+            && !room_prompt
             && matches!(routed.route, Route::SlowLlm)
             && super::split_light::exclaimed_switch(&routed.decision.normalized_text, room)
                 .is_some()
