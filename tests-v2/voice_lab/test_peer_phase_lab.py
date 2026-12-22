@@ -146,3 +146,46 @@ def test_before_mixed_only_matching_soft_parent_preserves_inventory(monkeypatch,
         else:
             with pytest.raises(Invalid, match="^hf6_raw$"):
                 study._source()
+
+
+@pytest.mark.parametrize(
+    "name,ref",
+    (
+        ("paired/incomplete/coverage/tests", history.AM1),
+        ("arbiter/tests", history.HF160),
+        (history.CLOSING, history.HF160),
+        (history.TRIGGER, history.HF160),
+        ("arbiter", "d4f916d7"),
+        ("runtime", "d4f916d7"),
+        ("runtime", "1553dd2a"),
+    ),
+)
+def test_optional_test_ancestors_must_be_directories(
+    tmp_path, am1_tree, monkeypatch, name, ref
+):
+    # Restore a revision where this ancestor can be absent. In particular,
+    # neither early runtime has a mandatory child that would mask the error.
+    if ref != history.AM1:
+        overlay = next(o for r, o, _ in history._references() if r == ref)
+        history._view(monkeypatch, overlay)
+    expected = study._source()["hf6"]
+    if ref in history.GIT_INVENTORIES:
+        assert history._full_signature(expected) == history.GIT_INVENTORIES[ref]
+    path = tmp_path / history._key(name)
+    saved = path.rename(tmp_path / "saved")
+    assert study._source()["hf6"] == expected
+    path.mkdir()
+    (path / "unrelated.rs").touch()
+    assert study._source()["hf6"] == expected
+    unrelated = path.rename(tmp_path / "unrelated")
+    regular = tmp_path / "regular"
+    regular.touch()
+    for target in (saved, unrelated, tmp_path / "absent", regular):
+        path.symlink_to(target, target_is_directory=target != regular)
+        with pytest.raises(Invalid, match="^hf6_raw$"):
+            study._source()
+        path.unlink()
+    path.write_bytes(b"not a directory")
+    assert path.is_file()
+    with pytest.raises(Invalid, match="^hf6_raw$"):
+        study._source()
