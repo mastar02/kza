@@ -118,6 +118,16 @@ def test_same_score_change_twice_vetoes_transparency_only(field):
         assert comparison["text_changed"] == comparison["abstention_changed"] == 0
 
 
+def test_abstention_counts_are_directional():
+    pcm, payloads = _batch()
+    for row in payloads[500, "reverse"]["rows"][:2]:
+        row["text"] = ""
+    cell = lab.report(pcm, payloads)["widths"]["500"]
+    for pair in (cell["stability"], cell["vs_full"]["reverse"]):
+        assert pair["to_abstention"] == 2 and pair["from_abstention"] == 0
+    assert cell["vs_full"]["forward"]["abstention_changed"] == 0
+
+
 def test_exact_text_is_not_word_equality_and_empty_swaps_do_not_cancel():
     pcm, payloads = _batch()
     for width in (3000, 500):
