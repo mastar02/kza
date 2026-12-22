@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal
@@ -307,14 +307,15 @@ class ReviewWhisper:
             # valid session returned after the loader deadline stays warm.
             if not probe.ready:
                 budget.retry_at = time.monotonic() + _ASSET_RETRY_S
-            late = time.monotonic() >= deadline
+            late = time.monotonic() >= deadline or (timer is not None and timer.expired())
             reason = "late" if late else "unavailable"
-            logger.warning(
-                "Private review auxiliary model preparation failed reason=%s reader=%s", reason, budget.reader
-            )
-            if late or (timer is not None and timer.expired()):
-                return False, ProbeStage.LATE
-            return False, ProbeStage.UNAVAILABLE
+            with suppress(Exception):
+                logger.warning(
+                    "Private review auxiliary model preparation failed reason=%s reader=%s",
+                    reason,
+                    budget.reader,
+                )
+            return False, ProbeStage.LATE if late else ProbeStage.UNAVAILABLE
         return False, ProbeStage.NONE
 
     def _check_active(self, work: _Operation, replay: ReplayRequest | None) -> None:

@@ -78,14 +78,34 @@ def test_failed_flush_does_not_mix_future_windows(monkeypatch):
     tally = server._ProbeTally()
     args = build()
     for _ in range(31):
-        tally.record(*args, spanish=False)
+        tally.record(*args, spanish=True)
 
     def fail(*_):
         raise OSError
 
     monkeypatch.setattr(server.logger, "info", fail)
-    with pytest.raises(OSError):
-        tally.record(*args, spanish=False)
-    assert not tally._literal and not tally._spanish
+    tally.record(*args, spanish=False)
+    assert not tally._literal and tally._spanish == {"rejected": 31}
     tally.record(*args, spanish=False)
     assert tally._literal == {"measured": 1}
+
+
+def test_failed_literal_log_cannot_skip_second_reader(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=server.__name__)
+    tally = server._ProbeTally()
+    args = build()
+    for _ in range(31):
+        tally.record(*args, spanish=True)
+    log = server.logger.info
+
+    def fail_literal(message, reader, *rest):
+        if reader == "literal":
+            raise OSError
+        log(message, reader, *rest)
+
+    monkeypatch.setattr(server.logger, "info", fail_literal)
+    tally.record(*args, spanish=True)
+    assert caplog.messages == [
+        "ml_review_probes reader=spanish n=32 skipped=0 late=0 unavailable=0 rejected=32 measured=0"
+    ]
+    assert not tally._literal and not tally._spanish

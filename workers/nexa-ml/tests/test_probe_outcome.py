@@ -175,7 +175,7 @@ async def test_neither_pending_nor_revoked_stages_can_be_consumed(lane, clock, a
 @pytest.mark.parametrize(
     "phase,warm", [("literal", False), ("literal", True), ("prepare", False), ("compare", True)]
 )
-async def test_async_timeout_is_late_and_busy_lane_never_queues_a_sibling(lane, clock, phase, warm):
+async def test_async_timeout_is_late_and_busy_lane_never_queues_a_sibling(lane, clock, phase, warm, caplog):
     worker, events = lane
     events.reader.ready = warm
     loop = asyncio.get_running_loop()
@@ -195,6 +195,10 @@ async def test_async_timeout_is_late_and_busy_lane_never_queues_a_sibling(lane, 
         await asyncio.wait_for(task, GATE_TIMEOUT_S / 2)
         assert q.status == "ok" and worker._permit.locked() and events.order[-1] == phase
         assert stages(q) == (("late", "unavailable") if phase == "literal" else ("finished", "late"))
+        if phase == "prepare":
+            assert caplog.messages == [
+                "Private review auxiliary model preparation failed reason=late reader=spanish"
+            ]
         assert q.spanish_pair is None
     finally:
         release.set()
@@ -204,7 +208,7 @@ async def test_async_timeout_is_late_and_busy_lane_never_queues_a_sibling(lane, 
 
 
 @pytest.mark.parametrize("phase", ["prepare", "compare"])
-async def test_native_timeout_error_before_the_budget_is_unavailable(lane, clock, phase):
+async def test_native_timeout_error_before_the_budget_is_unavailable(lane, clock, phase, caplog):
     worker, events = lane
 
     def fail():
@@ -215,6 +219,30 @@ async def test_native_timeout_error_before_the_budget_is_unavailable(lane, clock
     await lab.native.transcribe(worker, lab.signal(), q)
     assert stages(q) == ("finished", "unavailable")
     assert events.order.count(phase) == 1
+    if phase == "prepare":
+        assert caplog.messages == [
+            "Private review auxiliary model preparation failed reason=unavailable reader=spanish"
+        ]
+
+
+@pytest.mark.parametrize("phase", ["load_literal", "prepare"])
+async def test_failed_auxiliary_warning_cannot_discard_ordinary_read(lane, clock, monkeypatch, phase):
+    worker, events = lane
+
+    def fail(*_):
+        raise OSError
+
+    events.hooks[phase] = fail
+    monkeypatch.setattr(review.logger, "warning", fail)
+    q = lab.grant()
+    await lab.native.transcribe(worker, lab.signal(), q)
+    assert q.status == "ok" and q.result == lab.native.BASE and q.rates == lab.native.RATES
+    if phase == "prepare":
+        assert stages(q) == ("finished", "unavailable")
+        assert q.literal == lab.LITERAL and q.spanish_pair is None
+    else:
+        assert stages(q) == ("unavailable", "finished")
+        assert q.literal is None and q.spanish_pair == lab.PAIR
 
 
 @pytest.mark.parametrize("length", [5119, 5120, 64000, 64001, 112000, 112001])

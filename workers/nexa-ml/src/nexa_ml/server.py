@@ -318,11 +318,14 @@ class _ProbeTally:
         if counts.total() == 32:
             values = tuple(counts[k] for k in ("skipped", "late", "unavailable", "rejected", "measured"))
             counts.clear()
-            logger.info(
-                "ml_review_probes reader=%s n=32 skipped=%d late=%d unavailable=%d rejected=%d measured=%d",
-                reader,
-                *values,
-            )
+            # A failed flush must not skip the sibling's observation.
+            with contextlib.suppress(Exception):
+                logger.info(
+                    "ml_review_probes reader=%s n=32 skipped=%d late=%d "
+                    "unavailable=%d rejected=%d measured=%d",
+                    reader,
+                    *values,
+                )
 
     def record(
         self,
