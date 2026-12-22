@@ -1,11 +1,14 @@
 """WK300-V. Synthetic frame boundaries, causal arguments and WN5-E padding."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 import closing_vector as cv
 from experiment import Invalid
 import wake_complete_window as window
+import wake_contrast
 
 FRAME = 1280
 STEP = FRAME * 2
@@ -104,6 +107,10 @@ def test_invalid_pcm_including_incomplete_final_frame(raw):
         np.zeros((48, 96), np.float32),
         np.zeros((49, 95), np.float32),
         np.zeros((49, 96), np.float64),
+        np.zeros((49, 96), np.int32),
+        np.zeros(49 * 96, np.float32),
+        np.zeros((49, 96, 1), np.float32),
+        np.ma.array(np.zeros((49, 96), np.float32)),
         np.full((49, 96), np.inf, np.float32),
         np.full((49, 96), np.nan, np.float32),
     ],
@@ -155,3 +162,97 @@ def test_training_no_closing_frame(raw):
 def test_training_reuses_fit_limits(raw):
     with pytest.raises(Invalid, match="^wn5e_pcm$"):
         cv.training(_never, Vad(), raw)
+
+
+@pytest.mark.parametrize("close", [None, 5])
+def test_pcm_contract_precedes_abstention(close):
+    with pytest.raises(Invalid, match="^wk300v_pcm$"):
+        cv.vector(_never, bytes(5 * STEP + 2), close)
+
+
+def test_short_close_still_requires_its_entire_frame():
+    assert cv.vector(_never, bytes(5 * STEP), 5) is None
+    with pytest.raises(Invalid, match="^wk300v_close$"):
+        cv.vector(_never, bytes(5 * STEP), 6)
+
+
+def test_nonfinite_discarded_embedding_invalidates_history():
+    history = np.zeros((49, 96), np.float32)
+    history[0, -1] = -np.inf
+    with pytest.raises(Invalid, match="^wk300v_history$"):
+        cv.vector(lambda _: history, bytes(49 * STEP), 49)
+
+
+def _return_window(monkeypatch, result):
+    def fake(session, raw, *, fit):
+        assert fit is True
+        return result
+
+    monkeypatch.setattr(window, "window", fake)
+
+
+@pytest.mark.parametrize(
+    "result",
+    [None, (), ({"close": None},), (None, None), ([], None), ({}, None)],
+)
+def test_missing_or_malformed_trace_is_not_an_abstention(monkeypatch, result):
+    _return_window(monkeypatch, result)
+    with pytest.raises(Invalid, match="^wk300v_trace$"):
+        cv.training(_never, None, bytes(5 * STEP))
+
+
+@pytest.mark.parametrize("index", [None, *range(11)])
+def test_distinguish_observed_short_close_from_no_close(monkeypatch, index):
+    # Real WN5-E currently needs at least 15 frames. Isolate the adapter contract.
+    _return_window(monkeypatch, ({"close": index}, None))
+    observed = None if index is None else index + 1
+    assert cv.training(_never, None, bytes(5 * STEP)) == (observed, None)
+
+
+@pytest.mark.parametrize("index", [-1, 37, True, 12.0, np.int64(12)])
+def test_invalid_zero_based_fit_index(monkeypatch, index):
+    # Four full frames plus one sample round to five, then 32 fit frames.
+    _return_window(monkeypatch, ({"close": index}, None))
+    with pytest.raises(Invalid, match="^wk300v_close$"):
+        cv.training(_never, None, _ramp(4 * FRAME + 1))
+
+
+@pytest.mark.parametrize("index", [11, 36])
+def test_first_usable_and_last_padded_fit_frame(monkeypatch, index):
+    _return_window(monkeypatch, ({"close": index}, None))
+    raw = _ramp(4 * FRAME + 1)
+    stream = Stream()
+    close, result = cv.training(stream, None, raw)
+    assert close == index + 1
+    assert result.shape == (384,)
+    assert len(stream.calls) == 1
+    expected = raw.ljust(close * STEP, b"\0")
+    reference = np.frombuffer(expected, "<i2").astype(np.float32) / 32768.0
+    np.testing.assert_array_equal(stream.calls[0], reference)
+
+
+def test_real_stream_restarts_history_per_vector(monkeypatch):
+    # Keep Stream's framing and state lifecycle. Replace only its two ONNX sessions.
+    histories = []
+
+    def mel(_, feed):
+        return [np.full((8, 32), feed["input"][0, -1], np.float32)]
+
+    def embed(_, feed):
+        history = feed["input_1"].reshape(76, 32)
+        histories.append(history.copy())
+        return [np.full(96, history.mean(), np.float32)]
+
+    sessions = {"melspectrogram.onnx": mel, "embedding_model.onnx": embed}
+    monkeypatch.setattr(
+        wake_contrast, "session", lambda name: SimpleNamespace(run=sessions[name])
+    )
+    stream = wake_contrast.Stream({name: name for name in sessions})
+    first = cv.vector(stream, bytes(15 * STEP), 12)
+    different = cv.vector(stream, _ramp(13 * FRAME), 13)
+    again = cv.vector(stream, bytes(12 * STEP), 12)
+    assert len(histories) == 12 + 13 + 12
+    for start in (0, 12, 25):
+        assert (histories[start][:-8] == 1).all()
+    assert not np.array_equal(first, different)
+    np.testing.assert_array_equal(again, first)

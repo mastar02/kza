@@ -42,9 +42,14 @@ def training(stream, session, raw: bytes) -> tuple[int | None, np.ndarray | None
     """Use WN5-E's first close even if its later guard rejects the clip.
 
     Only WN5-E scans the guard. Its decision, clip and later samples are
-    irrelevant to the vector. The returned frame is one-based as in BA1.
+    irrelevant to the vector. Return (None, None) when no close was observed.
+    A close before frame 12 still returns (close, None), with close one-based
+    as in BA1. An absent trace or missing close field is invalid.
     """
-    trace, _ = wn5.window(session, raw, fit=True)
+    result = wn5.window(session, raw, fit=True)
+    require(type(result) is tuple and len(result) == 2, "wk300v_trace")
+    trace, _ = result
+    require(type(trace) is dict and "close" in trace, "wk300v_trace")
     index = trace["close"]
     if index is None:
         return None, None
