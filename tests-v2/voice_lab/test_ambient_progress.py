@@ -266,6 +266,11 @@ def test_public_pre_overrun_needs_a_new_baseline_and_guarded_count():
     next_block = _row(1500, unknown=1)
     # A delayed call could have crossed the first boundary after PRE=749.
     _rejected(first, next_block, 749, 1600)
+    _rejected(first, first.copy(), 749, 800)
+    assert delta(first, first.copy(), 750, 800) is None
+    assert delta(first, next_block, 750, 1600) == dict(
+        _row(), open_before=0, open_after=0
+    )
     # A separate fresh bracket that already fits the block can start anew.
     assert delta(first.copy(), next_block, 790, 1600)["measured_frames"] == 750
     _rejected(first, first, 0, 800)
@@ -302,3 +307,77 @@ def test_bad_endpoint_cannot_hide_in_a_balanced_difference():
     _rejected(invalid, valid)
     # Only the right block claims two pending openings.
     _rejected(_row(unknown=1), _row(1500, unknown=1, opened=2))
+
+
+@pytest.mark.parametrize("ongoing", [1, 141])
+def test_startup_unknown_cannot_supply_an_unseen_segment_a_block_later(ongoing):
+    # Both endpoints pass the wire budget. The first predecessor is always
+    # unknown. That opportunity predates the left edge by at least 749 frames.
+    left = _row(unknown=1, opened=1, too_short=1, ongoing=8)
+    right = _plus(left, _row(ongoing=ongoing))
+    assert delta(right, right.copy(), 5000, 5012) is None
+    _rejected(left, right, 5000, 5800)
+
+
+@pytest.mark.parametrize(
+    "ongoing,terminal",
+    [(7, "too_short"), (16, "published"), (16, "unsent")],
+)
+def test_hidden_close_adds_ongoing_but_never_a_terminal(ongoing, terminal):
+    # A later unknown can hide a start. Only a witnessed opening can
+    # contribute a counted terminal, even when the last frame is observed.
+    left = _row(unknown=2, ongoing=ongoing)
+    observed = _row(ongoing=1)
+    assert delta(left, _plus(left, observed), 5000, 5800) == dict(
+        observed, open_before=0, open_after=0
+    )
+    _rejected(left, _plus(left, observed | {terminal: 1}))
+    # Adding an unrelated opening makes the cumulative totals balance but
+    # cannot give a new closure the earlier hidden segment's frames.
+    forged = _plus(left, _row(opened=1, ongoing=1, **{terminal: 1}))
+    assert delta(forged, forged.copy(), 5000, 5012) is None
+    _rejected(left, forged)
+
+
+def test_many_hidden_starts_can_produce_750_ongoing_in_the_total():
+    # Five starts behind gaps each add 125 ongoing, including an uncounted
+    # unsent closure. The last, witnessed start adds 125 and stays open.
+    # The first hidden segment already contributed five before the edge.
+    left = _row(unknown=2, ongoing=5)
+    right = _row(1500, unknown=6, opened=1, ongoing=750)
+    step = _row(unknown=4, opened=1, ongoing=745)
+    assert delta(left, right, 5000, 5800) == dict(step, open_before=0, open_after=1)
+
+
+def test_gap_censors_at_once_then_a_later_pending_opening_can_close_unsent():
+    # One gap between measured observations, then an uninterrupted next
+    # block. The first unresolved opening never receives a terminal twice.
+    first = _row(unknown=1, opened=1)
+    gap = _row(unknown=1, censored=1)
+    second = _plus(first, gap)
+    assert delta(first, second, 5000, 5800) == dict(gap, open_before=1, open_after=0)
+    opening = _row(opened=1, ongoing=16)
+    third = _plus(second, opening)
+    assert delta(second, third, 5790, 6550) == dict(
+        opening, open_before=0, open_after=1
+    )
+    terminal = _row(ongoing=1, unsent=1)
+    fourth = _plus(third, terminal)
+    assert delta(third, fourth, 6540, 7300) == dict(
+        terminal, open_before=1, open_after=0
+    )
+
+
+def test_missing_initial_unknown_cannot_explain_later_ongoing():
+    missing = _row(opened=1, too_short=1, ongoing=8)
+    _rejected(missing, _plus(missing, _row(ongoing=141)))
+
+
+@pytest.mark.parametrize("start", [dict(unknown=1), dict(opened=1, published=1)])
+def test_one_new_start_can_supply_exactly_149_ongoing_without_carry(start):
+    left = _row(unknown=1)
+    step = _row(ongoing=149, **start)
+    assert delta(left, _plus(left, step), 5000, 5800) == dict(
+        step, open_before=0, open_after=0
+    )
+    _rejected(left, _plus(left, _row(ongoing=150, **start)))
