@@ -163,6 +163,7 @@ impl Fixture {
             ..Default::default()
         };
         match case {
+            "sealed" => reply.no_speech_prob = 0.8,
             "invalid_capture" => clip.speech_ratio = 1.01,
             "invalid_scores" => reply.avg_logprob = f32::NAN,
             "empty" => reply.text.clear(),
@@ -180,6 +181,20 @@ impl Fixture {
         }
         *self.reply.lock().await = reply;
         self.tx.send(Ok(clip)).await?;
+        if case == "sealed" {
+            // Wait for the single-slot input to drain. If a worker is
+            // started in error the next receipt, or final drain, catches it.
+            drop(tokio::time::timeout(Duration::from_secs(2), self.tx.reserve()).await??);
+            assert!(matches!(
+                self.calls.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            assert!(matches!(
+                self.logs.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            return Ok(());
+        }
         let line = receive(&mut self.logs).await?;
         assert!(!line.contains(CANARY));
         let event: Value = serde_json::from_str(&line)?;
@@ -289,18 +304,53 @@ async fn exercise(evaluation: bool) -> Result {
         logs,
         calls,
     };
-    if !evaluation {
-        // Evaluation without a consent window never enqueues the capture.
+    let request = v1::SetCommandReviewRequest {
+        actor: Some(operator()),
+        expected_revision: prior.revision.clone(),
+        enabled: Some(true),
+        consent_confirmed: true,
+        conversation_consent_confirmed: true,
+    };
+    for (attempt, code) in [
+        (
+            v1::SetCommandReviewRequest {
+                actor: Some(actor(Role::Operator, &[Permission::AdminManage])),
+                ..request.clone()
+            },
+            tonic::Code::PermissionDenied,
+        ),
+        (
+            v1::SetCommandReviewRequest {
+                consent_confirmed: false,
+                ..request.clone()
+            },
+            tonic::Code::FailedPrecondition,
+        ),
+        (
+            v1::SetCommandReviewRequest {
+                expected_revision: String::new(),
+                ..request.clone()
+            },
+            tonic::Code::Aborted,
+        ),
+    ] {
+        assert_eq!(
+            control
+                .set_command_review(Request::new(attempt))
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+        counters(&control, &prior, 0, 0).await?;
+    }
+    if evaluation {
+        f.check("sealed", "", None).await?;
+    } else {
         f.filtered_noise(&control, &prior, dir.path()).await?;
     }
     let active = control
-        .set_command_review(Request::new(v1::SetCommandReviewRequest {
-            actor: Some(operator()),
-            expected_revision: prior.revision,
-            enabled: Some(true),
-            consent_confirmed: true,
-            conversation_consent_confirmed: true,
-        }))
+        .set_command_review(Request::new(request))
         .await?
         .into_inner();
     assert!(active.private_mode && active.enabled && !active.persistence_failed);
@@ -316,6 +366,18 @@ async fn exercise(evaluation: bool) -> Result {
     counters(&control, &active, 3, 1).await?;
     f.check("pause", "paused", None).await?;
     counters(&control, &active, 3, 1).await?;
+    f.probe.paused.store(false, Relaxed);
+    let guests = control
+        .set_command_review(Request::new(v1::SetCommandReviewRequest {
+            actor: Some(operator()),
+            enabled: Some(false),
+            ..Default::default()
+        }))
+        .await?
+        .into_inner();
+    assert!(guests.private_mode && !guests.enabled);
+    f.check("sealed", "", None).await?;
+    counters(&control, &guests, 0, 0).await?;
     let health = control
         .get_health(Request::new(v1::Empty {}))
         .await?

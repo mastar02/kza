@@ -235,6 +235,14 @@ mod tests {
             (0., true, 0_f32.next_down(), 0., false),
             (0., true, 1_f32.next_up(), 0., false),
             (0., true, 1., f32::NAN, false),
+            (0., true, 1., f32::INFINITY, false),
+            (0., true, 1., f32::NEG_INFINITY, false),
+            (0., true, f32::NAN, 0., false),
+            (0., true, f32::INFINITY, 0., false),
+            (0., true, f32::NEG_INFINITY, 0., false),
+            (f32::NAN, false, 0., 0., false),
+            (f32::INFINITY, false, 0., 0., false),
+            (f32::NEG_INFINITY, false, 0., 0., false),
         ] {
             let u = AudioUtterance {
                 speech_ratio,
