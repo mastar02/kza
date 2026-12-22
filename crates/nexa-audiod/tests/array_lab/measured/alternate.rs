@@ -115,6 +115,11 @@ impl Streams {
 }
 
 pub(crate) trait Observer: Sync {
+    #[cfg(feature = "voice-lab")]
+    fn admission(&self) -> bool {
+        false
+    }
+
     fn publication(&self, u: &AudioUtterance, event: &mut Value, detected: u64);
 }
 
@@ -160,7 +165,28 @@ pub(crate) async fn run(
     vad: impl VadEngine,
     wake: impl WakeEngine,
     traces: impl Write,
+    results: impl Write,
+) {
+    run_with(
+        plan,
+        sources,
+        vad,
+        wake,
+        traces,
+        results,
+        std::convert::identity,
+    )
+    .await;
+}
+
+pub(crate) async fn run_with<O: Observer>(
+    plan: &Plan,
+    sources: &[Vec<f32>],
+    vad: impl VadEngine,
+    wake: impl WakeEngine,
+    traces: impl Write,
     mut results: impl Write,
+    wrap: impl Fn(Streams) -> O,
 ) {
     let mut cache = Cache::new(vad, wake, None, traces);
     assert_eq!(sources.len(), plan.samples.len());
@@ -178,7 +204,8 @@ pub(crate) async fn run(
             by_role: inputs.each_ref().map(|v| v.pcm.clone()),
             rotation: t.rotation,
         };
-        emit(index, t, p, inputs, &streams, &mut results).await;
+        let observer = wrap(streams);
+        emit(index, t, p, inputs, &observer, &mut results).await;
     }
     cache.flush();
     results.flush().unwrap();
@@ -190,3 +217,7 @@ mod tests;
 
 #[path = "alternate/reserve.rs"]
 pub(crate) mod reserve;
+
+#[cfg(feature = "voice-lab")]
+#[path = "alternate/admission.rs"]
+pub(crate) mod admission;

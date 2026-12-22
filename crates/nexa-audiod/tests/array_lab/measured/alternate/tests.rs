@@ -354,3 +354,99 @@ fn validate_full_plan_limits_and_unique_source_ids_without_running_trials() {
     plan.samples[191] = sample(0);
     assert!(std::panic::catch_unwind(|| validate(&plan)).is_err());
 }
+
+#[cfg(feature = "voice-lab")]
+mod admission_contract {
+    use super::*;
+
+    // Independent cold runs. Removing exactly one receipt per actual
+    // publication must recover every AR226 field, including the peer hashes.
+    async fn compare(plan: &Plan, sources: &[Vec<f32>], at: Option<usize>) -> Vec<Value> {
+        validate(plan);
+        let wake = || Wake {
+            at,
+            ..Wake::default()
+        };
+        let (mut traces, mut original) = (vec![], vec![]);
+        run(plan, sources, Vad, wake(), &mut traces, &mut original).await;
+        let (mut again, mut enriched) = (vec![], vec![]);
+        run_with(
+            plan,
+            sources,
+            Vad,
+            wake(),
+            &mut again,
+            &mut enriched,
+            admission::WithReceipt,
+        )
+        .await;
+        assert!(traces == again);
+        let mut measured = rows(&enriched);
+        let mut receipts = vec![];
+        for row in &mut measured {
+            for event in row["observed"]["publications"].as_array_mut().unwrap() {
+                let r = event.as_object_mut().unwrap().remove("receipt").unwrap();
+                assert_eq!(r.as_object().unwrap().len(), 4);
+                assert_eq!(r["kind"], 1);
+                assert_eq!(
+                    (r["score"].as_f64().unwrap() as f32).to_bits(),
+                    0.9_f32.to_bits()
+                );
+                assert!((0.0..=1.0).contains(&r["rms"].as_f64().unwrap()));
+                receipts.push(r);
+            }
+        }
+        assert_eq!(measured, rows(&original));
+        receipts
+    }
+
+    #[tokio::test]
+    async fn only_winners_receive_a_receipt_across_profiles_and_orders() {
+        let (mut plan, sources) = fixture();
+        let receipts = compare(&plan, &sources, Some(45)).await;
+        assert_eq!(receipts.len(), plan.trials.len());
+        assert!(receipts.iter().all(|r| r["command_tail"] == "quiet"));
+        // The first clear winner publishes [27, 66), but its decision RMS
+        // starts at W-15 (30), independently of the extra prefix.
+        let clear = synthesize(
+            &plan.samples[0],
+            &sources[0],
+            &plan.profiles["clear"],
+            0,
+            plan.trials[0].seed,
+        );
+        let expected = frame_rms(&clear.pcm[30 * F..66 * F]);
+        assert_ne!(
+            expected.to_bits(),
+            frame_rms(&clear.pcm[27 * F..66 * F]).to_bits()
+        );
+        assert_eq!(
+            (receipts[0]["rms"].as_f64().unwrap() as f32).to_bits(),
+            expected.to_bits()
+        );
+        plan.trials.truncate(1);
+        assert!(compare(&plan, &sources, None).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tail_uses_only_the_original_winners_following_frames() {
+        let (mut plan, mut sources) = fixture();
+        plan.trials.truncate(1);
+        // The clear winner ends at frame 66 (exclusive). Two later votes
+        // veto. One vote at the end of the 24-frame window is inconclusive.
+        for (span, tail) in [(72..74, "continued"), (89..90, "unknown")] {
+            let mut with_votes = sources.clone();
+            with_votes[0][span.start * F..span.end * F].fill(0.0625);
+            let receipts = compare(&plan, &with_votes, Some(45)).await;
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0]["command_tail"], tail);
+        }
+
+        // A late trigger closes at 123 with only three observations left.
+        // The one-scalar input fence cannot complete its pending window.
+        sources[0][94 * F..115 * F].fill(0.0625);
+        let pending = compare(&plan, &sources, Some(103)).await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["command_tail"], "unknown");
+    }
+}
