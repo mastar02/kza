@@ -14,6 +14,7 @@ from hybrid_run import encode
 import profile_stage as stage
 import temporal_held as held
 import temporal_name as name
+import temporal_transfer_pairs as paired
 
 SIZES = dict(tune=348, guard=576, holdout=280, hf2=512, wn4=384)
 
@@ -386,12 +387,5 @@ def controls(groups):
     for k in sc2.SPLITS:
         row = groups[k]
         require(all(row[f] is flag for f, flag in sc2.BASE.items()), "wk233_sc")
-        if k == "hf2":
-            changes = row["summary"]["full"]["paired"]
-            expected = {
-                a: sc2.adapt_score._blockers(changes[a])
-                for a in sc2.adapt_score.CANDIDATES
-            }
-        else:
-            expected = {a: held.grid._blockers(k, row["groups"], a) for a in sc2.ARMS}
+        expected = paired.blockers(k, row, SIZES[k])
         require(row["blockers"] == expected, "wk233_sc")

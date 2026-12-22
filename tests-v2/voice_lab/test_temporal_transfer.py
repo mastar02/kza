@@ -1,6 +1,7 @@
 """WK233. Closed aggregates and invented windows. No speech models or device APIs."""
 
 from copy import deepcopy
+from functools import cache
 from itertools import product
 import json
 from types import SimpleNamespace
@@ -58,88 +59,113 @@ def _held(*, new=("direct",), baseline=(), single=False):
     return held._summarize(cases, rows)
 
 
-def _groups():
-    out = {}
-    for k, n in ev.SIZES.items():
-        if k == "wn4":
-            out[k] = _held()
-            continue
-        arms = ["p12", *ev.ARMS]
-        report = dict(
-            **ev.sc2.BASE,
-            results_sha256="e" * 64,
-        )
-        if k == "hf2":
-            nums = {"p12": 100, "adapt": 51, "union": 105, "intersection": 46}
-            report.update(
-                cases=n,
-                original_sha256="9" * 64,
-                manifest_sha256="3" * 64,
-                summary=dict(
-                    anchors=dict(
-                        decided=n - 1,
-                        no_anchor=1,
-                        short_tail=0,
-                        positive=0,
-                        negative=n - 1,
-                        zero=0,
-                    ),
-                    prefix=dict(n=n - 1),
-                    full=dict(
-                        arms={a: dict(timely_requests=v) for a, v in nums.items()},
-                        paired={
-                            a: dict(
-                                timely_requests=dict(lost=max(0, 100 - nums[a])),
-                                unsafe_advance=0,
-                                new_phonetic=0,
-                                new_mention=0,
-                                new_named_nonorder=0,
-                                new_timely_off=int(a == "union"),
-                            )
-                            for a in ev.sc2.adapt_score.CANDIDATES
-                        },
-                    ),
-                ),
-            )
-            arms = list(nums)
+def _hf2(gain, exposure, events=None):
+    score = ev.sc2.adapt_score
+    items = []
+    requests = off = controls = 0
+    for i, c in enumerate(score.bank.grid()):
+        if events:
+            a, b = events(i, c)
+        elif c.group != "request":
+            a, b = None, (38 if exposure and not controls else None)
+            controls += 1
+        elif c.intent == "off":
+            a, b = None, (38 if off < gain else None)
+            off += 1
         else:
-            metrics = {
-                a: dict(
-                    timely=22 + int(a == "union"),
-                    timely_gained=int(a == "union"),
-                    timely_lost=0,
-                    any_added=0,
-                    premature_added=0,
-                    late_added=0,
-                )
-                for a in arms
-            }
-            window = dict(decisions=n - 1, no_anchor=1, short_tail=0)
-            report.update(
-                groups=dict(
-                    all=dict(n=n, window=window, **metrics),
-                    requests=metrics,
-                    off=dict(n=30, **deepcopy(metrics)),
-                    unnamed=deepcopy(metrics),
-                    named_nonorders=deepcopy(metrics),
-                ),
-                profiles={},
-                bank=dict(cases=n),
-            )
-        report["blockers"] = {
-            a: ev.sc2.adapt_score._blockers(report["summary"]["full"]["paired"][a])
-            if k == "hf2"
-            else ev.adapt_grid._blockers(k, report["groups"], a)
-            for a in arms[1:]
+            a, b = (37 if requests < 100 else None), (38 if requests < 46 else None)
+            requests += 1
+        decision = b if b else 38 if i < 511 else None
+        onset = 33 * 1280
+        item = dict(
+            group=c.group,
+            intent=c.intent,
+            onset=onset,
+            end=43 * 1280,
+            name_onset=None if c.group == "phonetic" else onset,
+            name_end=None,
+            decision=decision,
+            anchor=decision - 15 if decision else None,
+            status="positive" if b else "negative" if decision else "no_anchor",
+        )
+        item["decision_timing"] = score.hf2._event(item, decision)["timing"]
+        item["full"] = score._arms(item, a, b)
+        item["prefix"] = (
+            score._arms(item, a if a and a <= decision else None, b)
+            if decision
+            else None
+        )
+        items.append(item)
+
+    def by(field):
+        return {
+            label: score._slice([x for x in items if x[field] == label])
+            for label in {x[field] for x in items}
         }
-        out[k] = report
-    return out
+
+    summary = score._slice(items)
+    return dict(
+        **ev.sc2.BASE,
+        cases=len(items),
+        results_sha256="e" * 64,
+        original_sha256="9" * 64,
+        manifest_sha256="3" * 64,
+        summary=summary,
+        by_group=by("group"),
+        by_intent=by("intent"),
+        blockers={a: score._blockers(v) for a, v in summary["full"]["paired"].items()},
+    )
+
+
+def _grid(split, exposure):
+    grid = ev.adapt_grid
+    profiles = grid.PROFILES[:2] if split == "tune" else grid.PROFILES
+    cases, rows = {}, {}
+    for voice in range(len(grid.corpus.VOICES[split])):
+        for i, (text, label) in enumerate(grid.corpus.phrases(split)):
+            for j, profile in enumerate(profiles):
+                k = f"{split}-{voice}-{i:03}-{j}"
+                cases[k] = dict(
+                    id=k,
+                    text=text,
+                    expected=label,
+                    request=label != "none",
+                    named=grid.measure.words(text)[:1] == ["nexa"],
+                    split=split,
+                    onset=26 * 1280,
+                    end=35 * 1280,
+                    sha256="f" * 64,
+                    profile=profile,
+                )
+    for k in cases:
+        row = dict(anchor=15, decision=30, margin=-1.0)
+        rows[k] = dict(p12=dict(first=None), window=row)
+    tail = next(reversed(cases))
+    rows[tail]["window"] = dict(anchor=None, decision=None, margin=None)
+    tags = [] if split == "guard" else ["off"]
+    if exposure:
+        tags.append("unnamed")
+    for tag in tags:
+        k = next(k for k, c in cases.items() if tag in grid._tags(c))
+        rows[k]["window"]["margin"] = 1.0
+    return grid._summarize(dict(split=split, cases=len(cases)), cases, rows)
+
+
+@cache
+def _fixture(gain, exposure):
+    return dict(
+        **{k: _grid(k, exposure) for k in ev.sc2.SPLITS if k != "hf2"},
+        hf2=_hf2(gain, exposure),
+        wn4=_held(),
+    )
+
+
+def _groups(gain=5, exposure=False):
+    return deepcopy(_fixture(gain, exposure))
 
 
 def _old(groups):
-    copy = deepcopy(groups)
-    del copy["wn4"]
-    return copy
+    return deepcopy({k: groups[k] for k in ev.sc2.SPLITS})
 
 
 @pytest.mark.parametrize(
@@ -187,15 +213,7 @@ def test_clock_requires_coverage_and_two_valid_observations(xs, n):
 
 
 def test_all_historical_vetoes_are_preserved_without_editing_the_input():
-    g = _groups()
-    g["hf2"]["summary"]["full"]["arms"]["union"]["timely_requests"] = 104
-    for k in ev.sc2.SPLITS:
-        if k == "hf2":
-            g[k]["summary"]["full"]["paired"]["union"]["new_phonetic"] = 1
-            g[k]["blockers"]["union"] = ["new_phonetic"]
-        else:
-            g[k]["groups"]["unnamed"]["union"]["any_added"] = 1
-            g[k]["blockers"]["union"] = ["new_unnamed"]
+    g = _groups(gain=4, exposure=True)
     g["wn4"] = _held(new=("negated",))
     before = deepcopy(g)
     verdict = ev._verdict(g)
@@ -205,11 +223,11 @@ def test_all_historical_vetoes_are_preserved_without_editing_the_input():
         "hf2": ["new_phonetic", "fewer_than_five_new"],
         "wn4": ["no_direct_gain"],
     }
-    assert verdict["adapted"]["hf2"] == [
-        "timely_lost",
-        "no_new_timely_off",
-        "fewer_than_five_new",
-    ]
+    for arm, reason in (
+        ("adapted", "new_phonetic"),
+        ("intersection", "no_new_timely_off"),
+    ):
+        assert verdict[arm]["hf2"] == ["timely_lost", reason, "fewer_than_five_new"]
     assert ev._verdict(_groups())["union"] == {}
 
 

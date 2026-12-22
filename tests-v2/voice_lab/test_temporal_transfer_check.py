@@ -232,6 +232,7 @@ def test_reverse_checks_the_entire_previous_order_before_refitting(
     [
         ("training", "training"),
         ("held", "held"),
+        ("hf_gain", "hf_pair"),
         ("veto", "veto"),
         ("clock", "clock"),
         ("reverse_only", "rebuild"),
@@ -258,6 +259,11 @@ def test_resealing_both_files_and_both_orders_does_not_certify_invalid_evidence(
                 evidence["training_sha256"] = sha(train.read_bytes())
             elif what == "held":
                 wn4["cases"] = 0
+            elif what == "hf_gain":
+                hf2 = evidence["groups"]["hf2"]
+                hf2["summary"]["full"]["arms"]["union"]["timely_requests"] -= 1
+                evidence["blockers"]["union"]["hf2"] = ["fewer_than_five_new"]
+                doc["union_discard"] = True
             elif what == "veto":
                 wn4["blockers"]["intersection"].clear()
                 del evidence["blockers"]["intersection"]["wn4"]
@@ -274,7 +280,7 @@ def test_resealing_both_files_and_both_orders_does_not_certify_invalid_evidence(
 
 @pytest.mark.parametrize("bank", transfer.sc2.SPLITS)
 def test_sc2_vetoes_cannot_be_removed_from_an_otherwise_intact_report(bank):
-    groups = _groups()
+    groups = _groups(exposure=True)
     check.controls(groups)
     arm = "adapt" if bank == "hf2" else "adapted"
     assert groups[bank]["blockers"][arm]
