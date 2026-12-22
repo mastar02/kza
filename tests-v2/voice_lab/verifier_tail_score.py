@@ -74,8 +74,10 @@ def _driver():
 def _open(root, pin, capture):
     raw = acq._stored(root / acq.OUT, pin)
     manifest = stage.record(raw[INDEX], "wt456_manifest")
-    times = manifest["times"]
+    times = manifest.get("times")
     require(type(times) is dict and times.keys() == set(acq.ORDERS), "wt456_times")
+    for order in acq.ORDERS:
+        identity.native(times[order], journey_run.CLOCK)
     cases, slots, bodies = acq._panel(root)
     require(
         tuple(cases) == tuple(slots)
@@ -99,8 +101,6 @@ def _open(root, pin, capture):
     require(encode(header) == raw[INDEX], "wt456_manifest")
     observed = {}
     for order, name in zip(acq.ORDERS, acq.NAMES, strict=True):
-        meta = times[order]
-        identity.native(meta, journey_run.CLOCK)
         observed[order] = acq._parse(raw[name], bodies[order])
     rows, totals = score.verify(cases, slots, observed)
     for order, batch in observed.items():
@@ -137,7 +137,14 @@ def run(root, pin, verify=None):
         cache = _stored(out, verify)
     before = _snapshot(root)
     capture, driver = _driver()
-    assets = acq.probe.acquisition.native_assets(root)
+    # The native files live outside both receipt snapshots. Check their
+    # contents against the same inventory before and after scoring.
+    acquisition = acq.probe.acquisition
+    assets = acquisition.ASSETS
+    require(
+        identity.digest(assets) and acquisition.native_assets(root) == assets,
+        "wt456_changed",
+    )
     with journey_run._evidence():
         rows, totals, times = _open(root, pin, capture)
     files = {ROWS: encode(list(rows.items())), REPORT: encode(totals)}
@@ -158,7 +165,7 @@ def run(root, pin, verify=None):
     )
     require(
         all(0 < len(v) <= stage.LIMIT for v in files.values())
-        and assets == acq.probe.acquisition.ASSETS
+        and assets == acquisition.native_assets(root) == acquisition.ASSETS
         and _snapshot(root) == before
         and (capture, driver) == _driver()
         and os.path.samestat(base, stage.private(root, folder=True)),
