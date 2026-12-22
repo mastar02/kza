@@ -4,6 +4,8 @@
 mod audio;
 #[path = "followup_rooms/explicit.rs"]
 mod explicit;
+#[path = "followup_rooms/ft507.rs"]
+mod ft507;
 #[path = "followup_rooms/literal_context.rs"]
 mod literal_context;
 
