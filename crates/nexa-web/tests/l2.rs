@@ -136,6 +136,7 @@ service! {
           get_capture_control(Empty) -> CaptureControlStatus,
           forget_carried_owners(ForgetCarriedOwnersRequest) -> ForgetCarriedOwnersResponse,
           subscribe_utterances(SubscribeUtterancesRequest) -> Self::SubscribeUtterancesStream,
+          release_rejected_wake(ReleaseRejectedWakeRequest) -> Empty,
           wait_for_command_tail(WaitForCommandTailRequest) -> CommandTailResult,
           play_audio_stream(tonic::Streaming<PlayAudioChunk>) -> PlayAudioReceipt,
           cancel_playback(CancelPlaybackRequest) -> Empty,
