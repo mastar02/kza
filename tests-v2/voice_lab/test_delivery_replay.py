@@ -58,6 +58,42 @@ def current():
         return r.offline._source()
 
 
+def test_removing_only_the_two_wk475_additions_recreates_the_full_v60_inventory(
+    current,
+):
+    raw = (r.offline.exp.LAB / "journey_run.py").read_bytes()
+    assert r.sha(raw) == current["modules"]["journey_run"]
+    for addition in (
+        b'SUBORDINATE_TEST = "journey::live_synthetic_p12"\n',
+        b'''    return await _launch(binary, runtime, env, count, test)
+
+
+async def subordinate(binary, runtime, env, count):
+    """WK475 uses r1 rows inside a separately attested acquisition index."""
+    return await _launch(binary, runtime, env, count, SUBORDINATE_TEST)
+
+
+async def _launch(binary, runtime, env, count, test):
+    require(type(count) is int and 1 <= count <= 80, "fj_batch")
+    require(
+        type(test) is str and test in (src.TEST, src.MARGIN_TEST, SUBORDINATE_TEST),
+        "fj_binary",
+    )
+''',
+    ):
+        assert raw.count(addition) == 1
+        raw = raw.replace(addition, b"", 1)
+
+    v60 = deepcopy(current)
+    v60["modules"]["journey_run"] = r.sha(raw)
+    assert v60 == _before_wk475(current)
+    # Both inventories use the sealed reader's Git identity for this digest.
+    v60["reader"]["git"] = r.PRODUCER
+    assert r._digest(v60) == (
+        "0a8a2d8016c3bbc285d66b3178f198c875a15a2746891c05b58c467057c16c97"
+    )
+
+
 def test_reader_source_accepts_only_the_exact_additions_to_the_fj2_registry(current):
     assert current["modules"]["journey_run"] == (
         "acfe452c13a26be3bf432a80ad534a5fb9ac55145094bde2470482341320f772"
@@ -222,18 +258,25 @@ def _archive(monkeypatch, demo, version):
     return root, pins, data, version
 
 
+@pytest.mark.parametrize("first", ["v60", "wk475"])
+@pytest.mark.parametrize("last", ["v60", "wk475"])
 def test_replay_detects_drift_between_equally_authorized_inventories(
-    current, monkeypatch, demo
+    current, monkeypatch, demo, first, last
 ):
-    prior = _before_wk475(current)
-    sealed = r._producer_source(current)
-    assert sealed == r._producer_source(prior)
-    root, pins, _, _ = _archive(monkeypatch, demo, deepcopy(sealed))
-    with patch.object(r.offline, "_source", side_effect=[current, current]):
-        r.load(root, pins)
-    with patch.object(r.offline, "_source", side_effect=[current, prior]):
-        with pytest.raises(Invalid, match="^ft59i_version$"):
-            r.load(root, pins)
+    inventories = {"wk475": current, "v60": _before_wk475(current)}
+    sealed = r._producer_source(deepcopy(current))
+    assert sealed == r._producer_source(deepcopy(inventories["v60"]))
+    root, pins, (cases, _, ledger, baseline), _ = _archive(monkeypatch, demo, sealed)
+    # Copy each snapshot independently even when both reads return equal bytes.
+    snapshots = [deepcopy(inventories[key]) for key in (first, last)]
+    with patch.object(r.offline, "_source", side_effect=snapshots) as read:
+        if first == last:
+            assert r.load(root, pins)[:3] == (cases, ledger, baseline)
+        else:
+            with pytest.raises(Invalid, match="^ft59i_version$"):
+                r.load(root, pins)
+    assert read.call_count == 2
+    assert snapshots == [inventories[first], inventories[last]]
 
 
 def test_exact_same_native_observation_vs_two_orders(archive):
