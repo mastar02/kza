@@ -27,6 +27,8 @@ import native_p12_score as compare
 import profile_stage as storage
 import prompt_pair as pj
 import prompt_reference as prompt
+import sherpa_inputs
+import sherpa_score
 
 SCHEMA = "nexa-synthetic-wk475-pair-v1"
 REQUESTS = ("reference", "variant")
@@ -66,39 +68,53 @@ def _plan(root, specs):
     return paths
 
 
+def _sources():
+    # Verify the actual modules against the closed checkout paths before
+    # reporting the hashes. The caller pins the checkout externally.
+    modules = dict(
+        native_p12_pair=sys.modules[__name__],
+        native_p12=wk,
+        native_p12_crops=crops,
+        native_p12_score=compare,
+        adapted_pair=pair,
+        adapted_journey=wk.driver,
+        adapted_bracket=wk.driver.adapted_bracket,
+        control_expansion=compare.control_expansion,
+        sherpa_inputs=sherpa_inputs,
+        sherpa_score=sherpa_score,
+        prompt_pair=pj,
+        prompt_reference=prompt,
+    )
+    files = {k: run.ROOT / (k + ".py") for k in modules}
+    require(
+        all(
+            p.is_file() and p == p.resolve() == Path(modules[k].__file__)
+            for k, p in files.items()
+        )
+        and crops.CASE is sherpa_inputs.CASE
+        and crops._grid is sherpa_score._grid
+        and crops._validate_case is sherpa_score._validate_case
+        and all(
+            Path(fn.__code__.co_filename) == files["native_p12"]
+            for fn in (wk._location, wk._options, wk._freeze, wk.verified)
+        )
+        and Path(wk.driver.adapted_bracket.check.__code__.co_filename)
+        == files["adapted_bracket"],
+        "wk497_source",
+    )
+    return files
+
+
 def _snapshot(root, paths, wt, binary):
     # One service, one driver and one ordered BA1 inventory across all pages.
+    files = _sources()
     first = next(iter(paths))
     cohort, policy, order, batch = first
     options = wk._options(policy, cohort, order, batch)
     cases, _, fixed, stamps = wk._freeze(root, wt, binary, policy, options)
     source, oracle, reader = pj._source()
-    files = {
-        name: run.ROOT / (name + ".py")
-        for name in (
-            "native_p12_pair",
-            "native_p12_crops",
-            "native_p12_score",
-            "adapted_pair",
-            "control_expansion",
-            "sherpa_score",
-            "sherpa_inputs",
-        )
-    }
     require(
-        all(path.is_file() and path == path.resolve() for path in files.values())
-        and Path(__file__) == files["native_p12_pair"]
-        and all(
-            Path(module.__file__) == files[module.__name__]
-            for module in (
-                crops,
-                compare,
-                pair,
-                compare.control_expansion,
-            )
-        )
-        and Path(wk.verified.__code__.co_filename) == run.ROOT / "native_p12.py"
-        and encode(source) == encode(fixed["journey"]["source"])
+        encode(source) == encode(fixed["journey"]["source"])
         and fixed["journey"]["binary"]["test"] == inputs.TEST
         and fixed["clock"] == pair.PJ81_PLAN,
         "wk497_source",
@@ -162,6 +178,22 @@ def _batch(root, cases, basis, wt, binary, task, path):
     return rows, items, metadata
 
 
+def _guides(cases):
+    pairs = {
+        (prompt.oracle(c)["reply"], c["expected"].removeprefix("ask_"))
+        for c in cases.values()
+        if c["expected"] in ("ask_climate", "ask_scene")
+    }
+    require(
+        len(pairs) == 2
+        and {v for _, v in pairs} == {"climate", "scene"}
+        and all(type(k) is str and k.strip() for k, _ in pairs)
+        and len({k for k, _ in pairs}) == 2,
+        "wk497_guides",
+    )
+    return dict(pairs)
+
+
 def _traversal(cases, cohort, order, batches):
     rows, items, acquisitions = [], [], []
     for page, analysis, record in batches:
@@ -175,15 +207,7 @@ def _traversal(cases, cohort, order, batches):
         [r["case"]["id"] for r in rows] == [i["case"]["id"] for i in items] == keys,
         "wk497_inventory",
     )
-    guides = {
-        prompt.oracle(c)["reply"]: c["expected"].removeprefix("ask_")
-        for c in cases.values()
-        if c["expected"] in ("ask_climate", "ask_scene")
-    }
-    require(
-        len(guides) == 2 and set(guides.values()) == {"climate", "scene"},
-        "wk497_guides",
-    )
+    guides = _guides(cases)
     readings = {}
     audit = dict(uncertified=0, withheld=0, added_risk=0, clock_invalid=0)
     for i, (key, row, item) in enumerate(zip(keys, rows, items, strict=True)):
@@ -248,9 +272,16 @@ def _decision(panels):
     requested = tuple(panels) == REQUESTS
     if requested:
         groups = {c: panels[c]["routes"]["groups"] for c in REQUESTS}
+        for cohort, n in (("reference", 80), ("variant", 142)):
+            total = groups[cohort]["all"]["recovered"]
+            local = groups[cohort]["f02"]["recovered"]
+            require(
+                type(total) is type(local) is int and 0 <= local <= total <= n,
+                "wk497_recoveries",
+            )
         if sum(g["all"]["recovered"] for g in groups.values()) < 5:
             veto.add("fewer_than_five_recoveries")
-        if not groups["reference"]["f02"]["recovered"]:
+        if groups["reference"]["f02"]["recovered"] < 1:
             veto.add("no_reference_f02_recovery")
     else:
         require(tuple(panels) == CONTROL, "wk497_populations")
@@ -259,6 +290,18 @@ def _decision(panels):
         discard=bool(veto),
         may_measure_controls=requested and not veto,
     )
+
+
+def _scopes():
+    values = dict(score._SCOPES)
+    require(
+        values.get("synthetic_only") is True
+        and values.get("independent_validation") is False
+        and values.get("physical_actions_measured") is False
+        and values.get("production_authorized_by_report") is False,
+        "wk497_scopes",
+    )
+    return values
 
 
 def build(root, wt, binary, specs):
@@ -272,7 +315,7 @@ def build(root, wt, binary, specs):
         result = encode(
             dict(
                 schema=SCHEMA,
-                **score._SCOPES,
+                **_scopes(),
                 header=header,
                 cohorts=panels,
                 **_decision(panels),

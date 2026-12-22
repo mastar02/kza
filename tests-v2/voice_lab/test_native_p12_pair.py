@@ -121,6 +121,95 @@ def test_no_second_control_campaign_or_promotion(blockers):
     )
 
 
+@pytest.mark.parametrize("name", ["sherpa_score", "sherpa_inputs", "wk"])
+def test_reader_must_use_the_file_being_reported(name, monkeypatch, tmp_path):
+    module = getattr(report, name)
+    alt = tmp_path / Path(module.__file__).name
+    alt.write_bytes(Path(module.__file__).read_bytes())
+    monkeypatch.setattr(module, "__file__", str(alt))
+    with pytest.raises(Invalid, match="^wk497_source$"):
+        report._sources()
+
+
+@pytest.mark.parametrize(
+    "name", ["_freeze", "_location", "_options", "verified", "check"]
+)
+def test_reader_entry_cannot_come_from_unmeasured_code(name, monkeypatch):
+    owner = report.wk if name != "check" else report.wk.driver.adapted_bracket
+    actual = getattr(owner, name)
+
+    def alternate(*args, **kwargs):
+        return actual(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, alternate)
+    with pytest.raises(Invalid, match="^wk497_source$"):
+        report._sources()
+
+
+@pytest.mark.parametrize(
+    "one,two,three,valid",
+    [
+        ("a", "a", "b", True),
+        ("a", "b", "b", False),
+        ("a", "b", "c", False),
+        ("a", "a", "a", False),
+        (" ", " ", "b", False),
+    ],
+)
+def test_guide_collision_does_not_depend_on_last_write(
+    monkeypatch, one, two, three, valid
+):
+    cases = {
+        n: dict(expected=kind, reply=value)
+        for n, (kind, value) in enumerate(
+            (("ask_climate", one), ("ask_climate", two), ("ask_scene", three))
+        )
+    }
+    monkeypatch.setattr(report.prompt, "oracle", lambda x: x)
+    for values in (cases, dict(reversed(list(cases.items())))):
+        if valid:
+            assert report._guides(values) == {one: "climate", three: "scene"}
+        else:
+            with pytest.raises(Invalid, match="^wk497_guides$"):
+                report._guides(values)
+
+
+@pytest.mark.parametrize(
+    "cohort,hits,local",
+    [
+        ("reference", 5, -1),
+        ("reference", 5, True),
+        ("reference", 5.0, 1),
+        ("reference", 0, 1),
+        ("reference", 81, 2),
+        ("variant", 143, 1),
+        ("variant", -1, 0),
+    ],
+)
+def test_invalid_recovery_counts_never_open_controls(cohort, hits, local):
+    panels = dict(reference=_panel(4, 1), variant=_panel(3, 0))
+    panels[cohort] = _panel(hits, local)
+    with pytest.raises(Invalid, match="^wk497_recoveries$"):
+        report._decision(panels)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "production_authorized_by_report",
+        "physical_actions_measured",
+        "independent_validation",
+        "synthetic_only",
+    ],
+)
+def test_broader_claims_are_rejected_before_publication(monkeypatch, key):
+    original = report._scopes()
+    for value in (None, int(original[key]), not original[key]):
+        monkeypatch.setitem(report.score._SCOPES, key, value)
+        with pytest.raises(Invalid, match="^wk497_scopes$"):
+            report._scopes()
+
+
 def _subset(s):
     # Exercise the reference cohort directly without enabling partial reports.
     paths = report._plan(s.root, dict(reference=s.specs, variant=_labels(8, "dummy")))
