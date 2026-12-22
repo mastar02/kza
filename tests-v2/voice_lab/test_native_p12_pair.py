@@ -230,9 +230,14 @@ def test_import_without_location_or_executable_entry_is_not_a_scorer(monkeypatch
 
 @pytest.mark.parametrize("value", [[], {}, True, 1, " "])
 def test_guide_reply_must_be_nonempty_text(value, monkeypatch):
-    monkeypatch.setattr(report.prompt, "oracle", lambda _: dict(reply=value))
+    cases = {1: dict(expected="ask_scene"), 2: dict(expected="ask_climate")}
+    monkeypatch.setattr(
+        report.prompt,
+        "oracle",
+        lambda c: dict(reply=value if c is cases[1] else "temperature?"),
+    )
     with pytest.raises(Invalid, match="^wk497_guides$"):
-        report._guides({1: dict(expected="ask_scene")})
+        report._guides(cases)
 
 
 @pytest.mark.parametrize(
@@ -275,9 +280,21 @@ def test_ordinary_miss_keeps_failed_clock_and_zero_success(delivered):
     assert report._clock_absent(row, item)
     assert json.dumps((row, item), sort_keys=True) == before
     assert not item["clock"]["clock_ok"] and not item["bits"]["success"]
-    if delivered:
-        item["case"]["action"] = False
-        assert not report._clock_absent(row, item)
+
+
+@pytest.mark.parametrize("request_case, action", [(False, False), (True, False)])
+@pytest.mark.parametrize("delivered", [False, True])
+def test_no_action_has_no_expected_receipt(request_case, action, delivered):
+    row, item = _absent(delivered)
+    item["case"].update(request=request_case, action=action)
+    # A quiet control may correctly have no command at all. A query may
+    # be missed. Neither implies that the measurement clock was faulty.
+    # For a delivered query or control, no_receipt is NOT an expected miss.
+    if not delivered:
+        item["clock"].update(reasons=["no_command"], tail="not_required")
+    before = json.dumps((row, item), sort_keys=True)
+    assert report._clock_absent(row, item) is (not delivered)
+    assert json.dumps((row, item), sort_keys=True) == before
 
 
 @pytest.mark.parametrize("delivered", [False, True])
