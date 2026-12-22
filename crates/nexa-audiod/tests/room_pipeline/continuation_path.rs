@@ -482,3 +482,6 @@ async fn rejected_primary_allows_a_later_independent_secondary_after_quiet() {
     .await
     .unwrap();
 }
+
+#[path = "continuation_path/ambient.rs"]
+mod ambient;
