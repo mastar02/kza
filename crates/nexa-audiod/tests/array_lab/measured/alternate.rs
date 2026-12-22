@@ -142,6 +142,7 @@ async fn emit(
     t: &Trial,
     p: &Profile,
     inputs: [Input; 4],
+    new_arbiter: &impl Fn() -> WakeArbiter,
     observer: &dyn Observer,
     results: &mut impl Write,
 ) {
@@ -150,7 +151,7 @@ async fn emit(
         .map(|v| v.feed.as_ref().unwrap().trace.hash.clone());
     let observed = tokio::time::timeout(
         Duration::from_secs(15),
-        replay_observed(t, p, inputs, WakeArbiter::default(), |_| {}, Some(observer)),
+        replay_observed(t, p, inputs, new_arbiter(), |_| {}, Some(observer)),
     )
     .await
     .unwrap();
@@ -178,11 +179,11 @@ pub(crate) async fn run(
     run_with(
         plan,
         sources,
-        vad,
-        wake,
+        (vad, wake),
         traces,
         results,
         std::convert::identity,
+        WakeArbiter::default,
     )
     .await;
 }
@@ -190,11 +191,11 @@ pub(crate) async fn run(
 pub(crate) async fn run_with<O: Observer>(
     plan: &Plan,
     sources: &[Vec<f32>],
-    vad: impl VadEngine,
-    wake: impl WakeEngine,
+    (vad, wake): (impl VadEngine, impl WakeEngine),
     traces: impl Write,
     mut results: impl Write,
     wrap: impl Fn(Streams) -> O,
+    new_arbiter: impl Fn() -> WakeArbiter,
 ) {
     let mut cache = Cache::new(vad, wake, None, traces);
     assert_eq!(sources.len(), plan.samples.len());
@@ -213,7 +214,7 @@ pub(crate) async fn run_with<O: Observer>(
             rotation: t.rotation,
         };
         let observer = wrap(streams);
-        emit(index, t, p, inputs, &observer, &mut results).await;
+        emit(index, t, p, inputs, &new_arbiter, &observer, &mut results).await;
     }
     cache.flush();
     results.flush().unwrap();
