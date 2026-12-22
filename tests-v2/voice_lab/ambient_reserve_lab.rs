@@ -1,4 +1,6 @@
 // AM343-T. Add --cfg am343 only to the second (rustc --test) AM341 command.
+// As for AM341, use edition 2024 with let-chains (Rust >=1.88). For strict
+// cfg checking, declare --check-cfg 'cfg(am343)' --check-cfg 'cfg(test)'.
 // A passive opportunity is a count, never a new publication. No samples, clock
 // reads, model, action, or connection to the recorder. All offsets are in
 // synthetic frames and only the offline assertions retain per-scene evidence.
@@ -7,27 +9,39 @@ use super::*;
 const MS: usize = 80;
 const PREFIX: usize = 6;
 const TAIL: usize = 8;
+// AM348. CAP bounds the *window* through 13 negatives. The observer reads
+// the 13th on the next frame. That 14th frame must also be idle, but it is
+// only a veto: it is never part of the window or its retained span.
 const WAIT: usize = 13 - TAIL;
 const WARM: usize = 32;
 const CAP: usize = 150;
 // The second short has at most nine votes separated by seven negatives:
 // 1 + 8 * 8 + 8 = 73 frames. Allow four intervening idle frames and five
-// post-close rejections. This is a simulated deadline, not a grant extension.
+// post-close rejections. The timer starts at the first *observation*, one
+// frame after the actual closure. At 80 ms cadence the two maxima are
+// 6560 ms from that observation and 6640 ms from the closure. Simulated only.
 const TTL_MS: usize = (4 + 73 + WAIT) * MS;
 
 #[derive(Clone, Copy)]
 struct Short {
-    first: Option<usize>,
-    votes: usize,
+    first: usize,
     closed: usize,
     observed_ms: usize,
+}
+
+// AM1 spends a greedy pair even if its observer expired. Keep only AM1's
+// two counters when the reservation expires, never its timing or geometry.
+struct Anchor {
+    votes: u8,
+    idle: u8,
+    live: Option<Short>,
 }
 
 #[derive(Default)]
 struct Reserve {
     since: usize, // first available frame with continuous observed history
     opened: Option<usize>,
-    anchor: Option<Short>,
+    anchor: Option<Anchor>,
     settling: Option<(Short, usize)>,
 }
 
@@ -45,6 +59,7 @@ struct Audit {
     pairs: Vec<usize>,
     ready: Vec<Opportunity>,
     third: usize,
+    on_confirmation: usize, // subset of third, never added to ready
     expired: usize,
     capped: usize,
     prefix: usize,
@@ -68,9 +83,9 @@ impl Reserve {
         // its terminal. Only the count and idle spacing needed to reproduce
         // AM1's greedy matching survive until that decision.
         if let Some(a) = &mut self.anchor
-            && now - a.observed_ms > TTL_MS
+            && a.live.is_some_and(|s| now - s.observed_ms > TTL_MS)
         {
-            a.first = None;
+            a.live = None;
         }
         match previous {
             Opened => self.opened = Some(i - 1),
@@ -80,31 +95,41 @@ impl Reserve {
                     return; // opening outside the observed horizon
                 };
                 assert!((1..10).contains(&votes));
-                if let Some(a) = self.anchor.take().filter(|a| a.votes + votes >= 10) {
+                if let Some(anchor) = self
+                    .anchor
+                    .take()
+                    .filter(|a| usize::from(a.votes) + votes >= 10)
+                {
                     audit.pairs.push(i);
-                    let Some(first_vote) = a.first else {
+                    let Some(a) = anchor.live else {
                         audit.expired += 1;
                         return;
                     };
-                    if first_vote < self.since + PREFIX {
+                    if a.first < self.since + PREFIX {
                         audit.prefix += 1;
-                    } else if i + WAIT - (first_vote - PREFIX) > CAP {
+                    } else if i + WAIT - (a.first - PREFIX) > CAP {
                         audit.capped += 1;
                     } else {
                         self.settling = Some((a, i));
                     }
                 } else {
-                    self.anchor = Some(Short {
-                        first: Some(first),
-                        votes,
-                        closed: i,
-                        observed_ms: now,
+                    self.anchor = Some(Anchor {
+                        votes: votes as u8,
+                        idle: 0,
+                        live: Some(Short {
+                            first,
+                            closed: i,
+                            observed_ms: now,
+                        }),
                     });
                 }
             }
             VadRejected | LevelRejected => {
-                if self.anchor.is_some_and(|a| i - a.closed > 4) {
-                    self.anchor = None;
+                if let Some(a) = &mut self.anchor {
+                    a.idle += 1;
+                    if a.idle > 4 {
+                        self.anchor = None;
+                    }
                 }
             }
             Excluded | Cooldown { .. } | Published | Unsent => {
@@ -121,21 +146,25 @@ impl Reserve {
             return;
         };
         let held_ms = now - a.observed_ms;
-        if !idle(current) {
+        // Demand loss and missing observations are handled before either
+        // phase. For witnessed frames expiry wins over a simultaneous veto,
+        // whether the second terminal or the confirmation is being observed.
+        if held_ms > TTL_MS {
+            audit.expired += 1;
+        } else if !idle(current) {
             if matches!(current, Opened) {
                 audit.third += 1;
+                audit.on_confirmation += usize::from(i == close + WAIT);
             } else {
                 audit.interrupted += 1;
             }
-        } else if held_ms > TTL_MS {
-            audit.expired += 1;
         } else if i < close + WAIT {
             return;
         } else {
             // The five additional negatives have been observed. Trim all
             // 13 negatives. The confirmation frame itself is outside the span.
             audit.ready.push(Opportunity {
-                start: a.first.unwrap() - PREFIX,
+                start: a.first - PREFIX,
                 end: close - TAIL,
                 first_close: a.closed,
                 second_close: close,
@@ -154,6 +183,17 @@ fn observe(
     missing: Option<usize>,
     delay: Option<(usize, usize)>,
 ) -> Audit {
+    inspect_resets(routes, missing, delay, |_, _, _| {})
+}
+
+// Offline assertion hook runs before purge. No pre-revocation records enter
+// the next generation, even as diagnostic aggregates.
+fn inspect_resets(
+    routes: &[Option<AmbientStep>],
+    missing: Option<usize>,
+    delay: Option<(usize, usize)>,
+    mut before_purge: impl FnMut(usize, &Reserve, &Audit),
+) -> Audit {
     let mut reserve = Reserve::default();
     let mut audit = Audit::default();
     let mut now = 0;
@@ -166,6 +206,7 @@ fn observe(
         }
         if step.is_none() || missing == Some(i) {
             if step.is_none() {
+                before_purge(i, &reserve, &audit);
                 audit = Audit::default();
             } else if reserve.settling.is_some() {
                 audit.interrupted += 1;
@@ -209,17 +250,29 @@ fn observe(
 // inside its body and skip six cooldown frames only after a silent send.
 // No AM1 states, replay outputs or reserve decisions enter this calculation.
 fn baseline(input: &[Gate]) -> Vec<Clip> {
-    assert!(input.iter().all(|g| matches!(g, V | Q | Weak)));
+    let revoked = |g: &Gate| matches!(g, X | Off);
     let mut sent = Vec::new();
     let mut cursor = 0;
     while let Some(first) = (cursor..input.len()).find(|&i| input[i] == V) {
-        let start = first.saturating_sub(PREFIX);
+        // Cooldown and a previous cap preserve the prefix. Only X/Off
+        // breaks history in this model. An interrupted opening is discarded.
+        let left = first.saturating_sub(PREFIX);
+        let start = input[left..first]
+            .iter()
+            .rposition(revoked)
+            .map_or(left, |n| left + n + 1);
         let cap = start + CAP;
-        let silent = input[first..cap.min(input.len())]
+        let bound = cap.min(input.len());
+        let stop = input[first..bound]
+            .iter()
+            .position(revoked)
+            .map_or(bound, |n| first + n);
+        let silent = input[first..stop]
             .windows(TAIL)
             .position(|w| !w.contains(&V));
-        if silent.is_none() && cap > input.len() {
-            break;
+        if silent.is_none() && stop < cap {
+            cursor = stop + 1;
+            continue;
         }
         let decision = silent.map_or(cap, |n| first + n + TAIL);
         let body = &input[first..decision];
@@ -275,6 +328,7 @@ struct Totals {
     pairs: usize,
     ready: usize,
     third: usize,
+    on_confirmation: usize, // subset of third, never added to ready
     collisions: usize,
     reused: usize,
     // Retained span including prefix and gap, and time since observing
@@ -298,6 +352,7 @@ impl Totals {
         self.pairs += a.pairs.len();
         self.ready += a.ready.len();
         self.third += a.third;
+        self.on_confirmation += a.on_confirmation;
         assert_eq!(a.ready.len() + a.third, a.pairs.len());
         const F32_BYTES: usize = dsp::FRAME_SAMPLES * size_of::<f32>();
         assert_eq!(a.ready.len(), a.gap_frames.len());
@@ -358,6 +413,17 @@ fn compare_the_four_am341_matrices_without_sending_the_reserve() {
     three.check("three", [11664, 0, 7155, 2295, 4860]);
     four.check("four", [6561, 0, 7500, 2775, 4725]);
     normal.check("normal", [1134, 1134, 630, 0, 630]);
+    // Direct contrast, without accepting the 13-only cases or combining
+    // them with opportunities. Only matrix three has a third opening after 13.
+    assert_eq!(
+        [
+            two.on_confirmation,
+            three.on_confirmation,
+            four.on_confirmation,
+            normal.on_confirmation
+        ],
+        [0, 1215, 0, 0]
+    );
     for p in [two, three] {
         assert_eq!(p.gap_bytes, Some((10240, 30720)));
         assert_eq!(p.span_bytes, Some((122880, 184320)));
@@ -513,6 +579,10 @@ fn max_length_includes_prefix_and_wait_and_expiry_is_independent() {
         if extra == 0 {
             let r = &a.ready[0];
             assert_eq!((r.start, r.end, r.held_ms), (0, 137, TTL_MS));
+            assert_eq!(x.len() - 1, r.second_close + WAIT);
+            assert_eq!((x.len() - r.first_close) * MS, 6640);
+            let bytes = dsp::FRAME_SAMPLES * size_of::<f32>();
+            assert_eq!(((r.end - r.start) * bytes, CAP * bytes), (701_440, 768_000));
             // Same frames, 1 ms beyond the hold budget. Even before
             // settling, a late observation invalidates the first anchor.
             let routes = replay(&x, 8).routes;
@@ -522,4 +592,8 @@ fn max_length_includes_prefix_and_wait_and_expiry_is_independent() {
             }
         }
     }
+}
+
+mod boundaries {
+    include!("ambient_reserve_boundaries.rs");
 }
