@@ -633,6 +633,7 @@ _AMBIENT = (
     "unsent",
     "interrupted",
     "censored",
+    "bridgeable_pairs",
 )
 _AM1_AMBIENT = dict.fromkeys(range(1, len(_AMBIENT) + 1), 0)
 _FLOOR = (
@@ -979,15 +980,20 @@ def _ambient_counts(data, n):
             "ongoing",
         )
     )
-    closed = counts["too_short"] + counts["published"] + counts["unsent"]
-    terminals = closed + counts["interrupted"] + counts["censored"]
+    short, pairs = counts["too_short"], counts["bridgeable_pairs"]
+    complete = counts["published"] + counts["unsent"]
+    terminals = short + complete + counts["interrupted"] + counts["censored"]
+    # Near and paired closures can certify the same additional voice votes.
+    extra = max(6 * counts["near_minimum"], 8 * pairs)
     # At a block boundary one witnessed opening may still be unresolved.
     if (
         frames != n
         or counts["cooldown_voice"] > counts["cooldown"]
-        or counts["near_minimum"] > counts["too_short"]
+        or counts["near_minimum"] > short
+        or pairs > short // 2
+        or counts["interrupted"] > counts["excluded"]
         or counts["opened"] - terminals not in (0, 1)
-        or closed > counts["ongoing"]
+        or 8 * short + extra + 17 * complete > counts["ongoing"]
         # The initial unknown has no earlier opening to censor. This
         # strict bound also excludes a block with zero unknown frames.
         or counts["censored"] >= counts["unknown"]

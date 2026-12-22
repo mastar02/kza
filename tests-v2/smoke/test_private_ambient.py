@@ -10,8 +10,7 @@ from test_private_reset_pairs import block as hf20
 from test_private_soft_voice import cli
 from test_watch_audio import coverage, encode, field, mic, observe, pc_client, watch
 
-# PrivateAmbientCoverage, fields 1..14 in wire order. Distinct numbers
-# catch swaps even where both fields belong to the same partition.
+# PrivateAmbientCoverage, fields 1..15 in wire order.
 ROUTES = dict(
     unknown=4,
     excluded=13,
@@ -27,6 +26,7 @@ ROUTES = dict(
     unsent=1,
     interrupted=3,
     censored=2,
+    bridgeable_pairs=2,
 )
 EXPECTED = dict(measured_frames=750, **ROUTES)
 MODES = (
@@ -154,9 +154,15 @@ def test_elided_zeroes_and_single_unresolved_are_not_missing_data():
         ]
         == 3
     )
-    # Three closing routes consume exactly 16 ongoing frames. A change
-    # of route and a loss of continuity need no further ongoing frame.
-    assert read(block(ongoing=16, excluded=402))["ongoing"] == 16
+    # 7*8 + 5*6 for short closures and 9*17 for the complete ones.
+    assert read(block(ongoing=239, excluded=179))["ongoing"] == 239
+    assert read(block(excluded=3, ongoing=415))["interrupted"] == 3
+    assert (
+        read(block(near_minimum=0, bridgeable_pairs=3, ongoing=233, excluded=185))[
+            "ongoing"
+        ]
+        == 233
+    )
 
 
 @pytest.mark.parametrize(
@@ -168,6 +174,11 @@ def test_elided_zeroes_and_single_unresolved_are_not_missing_data():
         {"vad_rejected": 239},
         {"cooldown_voice": 13},
         {"near_minimum": 8},
+        {"bridgeable_pairs": 4},
+        {"bridgeable_pairs": (1 << 64) - 1},
+        {"near_minimum": 0, "bridgeable_pairs": 3, "ongoing": 232, "excluded": 186},
+        {"ongoing": 238, "excluded": 180},
+        {"excluded": 2, "ongoing": 416},
         {"published": 6},
         {"unsent": 2},
         {"interrupted": 4},
@@ -222,7 +233,7 @@ def test_am1_has_no_floor_mode_ceiling_and_unsigned_sums_do_not_wrap():
         read(coverage() + field(13, field(1, (1 << 64) - 1) + field(2, 751)))
 
 
-@pytest.mark.parametrize("tag", range(1, 15))
+@pytest.mark.parametrize("tag", range(1, 16))
 def test_every_ambient_field_is_singular_canonical_uint64(tag):
     rest = routes(**{list(ROUTES)[tag - 1]: 0})
     for data in (
@@ -241,7 +252,7 @@ def test_required_envelope_and_strict_snapshot_reject_without_any_output(capsys)
         b"",
         0,
         0.0,
-        routes() + field(15, 0),
+        routes() + field(16, 0),
         routes() + field(0, 0),
         routes()[:-1],
     )

@@ -28,6 +28,7 @@ fn report() -> PrivateWakeCoverage {
             unsent: 1,
             interrupted: 1,
             censored: 1,
+            bridgeable_pairs: 0,
         }),
         ..hf20::report()
     }
@@ -88,11 +89,68 @@ fn completed_blocks_can_have_no_openings_or_one_still_open() {
     let mut counts = report();
     let a = counts.ambient.as_mut().unwrap();
     a.cooldown_voice = a.cooldown;
-    // Interruption and censoring need no ongoing frame. The three
-    // ordinary closures spend exactly the three ongoing frames.
-    a.ongoing = 3;
-    a.excluded = 520;
+    // One near closure costs at least 14 ongoing frames, two complete
+    // ones need 34 more. Interruption and censoring have other budgets.
+    a.ongoing = 48;
+    a.excluded = 475;
     assert!(project_coverage(counts, "am1").is_some());
+}
+
+#[test]
+fn interruption_and_pause_pairs_spend_disjoint_observations() {
+    let mut a = Ambient {
+        unknown: 1,
+        excluded: 1,
+        vad_rejected: 721,
+        opened: 3,
+        ongoing: 24,
+        too_short: 2,
+        bridgeable_pairs: 1,
+        interrupted: 1,
+        ..Default::default()
+    };
+    let projects = |ambient| {
+        let c = PrivateWakeCoverage {
+            measured_frames: 750,
+            ambient: Some(ambient),
+            ..Default::default()
+        };
+        project_coverage(c, "am1") == Some(c)
+    };
+    assert!(projects(a));
+    assert!(!projects(Ambient {
+        excluded: 0,
+        vad_rejected: 722,
+        ..a
+    }));
+    assert!(!projects(Ambient {
+        ongoing: 23,
+        vad_rejected: 722,
+        ..a
+    }));
+    assert!(!projects(Ambient {
+        bridgeable_pairs: 2,
+        ongoing: 40,
+        vad_rejected: 705,
+        ..a
+    }));
+    // One pair may include a near closure. Its votes must not be spent twice.
+    a.near_minimum = 1;
+    assert!(projects(a));
+    assert!(!projects(Ambient {
+        near_minimum: 2,
+        ..a
+    }));
+    assert!(!projects(Ambient {
+        bridgeable_pairs: u64::MAX,
+        ..a
+    }));
+    assert!(!projects(Ambient {
+        unknown: 1,
+        opened: 749,
+        interrupted: 749,
+        ..Default::default()
+    }));
 }
 
 #[test]
@@ -134,6 +192,11 @@ fn invalid_partitions_subsets_and_opening_balances_never_project() {
         Ambient {
             interrupted: 0,
             censored: 0,
+            ..a
+        },
+        Ambient {
+            ongoing: 47,
+            excluded: 476,
             ..a
         },
         Ambient {

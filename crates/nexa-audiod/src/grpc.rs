@@ -1474,17 +1474,24 @@ fn valid_ambient_block(c: &PrivateWakeCoverage) -> bool {
     .into_iter()
     .map(u128::from)
     .sum();
-    // Only ordinary closures spend an ongoing frame. An interruption or
-    // discontinuity can end a segment before the next eligible frame.
-    let closed = u128::from(a.too_short) + u128::from(a.published) + u128::from(a.unsent);
+    // A short closure costs at least eight quiet frames after its opening.
+    // Extra voice votes certified by near counts and pairs can overlap.
+    // A complete one needs nine more votes plus eight quiet frames, or
+    // the much longer 150-frame cap. An interruption uses an excluded step.
+    let short = u128::from(a.too_short);
+    let complete = u128::from(a.published) + u128::from(a.unsent);
+    let extra = (6 * u128::from(a.near_minimum)).max(8 * u128::from(a.bridgeable_pairs));
+    let closed = short + complete;
     let terminals = closed + u128::from(a.interrupted) + u128::from(a.censored);
     valid_wake_block(c)
         && frames == u128::from(c.measured_frames)
         && a.unknown > 0
         && a.cooldown_voice <= a.cooldown
         && a.near_minimum <= a.too_short
+        && a.bridgeable_pairs <= a.too_short / 2
+        && a.interrupted <= a.excluded
         && (terminals..=terminals + 1).contains(&u128::from(a.opened))
-        && closed <= u128::from(a.ongoing)
+        && 8 * short + extra + 17 * complete <= u128::from(a.ongoing)
         && a.censored < a.unknown
 }
 

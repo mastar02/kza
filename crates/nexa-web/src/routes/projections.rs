@@ -641,6 +641,7 @@ mod reliability_tests {
             "vad_rejected",
             "level_rejected",
             "near_minimum",
+            "bridgeable_pairs",
             "starts",
             "channel_floor",
             "peer_voice",
@@ -686,6 +687,7 @@ mod reliability_tests {
                 unsent: 1,
                 interrupted: 1,
                 censored: 1,
+                bridgeable_pairs: 0,
             }),
             ..pc1
         };
