@@ -149,33 +149,39 @@ def test_before_mixed_only_matching_soft_parent_preserves_inventory(monkeypatch,
 
 
 @pytest.mark.parametrize(
-    "name",
+    "name,ref",
     (
-        "paired/incomplete/coverage/tests",
-        "arbiter/tests",
-        history.CLOSING,
-        history.TRIGGER,
+        ("paired/incomplete/coverage/tests", history.AM1),
+        ("arbiter/tests", history.HF160),
+        (history.CLOSING, history.HF160),
+        (history.TRIGGER, history.HF160),
+        ("arbiter", "d4f916d7"),
+        ("runtime", "d4f916d7"),
+        ("runtime", "1553dd2a"),
     ),
 )
 def test_optional_test_ancestors_must_be_directories(
-    tmp_path, am1_tree, monkeypatch, name
+    tmp_path, am1_tree, monkeypatch, name, ref
 ):
-    # Use the physical AM1 copy. Restore the HF160 layout for branches
-    # that were already mandatory by AM1. The ancestor itself is never hidden.
-    ref = history.AM1
-    if name.startswith("arbiter/"):
-        history._view(monkeypatch, history.BEFORE_HF168)
-        ref = history.HF160
+    # Restore a revision where this ancestor can be absent. In particular,
+    # neither early runtime has a mandatory child that would mask the error.
+    if ref != history.AM1:
+        overlay = next(o for r, o, _ in history._references() if r == ref)
+        history._view(monkeypatch, overlay)
+    expected = study._source()["hf6"]
+    if ref in history.GIT_INVENTORIES:
+        assert history._full_signature(expected) == history.GIT_INVENTORIES[ref]
     path = tmp_path / history._key(name)
     saved = path.rename(tmp_path / "saved")
-    expected = study._source()["hf6"]
-    assert history._full_signature(expected) == history.GIT_INVENTORIES[ref]
+    assert study._source()["hf6"] == expected
     path.mkdir()
     (path / "unrelated.rs").touch()
     assert study._source()["hf6"] == expected
-    path.rename(tmp_path / "unrelated")
-    for target in (saved, tmp_path / "absent"):
-        path.symlink_to(target, target_is_directory=True)
+    unrelated = path.rename(tmp_path / "unrelated")
+    regular = tmp_path / "regular"
+    regular.touch()
+    for target in (saved, unrelated, tmp_path / "absent", regular):
+        path.symlink_to(target, target_is_directory=target != regular)
         with pytest.raises(Invalid, match="^hf6_raw$"):
             study._source()
         path.unlink()

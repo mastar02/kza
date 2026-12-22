@@ -528,7 +528,6 @@ def _source():
         base.parent.parent,
         base.parent,
         base,
-        base / "runtime",
         base / "paired",
         base / "paired/incomplete",
         base / "paired/incomplete/coverage",
@@ -538,6 +537,7 @@ def _source():
         proto / "proto/nexa/v1",
     ):
         require(not folder.is_symlink(), "hf6_raw")
+    _check_test_ancestor(base / "runtime")
     source = hf._source()
     require(
         exp.digest(exp.LAB / "PEER_PHASE.md") == PROTOCOL and ev.TAIL == 256,
