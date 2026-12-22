@@ -14,6 +14,7 @@ import journey_crops
 import test_prompt_pair as demo
 
 series = demo.series
+PJ68_GIT, PJ68_PIN = demo.REFERENCES["pj68"]
 
 
 @pytest.fixture
@@ -27,7 +28,7 @@ def trial(series, monkeypatch, tmp_path, request):
     native = getattr(request, "param", "lp134")
     revision, digest = {
         "lp134": (demo.QUIET_GIT, demo.QUIET_PIN),
-        "pj68": (demo.PJ68_GIT, demo.PJ68_PIN),
+        "pj68": (PJ68_GIT, PJ68_PIN),
     }[native]
     target = dict(git=revision, sha256=digest, test=lab.inputs.TEST, path=relative)
     trace = []
@@ -148,7 +149,7 @@ def test_wt190_only_pairs_same_native_and_order(trial, order):
     data = json.loads(lab.build(trial.root, **args))
     assert data["plan"] == reader.PJ68_PLAN != reader.PLAN
     for entry in (data["before"], data["after"]):
-        assert entry["binary"] == demo.PJ68_GIT and entry["sha256"] == demo.PJ68_PIN
+        assert entry["binary"] == PJ68_GIT and entry["sha256"] == PJ68_PIN
     assert data["before"]["engine"] == "original" and data["after"]["engine"] == "base"
     assert (
         not data["physical_actions_measured"]
@@ -185,7 +186,7 @@ def test_wt190_rechecks_producer_and_pair_protocol_separately(trial, monkeypatch
         with pytest.raises(Invalid, match="^wt190_source$"):
             lab.build(trial.root, **config)
     with monkeypatch.context() as patch:
-        patch.setitem(lab.pj.CANDIDATES, demo.PJ68_GIT, "e" * 64)
+        patch.setitem(lab.pj.CANDIDATES, PJ68_GIT, "e" * 64)
         with pytest.raises(Invalid, match="^wt190_source$"):
             lab.build(trial.root, **config)
     with monkeypatch.context() as patch:
@@ -197,11 +198,11 @@ def test_wt190_rechecks_producer_and_pair_protocol_separately(trial, monkeypatch
         with pytest.raises(Invalid, match="^wt190_plan$"):
             lab.build(trial.root, **config)
     with monkeypatch.context() as patch:
-        patch.setattr(reader.src, "git", lambda *a: demo.PJ67_GIT)
+        patch.setattr(reader.src, "git", lambda *a: demo.REFERENCES["pj67"][0])
         with pytest.raises(Invalid, match="^wt190_checkout$"):
             lab.build(trial.root, **config)
     with monkeypatch.context() as patch:
-        patch.delitem(lab.pj.CANDIDATES, demo.PJ68_GIT)
+        patch.delitem(lab.pj.CANDIDATES, PJ68_GIT)
         with pytest.raises(Invalid, match="^wt190_source$"):
             lab.build(trial.root, **config)
 
