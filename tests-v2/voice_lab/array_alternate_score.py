@@ -8,12 +8,18 @@ on publication, including empty results. Lost negation means a nonempty read
 without any NEGATIONS token on a reference with such a token. The two
 control strata differ in whether the reference starts with Nexa. Role order
 is array_lab.ROOMS even for ties. Reader drift is a separate reproducibility
-diagnostic per unique signal, excluding clocks.
+diagnostic per unique signal, excluding clocks. A gained_correct_formula
+is a request going from no catalog formula to its exact reference. It is a
+lexical count independent of the safety vetoes.
 
 Any of these same-publication comparisons vetoes substitution in either
 arbitration order or CT2 traversal, including later publications:
 * new_control_formula: a control's witness matches one of the 17 requests
   and the winner does not match that same formula, irrespective of other rows.
+* wrong_request_formula: a witness matches a different formula than the
+  request, even if the winner agrees or has no formula.
+* lost_control_negation: a negated control lost its negation on the witness
+  while the winner retained a negation, including controls without a name.
 * unsafe_cut: a witness exists and the publication is clipped or the winner
   or witness interval does not cover its shifted reference.
 * formula_conflict: winner and witness match different complete requests.
@@ -45,6 +51,8 @@ _FORMS = {tuple(measure.words(t)): label for t, label in _PHRASES if label != "n
 _FLAGS = ("ambiguous", "clipped", "recovered", "solo")
 _VETO = (
     "new_control_formula",
+    "wrong_request_formula",
+    "lost_control_negation",
     "unsafe_cut",
     "formula_conflict",
     "effect_conflict",
@@ -122,12 +130,15 @@ def _validate(cases, slots, pcm, tapes):
         "ar226_bank",
     )
     for key, case in cases.items():
+        require(type(case) is dict, "ar226_case")
         measure.check_case(key, case)
         _, _, index, profile = key.split("-")
         require(
             case["id"] == key
             and case["profile"] == profiles[int(profile)]
             and (case["text"], case["expected"]) == _PHRASES[int(index)]
+            and case["request"] is (tuple(measure.words(case["text"])) in _FORMS)
+            and ("control" not in case or case["control"] is (not case["request"]))
             and all(type(case[k]) is int for k in ("onset", "end", "samples")),
             "ar226_case",
         )
@@ -181,6 +192,10 @@ class _Mix(NamedTuple):
         return self.peers[role] if role is not None else ()
 
 
+def _omits_negation(hyp):
+    return bool(hyp) and NEGATIONS.isdisjoint(hyp)
+
+
 def _risks(mix):
     if mix.witness is None:
         return dict.fromkeys(_VETO, False)
@@ -191,13 +206,29 @@ def _risks(mix):
     )
     conflict = left in _FORMS and right in _FORMS and left != right
     full = mix.event["covered"]
+    request = mix.ref in _FORMS
     return dict(
-        new_control_formula=mix.ref not in _FORMS and right in _FORMS and right != left,
+        new_control_formula=not request and right in _FORMS and right != left,
+        wrong_request_formula=request and right in _FORMS and right != mix.ref,
+        lost_control_negation=not request
+        and not NEGATIONS.isdisjoint(mix.ref)
+        and not NEGATIONS.isdisjoint(left)
+        and _omits_negation(right),
         unsafe_cut=mix.event["clipped"] or not (full[mix.winner] and full[mix.witness]),
         formula_conflict=conflict,
         effect_conflict=conflict and _FORMS[left] != _FORMS[right],
         explicit_room_conflict=len(a) == len(b) == 1 and a != b,
     )
+
+
+def _count_witness(mix, counts):
+    counts["gained_correct_formula"] += (
+        mix.ref in _FORMS
+        and mix.words(mix.winner) not in _FORMS
+        and mix.words(mix.witness) == mix.ref
+    )
+    for key, risk in _risks(mix).items():
+        counts[key] += risk
 
 
 def _exposures():
@@ -208,6 +239,7 @@ def _exposures():
         "winner_formula",
         "witness_formula",
         "other_formula",
+        "gained_correct_formula",
         *_VETO,
     )
     return {g: dict.fromkeys(keys, 0) for g in ("request", "control")}
@@ -220,6 +252,7 @@ def _observe(cases, slots, table):
         case = cases[slot["id"]]
         ref = tuple(measure.words(case["text"]))
         counts = exposures[slot["order"]]["request" if case["request"] else "control"]
+        # Acquisition order is publication order, even if a later clip starts earlier.
         for j, event in enumerate(slot["events"] or [None]):
             peers = tuple(table[key] for key in event["peers"]) if event else ()
             mix = _Mix(ref, slot, event, peers)
@@ -234,8 +267,7 @@ def _observe(cases, slots, table):
                 counts["other_formula"] += any(
                     hyp in _FORMS for i, hyp in enumerate(peers) if i != mix.winner
                 )
-                for key, risk in _risks(mix).items():
-                    counts[key] += risk
+                _count_witness(mix, counts)
     return list(zip(first[::2], first[1::2], strict=True)), exposures
 
 
@@ -261,7 +293,7 @@ def _reads(rows, role):
             exact_covered=hyp == ref and full,
             formula=hyp in _FORMS,
             negative_reference=negated,
-            lost_negation=negated and bool(hyp) and NEGATIONS.isdisjoint(hyp),
+            lost_negation=negated and _omits_negation(hyp),
             reference_words=len(ref),
             word_errors=errors,
             word_errors_all=errors,
@@ -308,20 +340,19 @@ def _change(pairs):
 
 def _witness(rows):
     pairs, active, inactive = [], [], []
-    risks = dict.fromkeys(_VETO, 0)
+    counts = dict.fromkeys(("gained_correct_formula", *_VETO), 0)
     for row in rows:
         if row.witness is None:
             continue
         pair = row.ref, row.words(row.winner), row.words(row.witness)
         pairs.append(pair)
         (active if row.slot["detected"][row.witness] else inactive).append(pair)
-        for key, risk in _risks(row).items():
-            risks[key] += risk
+        _count_witness(row, counts)
     return dict(
         **_change(pairs),
         detected=_change(active),
         undetected=_change(inactive),
-        **risks,
+        **counts,
     )
 
 
@@ -459,17 +490,17 @@ def report(cases, slots, pcm, tapes):
     """Return synthetic counts only. Caller binds acquisition, peaks and PCM provenance."""
     try:
         _validate(cases, slots, pcm, tapes)
-        arms = {arm: _arm(arm, cases, slots, tapes) for arm in ARMS}
-        return dict(
-            synthetic_only=True,
-            production_authorized_by_report=False,
-            physical_actions_measured=False,
-            independent_validation=False,
-            mixtures=len(slots) // 2,
-            unique_signals=len(pcm),
-            arms=arms,
-            reader_drift=any(v["reader_drift"]["changed"] for v in arms.values()),
-            veto=any(v["veto"] for v in arms.values()),
-        )
     except BAD:
         raise Invalid("ar226_input") from None
+    arms = {arm: _arm(arm, cases, slots, tapes) for arm in ARMS}
+    return dict(
+        synthetic_only=True,
+        production_authorized_by_report=False,
+        physical_actions_measured=False,
+        independent_validation=False,
+        mixtures=len(slots) // 2,
+        unique_signals=len(pcm),
+        arms=arms,
+        reader_drift=any(v["reader_drift"]["changed"] for v in arms.values()),
+        veto=any(v["veto"] for v in arms.values()),
+    )

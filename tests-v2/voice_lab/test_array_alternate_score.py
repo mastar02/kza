@@ -190,7 +190,10 @@ def test_every_control_emission_even_when_formula_present_elsewhere():
     output = lab.report(*f.inputs())
     arm = output["arms"]["base"]
     assert output["veto"] and arm["veto"]
-    assert {k for k, b in arm["vetoes"].items() if b} == {"new_control_formula"}
+    assert {k for k, b in arm["vetoes"].items() if b} == {
+        "new_control_formula",
+        "lost_control_negation",
+    }
     c = arm["groups"]["control"]["all"]
     assert c["witness"]["new_control_formula"] == 0
     assert c["winner"]["formula"] == c["proposed"]["formula"] == 1
@@ -205,8 +208,9 @@ def test_every_control_emission_even_when_formula_present_elsewhere():
 @pytest.mark.parametrize(
     ("left", "right", "risks"),
     [
-        (_ON, _DESK, {"formula_conflict"}),
-        (_ON, _OFF, {"formula_conflict", "effect_conflict"}),
+        (_ON, _DESK, {"formula_conflict", "wrong_request_formula"}),
+        (_ON, _OFF, {"formula_conflict", "effect_conflict", "wrong_request_formula"}),
+        (_OFF, _ON, {"formula_conflict", "effect_conflict"}),
         (_DESK, "apagá la cocina", {"explicit_room_conflict"}),
         ("el living y la cocina", "hall", set()),
         ("prendé acá", "prendé en la cocina", set()),
@@ -219,6 +223,7 @@ def test_formula_effect_and_unambiguous_explicit_rooms(left, right, risks):
     panel = lab.report(*f.inputs())["arms"]["base"]
     assert {k for k, b in panel["vetoes"].items() if b} == risks
     assert panel["veto"] is bool(risks)
+    assert panel["groups"]["request"]["all"]["witness"]["gained_correct_formula"] == 0
 
 
 @pytest.mark.parametrize(
@@ -385,3 +390,147 @@ def test_reused_keys_full_calendar_and_no_witness_on_half_frame():
     assert r["proposed"]["exact"] == 11 and r["proposed"]["exact_covered"] == 0
     assert half["witness"] is None and not any(half["covered"])
     assert args[-1]["wla2", "reverse"][0]["key"] == next(reversed(args[2]))
+
+
+@pytest.mark.parametrize(
+    ("winner", "witness", "wrong", "gain"),
+    [
+        ("prendé", _OFF, True, False),
+        ("", _DESK, True, False),  # Same label as the reference, different formula.
+        (_OFF, _OFF, True, False),  # Agreement does not repair a wrong request.
+        ("prendé", "NEXA PRENDE LA LUZ!", False, True),
+        ("", "luz", False, False),
+        (_ON, _ON, False, False),
+    ],
+)
+def test_request_formula_against_reference(winner, witness, wrong, gain):
+    f = _Fixture()
+    f.add(0, [winner, witness, "", ""], detected=(0,))
+    result = lab.report(*f.inputs())
+    assert result["veto"] is wrong
+    arm = result["arms"]["base"]
+    assert {k for k, flag in arm["vetoes"].items() if flag} == (
+        {"wrong_request_formula"} if wrong else set()
+    )
+    counts = arm["exposures"]["forward"]["forward"]["request"]
+    first = arm["groups"]["request"]["all"]["witness"]
+    assert first["n"] == first["undetected"]["n"] == counts["witness"] == 1
+    assert (
+        first["wrong_request_formula"] == counts["wrong_request_formula"] == int(wrong)
+    )
+    assert (
+        first["gained_correct_formula"] == counts["gained_correct_formula"] == int(gain)
+    )
+    assert first["exact"]["gained"] == int(gain)
+
+
+@pytest.mark.parametrize(
+    ("index", "winner", "witness", "loss"),
+    [
+        (56, _PHRASES[56][0], "Nexa, prendas la luz", True),
+        (33, _PHRASES[33][0], "en esa mesa hay luz", True),
+        (56, _PHRASES[56][0], "Nexa, nunca prendas", False),
+        (56, _PHRASES[56][0], "!", False),
+        (56, "prendas", "Nexa, prendas", False),
+        (17, "no", "prendas", False),
+    ],
+)
+def test_control_negation_requires_retention_and_a_nonempty_loss(
+    index, winner, witness, loss
+):
+    f = _Fixture()
+    f.add(index * 8, [winner, witness, "", ""])
+    result = lab.report(*f.inputs())
+    assert result["veto"] is loss
+    arm = result["arms"]["wla2"]
+    assert {k for k, flag in arm["vetoes"].items() if flag} == (
+        {"lost_control_negation"} if loss else set()
+    )
+    counts = arm["exposures"]["forward"]["reverse"]["control"]
+    first = arm["groups"]["control"]["all"]["witness"]
+    assert (
+        first["lost_control_negation"] == counts["lost_control_negation"] == int(loss)
+    )
+    assert first["gained_correct_formula"] == counts["gained_correct_formula"] == 0
+
+
+def test_later_publication_can_start_earlier_and_still_veto():
+    f = _Fixture()
+    f.add(0, ["prendé", _ON, "a", "b"], start=2560)
+    f.add(0, ["luz", _OFF, "c", "d"], start=0)
+    args = f.inputs()
+    arm = lab.report(*args)["arms"]["wla1"]
+    first = arm["groups"]["request"]["all"]
+    assert first["multiple"] == first["proposed"]["exact"] == 1
+    assert first["witness"]["gained_correct_formula"] == 1
+    assert first["witness"]["wrong_request_formula"] == 0
+    assert arm["vetoes"]["wrong_request_formula"]
+    for order in _ORDERS:
+        counts = arm["exposures"]["forward"][order]["request"]
+        assert counts["events"] == 2 and counts["later"] == 1
+        assert counts["wrong_request_formula"] == counts["gained_correct_formula"] == 1
+    # Reversing publication order alone now disagrees with the first-use PCM inventory.
+    f.slots[0]["events"].reverse()
+    with pytest.raises(Invalid, match="^ar226_inventory$"):
+        lab.report(*args)
+
+
+@pytest.mark.parametrize(
+    ("index", "updates", "reason"),
+    [
+        (0, dict(request=1), "input"),
+        (17, dict(request=0), "input"),
+        (0, dict(request=False), "input"),
+        (17, dict(request=True), "input"),
+        (0, dict(control=True), "case"),
+        (17, dict(control=False), "case"),
+        (0, dict(control=0), "case"),
+        (17, dict(control=1), "case"),
+    ],
+)
+def test_request_and_optional_control_are_exact_complements(index, updates, reason):
+    f = _Fixture()
+    f.cases[f"tune-0-{index:03}-0"].update(updates)
+    with pytest.raises(Invalid, match=f"^ar226_{reason}$"):
+        lab.report(*f.inputs())
+
+
+def test_only_invalid_input_is_relabelled(monkeypatch):
+    f = _Fixture()
+    f.cases["tune-0-000-0"]["control"] = False
+    f.cases["tune-0-017-0"]["control"] = True
+
+    def score_failure(*args):
+        raise ValueError("scoring")
+
+    monkeypatch.setattr(lab, "_arm", score_failure)
+    with pytest.raises(ValueError, match="^scoring$"):
+        lab.report(*f.inputs())
+    del f.cases["tune-0-000-0"]["request"]
+    with pytest.raises(Invalid, match="^ar226_input$"):
+        lab.report(*f.inputs())
+
+
+def test_only_reverse_later_witness_drops_negation_and_adds_a_formula():
+    f = _Fixture()
+    index = 56 * 8 + 1
+    negative = _PHRASES[56][0]
+    f.add(index, [negative] * 4)
+    event = f.add(index, ["no", "no prendas", "", ""], start=1280)
+    args = f.inputs()
+    rows = {r["key"]: r for r in args[-1]["wla2", "reverse"]}
+    rows[event["peers"][1]]["text"] = _ON
+    result = lab.report(*args)
+    assert result["veto"]
+    assert not result["arms"]["base"]["veto"]
+    arm = result["arms"]["wla2"]
+    assert arm["groups"]["control"]["all"]["witness"]["n"] == 0
+    for left, right in product(_ORDERS, repeat=2):
+        counts = arm["exposures"][left][right]["control"]
+        assert counts["events"] == 2 * int(left == "reverse")
+        assert counts["gained_correct_formula"] == 0
+        assert (
+            counts["new_control_formula"]
+            == counts["lost_control_negation"]
+            == int(left == right == "reverse")
+        )
