@@ -101,7 +101,11 @@ def test_padding_cannot_mask_duplicates_or_signal():
     x[1] = -1.0
     x.flags.writeable = False
     y = np.frombuffer(x[::-1].tobytes(), dtype=np.float32)
-    obs = e.Observer(Probe())
+    with pytest.raises(Invalid, match="wk265_cohort"):
+        e.Observer(Probe())(x, unpadded=4 * e.FRAME)
+    obs = e.Observer(Probe(), reserve=True)
+    with pytest.raises(Invalid, match="wk265_cohort"):
+        obs(x)
     assert obs(x, unpadded=2 * e.FRAME + 2) is None
     assert obs.inventory == [
         e._marks((x[: e.FRAME + 1] * 32768).astype("<i2").tobytes())
@@ -161,16 +165,18 @@ def test_partition_and_reserve_exact_inventory():
     train, held = e.partition(bank, spans)
     assert (len(train), len(held)) == (2916, 324)
     assert {x[0][0] for x in held} == set(e.HOLD)
-    obs = e.Observer(Probe())
+    obs = e.Observer(Probe(), reserve=True)
+    spans[0][0][0] = -1
+    assert held[0][2][0] == 2
     f = e.reserve(held, obs, False)
     assert f["cases"] == 324 and f["blockers"] == ["missed_on", "missed_off"]
     assert obs.inventory == [e._marks(bank[0][1])] * 324
-    assert e.reserve(held, e.Observer(Probe()), True) == f
+    assert e.reserve(held, e.Observer(Probe(), reserve=True), True) == f
     assert e.reserve(held, lambda *_a, **_kw: 1, False)["blockers"] == ["control"]
     bad = deepcopy(held)
-    bad[-1][2][0] = True
+    bad[-1] = (*bad[-1][:2], (True, 1, 400))
     with pytest.raises(Invalid, match="wk265_span"):
-        e.reserve(bad, e.Observer(Probe()), False)
+        e.reserve(bad, e.Observer(Probe(), reserve=True), False)
     bank[-1] = bank[0]
     with pytest.raises(Invalid, match="wk265_cell"):
         e.partition(bank, spans)
@@ -189,3 +195,20 @@ def test_partition_and_reserve_exact_inventory():
 )
 def test_symbol_boundary_is_not_an_oracle_for_the_detector(pos, result):
     assert e._stage(pos, 1280, 3840) == result
+
+
+def test_repeated_pcm_requires_identical_margins_even_without_a_new_hit():
+    class Offset(Probe):
+        delta = 0.0
+
+        def scan(self, signal):
+            scores, first = super().scan(signal)
+            scores[0] -= self.delta
+            return scores, first
+
+    p = Offset()
+    o = e.Observer(p)
+    assert o(pcm()) == 3
+    p.delta = 0.01
+    with pytest.raises(Invalid, match="wk265_duplicate_scores"):
+        o(pcm())

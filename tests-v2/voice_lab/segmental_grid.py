@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -72,6 +73,7 @@ def _fresh(root, observe, reverse):
     state = hf2.inventory(*inputs)
     waves = state[2]
     sequence = tuple(hf2.fw.grid())
+    require(len(sequence) == len({c.key for c in sequence}) == 512, "wk264_hf_keys")
     meta = {c.key: waves[c.key]["metadata"] for c in sequence}
     rows = baseline["rows"]
     require(fresh_score._fields(rows, meta), "wk264_hf_rows")
@@ -226,7 +228,9 @@ def _rivals(cases, hits):
     for k, c in cases.items():
         if c["role"] in ("request", "phonetic"):
             pair = c["voice"], c["pair"], c["profile"]
-            pairs.setdefault(pair, {})[c["role"]] = k
+            peers = pairs.setdefault(pair, {})
+            require(c["role"] not in peers, "wk264_hf_pairs")
+            peers[c["role"]] = k
     require(
         len(pairs) == 192
         and all(p.keys() == {"request", "phonetic"} for p in pairs.values()),
@@ -282,6 +286,12 @@ def _report(name, cases, hits):
         cases.keys() == hits.keys() and len(cases) == {"hf2": 512, "wn4": 384}[name],
         "wk264_grid",
     )
+    quotas = (
+        dict(request=192, phonetic=192, named_nonorder=64, mention=64)
+        if name == "hf2"
+        else dict.fromkeys(wn4.ROLES, 64)
+    )
+    require(Counter(c["role"] for c in cases.values()) == quotas, "wk264_quota")
     evidence = hashlib.sha256()
     for k, c in cases.items():
         evidence.update(encode([name, k, c, hits[k]]))

@@ -95,8 +95,10 @@ def _clock(values):
 class Observer:
     """One fresh scan per input. Probe prefixes separately, outside its clock."""
 
-    def __init__(self, model):
+    def __init__(self, model, *, reserve=False):
         self._model = model
+        self._reserve = reserve
+        self._by_pcm = {}
         self._wave_ns, self._block_ns = [], []
         self._scores = []
         self.inventory = []
@@ -128,6 +130,7 @@ class Observer:
             "wk265_s16",
         )
         raw = integer.astype("<i2").tobytes()
+        require(self._reserve is (unpadded is not None), "wk265_cohort")
         if unpadded is not None:
             require(
                 type(unpadded) is int
@@ -149,13 +152,20 @@ class Observer:
             "wk265_noncausal",
         )
         mark = _marks(raw)
+        record = (sha(scores), first)
+        require(
+            self._by_pcm.setdefault(mark[0], record) == record,
+            "wk265_duplicate_scores",
+        )
         self.inventory.append(mark)
-        self._scores.append((mark[0], sha(scores), first))
+        self._scores.append((mark[0], *record))
         return first
 
     def finish(self, name):
         require(
-            name in SIZES and len(self._scores) == len(self.inventory) == SIZES[name],
+            name in SIZES
+            and self._reserve is (name == "reserve")
+            and len(self._scores) == len(self.inventory) == SIZES[name],
             "wk265_count",
         )
         wave = _clock(self._wave_ns)
@@ -188,7 +198,7 @@ def partition(bank, spans):
         require(cell[:-1] not in seen and cell[1] in ROLES and parts, "wk265_cell")
         seen.add(cell[:-1])
         if cell[0] in HOLD:
-            held.append((cell, raw, parts[0]))
+            held.append((cell, raw, tuple(parts[0])))
         else:
             train.append(_marks(raw))
     require(

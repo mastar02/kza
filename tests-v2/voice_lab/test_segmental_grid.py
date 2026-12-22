@@ -112,6 +112,32 @@ def test_hf2_all_rows_pinned_reference_order_and_rival_pairs(fresh):
     assert changed["results_sha256"] != report["results_sha256"]
 
 
+def test_hf2_rejects_repeated_keys_before_reading_pcm(fresh, monkeypatch):
+    root, *_ = fresh
+    cases = tuple(study.hf2.fw.grid())
+    monkeypatch.setattr(study.hf2.fw, "grid", lambda: cases[:-1] + cases[:1])
+    with pytest.raises(Invalid, match="wk264_hf_keys"):
+        study.evaluate(root, "hf2", lambda _: pytest.fail("duplicate"), False)
+
+
+def test_hf2_rejects_repeat_rival_member_even_with_all_pairs():
+    cases = {
+        (i, r): dict(voice=0, profile=0, pair=i, role=r)
+        for i in range(192)
+        for r in ("request", "phonetic")
+    }
+    cases["duplicate"] = cases[0, "request"]
+    with pytest.raises(Invalid, match="wk264_hf_pairs"):
+        study._rivals(cases, {})
+
+
+@pytest.mark.parametrize("bank,n", [("hf2", 512), ("wn4", 384)])
+def test_full_count_does_not_allow_role_drift(bank, n):
+    cases = dict.fromkeys(range(n), dict(role="request"))
+    with pytest.raises(Invalid, match="wk264_quota"):
+        study._report(bank, cases, dict.fromkeys(cases))
+
+
 def test_hf2_binding_before_and_after_scoring(fresh, monkeypatch):
     root, _, _, _, path = fresh
     signal = study.hf2.signal

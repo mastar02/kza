@@ -77,7 +77,9 @@ def _fit(root):
 
     bank, spans, info = alignment.load(root, TIMING, ORIGIN)
     require(
-        info["aligned"] == 3240 and alignment.fit.model.HOLD == ev.HOLD, "wk265_origin"
+        info["aligned"] == 3240
+        and alignment.fit.model.HOLD == segmental_name.HOLD == ev.HOLD,
+        "wk265_origin",
     )
     train, reserve = ev.partition(bank, spans)
     then = time.perf_counter_ns()
@@ -157,7 +159,7 @@ def _pass(root, reverse):
     groups, clocks, margins = {}, {}, {}
     inventories = {"train": train}
     for name in reversed(ev.SIZES) if reverse else ev.SIZES:
-        observe = ev.Observer(model)
+        observe = ev.Observer(model, reserve=name == "reserve")
         if name == "reserve":
             result = ev.reserve(held, observe, reverse)
         elif name == "ba1":

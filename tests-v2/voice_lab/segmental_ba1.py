@@ -32,6 +32,7 @@ def _pair(raw, observe, stream, head):
     vectors = stream(np.frombuffer(signal, dtype=np.float32))
     require(len(vectors) == frames, "wk266a_p12_length")
     p12 = grid.wake.scan(vectors, head)["first"]
+    require(p12 is None or type(p12) is int and 12 <= p12 <= frames, "wk266a_p12_tick")
     try:
         segmental = observe(np.frombuffer(signal, dtype=np.float32))
     except Exception:

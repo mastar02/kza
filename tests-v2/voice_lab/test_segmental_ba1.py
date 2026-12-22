@@ -139,6 +139,14 @@ def lab(tmp_path, monkeypatch, grid):
     return lab
 
 
+@pytest.mark.parametrize("tick", [True, 11, 12.0, N + 1])
+def test_invalid_reference_closure_fails_before_candidate(lab, monkeypatch, tick):
+    monkeypatch.setattr(study.grid.wake, "scan", lambda *_: {"first": tick})
+    with pytest.raises(Invalid, match="wk266a_p12_tick"):
+        lab.run()
+    assert lab.calls == []
+
+
 def test_reverse_changes_only_the_order_of_complete_waves(lab):
     lab.p12 = {0: (12, 24), 1: (13,), 4: (32,)}
     lab.candidate = {0: 17, 1: 30, 2: 16, 4: 30}
