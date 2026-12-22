@@ -104,6 +104,11 @@ def compare(root, paths, series, pins):
         and base["common"] == other["common"],
         "rv416_contrast",
     )
+    return effect(base, other, pins)
+
+
+def effect(base, other, pins):
+    """Compare two authenticated pairs in the same forward/reverse order."""
     deltas = []
     for a, b in zip(base["replicas"], other["replicas"], strict=True):
         old, new = a["warm"]["p50"], b["warm"]["p50"]
