@@ -7,6 +7,7 @@ import sys
 import experiment as exp
 from experiment import require
 import factor_audit as fa
+import hybrid_run
 from hybrid_run import sha
 import profile_stage as stage
 import suggested_span as span
@@ -67,11 +68,32 @@ def _source():
     for mod, name in (
         (sys.modules[__name__], "suggested_audit.py"),
         (span, "suggested_span.py"),
+        (stage, "profile_stage.py"),
+        (hybrid_run, "hybrid_run.py"),
     ):
         path = exp.LAB / name
         require(Path(mod.__file__) == path.resolve(strict=True) == path, "hv344_module")
         files[name] = exp.digest(path)
     return dict(driver=exp.source()["git"], modules=files, plan=PLAN)
+
+
+def _anchors(historical, view, key, level):
+    # FA1 also recorded all-cut results, but only for the control groups.
+    if key == "off_literal":
+        return {}
+    control = key in fa.scorer.CONTROLS
+    scores = historical[view][key]
+    if level == "first":
+        fields = ["initial_nexa", "exact_text"]
+        if control:
+            fields.extend(("exposed", "any_exposed"))
+    elif control:
+        scores = scores.get("by_cut", {})
+        fields = ["initial_nexa", "exposed"]
+    else:
+        return {}
+    require(set(fields) <= scores.keys(), "hv344_anchors")
+    return {field: scores[field] for field in fields}
 
 
 def _validate(report, historical):
@@ -85,7 +107,11 @@ def _validate(report, historical):
             and scope.keys() == historical["coverage"]["all"].keys()
             and all(type(v) is int and v >= 0 for v in scope.values())
             and scope["waves"] == scope["with_cut"] + scope["no_cut"]
-            and scope["with_cut"] <= scope["cuts"],
+            and (scope["with_cut"] == 0) == (scope["cuts"] == 0)
+            and scope["multiple"] <= scope["with_cut"]
+            and scope["multiple"] + scope["with_cut"] <= scope["cuts"]
+            and (scope["multiple"] == 0) == (scope["with_cut"] == scope["cuts"])
+            and scope["with_cut_words"] <= scope["ref_words"],
             "hv344_scope_counts",
         )
         if key != "off_literal":
@@ -95,13 +121,17 @@ def _validate(report, historical):
             )
         else:
             require(
-                0 <= scope["waves"] <= historical["coverage"]["off_here"]["waves"],
+                all(
+                    v <= historical["coverage"]["off_here"][field]
+                    for field, v in scope.items()
+                ),
                 "hv344_literal",
             )
         for view in ("raw", "filtered"):
             require(group[view].keys() == {"first", "clips"}, "hv344_views")
             for level, n in (("first", scope["with_cut"]), ("clips", scope["cuts"])):
                 data = group[view][level]
+                anchors = _anchors(historical, view, key, level)
                 values = data["cells"]
                 require(
                     data.keys() == {"cells", "pairs"}
@@ -125,20 +155,11 @@ def _validate(report, historical):
                         ),
                         "hv344_range",
                     )
+                    for metric, scores in anchors.items():
+                        require(row[metric] == scores["counts"][i], "hv344_counts")
                     if level != "first":
                         continue
-                    if key != "off_literal":
-                        scores = historical[view][key]
-                        for m in (
-                            "exact_text",
-                            "initial_nexa",
-                            "exposed",
-                            "any_exposed",
-                        ):
-                            if m in scores:
-                                require(
-                                    row[m] == scores[m]["counts"][i], "hv344_counts"
-                                )
+                    require(row["exposed"] <= row["any_exposed"], "hv344_exposure")
                     require(set(row["suppress"]) == set(span.FLAGS), "hv344_suppress")
                     for flag, z in row["suppress"].items():
                         require(
@@ -183,14 +204,9 @@ def _validate(report, historical):
                             and values[b][field] - values[a][field] == gained - lost,
                             "hv344_pair",
                         )
-                        if (
-                            level == "first"
-                            and key != "off_literal"
-                            and field in historical[view][key]
-                        ):
+                        if field in anchors:
                             require(
-                                [gained, lost]
-                                == historical[view][key][field]["edges"][-4 + j],
+                                [gained, lost] == anchors[field]["edges"][-4 + j],
                                 "hv344_edges",
                             )
 
@@ -264,19 +280,11 @@ def main(argv=None):
     parser = exp.Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("root", type=Path)
     parser.add_argument("--verify")
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         digest = run(args.root, args.verify)
-    except (
-        exp.Invalid,
-        OSError,
-        TypeError,
-        ValueError,
-        RuntimeError,
-        ArithmeticError,
-        LookupError,
-        AttributeError,
-    ):
+    except (Exception, KeyboardInterrupt):
+        # Synthetic input errors and library diagnostics stay off the CLI.
         print("HV344 failed", file=sys.stderr)
         return 2
     print(digest)

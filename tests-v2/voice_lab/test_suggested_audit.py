@@ -136,10 +136,64 @@ def test_link_and_missing_gpu_guard(tmp_path, monkeypatch):
         runner._source()
 
 
-def test_failure_emits_no_data(capsys, monkeypatch):
+@pytest.mark.parametrize("kind", [ValueError, AssertionError, KeyboardInterrupt])
+def test_failure_emits_no_data(capsys, monkeypatch, kind):
     def fail(*a):
-        raise ValueError("escaped-synthetic-note")
+        raise kind("escaped-synthetic-note")
 
     monkeypatch.setattr(runner, "run", fail)
     assert runner.main(["synthetic-folder"]) == 2
     assert capsys.readouterr() == ("", "HV344 failed\n")
+
+
+@pytest.mark.parametrize(
+    "group, field",
+    [
+        ("controls", "by_cut"),
+        ("controls", "any_exposed"),
+        ("quote", "exposed"),
+        ("all", "initial_nexa"),
+        ("off_here", "exact_text"),
+    ],
+)
+def test_missing_historical_metric_must_not_disable_crosscheck(replay, group, field):
+    result, summary = deepcopy(replay)
+    del summary["filtered"][group][field]
+    with pytest.raises(Invalid, match="hv344_anchors"):
+        runner._validate(result, summary)
+
+
+@pytest.mark.parametrize(
+    "column,code", [("counts", "hv344_counts"), ("edges", "hv344_edges")]
+)
+def test_all_cut_history_is_checked_independently(replay, column, code):
+    result, summary = deepcopy(replay)
+    anchor = summary["raw"]["negated"]["by_cut"]["exposed"][column]
+    if column == "counts":
+        anchor[-1] += 1
+    else:
+        anchor[-1][1] += 1
+    with pytest.raises(Invalid, match=code):
+        runner._validate(result, summary)
+
+
+@pytest.mark.parametrize(
+    "fault, code",
+    [
+        ("unobserved", "hv344_scope_counts"),
+        ("oversized", "hv344_literal"),
+        ("exposure", "hv344_exposure"),
+    ],
+)
+def test_literals_still_require_a_valid_subset(replay, fault, code):
+    result, summary = deepcopy(replay)
+    cohort = result["off_literal"]
+    scope = cohort["coverage"]
+    if fault == "unobserved":
+        scope.update(no_cut=scope["waves"], with_cut=0, with_cut_words=0)
+    elif fault == "oversized":
+        scope["ref_words"] = summary["coverage"]["off_here"]["ref_words"] + 1
+    else:
+        cohort["raw"]["first"]["cells"]["000"].update(exposed=1, any_exposed=0)
+    with pytest.raises(Invalid, match=code):
+        runner._validate(result, summary)
