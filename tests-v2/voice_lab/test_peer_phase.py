@@ -2639,3 +2639,55 @@ def test_cli_with_doubles_reuse_and_verified_without_engine(
     (root / "tune/tune-1-000-0.wav").write_bytes(b"invalid")
     with pytest.raises(Invalid, match="ep_wav"):
         study.run(root, out, seal)
+
+
+def test_cli_phase_windows_and_weights_match_scalar_and_event_oracles():
+    # Exactly representable half-integers straddle both clipping boundaries.
+    # An uneven final block also exercises windows spanning two blocks.
+    values = [-65539, -65535, -3, -1, 0, 1, 3, 65533, 65535, 65539]
+    src = np.resize(np.array(values, dtype="<f4") / 131072.0, hf.N + 3)
+    gain, onset = 65536.0, 1600
+    expected = np.array(
+        [max(-32768, min(32767, round(float(x) * gain))) for x in src], "<i2"
+    )
+
+    class Window:
+        def observe(self, index, delta, pcm, padded=False):
+            return index, delta, pcm, padded
+
+    lookup = study._voice(Window(), 3, src, onset, gain)
+    n, end = hf.N, len(src)
+    for stop in (-1, 0, 1, n - 1, n, n + 1, end, end + 1, end + n - 1, end + n):
+        index, delta, pcm, pad = lookup(stop - onset)
+        assert (index, delta, pad) == (3, stop - onset, not n <= stop <= end)
+        window = np.zeros(n, "<i2")
+        a, b = max(0, stop - n), min(stop, end)
+        if a < b:
+            window[a + n - stop : b + n - stop] = expected[a:b]
+        assert pcm.tobytes() == window.tobytes()
+    wrap = study._control(Window(), 4, expected[:n])
+    for shift in (-n - 1, -1, 0, 1, n, n + 1):
+        assert (
+            wrap(shift)[2].tobytes() == expected[(np.arange(n) + shift) % n].tobytes()
+        )
+
+    # A single nonzero sample must still get its own cold verification.
+    pool = study.Pool(prior=bytes(2 * study.STRIDE))
+    pins = []
+    for i, last in enumerate((0, -1, 0)):
+        window = np.zeros(n, "<i2")
+        window[-1] = last
+        pins.append(sha(window.tobytes()))
+        assert pool.observe(0, i, window, True).silent is (last == 0)
+    assert list(pool.entries) == pins[:2]
+    assert pool.receipt(3)["reused"] == 1
+
+    direct, grouped = ev.Table(), study._Strata()
+    observations = (ev.Check(True), ev.Check(False, True, True), ev.Check(None))
+    for voice in (0, 1, 1):
+        for length in ev.LENGTHS:
+            for start, axes in ev.placements(length, end):
+                tally = ev.classify(length, start, end, lambda d: observations[d % 3])
+                direct.add(tally, voice=voice, n=length, **axes)
+                grouped.add(tally, voice=voice, n=length, **axes)
+    assert encode(grouped.report()) == encode(direct.report())
