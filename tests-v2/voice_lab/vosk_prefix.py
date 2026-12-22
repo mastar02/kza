@@ -74,9 +74,8 @@ def _tokens(raw, final):
 
 
 def _pack(frame):
-    scaled = frame * np.float32(32768)
-    require(np.all((scaled >= -32768) & (scaled <= 32767)), "vk658_amplitude")
-    s16 = scaled.astype("<i2")
+    require(np.all((frame >= -1) & (frame <= 32767 / 32768)), "vk658_amplitude")
+    s16 = (frame * np.float32(32768)).astype("<i2")
     restored = s16.astype("<f4") / np.float32(32768)
     require(restored.tobytes() == frame.tobytes(), "vk658_loss")
     return s16.tobytes()
@@ -129,6 +128,10 @@ class Observer:
             if final and words:
                 break
         del decoder
+        # Even on early exit enforce the bank's PCM contract for the entire
+        # wave. No samples from this integrity check reach the recognizer.
+        if tick * FRAME < pcm.size:
+            _pack(pcm[tick * FRAME :])
         self.cpu_ns += process_time_ns() - cpu
         return hit
 
