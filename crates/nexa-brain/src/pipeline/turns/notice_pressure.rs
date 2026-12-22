@@ -7,6 +7,7 @@ use crate::{
 };
 use nexa_config::{LoadedBundle, NexaConfig, RoomsConfig};
 use nexa_household::Clock;
+use nexa_proto::v1::brain_control_service_server::BrainControlService;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -330,6 +331,31 @@ async fn trial(free: usize, backlog: Backlog) -> Result<Outcome, BrainError> {
         },
         done
     );
+    let detail = crate::control::Control(Arc::clone(&brain))
+        .get_health(tonic::Request::new(v1::Empty {}))
+        .await
+        .unwrap()
+        .into_inner()
+        .detail;
+    let suffix = format!(
+        "; wake_receipt_replied={}; wake_receipt_unconfirmed={}; wake_receipt_busy={}",
+        outcomes.0, outcomes.1, outcomes.2
+    );
+    assert!(detail.ends_with(&suffix));
+    assert_eq!(detail.matches("wake_receipt_").count(), 3);
+    let slot = Arc::clone(&jobs.receipts[ROOM]);
+    let reused = Arc::clone(&slot).try_acquire_owned().unwrap();
+    if backlog == Backlog::Shutdown {
+        // Even a busy slot is not a transport outcome after cancellation.
+        assert!(
+            brain
+                .send_rejection(slot, v1::ReleaseRejectedWakeRequest::default())
+                .await
+                .is_none()
+        );
+        assert_eq!(brain.events.counts(), done);
+    }
+    drop(reused);
     eprintln!(
         "AF644 capacity={capacity} free={free} held={hold} rejected={} queue_full={} reads={reads} admitted={} played={played} filled={fill_last} mode={backlog:?} receipts={outcomes:?}",
         counts.rejected, counts.queue_full, counts.admitted,

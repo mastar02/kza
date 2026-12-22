@@ -281,7 +281,7 @@ impl Events {
         *count = count.saturating_add(1);
     }
 
-    pub(crate) fn wake_receipt(&self, status: WakeReceipt) {
+    pub(crate) fn wake_receipt(&self, status: WakeReceipt) -> u64 {
         let mut history = self
             .history
             .lock()
@@ -292,6 +292,7 @@ impl Events {
             WakeReceipt::Busy => &mut history.counts.wake_receipt_busy,
         };
         *count = count.saturating_add(1);
+        *count
     }
 
     pub(crate) fn counts(&self) -> VoiceCounts {

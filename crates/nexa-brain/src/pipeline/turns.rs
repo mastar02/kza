@@ -1077,6 +1077,45 @@ impl Brain {
             .finish_evaluation(&closed, &utterance, text, self.now());
     }
 
+    async fn send_rejection(
+        &self,
+        receipt: Arc<Semaphore>,
+        request: v1::ReleaseRejectedWakeRequest,
+    ) -> Option<OwnedSemaphorePermit> {
+        if self.shutdown.is_cancelled() {
+            return None;
+        }
+        let Ok(permit) = receipt.try_acquire_owned() else {
+            // The optional notice may be lost. Never wait for capacity
+            // or retry an acknowledgement from an older subscription.
+            let total = self.events.wake_receipt(WakeReceipt::Busy);
+            if total.is_power_of_two() {
+                tracing::warn!(total, "negative wake receipt budget exhausted");
+            }
+            return None;
+        };
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => (),
+            sent = tokio::time::timeout(
+                crate::clients::REJECTED_WAKE_RPC,
+                self.audio.release_rejected_wake(request),
+            ) => {
+                // A reply also covers intentional no-ops. Count
+                // transport outcomes only, never identity or text.
+                if matches!(sent, Ok(Ok(()))) {
+                    self.events.wake_receipt(WakeReceipt::Replied);
+                } else {
+                    let total = self.events.wake_receipt(WakeReceipt::Unconfirmed);
+                    if total.is_power_of_two() {
+                        tracing::warn!(total, timed_out=sent.is_err(), "negative wake receipt unconfirmed");
+                    }
+                }
+            },
+        }
+        Some(permit)
+    }
+
     async fn command(
         &self,
         utterance: AudioUtterance,
@@ -1109,29 +1148,7 @@ impl Brain {
                 // audio, or turn this decision into a failed command.
                 drop(admission);
                 drop(utterance);
-                let Ok(permit) = receipt.try_acquire_owned() else {
-                    // The optional notice may be lost. Never wait for capacity
-                    // or retry an acknowledgement from an older subscription.
-                    self.events.wake_receipt(WakeReceipt::Busy);
-                    return None;
-                };
-                tokio::select! {
-                    biased;
-                    _ = self.shutdown.cancelled() => (),
-                    sent = tokio::time::timeout(
-                        crate::clients::REJECTED_WAKE_RPC,
-                        self.audio.release_rejected_wake(request),
-                    ) => {
-                        // A reply also covers intentional no-ops. Count
-                        // transport outcomes only, never identity or text.
-                        self.events.wake_receipt(if matches!(sent, Ok(Ok(()))) {
-                            WakeReceipt::Replied
-                        } else {
-                            WakeReceipt::Unconfirmed
-                        });
-                    },
-                }
-                return Some(permit);
+                return self.send_rejection(receipt, request).await;
             }
             Ok(Err(error)) => {
                 self.voice_failed(&utterance, error.code());
