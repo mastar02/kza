@@ -102,6 +102,47 @@ def test_silent_and_bypass_history_signed_rails_and_reset():
         assert all(type(i) is int for group in actual[:2] for i in group)
 
 
+def _negative_rail(tail):
+    # Adjacent pairs set the lag-one correlation. Isolated pulses add
+    # energy only. At tail=0 this gives E=4*65537² and 4F=16*65503².
+    values = [1, -32751, 0]
+    for level in [32751] * 4 + [4737, 37, 4, 1, 1]:
+        values.extend([-level, -level, 0])
+    for level in [32751] * 6 + [32343, 150, 14, 1, 1, 1]:
+        values.extend([-level, 0])
+    values[-1] = tail
+    return _block(*values)
+
+
+@pytest.mark.parametrize("tail", [1, 0, -1])
+def test_negative_half_rail_and_single_lsb_neighbors(tail):
+    pcm = _negative_rail(tail)
+    src = _FRAME.unpack(pcm)
+    energy = sum(v * v for v in src)
+    power = sum((2 * v - p) ** 2 for v, p in zip(src, (0, *src[:-1]), strict=True))
+    # At sample 1, compare squared magnitude against (65537/2)².
+    delta = 4 * (2 * src[1] - src[0]) ** 2 * energy - 65537**2 * power
+    assert (delta > 0) - (delta < 0) == -tail
+    expected = _oracle(pcm)
+    assert expected[:2] == ([], [0] if tail < 0 else [])
+    if tail == 0:
+        # -32768.5 rounds to -32768. Binary64 can overshoot by one ULP.
+        # The low-limb subtraction borrows 20,054,033 units of 2**22.
+        # Paired S16LE SHA from the isolated WA587 transform at 36508d51.
+        assert (
+            expected[2]
+            == "a3eaba9ce67d144c190825ef5664e836c8b8315b02ed9fa08f277da512da911b"
+        )
+    assert reference(pcm) == expected
+
+
+def test_alternating_full_scale_bypasses_the_entire_frame():
+    pcm = _block(*([-32768, 32767] * 640))
+    expected = ([], [0], sha256(pcm * 2).hexdigest())
+    assert _oracle(pcm) == expected
+    assert reference(pcm) == expected
+
+
 def test_maximal_mixed_wave_and_all_s16_values_match_independent_oracle():
     rng = Random(591)
     raw = list(range(-32768, 32768)) + [0] * 1024
