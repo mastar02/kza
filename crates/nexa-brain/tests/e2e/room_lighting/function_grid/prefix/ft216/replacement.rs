@@ -127,7 +127,16 @@ async fn reached_model(
         assert!(queries.try_recv().is_err());
         assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
         assert!(records.is_empty());
-        assert!(matches!(reply, None | Some(NOTICE)));
+        if input == Secondary || primary == PLAIN {
+            assert!(reply.is_none());
+        } else {
+            assert_eq!(turn["reason"], "repaired_light_switch");
+            assert_eq!(turn["path"], "PATH_TYPE_FAST_HOUSEHOLD");
+            assert_eq!(
+                reply,
+                Some("No entendí bien. Repetí mi nombre y el pedido.")
+            );
+        }
         return Ok(false);
     }
     assert_eq!(calls.len(), 1);

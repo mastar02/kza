@@ -125,9 +125,17 @@ async fn inspect(
         // A notice takes precedence over the route in respond(). The path
         // in the Turn event alone does not establish access to a model.
         assert!(p.joint.is_none());
-        if spy.reason.as_deref() == Some("withdrawn_light_switch") {
+        if matches!(
+            spy.reason.as_deref(),
+            Some("withdrawn_light_switch" | "repaired_light_switch")
+        ) {
             assert!(admitted && p.private_turn);
-            assert_eq!(p.notice, Some(crate::events::NO_CHANGE_PROMPT));
+            let prompt = if spy.reason.as_deref() == Some("repaired_light_switch") {
+                crate::events::REPEAT_PROMPT
+            } else {
+                crate::events::NO_CHANGE_PROMPT
+            };
+            assert_eq!(p.notice, Some(prompt));
             assert!(p.model_window.is_none() && p.light.is_none());
             assert!(matches!(p.routed.route, Route::RefusalOnly));
         }
@@ -157,6 +165,7 @@ async fn inspect(
     } else {
         assert!(!admitted);
         assert_ne!(spy.reason.as_deref(), Some("withdrawn_light_switch"));
+        assert_ne!(spy.reason.as_deref(), Some("repaired_light_switch"));
     }
     eprintln!(
         "FT234 {label} {source:?} private={private} admitted={admitted} reason={:?} model={} lights={} tails={}",
@@ -283,6 +292,9 @@ async fn a_discussion_can_reach_chat_without_an_action_window() -> Result<(), Br
             assert_eq!(s.tails, 0);
             if label == "discussion" {
                 assert!(s.model_route);
+            } else {
+                s.no_intervention();
+                assert_eq!(s.reason.as_deref(), Some("repaired_light_switch"));
             }
             inspect(label, (text, text), Additional, private)
                 .await?

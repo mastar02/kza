@@ -1690,21 +1690,33 @@ impl Brain {
         // This is still a replacement. Do not reclassify it as a read,
         // salvage an older operation or open another listening window.
         let may_withdraw = admitted_route && !restricted && notice.is_none();
-        let withdrawn_switch = may_withdraw
-            && matches!(routed.route, Route::SlowLlm)
-            && name == Address::Nexa
-            && super::split_light::withdrawn_switch(&routed.decision.normalized_text);
-        let withdrawn =
-            withdrawn_switch || (may_withdraw && withdrawn_query(&routed.route, &primary, &shadow));
+        let local_switch_reply =
+            may_withdraw && matches!(routed.route, Route::SlowLlm) && name == Address::Nexa;
+        let text = &routed.decision.normalized_text;
+        let switch_notice = if local_switch_reply && super::split_light::withdrawn_switch(text) {
+            Some((
+                crate::events::WITHDRAWN_LIGHT_SWITCH,
+                crate::events::NO_CHANGE_PROMPT,
+            ))
+        } else if local_switch_reply && super::split_light::restarted_light_request(text) {
+            Some((
+                crate::events::REPAIRED_LIGHT_SWITCH,
+                crate::events::REPEAT_PROMPT,
+            ))
+        } else {
+            None
+        };
+        let withdrawn = switch_notice.is_some()
+            || (may_withdraw && withdrawn_query(&routed.route, &primary, &shadow));
         let private_turn = private_turn || withdrawn;
-        let notice = if withdrawn_switch {
+        let notice = if let Some((reason, prompt)) = switch_notice {
             // A denied tool offer would be safe, but free text can still
             // claim an effect. No model, action window or generated reply.
             model_window = None;
             routed.route = Route::RefusalOnly;
             routed.decision.path = nexa_proto::v1::PathType::FastHousehold;
-            routed.decision.reason = Some(crate::events::WITHDRAWN_LIGHT_SWITCH.into());
-            Some(crate::events::NO_CHANGE_PROMPT)
+            routed.decision.reason = Some(reason.into());
+            Some(prompt)
         } else if withdrawn {
             let reason = if reminder_read(&routed.route) {
                 "withdrawn_reminder_read"

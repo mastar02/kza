@@ -14,6 +14,7 @@ pub(crate) const ACOUSTIC_STATE_QUERY: &str = "acoustic_state_query";
 pub(crate) const VERIFIED_MULTI_RATE: &str = "verified_multi_rate_wake";
 pub(crate) const MULTI_RATE_QUERY: &str = "verified_multi_rate_query";
 pub(crate) const WITHDRAWN_LIGHT_SWITCH: &str = "withdrawn_light_switch";
+pub(crate) const REPAIRED_LIGHT_SWITCH: &str = "repaired_light_switch";
 pub(crate) const ASK_EXPLICIT_ROOM: &str = "ask_explicit_room";
 pub(crate) const WEAK_NAMED_FRAGMENT: &str = HomeClarification::LightVerb.code();
 pub(crate) const MISSING_SCENE_NAME: &str = HomeClarification::SceneName.code();
@@ -173,6 +174,7 @@ impl Events {
                         Some(
                             ACOUSTIC_STATE_QUERY
                                 | WITHDRAWN_LIGHT_SWITCH
+                                | REPAIRED_LIGHT_SWITCH
                                 | WEAK_NAMED_FRAGMENT
                                 | MISSING_SCENE_NAME
                                 | ASK_EXPLICIT_ROOM

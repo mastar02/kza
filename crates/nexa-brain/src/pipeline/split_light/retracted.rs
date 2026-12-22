@@ -89,11 +89,17 @@ fn before_repair(head: &str, closed: bool) -> Option<(&str, bool)> {
         None if trimmed.len() < head.len() => trimmed,
         None => return None,
     };
+    repair_boundary(clause, trimmed.ends_with('!'), closed)
+}
+
+// Keep the closing mark on a repair separate from a possible second
+// mark on the cancellation. A mark can close at most one opening.
+fn repair_boundary(clause: &str, own: bool, final_mark: bool) -> Option<(&str, bool)> {
     let head = repair_prefix(clause)?;
     match head.strip_suffix('¡') {
-        None => Some((head, closed)),
-        Some(prefix) if trimmed.ends_with('!') => Some((prefix, closed)),
-        Some(prefix) => closed.then_some((prefix, false)),
+        None => Some((head, own || final_mark)),
+        Some(prefix) if own => Some((prefix, final_mark)),
+        Some(prefix) => final_mark.then_some((prefix, false)),
     }
 }
 
@@ -168,9 +174,41 @@ pub(in crate::pipeline) fn incomplete_light_correction(text: &str) -> bool {
         .strip_suffix("...")
         .or_else(|| text.strip_suffix(['.', '!', '…', ',']))
         .unwrap_or(text);
-    repair_prefix(body).is_some_and(|head| {
-        separated_request(head, text.ends_with('!'))
-            || named_light_request(head.strip_prefix('¡').unwrap_or(head))
+    repair_boundary(body, text.ends_with('!'), false)
+        .is_some_and(|(head, closed)| light_clause(head, closed))
+}
+
+fn light_clause(head: &str, closed: bool) -> bool {
+    if separated_request(head, closed) {
+        return true;
+    }
+    let head = head.strip_prefix('¡').unwrap_or(head);
+    named_light_request(head) || withdrawn_percentage(head, closed)
+}
+
+/// A repair after a complete light instruction cannot be sent to chat to
+/// decide which half to execute. Only used to ask for a fresh request.
+/// Never resolve the new object or use the original clause as authority.
+pub(in crate::pipeline) fn restarted_light_request(text: &str) -> bool {
+    const SEPARATOR: [char; 6] = [' ', ',', ';', '.', '!', '…'];
+    ["digo", "perdón", "perdon"].into_iter().any(|marker| {
+        let Some((head, rest)) = text.split_once(marker) else {
+            return false;
+        };
+        // Bare interjections and explicit withdrawals have their own
+        // outcomes. Preserve quoted speech and questions as such.
+        let tail = rest.trim_start_matches(SEPARATOR);
+        if tail.len() == rest.len()
+            || tail.is_empty()
+            || tail.contains(['?', '¿', '«', '»', '"', '“', '”'])
+        {
+            return false;
+        }
+        let separator = &rest[..rest.len() - tail.len()];
+        let clause = &text[..head.len() + marker.len()];
+        let final_mark = text.ends_with('!') && !tail.starts_with('¡');
+        repair_boundary(clause, separator.contains('!'), final_mark)
+            .is_some_and(|(prefix, closed)| light_clause(prefix, closed))
     })
 }
 
@@ -388,6 +426,41 @@ mod tests {
             let text = normalize_utterance(text);
             assert!(withdrawn_switch(&text), "{text}");
             assert!(!incomplete_light_correction(&text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_second_instruction_requires_a_complete_first_request_and_a_separate_repair() {
+        for text in [
+            "Nexa, apagá la luz. Digo, prendé la luz.",
+            "Nexa, apagá la luz. Digo, la del living.",
+            "Nexa… prendé las luces, perdón, la de la cocina.",
+            "Nexa, apagá el escritorio. ¡Perdón! Encendé el living.",
+            "Nexa, poné la luz al 40%, perdon al 20%.",
+            "¡Nexa! ¡Porfa! ¡Apágame la luz! Perdón, la del hall.",
+        ] {
+            let text = normalize_utterance(text);
+            assert!(super::restarted_light_request(&text), "{text}");
+            assert!(!withdrawn_switch(&text));
+            assert!(!incomplete_light_correction(&text));
+        }
+        for text in [
+            "Nexa, apagá la luz. Digo…",
+            "Nexa, apagá la luz. Perdón,",
+            "Nexa, apagá la luz. ¿Digo la del living?",
+            "Nexa, ¿cómo está la luz? Digo, la del living.",
+            "Nexa, apagá la luz. Digo, ¿qué hora es?",
+            "Nexa, «apagá la luz». Digo, prendé la luz.",
+            "Nexa, apagá la luz. Digo, «prendé la luz».",
+            "Nexa, apagá la luz. Código, por favor.",
+            "Nexa, apagá la luzperdón, la otra.",
+            "Nexa, apagá la luz. Digonada, la otra.",
+            "Nexa, apagá la luz y prendé la del hall.",
+            "Nexa, cuando digo apagá la luz, quiero decir la de acá.",
+            "Alexa, apagá la luz. Digo, la del living.",
+        ] {
+            let text = normalize_utterance(text);
+            assert!(!super::restarted_light_request(&text), "{text}");
         }
     }
 
