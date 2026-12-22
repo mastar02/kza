@@ -153,7 +153,6 @@ def test_rebuilt_counter_cannot_be_ruled_out_at_the_budget_boundary():
     _rejected(a, a.copy(), 5000, 5749)
     assert delta(a, b, 5000, 6498)["measured_frames"] == 750
     _rejected(a, b, 5000, 6499)
-    _rejected(a, b, 749, 1600)
     _rejected(a, b, 900, 1499)
 
 
@@ -192,3 +191,114 @@ def test_closed_input_schema_and_progress_required():
         _rejected(good, bad)
     for start, stop in ((5000, 5000), (5000, 4999), ((1 << 64) - 2, (1 << 64) - 1)):
         _rejected(good, good, start, stop)
+
+
+@pytest.mark.parametrize("ongoing", [0, 1, 149, 750])
+def test_a_witnessed_opening_cannot_remain_pending_for_a_whole_block(ongoing):
+    left = _row(unknown=6, opened=1)
+    right = _plus(left, _row(ongoing=ongoing))
+    assert delta(right, right.copy(), 5000, 5012) is None
+    _rejected(left, right)
+
+
+def test_interruption_can_resolve_a_pending_opening_without_any_more_ongoing():
+    left = _row(unknown=1, opened=1)
+    step = _row(excluded=1, interrupted=1)
+    assert delta(left, _plus(left, step), 5000, 5012) == dict(
+        step, open_before=1, open_after=0
+    )
+
+
+@pytest.mark.parametrize("unknown", [0, 1])
+def test_ongoing_can_include_a_missed_start_but_each_segment_is_bounded(unknown):
+    # The last unknown on the left can conceal a segment already in progress.
+    # One more unknown inside the delta can hide one more opening.
+    left = _row(unknown=2)
+    limit = 149 * (1 + unknown)
+    step = _row(unknown=unknown, ongoing=limit)
+    assert delta(left, _plus(left, step), 5000, 5012) == dict(
+        step, open_before=0, open_after=0
+    )
+    _rejected(left, _plus(left, _row(unknown=unknown, ongoing=limit + 1)))
+    _rejected(left, _plus(left, _row(ongoing=750)))
+
+
+@pytest.mark.parametrize(
+    "prior,pending,short,near,pairs,published,minimum",
+    [
+        # Pending closes against the prior short. Both members of the
+        # second pair must pay for their votes in this interval.
+        (1, 1, 3, 0, 2, 0, 25),
+        # A published terminal instead of that short cannot inherit the pair.
+        (1, 1, 1, 0, 1, 1, 18),
+        # No prior short. A non-near pending segment has at most six votes.
+        (0, 1, 2, 0, 1, 0, 12),
+        (0, 1, 2, 1, 1, 0, 9),
+        (0, 1, 2, 2, 1, 0, 15),
+        # A non-near completed carry also needs a mate with at least four votes.
+        (1, 0, 1, 0, 1, 0, 11),
+        (1, 0, 1, 1, 1, 0, 14),
+    ],
+)
+def test_only_one_pair_can_cross_an_edge(
+    prior, pending, short, near, pairs, published, minimum
+):
+    left = _row(unknown=2, opened=prior + pending, too_short=prior, ongoing=100)
+    values = dict(
+        opened=short + published - pending,
+        too_short=short,
+        near_minimum=near,
+        bridgeable_pairs=pairs,
+        published=published,
+    )
+    step = _row(**values, ongoing=minimum)
+    assert delta(left, _plus(left, step), 5000, 5012) == dict(
+        step, open_before=pending, open_after=0
+    )
+    for insufficient in range(minimum):
+        right = _plus(left, _row(**values, ongoing=insufficient))
+        assert delta(right, right.copy(), 5000, 5012) is None
+        _rejected(left, right)
+
+
+def test_public_pre_overrun_needs_a_new_baseline_and_guarded_count():
+    first = _row(unknown=1)
+    next_block = _row(1500, unknown=1)
+    # A delayed call could have crossed the first boundary after PRE=749.
+    _rejected(first, next_block, 749, 1600)
+    # A separate fresh bracket that already fits the block can start anew.
+    assert delta(first.copy(), next_block, 790, 1600)["measured_frames"] == 750
+    _rejected(first, first, 0, 800)
+    top = (1 << 64) - 2
+    assert delta(first, first.copy(), top - 1, top) is None
+
+
+def test_decoded_types_exclude_mapping_number_and_key_subclasses():
+    class Counts(dict):
+        pass
+
+    class Counter(int):
+        pass
+
+    class Key(str):
+        pass
+
+    row = _row(unknown=1)
+    for value in (
+        Counts(row),
+        row | {"unknown": Counter(1)},
+        {Key(k): v for k, v in row.items()},
+    ):
+        _rejected(row, value)
+        _rejected(value, row)
+    _rejected(row, row, Counter(5000), 5012)
+    _rejected(row, row, 5000, Counter(5012))
+
+
+def test_bad_endpoint_cannot_hide_in_a_balanced_difference():
+    # The first ever unknown cannot censor a witnessed opening.
+    invalid = _row(unknown=1, opened=1, censored=1)
+    valid = _row(1500, unknown=2, opened=1, censored=1)
+    _rejected(invalid, valid)
+    # Only the right block claims two pending openings.
+    _rejected(_row(unknown=1), _row(1500, unknown=1, opened=2))

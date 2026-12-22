@@ -12,10 +12,13 @@ Use the first fresh, decoded block (including measured_frames == 750) only
 as a baseline, never as a delta from zero. A new 750 after a reset must
 start a new series. Bracket each poll with public frames_captured. Compare
 adjacent polls using the earlier poll's PRE count and the later poll's POST
-count. Use fresh snapshots and advance the baseline and its PRE count on
-each valid poll, even when the private block repeats. Sum only differences
-of decoded counters. The two open indicators describe witnessed openings
-still unresolved at those edges. They do not identify recorder state.
+count. Never use a cached reply. Advance the baseline and its PRE count on
+each fresh valid poll, even when the private block repeats. If a closure
+overtakes its own PRE count, conservatively discard that bracket and start
+again with a fresh baseline that fits its own PRE. Substituting POST would
+shrink the budget used to exclude a replacement. Sum only differences of
+decoded counters. The two open indicators describe witnessed openings
+still unresolved at the block edges. They do not identify current recorder state.
 Published counts refer exclusively to the ambient route.
 
 The counted interval runs between block closures. It may extend beyond the
@@ -26,6 +29,7 @@ or attribute any missing observations to a cause.
 """
 
 _BLOCK = 750
+_SEGMENT_CAP = 150  # runtime.rs AMBIENT_MAX_FRAMES, including any pre-roll.
 _PARTITION = (
     "unknown",
     "excluded",
@@ -57,31 +61,64 @@ def _minimum(short, near, pairs, complete):
     return 8 * short + 17 * complete + max(6 * near, 8 * pairs, 4 * (near + pairs))
 
 
-def _check(counts, *, pending=0, prior_short=0):
+def _with_prior(short, near, pairs, complete, prior_votes):
+    # The cheapest mate for a carried short has 10 - prior_votes votes
+    # (one paid on opening). If the mate is near, budget seven votes for it
+    # and remove one near from the remaining internal obligations.
+    if not pairs or not prior_votes:
+        return _minimum(short, near, pairs, complete)
+    costs = []
+    if near < short:
+        costs.append(
+            8 + 9 - prior_votes + _minimum(short - 1, near, pairs - 1, complete)
+        )
+    if near:
+        costs.append(14 + _minimum(short - 1, near - 1, pairs - 1, complete))
+    return min(costs)
+
+
+def _check(counts, *, pending=0, before=None):
     short, near = counts["too_short"], counts["near_minimum"]
     pairs = counts["bridgeable_pairs"]
     complete = counts["published"] + counts["unsent"]
+    # Ordering and expiry are hidden. Allow the highest possible vote count
+    # for one unpaired predecessor, without asserting it was still eligible.
+    prior = 0
+    if before is not None and before["too_short"] > 2 * before["bridgeable_pairs"]:
+        prior = 9 if before["near_minimum"] else 6
+    # An opening missed at warm-up or a gap can still contribute ongoing.
+    # Allow one such segment per unknown, plus one at a delta's left edge.
+    starts = counts["opened"] + counts["unknown"] + int(before is not None)
     _need(
         sum(counts[k] for k in _PARTITION) == counts["measured_frames"]
         and counts["cooldown_voice"] <= counts["cooldown"]
         and counts["interrupted"] <= counts["excluded"]
         and counts["censored"] <= counts["unknown"]
         and near <= short
-        and 2 * pairs <= short + prior_short
+        and 2 * pairs <= short + int(prior > 0)
+        and counts["ongoing"] <= (_SEGMENT_CAP - 1) * starts
     )
-    # At most one pairing can use a prior unpaired short. Its continuing
-    # eligibility is hidden. Charge only pairs certainly internal here.
-    internal = max(0, pairs - prior_short)
-    cost = _minimum(short, near, internal, complete)
-    # An already witnessed opening might use only its final ongoing frame.
-    # Take the lowest bound over possible terminal classes, without assigning one.
-    if pending and complete:
-        cost = min(cost, 1 + _minimum(short, near, internal, complete - 1))
-    if pending and short:
-        cost = min(
-            cost,
-            1 + _minimum(short - 1, max(0, near - 1), max(0, internal - 1), complete),
-        )
+    if not pending:
+        cost = _with_prior(short, near, pairs, complete, prior)
+    else:
+        # The 150-frame cap forces a witnessed opening to resolve within
+        # a full 750-frame step.
+        # A gap censors it, an interruption ends it, and neither can carry
+        # a prior match. A completed segment may pay only its last frame.
+        _need(any(counts[k] for k in _TERMINALS))
+        cost = _minimum(short, near, pairs, complete)
+        if complete and 2 * pairs <= short:
+            cost -= 16
+        if short:
+            # Only one pair can cross the edge. If it consumes a prior
+            # short, the pending short is its mate. Otherwise the pending
+            # short may pair with a later one. A near carry minimizes cost.
+            rest = short - 1, max(0, near - 1)
+            if prior and pairs:
+                remaining = _minimum(*rest, pairs - 1, complete)
+            else:
+                remaining = _with_prior(*rest, pairs, complete, 9 if near else 6)
+            cost = min(cost, 1 + remaining)
     _need(counts["ongoing"] >= cost)
 
 
@@ -128,6 +165,5 @@ def delta(before, after, frames_before, frames_after):
     if not out["measured_frames"]:
         _need(not any(out.values()))
         return None
-    prior = int(before["too_short"] > 2 * before["bridgeable_pairs"])
-    _check(out, pending=left, prior_short=prior)
+    _check(out, pending=left, before=before)
     return dict(out, open_before=left, open_after=right)
