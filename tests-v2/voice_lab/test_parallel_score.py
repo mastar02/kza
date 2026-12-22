@@ -44,7 +44,7 @@ def _session(replica=1):
 
 
 @pytest.mark.parametrize("replica", (1, 2))
-def test_each_replica_separates_cold_counts_once_and_emits_only_aggregates(replica):
+def test_each_replica_isolates_the_first_synthetic_pair_and_omits_row_fields(replica):
     args = _session(replica)
     rows = args[1]
     rows[0]["B"]["ns"] = 12_000_000_000
@@ -53,6 +53,9 @@ def test_each_replica_separates_cold_counts_once_and_emits_only_aggregates(repli
     result = report(*args)
     assert result == report(*args) and args == original
     assert result["veto"] == []
+    # The fixed synthetic schedule identifies this singleton in each traversal.
+    assert result["cold"]["n"] == 1
+    assert result["cold"]["blank"] == int(replica == 2)
     assert result["cold"]["delta_ns"]["p50"] == 11_000_000_000
     assert result["warm"]["delta_ns"] == dict(
         n=23, p50=100_000_000, p95=100_000_000, p99=100_000_000
@@ -177,6 +180,31 @@ def test_unusable_reply_is_retained_but_never_paired(arm, failure):
     assert cold["delta_ns"] == dict(n=0, p50=None, p95=None, p99=None)
     assert result["overall"]["delta_ns"]["n"] == 23
     assert result["veto"] == [failure]
+    assert cold[arm]["rpc"]["ok" if failure == "invalid" else failure] == 1
+    assert cold[arm]["ns"]["p50"] == row[arm]["ns"]
+    assert cold[arm]["invalid"] == int(failure == "invalid")
+    other = "B" if arm == "A" else "A"
+    for key in ("base", "rates", "literal", "pair"):
+        assert cold[arm][key] == 0
+        assert cold[other][key] == 1
+        assert result["overall"][arm][key] == 23
+        assert result["overall"][other][key] == 24
+        assert result["overall"]["gained"][key] == result["overall"]["lost"][key] == 0
+
+
+@pytest.mark.parametrize("arm", "AB")
+@pytest.mark.parametrize("status", ("busy", "deadline", "failed", "cancelled"))
+def test_transport_error_cannot_also_describe_a_malformed_message(arm, status):
+    args = _session()
+    row = args[1][-1]
+    row[arm].update(status=status, base=False, rates=False, literal=False, pair=False)
+    row["equal"] = None
+    if arm == "B":
+        row["marks"] = None
+    assert report(*args)["veto"] == [status]
+    row[arm]["invalid"] = True
+    with pytest.raises(Invalid, match="^rv394_arm$"):
+        report(*args)
 
 
 @pytest.mark.parametrize(
@@ -329,3 +357,27 @@ def test_both_absent_cannot_be_reported_as_a_changed_component():
     row["equal"]["pair"] = False
     with pytest.raises(Invalid, match="^rv394_parity$"):
         report(*args)
+
+
+def test_partial_wire_response_is_observed_but_does_not_add_reader_coverage():
+    pytest.importorskip("grpc")
+    pytest.importorskip("google.protobuf")
+    from parallel_uds import _arm as project
+    from test_private_spanish_uds import reply
+
+    # A malformed pair leaves three positive flags in the original receipt.
+    msg = reply()
+    msg.wake_replay.spanish_pair.plain.ClearField("address")
+    raw, layers = project(SimpleNamespace(samples=5120), "ok", 900_000_000, msg)
+    assert layers is None and raw["invalid"] and not raw["pair"]
+    assert raw["base"] and raw["rates"] and raw["literal"]
+    args = _session()
+    args[1][-1].update(B=raw, marks=None, equal=None)
+    result = report(*args)
+    assert result["veto"] == ["invalid"]
+    warm = result["warm"]
+    assert warm["B"]["invalid"] == warm["unknown"] == 1
+    assert warm["started_without_marks_on_valid_rates"] == 0
+    assert warm["B"]["rpc"]["ok"] == warm["B"]["ns"]["n"] == 23
+    assert all(warm["B"][k] == 22 for k in ("base", "rates", "literal", "pair"))
+    assert raw["base"] and raw["rates"] and raw["literal"]

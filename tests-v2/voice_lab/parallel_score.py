@@ -4,6 +4,8 @@ The driver verifies audio, model identities and RV377 before calling report.
 A missing probe after launch need not be late. Only the acquisition clock
 can distinguish a late native return from failure or an unusable REVIEW.
 All four codes describe the surface of a reading, never a user's intent.
+These synthetic counts provide no anonymity. The fixed schedule identifies
+the single cold pair and its reported characteristics in each traversal.
 """
 
 from experiment import require
@@ -50,7 +52,8 @@ def _check(row, slot, order):
             and type(arm["ns"]) is int
             and arm["ns"] > 0
             and all(type(arm[k]) is bool for k in _FLAGS)
-            and (not arm["base"] or arm["status"] == "ok")
+            # Transport errors carry no message to validate or project.
+            and (arm["status"] == "ok" or not any(arm[k] for k in _FLAGS))
             and (not arm["rates"] or arm["base"])
             and (not (arm["literal"] or arm["pair"]) or arm["rates"]),
             "rv394_arm",
@@ -91,10 +94,14 @@ def _times(ns):
 
 def _calls(rows, arm):
     calls = [row[arm] for row in rows]
+    # Invalid replies may have well-formed fields. Count the attempt and
+    # its cost, but only a usable reply contributes reader coverage.
+    valid = [c for c in calls if _valid(c)]
     return dict(
         rpc={s: sum(c["status"] == s for c in calls) for s in RPC},
         ns=_times(c["ns"] for c in calls),
-        **{k: sum(c[k] for c in calls) for k in _FLAGS},
+        **{k: sum(c[k] for c in valid) for k in _PRESENCE.values()},
+        invalid=sum(c["invalid"] for c in calls),
     )
 
 
