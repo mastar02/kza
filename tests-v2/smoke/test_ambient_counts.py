@@ -113,7 +113,7 @@ def test_real_console_colors_spans_json_and_cli_output():
     ).encode()
     unrelated = event(8, "observed")
     unrelated["fields"] = dict(
-        message="different record", details=f"Ambient segment {CANARY}"
+        message="different record", details=f"Ambient metadata {CANARY}"
     )
     direct = event(2)
     direct["fields"].update(latency_ms="22", duration_ms="4000")
@@ -270,6 +270,10 @@ def test_duplicates_conflicts_and_impossible_pairs_quarantine_all_endpoints():
         ("expired_in_queue", {"code": "Unavailable"}),
         ("timed_out", {"code": None}),
         ("failed_closed", {"code": CANARY}),
+        ("publication_failed", {"duration_ms": 4000}),
+        ("publication_failed", {"capped": False}),
+        ("dropped", {"latency_ms": 0}),
+        ("dropped", {"code": "ResourceExhausted"}),
         ("dropped", {"status": "dropped"}),
     ],
 )
@@ -324,8 +328,13 @@ def test_bounded_scan_no_partial_result_on_overflow(monkeypatch, field):
 
 def test_cli_never_opens_paths_or_returns_external_errors():
     for data, args in (
-        (b"", ()),
         (CANARY.encode(), ()),
+        (wire(event())[:-1], ()),
+        (wire(event()) + CANARY.encode(), ()),
+        (wire(event(), b"x" * ac.MAX_LINE), ()),
+        (wire(event(), b"bad\x00frame"), ()),
+        (wire(event(), b"Ambient room worker queue full"), ()),
+        (wire(event(), b"\xff"), ()),
         (wire(event()), (CANARY,)),
         (wire(event(), event(1, "filtered_noise", noise_reason=CANARY)), ()),
     ):
@@ -374,3 +383,94 @@ def test_failing_reader_never_propagates_original_context():
     with pytest.raises(ValueError, match="^invalid$") as err:
         ac.collect(Broken())
     assert err.value.__context__ is err.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"",
+        b"\n",
+        wire(b"unrelated " + CANARY.encode()),
+        wire({"fields": {"message": "other"}}),
+    ],
+)
+def test_cli_no_candidates_is_distinct_from_failure(data):
+    proc = invoke(data)
+    assert proc.returncode == 3 and proc.stdout == proc.stderr == b""
+
+
+def test_console_exact_format_and_other_messages_cannot_inject_fields():
+    common = f"room_id=hall utterance_id={UUID(int=2, version=4)}"
+    published = (
+        f"INFO nexa_audiod::runtime: Ambient segment {common} "
+        'duration_ms=11440 latency_ms=4 capped=true status="published"'
+    )
+    warning = (
+        f"WARN nexa_brain::pipeline::turns: Ambient observation {common} "
+        'queue_ms=0 latency_ms=11 status="failed_closed" code=Unavailable'
+    )
+    assert (
+        scan(published.encode(), warning.encode())["global"]["paired_terminal"][
+            "failed_closed"
+        ]
+        == 1
+    )
+    for bad in (
+        published[:-1],
+        published.replace('"published"', 'published"'),
+        published.replace('"published"', '""published"'),
+        published.replace("capped=true", "capped=True"),
+        published.replace("capped=true", "capped=1"),
+        published.replace("INFO ", "INFO runtime.rs:3601: "),
+        published.replace("Ambient segment", "runtime.rs:3601: Ambient segment"),
+        published.replace("Ambient segment", 'Other message payload="Ambient segment"'),
+        published.replace("INFO ", 'INFO span{payload="Ambient observation"}: '),
+        f'INFO nexa_brain::pipeline::turns: Ambient observation {common} queue_ms=0 latency_ms=1 status="filtered_noise" noise_reason="empty',
+        warning.split(" code=")[0],
+        warning.replace('failed_closed"', "failed_closed"),
+        warning.replace("Ambient observation", "Ambient room worker queue full"),
+        f"WARN nexa_brain::pipeline::turns: Ambient room worker queue full; dropping utterance {common} code=Unavailable",
+        f'WARN nexa_audiod::runtime: Ambient segment {common} latency_ms=4 status="publication_failed" code=Aborted capped=false',
+    ):
+        with pytest.raises(ValueError, match="^invalid$"):
+            scan(event(), bad.encode())
+
+
+def test_json_marker_without_matching_schema_never_silently_disappears():
+    other = event(8, "observed")
+    other["fields"] = dict(
+        message="different record", details=f"Ambient segment {CANARY}"
+    )
+    for bad in (other, dict(event(), span={"payload": "Ambient observation"})):
+        proc = invoke(wire(event(3), bad))
+        assert proc.returncode == 2 and proc.stdout == proc.stderr == b""
+
+
+@pytest.mark.parametrize("literal", [b"NaN", b"Infinity", b"-Infinity", b"1e9999"])
+def test_nonfinite_json_rejects_even_in_ignored_tracing_metadata(literal):
+    body = wire(dict(event(5), spans=[dict(name=CANARY, extra=1234567)]))
+    assert scan(body)["global"]["published"] == 1
+    bad = body.replace(b"1234567", literal)
+    with pytest.raises(ValueError, match="^invalid$"):
+        scan(event(1), bad)
+
+
+@pytest.mark.parametrize("ms,capped", [(11360, False), (11440, True)])
+def test_exact_cap_transition_after_quiet_trimming(ms, capped):
+    item = event(ms=ms)
+    item["fields"]["capped"] = capped
+    assert scan(item)["global"]["published"] == 1
+    item["fields"]["capped"] = not capped
+    with pytest.raises(ValueError, match="^invalid$"):
+        scan(item)
+
+
+def test_rust_duration_millis_extremes():
+    last = (1 << 64) * 1000 - 1
+    for value in (0, last):
+        for representation in (value, str(value)):
+            assert ac._millis(representation) == value
+            assert scan(event(latency_ms=representation))["global"]["published"] == 1
+    for bad in (-1, "-1", last + 1, str(last + 1), True, 0.0, "01", "+1", "1.0", "１"):
+        with pytest.raises(ValueError, match="^invalid$"):
+            scan(event(latency_ms=bad))

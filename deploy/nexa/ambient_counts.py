@@ -1,5 +1,14 @@
 """Count local ambient events from binary stdin. No journal or panel access.
 
+Python 3.11+. Supply LF-terminated UTF-8 lines from journalctl -o cat.
+Accept tracing JSON with nested fields or tracing console (optional SGR
+colors, UTC time, worker and spans, no console file/line). Require level,
+target and exact event fields. Ignore lines without a literal marker. A
+marker in an unrelated payload invalidates the scan. Limits including LF
+are 32 KiB per line, 512 MiB total, 2,000,000 lines and 200,000 events.
+Exit 0 prints only aggregate JSON. No candidates exits 3. Invalid input,
+arguments, truncated lines and exceeded limits exit 2. Both are silent.
+
 Only (room, UUID) and closed categories survive parsing. A missing endpoint
 may reflect the selected journal window. Only the explicit full-queue event
 means dropped. An observation alone cannot identify the private/legacy path.
@@ -10,6 +19,7 @@ Unknown noise means no reason was logged. An invalid reason fails the scan.
 
 from dataclasses import dataclass
 import json
+import math
 import re
 import sys
 
@@ -71,19 +81,25 @@ MAX_EVENTS = 200_000
 _UUID = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 )
-_COLOR = re.compile(rb"\x1b\[[0-9;]*m")
+_COLOR = re.compile(r"\x1b\[[0-9;]*m")
 # tracing_subscriber::fmt: optional UTC time, level, optional worker/spans,
 # then the emitting module. Never search arbitrary message bodies for fields.
 _HEADER = re.compile(
-    r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}(?:\.[0-9]+)?Z +)?"
+    r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z +)?"
     r"(INFO|WARN) +(?:(?:main|tokio-runtime-worker) +)?(?:ThreadId\( *[0-9]+\) +)?"
-    r"(?:[a-zA-Z0-9_.-]+(?:\{[^{}]*\})?: *)*([a-z_]+(?:::[a-z_]+)+): +"
+    r"(?:[a-zA-Z_][a-zA-Z0-9_-]*(?:\{[^{}]*\})?: *)*([a-z_]+(?:::[a-z_]+)+): +"
 )
 
 
 def _need(ok):
     if not ok:
         raise ValueError
+
+
+def _finite(value):
+    number = float(value)
+    _need(math.isfinite(number))
+    return number
 
 
 def _unique(pairs):
@@ -114,7 +130,8 @@ def _console(line):
             _need(value.endswith('"'))
             value = value[1:-1]
         fields[key] = value
-    return *header.groups(), fields
+    level, target = header.groups()
+    return level, target, fields
 
 
 def _millis(value):
@@ -127,19 +144,21 @@ def _millis(value):
 
 
 def _event(raw):
-    if b"Ambient" not in raw:
+    _need(raw.endswith(b"\n") and b"\x00" not in raw)
+    line = raw.decode("utf-8")
+    if "Ambient" not in line:
         return None
-    raw = _COLOR.sub(b"", raw)
-    if not any(marker.encode() in raw for marker in _MARKERS):
+    line = _COLOR.sub("", line).strip(" \r\n")
+    markers = sum(line.count(marker) for marker in _MARKERS)
+    if not markers:
         return None
-    line = raw.decode("utf-8").strip(" \r\n")
+    _need(markers == 1)
     if line.startswith("{"):
-        event = json.loads(line, object_pairs_hook=_unique)
+        event = json.loads(
+            line, object_pairs_hook=_unique, parse_constant=_finite, parse_float=_finite
+        )
         data = event["fields"]
         _need(type(data) is dict)
-        _need(type(data.get("message")) is str)
-        if not data["message"].startswith(_MARKERS):
-            return None
         _need(data["message"] in (SEGMENT, OBSERVATION, DROP))
         _need(
             event.keys()
@@ -292,7 +311,8 @@ def _scan(source):
         _need(events <= MAX_EVENTS)
         uid, room, status, band, reason = event
         by_id.setdefault(uid, {}).setdefault(room, _Pair()).add(status, band, reason)
-    _need(events)
+    if not events:
+        return None
     rooms = {room: _counts() for room in ROOMS}
     total = _counts()
     for group in by_id.values():
@@ -302,14 +322,22 @@ def _scan(source):
     return {"global": total, "rooms": rooms}
 
 
+class _NoCandidates(ValueError):
+    pass
+
+
 def collect(source):
     """Read a bounded binary stream. Any malformed event rejects the whole scan."""
     try:
-        return _scan(source)
+        result = _scan(source)
     except Exception:
-        pass
+        failure = ValueError
+    else:
+        if result is not None:
+            return result
+        failure = _NoCandidates
     del source
-    raise ValueError("invalid") from None
+    raise failure("invalid") from None
 
 
 def main():
@@ -319,6 +347,8 @@ def main():
         result = collect(sys.stdin.buffer)
         print(json.dumps(result, sort_keys=True, separators=(",", ":")))
         return 0
+    except _NoCandidates:
+        return 3
     except (Exception, KeyboardInterrupt):
         return 2
 
