@@ -3,8 +3,9 @@
 22 de diciembre de 2026 UTC. Continúa la [serie hasta 2.5.71](2026-12-19-nexa-laboratorio-de-voz.md#candidatas-2569-a-2571).
 Estas pruebas usaron exclusivamente señales sintéticas y dobles locales.
 Los sellos identifican resultados verificados fuera de Git. No habilitan
-el control de dispositivos. La versión instalada durante estos ensayos
-era 2.5.52.
+el control de dispositivos. La versión instalada era 2.5.52 al iniciar la
+serie y 2.5.80 desde el 22 de diciembre a las 11:02 UTC. Los resultados
+de laboratorio se atribuyen al ejecutable de cada ensayo.
 
 ## Cuánto audio conviene conservar antes del comienzo detectado
 
@@ -334,6 +335,141 @@ pasos, WLA2 perdió dos aciertos individuales frente a la
 columna de 3.000. Se descartaron las nueve sustituciones. El ahorro de
 cómputo no justifica introducir esas pérdidas.
 
+## Cobertura de frases completas con la captura 2.5.81
+
+[WT307](../../tests-v2/voice_lab/ADAPTED_CLOCK.md) repitió el recorrido
+de captura, texto, autorización y respuesta en una casa simulada. Usó
+una sala, las mismas ondas de BA1, la GPU 0 y cada lector por separado.
+La versión 2.5.81 es una candidata de laboratorio. Su reloj acota el
+final de alimentación sin cambiar los plazos de recepción.
+
+| Banco y lector | Entregas íntegras | Texto exacto | Nombre inicial | Errores / palabras | Admisiones | Efectos | Aciertos | Apagado local F02 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 80 referencias con Turbo | 44 | 23 | 30 | 34/194 | 24 | 11 | 19 | 0/6 |
+| WLA1 | 44 | 42 | 44 | 4/194 | 37 | 18 | 33 | 3/6 |
+| WLA2 | 44 | 40 | 43 | 5/194 | 36 | 18 | 33 | 4/6 |
+| 142 variantes con Turbo | 88 | 49 | 58 | 48/521 | 50 | 31 | 44 | 8/22 |
+| WLA1 | 88 | 84 | 88 | 5/521 | 77 | 49 | 70 | 13/22 |
+| WLA2 | 88 | 78 | 80 | 10/521 | 69 | 49 | 66 | 13/22 |
+
+Las 132 detecciones son íntegras. Faltan 90 de 222 pedidos, diez de
+ellos de apagado local. El texto, el nombre y los errores sólo se
+pueden medir en esas 132 entregas. Los aciertos usan como denominador
+todo el banco e incluyen consultas. Un mismo caso puede tener efecto y
+acierto. Las dos columnas se interpretan por separado. Al invertir la
+ejecución se mantuvieron las rutas y los resultados dentro de cada lector.
+Entre lectores cambiaron rutas, incluso en rechazos. Ninguna adaptación
+perdió un acierto de Turbo y en estos pedidos no se observaron riesgos
+marcados, acciones accidentales, duplicados o confirmaciones falsas.
+
+El RPC de las variantes tuvo estas latencias en ms. Las colas de captura,
+la síntesis y el servicio de dispositivos quedan fuera del intervalo.
+
+| Lector | Ida p50 | Ida p95 | Ida p99 | Vuelta p50 | Vuelta p95 | Vuelta p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Turbo | 212,52 | 223,67 | 324,53 | 211,98 | 228,59 | 376,67 |
+| WLA1 | 212,27 | 226,09 | 232,35 | 207,91 | 309,67 | 397,45 |
+| WLA2 | 210,14 | 220,39 | 222,61 | 210,23 | 372,55 | 417,71 |
+
+Los cambios respecto de WT190 incluyen captura, política y reloj.
+La comparación de motores válida es dentro de WT307. Ambos candidatos
+pasan a la evaluación de 982 controles. Estos pedidos son conocidos,
+las dos adaptaciones comparten familia y la prueba no acredita adopción.
+
+## Efecto de la ganancia y del vocabulario sobre el apagado
+
+[AG350](../../tests-v2/voice_lab/CAUSAL_GAIN.md) observó cada cuadro
+de 80 ms y hasta seis anteriores para elegir una ganancia de 1 a 4.
+Comparó el mismo capturador sin ajuste y con un máximo global conocido de
+antemano. Cada perfil se usó sobre 1.204 ondas al nivel original y al
+dividir su amplitud por ocho, en dos órdenes. Son 14.448 recorridos.
+
+| Nivel y grupo | Sin ajuste | Ganancia local | Ganancias y pérdidas por posición |
+| --- | ---: | ---: | ---: |
+| Original, 222 pedidos | 124 | 123 | +4 y −5 |
+| Original, 28 apagados F02 | 16 | 15 | +0 y −1 |
+| Débil, 222 pedidos | 108 | 127 | +20 y −1 |
+| Débil, 28 apagados F02 | 16 | 17 | +1 y −0 |
+
+Se mide una primera publicación íntegra con cierre tranquilo. En el
+nivel bajo las seis referencias de apagado local pasan de cuatro a cinco.
+En el nivel original permanecen en cuatro y se pierde una variante.
+La ganancia local agrega publicaciones en 13 controles a nivel original
+y 31 a nivel bajo. El máximo global también pierde cinco pedidos del
+nivel original y suma nueve controles. Se descartan ambas alternativas.
+La amplificación digital del ensayo no caracteriza la ganancia de un XVF3800.
+
+[HV344](../../tests-v2/voice_lab/SUGGESTED_SPAN.md) reutilizó 9.840
+lecturas de 1.230 recortes de FA1. Con 250 ms de ceros a cada extremo y
+el filtro de voz activado, agregar la pista de vocabulario elevó de 108
+a 180 los textos exactos entre los 222 primeros recortes de pedidos que
+se evaluaron con el filtro de calidad. El apagado local pasó de 5 a 7
+entre 14, pero el literal «Nexa, apagá la luz» se quedó en 2 de 6.
+De 982 controles, 956 tenían recorte inicial. Con la pista, las
+exposiciones léxicas de control pasaron de 79 a 125. Cada una requiere
+nombre inicial, verbo de conmutación y ausencia de negación. Rechazar toda
+coincidencia de nombre, verbo de apagado y luz eliminaría los siete
+aciertos de apagado y dejaría 86 controles con exposición. La coincidencia
+de palabras no acredita una orden.
+
+## Qué se gana al abrir una segunda oportunidad de escucha
+
+[HF359](../../tests-v2/voice_lab/deferred_crossing.py) buscó cruces que
+el temporizador del capturador hubiera absorbido antes de rechazar el
+comienzo. Se pudieron leer 1.204 de 1.204 ondas de BA1, 236 de 240 de
+VD54 y 1.528 de 1.536 de VD86. Eran elegibles 35, 5 y 60,
+respectivamente. Al vencer el temporizador no quedó otro cruce aislado.
+Durante la espera sólo VD86 aportó alternativas aisladas en dos pedidos
+y tres controles, sin rescatar F02. Es una cota retrospectiva.
+
+[WK340](../../tests-v2/voice_lab/LOST_PROMPTS.md) conservó por separado
+25 referencias, 32 variantes, 60 controles publicados y 14 cierres
+cancelados. Se supuso la activación para las 131 posiciones. Al exigir
+el literal de aclaración que correspondía a cada versión, 2.5.60 y
+2.5.81 tuvieron los mismos aciertos estables en los 57 pedidos. Turbo
+logró 27, WLA1 logró 46, WLA2 logró 44 y la referencia textual logró 47.
+En esos mismos recorridos, 35, 43, 41 y 44 de los 74 controles tuvieron
+reproducción simulada, respectivamente. Una aclaración o un rechazo
+hablado también cuenta. Se mantienen los vetos originales.
+
+[WK366](../../tests-v2/voice_lab/SECONDARY_CONFIRM.md) exigió los
+controles de la ruta secundaria. [WK414](../../tests-v2/voice_lab/SECONDARY_BUDGET.md)
+varió la espera hipotética del verificador y conservó las otras mediciones.
+Los 14 cierres cancelados carecen de segundo lector y se informan aparte.
+Cada celda cuenta aciertos oportunos en 57 pedidos, con el límite estricto
+de 1.800 ms, incluidos los milisegundos de espera.
+
+| Lector y verificador | 0 ms | 800 ms | 1.500 ms | 1.800 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Turbo y Parakeet | 16 | 16 | 0 | 0 |
+| WLA1 y Cohere | 18 | 18 | 0 | 0 |
+| WLA1 y Nano | 25 | 25 | 25 | 0 |
+| WLA2 y Nano | 25 | 25 | 25 | 0 |
+
+Ambas combinaciones con Nano acertaron sólo una de las dos referencias
+F02. No se observaron admisiones ni contactos en los 60 controles con
+testigo. La espera se impone a lecturas anteriores y no mide la cola de
+producción. Se conserva el veto de WK366.
+
+[WK356](../../tests-v2/voice_lab/SWITCH_CONTRAST.md) probó en BA15
+si el acuerdo por palabras entre WLA1 y Cohere se trasladaba a otras
+condiciones. La vía habitual publicó 34 entregas completas de las 64
+frases literales y 252 de los 960 controles. Turbo produjo 13 aciertos
+literales, WLA1 produjo 33 y su acuerdo con Cohere produjo 16. Este
+último agregó cuatro y perdió uno respecto de Turbo. Ambos acertaron
+2 de 16 apagados locales. WLA1 solo hizo propuestas en 13 controles y
+tres entradas incompletas. Con Cohere quedaron cero propuestas en esos
+controles, una en una entrada incompleta y doce en pedidos ajenos al
+grupo literal. Se descartaron todas las opciones en las tres vías.
+El ensayo mide propuestas y no hizo llamadas a dispositivos.
+
+Para repetir HF359, usar el evaluador de la tabla y anteponer al
+directorio del laboratorio las dependencias de FT97-V en
+`0e4be342dbb2f3eaa2f0a7ca4bad31e820db7278`. Las cuatro huellas
+internas corresponden a `deferred_replay.py`, `deferred_crossing.py`,
+`wake_onset_gate.py` y `onset_evidence.py`. Las dos últimas pertenecen
+a FT97-V. El evaluador comprueba las entradas antes de contar cruces.
+
 ## Sellos de las comparaciones anteriores
 
 Cada fila corresponde al SHA-256 de un informe sintético reproducido
@@ -356,3 +492,19 @@ controles de repetición.
 | LP284 float32 | `86dab59606950edba3626da7f04f3f21b8e77f1e` | `83367a86ea5095e7662707efcca09464a41b6e4aa990d3640be17d98e342db09` |
 | LP288 int8_float32 | `47aa3c68e0158af62c765690a7b5722eb8daa250` | `4f4bb6ba9b024b04dbdcafd97976c813f3efe50101e7d0d2f08803621fe7d1f5` |
 | CP290 | `35296c2d2bf5daa5e8a4a4a757fe7c07e1787795` | `b9d2fa1e4929b2204ee3b5c755935d735cfaae2aff3627b3f80edde1f8d00996` |
+| WT307 referencias WLA1 | `ec117db73177247384b7e71f3ff71788559f9aac` | `b5331dfbc667264a25e21acec29c097d2d0be2cc698b4ef04408d1af760f181e` |
+| WT307 referencias WLA2 | `ec117db73177247384b7e71f3ff71788559f9aac` | `27f0e71849fcf496c0eee56e1e08aac2b3bdf2783d8ba7f7b65345713bcfa00b` |
+| WT307 variantes WLA1 | `ec117db73177247384b7e71f3ff71788559f9aac` | `de5de52dc9bc023cc6b998143c88b67e9f699c03c96a8e841919c5def5ad2c46` |
+| WT307 variantes WLA2 | `ec117db73177247384b7e71f3ff71788559f9aac` | `17b729af860de103405a3b8394ab4c95f689c54e4e36f3bbf4db954f7fb872c7` |
+| WT307 repetición de variantes Turbo | `ec117db73177247384b7e71f3ff71788559f9aac` | `33463405e959a9c13257016bebb54da6190454b2633e4eab7ab7da68113873d9` |
+| WT307 repetición de variantes WLA1 | `ec117db73177247384b7e71f3ff71788559f9aac` | `53d414c7dfc42ea83fc2afa35e11d169653cf9dfe2a984748b103e4aa64a0fb7` |
+| WT307 repetición de variantes WLA2 | `ec117db73177247384b7e71f3ff71788559f9aac` | `a170f943bbef5be0ed51dcf95a7eaf50dc4423ba7f58d35304532baafb25f79b` |
+| AG350 | `eb947d00c6e64ae05146bcc8ed8f924dd6d7eb72` | `2656b71b2a84b6624c66f8233a4c50075555a3f9c93abb84684362d1bb667a02` |
+| HV344 | `cc0b7173bc28697443454faeb30da1024bbf94ff` | `b11c2a5a710607c08ea9d798e5837ba31ab27c25b949a397ac0d7ee56429330e` |
+| HF359 BA1 | `1cef23a9e831957ae27237be1db91f80dad30abb` | `eead05b581bf2b4b42afaf04365e1a10aa71e745d9ccb8f72425ba117c60db55` |
+| HF359 VD54 | `1cef23a9e831957ae27237be1db91f80dad30abb` | `ad3da4c01b8df2886f0ab893687485b2d6ace0a621a00f73211502f949964d32` |
+| HF359 VD86 | `1cef23a9e831957ae27237be1db91f80dad30abb` | `e2e09337f9a50095e958ecbbf7ddb5c63fe82dc937732577439e9bdc449b6fed` |
+| WK340 | `8ac7625fd8b37dd5d931231456541447adad6863` | `4acf300cfd0749fb914079fc678f3ba9445d5d769e30611205eba5b76609bbfd` |
+| WK366 | `216b98bfb241504b71a86017bafc8231ccda027b` | `fee7ee83b348b2523be9ff761bd2549742327fb3e4e38e7db51fda9b4c5cce86` |
+| WK414 | `168ca9b667bacf7c0e846bfe3c62dc14fb5fe195` | `a42e492655eba35d6861c071a38a99406cb8cf10d48a16f0428f48ba15553680` |
+| WK356 | `8f16a5e901075bf6b6a5d2f3b0147f7b1d9d3f6c` | `4d9a2e87b6b85cf243902b4660ae17fab08b06c191caff7eeb0cd449e91bb98f` |
