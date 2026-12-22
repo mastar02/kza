@@ -782,3 +782,6 @@ async fn synthetic_array_controls() {
     let observed = BufWriter::new(File::create_new(path("NEXA_ARRAY_RESULTS")).unwrap());
     controls::run(&plan, &pcm, (vad, wake, probe), traces, observed).await;
 }
+#[cfg(feature = "voice-lab")]
+#[path = "array_lab/clock_lane.rs"]
+mod clock_lane;
