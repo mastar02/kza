@@ -615,7 +615,7 @@ impl Review {
         };
         if saved {
             state.last_live = Instant::now();
-            if let Some(link) = &state.pair
+            if let Some(link) = &mut state.pair
                 && self.in_scope(u, now)
             {
                 link.offer(archive, room, u, now);
