@@ -45,7 +45,11 @@ def _check_rpc(record):
 
 def reports(caplog):
     messages = []
+    markers = (_CANARY, _SINK_CANARY, "review hola", lab.ROOT, "Nexa,", "apagá la luz")
     for record in caplog.records:
+        # Formatting can omit args and structured fields even on the root logger.
+        raw = repr(vars(record))
+        assert not any(marker in raw for marker in markers)
         if record.name != "nexa_ml" and not record.name.startswith("nexa_ml."):
             continue
         assert record.name == _SERVER and record.levelno == logging.INFO
@@ -60,8 +64,7 @@ def reports(caplog):
         assert type(reader) is str and reader in ("literal", "spanish")
         assert all(type(n) is int and n >= 0 for n in counts) and sum(counts) == 32
         messages.append(record.getMessage())
-    for value in (_CANARY, _SINK_CANARY, "review hola", lab.ROOT, "Nexa,", "apagá la luz"):
-        assert value not in caplog.text
+    assert not any(marker in caplog.text for marker in markers)
     return messages
 
 
@@ -260,23 +263,29 @@ async def test_no_credit_to_either_sibling_before_final_wire_and_grant_checks(
     withdrawals = []
 
     def withdraw(response, replay, *args, **kwargs):
+        grant = replay.revoked
+        assert grant is not None and not grant.is_set()
         write(response, replay, *args, **kwargs)
+        assert replay.revoked is grant and not grant.is_set()
         assert response.wake_replay.HasField("literal_probe")
         assert response.wake_replay.HasField("spanish_pair")
-        withdrawals.append(replace_grant)
-        if replace_grant:
-            replay.revoked = threading.Event()
+        withdrawals.append(action)
+        if action == "replace":
+            replay.revoked = threading.Event()  # Unset, but not the RPC's original event.
+        elif action == "remove":
+            replay.revoked = None
         else:
-            replay.revoked.set()
+            grant.set()
 
     with monkeypatch.context() as patch:
         patch.setattr(server, "_write_replay", withdraw)
-        for replace_grant in (False, True):
+        for action in ("revoke", "replace", "remove"):
             result = await rpc(lab.request(), status="cancelled")
-            assert withdrawals[-1] is replace_grant
-            assert not result.HasField("wake_replay")
+            assert withdrawals[-1] == action
+            # Withdrawal after writing suppresses the private projection only.
+            assert result.text == "review hola mundo" and not result.HasField("wake_replay")
             assert reports(caplog) == []
-    assert withdrawals == [False, True]
+    assert withdrawals == ["revoke", "replace", "remove"]
 
     # A replay can remain valid without the optional rates. Even a completed
     # pair in the worker cannot count without those fields in the final result.
@@ -313,6 +322,24 @@ def test_reports_reject_a_sink_diagnostic_even_outside_the_worker(caplog, logger
     caplog.set_level(logging.DEBUG)
     assert reports(caplog) == []
     logging.getLogger(logger).debug("sink=%s", "synthetic-private")
+    with pytest.raises(AssertionError):
+        reports(caplog)
+
+
+@pytest.mark.parametrize("logger", [None, "synthetic.backend"])
+@pytest.mark.parametrize("hidden", ["args", "extra"])
+@pytest.mark.parametrize("canary", [_SINK_CANARY, _CANARY])
+def test_reports_reject_unrendered_canary_outside_the_worker(caplog, logger, hidden, canary):
+    caplog.set_level(logging.DEBUG)
+    backend = logging.getLogger(logger)
+    for value in ("ordinary", canary):
+        args = {"state": "fallback", "unused": value if hidden == "args" else "ok"}
+        extra = {"context": {"detail": value if hidden == "extra" else "ok"}}
+        backend.debug("sink=%(state)s", args, extra=extra)
+        assert caplog.records[-1].getMessage() == "sink=fallback"
+        if value == "ordinary":
+            assert reports(caplog) == []
+    assert canary not in caplog.text
     with pytest.raises(AssertionError):
         reports(caplog)
 

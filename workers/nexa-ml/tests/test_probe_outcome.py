@@ -30,6 +30,8 @@ def probe_logs(caplog):
 
 def check_warning(logs, phase, reason):
     assert "synthetic-private" not in logs.text
+    # Other loggers can have their own fields, but not a hidden fixture diagnostic.
+    assert not any("synthetic-private" in repr(vars(record)) for record in logs.records)
     records = [r for r in logs.records if r.name == "nexa_ml" or r.name.startswith("nexa_ml.")]
     if phase not in _LOADS:
         assert not records
@@ -53,6 +55,22 @@ def test_warning_check_rejects_private_diagnostics_from_any_logger(probe_logs, l
     logging.getLogger(logger).debug("diagnostic=%s", "synthetic-private-diagnostic")
     with pytest.raises(AssertionError):
         check_warning(probe_logs, phase, "late")
+
+
+@pytest.mark.parametrize("logger", [None, "synthetic.backend"])
+@pytest.mark.parametrize("hidden", ["args", "extra"])
+def test_warning_check_rejects_unrendered_canary_from_any_logger(probe_logs, logger, hidden):
+    backend = logging.getLogger(logger)
+    for value in ("ordinary", "synthetic-private-diagnostic"):
+        args = {"state": "fallback", "unused": value if hidden == "args" else "ok"}
+        extra = {"context": {"detail": value if hidden == "extra" else "ok"}}
+        backend.debug("diagnostic=%(state)s", args, extra=extra)
+        assert probe_logs.records[-1].getMessage() == "diagnostic=fallback"
+        if value == "ordinary":
+            check_warning(probe_logs, None, "late")
+    assert "synthetic-private" not in probe_logs.text
+    with pytest.raises(AssertionError):
+        check_warning(probe_logs, None, "late")
 
 
 def test_warning_check_requires_emission_and_closed_arguments(probe_logs):
