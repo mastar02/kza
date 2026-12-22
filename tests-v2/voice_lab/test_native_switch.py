@@ -285,7 +285,15 @@ def test_invalid_wire_is_not_a_vote(change):
     "peer",
     [
         {},
+        False,
+        [],
+        A,
         _ok(""),
+        _ok("x\x00"),
+        _ok("x" * 4097),
+        _ok("á" * 2049),
+        dict(text="\x00", status="truncated"),
+        dict(text="á" * 2049, status="truncated"),
         dict(text=" ", status="ok"),
         dict(text=A, status="empty"),
         dict(text=A, status="other"),
@@ -306,3 +314,80 @@ def test_validate_exact_inputs_even_on_empty_pairs(bad):
         decisions("", bad, None, {})
     with pytest.raises(Invalid):
         decisions("", "", None, bad)
+
+
+@pytest.mark.parametrize(
+    "field, value, reason",
+    [
+        ("object", "fan", "ft58i_flags"),
+        ("accepted", False, "ft58i_class"),
+        ("proposal", False, "ft58i_class"),
+        ("requires_veto", False, "ft58i_flags"),
+        ("route", "home_state", "ft58i_class"),
+        ("explicit_room", True, "ft58i_flags"),
+        ("room_only", True, "ft58i_class"),
+        ("color", "synthetic-canary", "ft58i_fields"),
+        ("intent", "synthetic-canary", "ft58i_class"),
+    ],
+)
+def test_single_field_contradictions_are_stopped_by_ft58_before_voting(
+    field, value, reason
+):
+    # Keep the same path even for home_state. It cannot carry light_off.
+    # Explicit rooms also require targeted, and room_only requires a room intent.
+    receipts = _record(A)
+    assert decisions(A, "", None, receipts)["base"] == OFF
+    receipts[router.key(A)][field] = value
+    with pytest.raises(Invalid) as error:
+        decisions(A, "", None, receipts)
+    assert error.value.args == (reason,)
+
+
+def test_balancing_abstention_does_not_make_domotics_without_a_proposal_legal():
+    # One reading/proposal/abstention is required before the command check.
+    with pytest.raises(Invalid, match="^ft58i_flags$"):
+        decisions(A, "", None, _record(A, proposal=False, abstain=True))
+
+
+@pytest.mark.parametrize(
+    "fault", ["unserializable", "cycle", "unhashable", "nonfinite"]
+)
+def test_bad_known_field_discards_serializer_details(fault):
+    receipts = _record(A)
+    row = receipts[router.key(A)]
+    row["object"] = {
+        "unserializable": {"synthetic-canary"},
+        "cycle": ["synthetic-canary", row],
+        "unhashable": ["synthetic-canary"],
+        "nonfinite": float("nan"),
+    }[fault]
+    with pytest.raises(Invalid, match="^wt277_receipt$") as error:
+        decisions(A, "", None, receipts)
+    assert error.value.__cause__ is error.value.__context__ is None
+
+
+@pytest.mark.parametrize("text", ["", " ", "\t \n"])
+def test_empty_peer_has_an_exact_upstream_receipt_but_no_vote(text):
+    peer = dict(text=text, status="empty")
+    column = {"0" * 64: dict(peer, tokens=1)}
+    assert router._texts({"q17": (column, column)}) == {router.key(text): text}
+    expected = EMPTY | dict(base=OFF, adapted=OFF, joint=OFF)
+    assert decisions(A, A, peer, _record(A) | _record(text)) == expected
+    # The caller checks the inventory. This projection skips the empty
+    # peer, whereas a CT2 whitespace string still binds its exact bytes.
+    assert decisions(A, A, peer, _record(A)) == expected
+    assert decisions(text, text, None, _record(text)) == EMPTY
+    if text:
+        with pytest.raises(Invalid, match="^wt277_receipt$"):
+            decisions(text, "", None, {})
+
+
+@pytest.mark.parametrize("text", ["", " \t", A])
+def test_token_limit_precedes_empty_status_and_no_truncation_can_bridge(text):
+    peer = dict(text=text, status="truncated")
+    column = {"0" * 64: dict(peer, tokens=64)}
+    assert router._texts({"q17": (column, column)}) == {}
+    bare = "apagá la luz"
+    receipts = _record(bare, named=False) | _record(A)
+    assert decisions(bare, A, peer, receipts) == EMPTY | dict(adapted=OFF)
+    assert decisions(bare, A, _ok(A), receipts)["bridge"] == OFF
