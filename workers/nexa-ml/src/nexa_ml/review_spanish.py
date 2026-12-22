@@ -21,10 +21,13 @@ _LEAD = 2560  # 160 ms of digital silence. Never borrow neighbouring room PCM.
 MAX_SAMPLES = 112000 - _LEAD  # The longer view also fits in seven seconds.
 RECIPE = "es-rnnt-160-v1"
 _TOKENS = (10871, "6191b4853e3654f053c42f6fd184ca53b402987aefdd6ff6baa68034d803ee85")
+# RV360 median load over 10 Linux runs was 4.4 ms for decoder, 1.7 ms for joiner and 455.2 ms for encoder.
+# With the encoder last, a late native return can leave a complete validated
+# network for a future grant without retaining partial sessions.
 _MODELS = {
-    "encoder": (131113475, "17bde3c5005f7a9d0614336ea13db7d2c3c1c4efcacfa380e962b36d768b907e"),
     "decoder": (3955863, "e759e0c04faa31526c34a96927bd8c69574e9b5e83360559b4f924be98f89f0e"),
     "joiner": (1408182, "78f941bcda8d7e3d43b89a8fd805a8e77e99d06bde4c6ceedc9ec423ee4d04bd"),
+    "encoder": (131113475, "17bde3c5005f7a9d0614336ea13db7d2c3c1c4efcacfa380e962b36d768b907e"),
 }
 # Names include the two original export-specific output and state identifiers.
 _PORTS = {
@@ -106,11 +109,9 @@ def _open(root: Path, stop: _Stop) -> Network:
         if ort.__version__ != "1.32.0":
             raise ValueError
         ort.disable_telemetry_events()
-        # Open the slowest session last. If its native constructor returns
-        # late, only the complete validated network can serve a future grant.
         sessions = {
-            name: _session(ort, name, _verified(parent, f"{name}.int8.onnx", _MODELS[name], stop), stop)
-            for name in ("decoder", "joiner", "encoder")
+            name: _session(ort, name, _verified(parent, f"{name}.int8.onnx", pin, stop), stop)
+            for name, pin in _MODELS.items()
         }
     return Network(words=words, **sessions)
 

@@ -200,7 +200,8 @@ def test_failures_are_private_and_optional(export, what, capsys, caplog, monkeyp
 
 
 @pytest.mark.parametrize("bad", ["digest", "signature"])
-def test_invalid_last_component_discards_the_entire_network(export, monkeypatch, bad):
+def test_invalid_last_component_discards_the_entire_network(export, monkeypatch, bad, capsys, caplog):
+    caplog.set_level("DEBUG")
     reader = r.SpanishReader(export.folder)
     encoder = export.folder / "encoder.int8.onnx"
     if bad == "digest":
@@ -213,7 +214,7 @@ def test_invalid_last_component_discards_the_entire_network(export, monkeypatch,
     assert export.loaded == expected
 
     def unexpected_decode(*args):
-        pytest.fail("incomplete reader reached decode")
+        pytest.fail("incomplete or stopped reader reached decode")
 
     monkeypatch.setattr(r.Network, "decode", unexpected_decode)
     pcm = (np.arange(5120, dtype=np.float32) % 200 - 100) / np.float32(32768)
@@ -230,6 +231,9 @@ def test_invalid_last_component_discards_the_entire_network(export, monkeypatch,
     decoder.write_bytes(b"decoder")
     assert reader.prepare(stop=live) and reader.ready
     assert export.loaded == expected + ["decoder", "joiner", "encoder"]
+    # Even the repaired network must refuse a stopped request before decode.
+    assert reader.compare(pcm, stop=lambda: True) is None
+    assert capsys.readouterr() == ("", "") and not caplog.records
 
 
 def test_revoke_all_load_gates_and_reuse_only_whole_verified_sessions(export):
