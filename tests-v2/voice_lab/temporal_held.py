@@ -1,9 +1,9 @@
 """WK233-W. Whole-wave transfer to the sealed, synthetic WN4-V2 replicas.
 
-Only direct requests earn timely credit. Negations and cancellations address
-Nexa too, unlike quotations, rival names and unnamed speech. The first crossing
-uses the SC2 sample clock, not CPU time. Extra runs above the P12 gate are
-diagnostics, never second chances. Each arm produces at most one observation.
+Timing is measured for every group. Only direct requests earn timely credit.
+Negations and cancellations also address Nexa, unlike quotations, rival names
+and unnamed speech. The first crossing uses the SC2 sample clock. Extra runs
+above the P12 gate are diagnostic. Each arm produces at most one observation.
 """
 
 from dataclasses import asdict

@@ -17,8 +17,9 @@ import measure
 import profile_stage as stage
 import temporal_held
 import temporal_name
+import temporal_transfer_check as check
 
-SIZES = dict(tune=348, guard=576, holdout=280, hf2=512, wn4=384)
+SIZES = check.SIZES
 PLANS = {
     "TEMPORAL_TRANSFER.md": "81fa78730808cdc67bb7a940ce5269194975887e479afb701992bbc95db8b85a",
     "TEMPORAL_NAME.md": "b733cc00a6d80eea158c1292a771fdbf0bfa51d98cc357ed91b2a227e3a1c0d9",
@@ -205,19 +206,16 @@ def _reference(groups, previous):
 
 def _verdict(groups):
     # Keep every historical veto. No label or level is selected by these results.
+    check.controls(groups)
     deny = sc2.verdict({k: groups[k] for k in sc2.SPLITS})
     deny = {a: {k: v.copy() for k, v in cases.items()} for a, cases in deny.items()}
+    check.wn4(groups["wn4"])
     late = groups["wn4"]["blockers"]
-    require(late.keys() == set(ARMS), "wk233_arms")
     for arm in ARMS:
         gain = _panel(groups["hf2"], "hf2", arm) - _panel(groups["hf2"], "hf2", "p12")
         if gain < 5:
             deny[arm].setdefault("hf2", []).append("fewer_than_five_new")
         reasons = late[arm]
-        require(
-            type(reasons) is list and all(type(x) is str and x for x in reasons),
-            "wk233_reasons",
-        )
         if reasons:
             deny[arm]["wn4"] = reasons.copy()
     return deny
@@ -236,23 +234,6 @@ def _evidence(root, training_pin, groups):
     )
 
 
-def _budget(cost):
-    times = cost["groups"]
-    require(
-        times.keys() == SIZES.keys()
-        and all(
-            type(d["warm_p95_ns"]) is int
-            and 0 < d["warm_p95_ns"] < 2**63
-            and d["all_ms"]["n"] == SIZES[k]
-            and 1 <= d["warm_valid_ms"]["n"] < SIZES[k]
-            and d["warm_valid_ms"]["p95"] == round(d["warm_p95_ns"] / 1e6, 2)
-            for k, d in times.items()
-        ),
-        "wk233_budget",
-    )
-    return sorted(k for k, d in times.items() if d["warm_p95_ns"] > 80_000_000)
-
-
 def _read(folder, pin):
     stage.private(folder, folder=True)
     require(
@@ -261,20 +242,25 @@ def _read(folder, pin):
         and {f.name for f in folder.iterdir()} == set(FILES),
         "wk233_names",
     )
-    result = stage.record(stage.locked(folder / FILES[1], pin), "wk233_json")
-    fit = stage.locked(folder / FILES[0], result["evidence"]["training_sha256"])
+    raw = stage.locked(folder / FILES[1], pin)
+    result = stage.record(raw, "wk233_json")
+    digest = result["evidence"]["training_sha256"]
+    require(
+        raw == encode(result)
+        and type(digest) is str
+        and re.fullmatch("[0-9a-f]{64}", digest),
+        "wk233_json",
+    )
+    fit = stage.locked(folder / FILES[0], digest)
     return fit, result
 
 
 def _summary(evidence, performance, parent, prev):
-    slow = _budget(performance)
+    slow = check.budget(performance, evidence["groups"])
     reverse = parent is not None
     if reverse:
         require(
-            prev["order"] == "forward"
-            and prev["forward_sha256"] is None
-            and encode(evidence) == encode(prev["evidence"])
-            and _budget(prev["cost"]) == prev["slow"],
+            encode(prev) == encode(_summary(evidence, prev["cost"], None, None)),
             "wk233_order",
         )
     return dict(
@@ -295,21 +281,27 @@ def _summary(evidence, performance, parent, prev):
     )
 
 
+def _forward(root, pin, identity, prior):
+    original, report = _read(root / OUT[0], pin)
+    check.training(original, identity, prior)
+    evidence = _evidence(root, sha(original), report["evidence"]["groups"])
+    require(
+        encode(report) == encode(_summary(evidence, report["cost"], None, None)),
+        "wk233_forward",
+    )
+    return original, report
+
+
 def verify(root, forward, reverse):
-    identity, _ = _scope(root)
-    original, a = _read(root / OUT[0], forward)
+    identity, prior = _scope(root)
+    original, a = _forward(root, forward, identity, prior)
     rerun, b = _read(root / OUT[1], reverse)
     require(
         original == rerun
-        and stage.record(original, "wk233_json")["identity"] == identity,
-        "wk233_source",
-    )
-    evidence = _evidence(root, sha(original), a["evidence"]["groups"])
-    require(
-        encode(a) == encode(_summary(evidence, a["cost"], None, None))
-        and encode(b) == encode(_summary(evidence, b["cost"], forward, a))
+        and encode(b) == encode(_summary(a["evidence"], b["cost"], forward, a))
         and _read(root / OUT[0], forward) == (original, a)
-        and _read(root / OUT[1], reverse) == (rerun, b),
+        and _read(root / OUT[1], reverse) == (rerun, b)
+        and _scope(root) == (identity, prior),
         "wk233_rebuild",
     )
     return reverse
@@ -321,8 +313,7 @@ def run(root, forward=None):
     target = root / OUT[int(reverse)]
     require(not os.path.lexists(target), "wk233_exists")
     if reverse:
-        ref, prev = _read(root / OUT[0], forward)
-        require(stage.record(ref, "wk233_json")["identity"] == stamp, "wk233_sources")
+        ref, prev = _forward(root, forward, stamp, prior)
     else:
         prev = None
     with stage.pending(root, target) as tmp:
@@ -375,6 +366,7 @@ def main(argv=None):
     except (
         exp.Invalid,
         OSError,
+        AttributeError,
         KeyError,
         ValueError,
         TypeError,
