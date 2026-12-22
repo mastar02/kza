@@ -6,6 +6,7 @@ The caller owns the model on success. Pass wrap's callable to one RV394
 Probe, then call its check() after join, even if a read returned no marks.
 """
 
+from contextlib import contextmanager
 import os
 import sys
 import threading
@@ -92,7 +93,8 @@ def _retired(worker, before):
         remaining = deadline - monotonic_ns()
         if remaining <= 0 or step == 20:
             break
-        sleep(min(remaining, 1_000_000) / 1e9)
+        # Leave time for stat and the deadline check after a delayed wake.
+        sleep(min(max(1, remaining // 2), 1_000_000) / 1e9)
     raise Invalid("rv422_loader")
 
 
@@ -181,10 +183,21 @@ class _Reader:
         self._failed = False
         self._calls = 0
 
+    @contextmanager
+    def _guard(self):
+        # A binding failure must be visible before a concurrent reader
+        # finishes its native call and reacquires the lock to publish.
+        with self._lock:
+            try:
+                yield
+            except BaseException:
+                self._failed = True
+                raise
+
     def __call__(self, pcm, stop):
         try:
             thread = threading.current_thread()
-            with self._lock:
+            with self._guard():
                 require(not self._failed and thread.name == "rv394", "rv422_thread")
                 if self._thread is None:
                     self._thread = thread
@@ -195,7 +208,7 @@ class _Reader:
                         "rv422_thread",
                     )
             result = self._decode(pcm, stop)
-            with self._lock:
+            with self._guard():
                 require(not self._failed and _nice() == self._target, "rv422_thread")
                 self._calls += 1
                 return result

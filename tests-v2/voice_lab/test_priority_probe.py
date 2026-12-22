@@ -230,7 +230,9 @@ def test_failed_postcondition_unloads_exactly_once(
         else:
             kernel.tasks.pop(kernel.fresh)
             if problem == "loader_only":
-                kernel.remaining = 1000
+                # Retire normally, then observe this TID alone on both
+                # scans. The retired loader cannot count as a worker.
+                kernel.after = lambda: kernel.tasks.update({kernel.loader: 19})
             elif problem == "unload_failure":
 
                 def unload():
@@ -242,6 +244,8 @@ def test_failed_postcondition_unloads_exactly_once(
 
     with pytest.raises(Invalid, match="^rv422_") as err:
         lab.load(factory, 19)
+    if problem == "loader_only":
+        assert str(err.value) == "rv422_workers" and kernel.scans == 4
     assert err.value.__context__ is None
     assert model.unloads == 1
     assert capsys.readouterr() == ("", "")
@@ -512,7 +516,7 @@ def test_transient_wait_never_filters_or_retries_bad_samples(
     assert model.unloads == 1
     assert kernel.scans == (2 if fault in {"persists", "forbidden"} else 4)
     if fault == "persists":
-        assert kernel.elapsed_ns == 20_000_000 and 1 < kernel.polls <= 21
+        assert 19_000_000 <= kernel.elapsed_ns <= 20_000_000 and kernel.polls == 21
     assert err.value.__context__ is None
     assert capsys.readouterr() == ("", "")
 
@@ -567,3 +571,41 @@ def test_loader_disappearance_must_be_observed_within_budget(
             lab.load(model.create, 13)
         assert kernel.scans == 2
     assert model.unloads == 1 and not kernel.sets
+
+
+def test_late_poll_leaves_time_for_the_observation(kernel, monkeypatch):
+    model = _Model(kernel)
+    kernel.remaining = 2
+    naps = []
+
+    def jitter(seconds):
+        naps.append(seconds)
+        kernel.elapsed_ns += (
+            19_500_000 if len(naps) == 1 else round(seconds * 1e9) + 50_000
+        )
+
+    monkeypatch.setattr(lab, "sleep", jitter)
+    got, _ = lab.load(model.create, 13)
+    assert kernel.polls == 3 and len(naps) == 2 and 0 < naps[1] < 0.0005
+    assert kernel.elapsed_ns <= 20_000_000
+    got.model.unload_model()
+
+
+def test_invalid_binding_is_latched_before_other_threads_can_observe(kernel):
+    reader = lab.wrap(lambda *_: _OK, 19)
+    snapshots = []
+    guard = reader._lock
+
+    class ObserveUnlock:
+        def __enter__(self):
+            guard.acquire()
+
+        def __exit__(self, *unused):
+            snapshots.append(reader._failed)
+            guard.release()
+
+    reader._lock = ObserveUnlock()
+    with pytest.raises(Invalid, match="^rv422_read$"):
+        reader(signal(), lambda: False)
+    assert snapshots and all(snapshots)
+    assert not kernel.sets
