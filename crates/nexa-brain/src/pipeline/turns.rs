@@ -906,6 +906,8 @@ impl Brain {
             return Ok("control_changed");
         };
         match source {
+            // The diagnostic cause requires the private review consent above.
+            // Keep the legacy event at its original granularity.
             SourceKind::Noise(_) => return Ok("filtered_noise"),
             SourceKind::MediaTv {
                 confirmed_by_ha: true,
