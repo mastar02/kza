@@ -209,6 +209,50 @@ mod tests {
     }
 
     #[test]
+    fn half_lsb_neighbors_at_both_rails_take_opposite_tie_decisions() {
+        let mut positive = ties(21845);
+        // WA598: adjacent equal pairs set lag-one correlation, isolated
+        // pulses add energy. At zero perturbation the ratio is 65537/131006
+        // and d[1] = -65503, so y[1] is exactly -32768.5.
+        let mut negative = [0_i16; FRAME];
+        negative[..3].copy_from_slice(&[1, -32751, 0]);
+        let mut next = 3;
+        for level in [32751; 4].into_iter().chain([4737, 37, 4, 1, 1]) {
+            negative[next..next + 2].fill(-level);
+            next += 3;
+        }
+        for level in [32751; 6].into_iter().chain([32343, 150, 14, 1, 1, 1]) {
+            negative[next] = -level;
+            next += 2;
+        }
+
+        // Perturb one other S16 sample in each frame. Check which side
+        // of the midpoint we actually reached, without floating point.
+        for side in [-1_i16, 0, 1] {
+            positive[FRAME - 2] = side;
+            negative[next - 1] = -side;
+            for (src, at, rail) in [(&positive, FRAME - 3, i16::MAX), (&negative, 1, i16::MIN)] {
+                let x = src.map(i128::from);
+                let energy = x.iter().map(|v| v * v).sum::<i128>();
+                let power = (2 * x[0]).pow(2)
+                    + x.windows(2).map(|w| (2 * w[1] - w[0]).pow(2)).sum::<i128>();
+                let d = 2 * x[at] - x[at - 1];
+                let midpoint = 2 * i128::from(rail).abs() + 1;
+                let delta = (2 * d).pow(2) * energy - midpoint.pow(2) * power;
+                assert_eq!(delta.signum(), i128::from(side));
+                let expected = oracle(src, 0);
+                if side < 0 || (side == 0 && rail == i16::MIN) {
+                    assert_eq!(expected.0, Mode::Emphasized);
+                    assert_eq!(expected.1[at], rail);
+                } else {
+                    assert_eq!(expected, (Mode::Bypass, *src));
+                }
+                assert_eq!(transform(src, 0), expected, "rail {rail} side {side}");
+            }
+        }
+    }
+
+    #[test]
     fn independent_integer_oracle_checks_every_sample_and_both_extremes() {
         let mut seed = 19_u32;
         let mut prev = i16::MIN;
@@ -377,6 +421,7 @@ mod tests {
                 None,
                 Some(0.0_f32.next_down()),
                 Some(-0.01),
+                Some(1.0_f32.next_up()),
                 Some(1.01),
                 Some(f32::NAN),
                 Some(f32::INFINITY),

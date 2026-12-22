@@ -845,6 +845,17 @@ mod tests {
         }
     }
 
+    // Apply the same affine readout to both lanes. Mini's unscaled last
+    // samples give identical crossing sets despite having distinct scores.
+    struct ContrastMarker;
+
+    impl WakeEngine for ContrastMarker {
+        fn wake_score(&mut self, frame: &[f32]) -> Result<f32, AudioError> {
+            assert_eq!(frame.len(), FRAME);
+            Ok(0.25 + 0.625 * frame[FRAME - 1])
+        }
+    }
+
     // Mini has three isolated impulses. In units of 4096² the raw energies
     // are 36+n² and 16. After 2*x-prev they are 180+4*n² and 80+n²,
     // including the previous frame's last sample in the second frame.
@@ -868,19 +879,19 @@ mod tests {
             .flat_map(|v| v.to_le_bytes())
             .collect();
         let scores = [
-            f32::from(n) / 8.,
-            f32::from(blocks[1][FRAME - 1]) / 32768.,
-            0.,
-            0.,
+            0.25 + 5. * f32::from(n) / 64.,
+            0.25 + 5. * f32::from(blocks[1][FRAME - 1]) / 262144.,
+            0.25,
+            0.25,
         ]
         .map(f32::to_le_bytes);
-        // Marker samples the last position. In both lanes only cases 4..=6
-        // cross .40 and only 5..=6 cross .55, all in the first frame.
-        let upper = if n >= 5 { vec![0] } else { vec![] };
+        // n=2 straddles .40 (0.406 vs 0.391), n=4 straddles .55
+        // (0.563 vs 0.539). Only frame zero can cross in any case.
+        let from = |first| if n >= first { vec![0] } else { vec![] };
         serde_json::json!({
             "id":source["id"], "sha256":source["sha256"], "samples":source["samples"],
-            "silent":[], "bypass":[], "primary40":source["primary40"], "primary55":upper,
-            "emphasized40":source["primary40"], "emphasized55":upper,
+            "silent":[], "bypass":[], "primary40":from(2), "primary55":from(4),
+            "emphasized40":from(3), "emphasized55":from(5),
             "pcm_sha256":pin(&pcm), "trace_sha256":pin(scores.as_flattened())
         })
     }
@@ -897,11 +908,11 @@ mod tests {
                 &bank.ort(),
                 reverse,
                 &bank.pins(),
-                |_| <[Marker; 2]>::default(),
+                |_| [ContrastMarker, ContrastMarker],
                 emphasis::write_row,
             );
             let body = fs::read_to_string(&file).unwrap();
-            assert!(body.ends_with('\n'));
+            assert!(body.ends_with('\n') && !body.contains('\r'));
             assert_eq!(file.metadata().unwrap().mode() & 0o7777, 0o600);
             if reverse {
                 assert!(
@@ -963,7 +974,7 @@ mod tests {
             };
             run();
             let raw = fs::read_to_string(&out).unwrap();
-            assert!(raw.ends_with('\n'));
+            assert!(raw.ends_with('\n') && !raw.contains('\r'));
             assert_eq!(out.metadata().unwrap().mode() & 0o7777, 0o600);
             let mut rows: Vec<serde_json::Value> = raw
                 .lines()
