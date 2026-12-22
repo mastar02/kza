@@ -1,5 +1,6 @@
 """WK276-D. One synthetic first-attack decision, without label or model I/O."""
 
+from collections import Counter
 from dataclasses import dataclass
 
 import numpy as np
@@ -15,8 +16,31 @@ _STEP, _SCALES = 320, (16, 24, 32)
 _LENGTH, _WIDTH = _SCALES[-1], 8 * 12 * len(_SCALES) + 1
 _MASS = (0.5, 0.25, 0.125, 0.125)
 _BIAS, _L2 = 0.25, 0.001
-assert mel.FRAME == 4 * _STEP and mel.BANDS == 24
-assert wk262._NEGATIVE == ("rival", "bare", "quote")
+_CLASS = {
+    "on": 0,
+    "off": 0,
+    "rival": 1,
+    "bare": 2,
+    "quote": 3,
+    "negative": 0,
+    "payment": 0,
+    "retract_on": 0,
+    "retract_off": 0,
+}
+
+
+def _dependencies():
+    require(
+        type(mel.FRAME) is type(mel.BANDS) is int
+        and mel.FRAME == 4 * _STEP
+        and mel.BANDS == 24
+        and wk262._NEGATIVE == ("rival", "bare", "quote")
+        and wk262._ROLES == tuple(_CLASS),
+        "wk276_dependencies",
+    )
+
+
+_dependencies()
 
 
 def _attack(frames):
@@ -142,13 +166,16 @@ def _solve(x, classes):
     return weights
 
 
-def _ranking(raw, roles, controls):
+def _ranking(raw, roles, eligible):
+    """Rank only controls with a window. An observed margin can itself equal −1."""
     # Include the full boundary tie. Do not use ranks to choose a second cut.
-    ordered = np.sort(raw[controls])[::-1]
+    ordered = np.sort(raw[eligible])[::-1]
+    if not ordered.size:
+        return []
     top = []
     for k in (1, 10, 50):
         limit = float(ordered[min(k, len(ordered)) - 1])
-        selected = controls & (raw >= limit)
+        selected = eligible & (raw >= limit)
         top.append(
             dict(
                 rank=k,
@@ -166,9 +193,7 @@ def _calibrate(training):
     voices = np.array([e.voice for e, _, _ in training])
     families = np.array([wk262._GROUPS.index(e.line.group) % 3 for e, _, _ in training])
     roles = np.array([e.line.role for e, _, _ in training])
-    classes = np.zeros(len(training), dtype=np.intp)
-    for i, role in enumerate(wk262._NEGATIVE, 1):
-        classes[roles == role] = i
+    classes = np.array([_CLASS[r] for r in roles], dtype=np.intp)
     controls = classes != 0
     rows = np.arange(len(training))
     x, observed, support = _design(training, classes)
@@ -219,7 +244,9 @@ def _calibrate(training):
             folds=folds,
             nested=counts(nested),
             curve=[dict(cut=c, **counts(raw > c)) for c in (0.0, cut)],
-            upper_controls=_ranking(raw, roles, controls),
+            controls_observed=int((controls & observed).sum()),
+            controls_no_window=int((controls & ~observed).sum()),
+            upper_controls=_ranking(raw, roles, controls & observed),
         ),
         calibration=dict(cut=cut, **counts(raw > cut)),
     )
@@ -227,8 +254,14 @@ def _calibrate(training):
 
 def fit(bank, spans):
     """One fixed shadow model. The caller authenticates WN3-A before entry."""
+    _dependencies()
     require(HOLD is wk262.HOLD, "wk276_hold")
-    model, report = _calibrate(wk262._checked(bank, spans))
+    training = wk262._checked(bank, spans)
+    require(
+        Counter(e.line.role for e, _, _ in training) == dict.fromkeys(_CLASS, 324),
+        "wk276_roles",
+    )
+    model, report = _calibrate(training)
     return model, dict(
         schema="nexa-synthetic-early-token-v1",
         synthetic_only=True,

@@ -348,3 +348,79 @@ def test_fixed_role_masses_and_binary_agreement_between_batch_and_scan():
     model = et.Model(weights, 0.0)
     expected = np.array([model.scores(p)[7] for p in signals])
     assert et._predict(matrix, weights).tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("best", [-1.2, -1.0])
+def test_ranking_uses_only_observed_windows_even_below_sentinel(monkeypatch, best):
+    training = _training()
+
+    def design(rows, classes):
+        # Each voice x family retains one of each negative. The second
+        # profile abstains, so fewer than 50 negative scores actually exist.
+        present = np.array([e.profile == "near" for e, _, _ in rows]) | (classes == 0)
+        x = np.zeros((len(rows), 289))
+        x[:, 0] = np.array([0.25, best, -1.6, -2.0])[classes]
+        return x, present, present.copy()
+
+    def solve(x, classes):
+        assert set(classes) == {0, 1, 2, 3}
+        return np.eye(1, 289)[0]
+
+    monkeypatch.setattr(et, "_design", design)
+    monkeypatch.setattr(et, "_solve", solve)
+    model, report = et._calibrate(training)
+    oof = report["oof"]
+    top = oof["upper_controls"]
+    assert [v["margin"] for v in top] == [best, -1.6, -2.0]
+    assert [v["n"] for v in top] == [9, 18, 27]
+    assert [v["rank"] for v in top] == [1, 10, 50]
+    assert top[0]["by_role"] == dict(rival=9, bare=0, quote=0)
+    assert oof["controls_observed"] == oof["controls_no_window"] == 27
+    assert model.cut == report["calibration"]["cut"] == 0.0
+    assert all(f["cut"] == 0.0 for f in oof["folds"])
+    for panel in [*oof["curve"], oof["nested"], report["calibration"]]:
+        assert panel["controls"] == dict(n=54, crossings=0)
+        assert panel["initial"] == dict(n=108, crossings=108)
+        assert panel["requests"] == dict(n=36, crossings=36)
+
+
+@pytest.mark.parametrize(
+    "module,field,bad",
+    [
+        (et.mel, "FRAME", 640),
+        (et.mel, "BANDS", 12),
+        (et.wk262, "_NEGATIVE", ("quote", "bare", "rival")),
+        (et.wk262, "_ROLES", (*et.wk262._ROLES[:-1], "unknown")),
+    ],
+)
+def test_dependency_drift_precedes_inventory(monkeypatch, module, field, bad):
+    monkeypatch.setattr(module, field, bad)
+    with pytest.raises(Invalid, match="^wk276_dependencies$"):
+        et.fit((), [])
+
+
+@pytest.mark.parametrize("replacement", ["unknown", "rival", "off"])
+def test_literal_roles_and_per_role_population_at_fit_boundary(
+    monkeypatch, replacement
+):
+    from dataclasses import replace
+
+    rows = [(e, None, None) for e in et.wk262._catalog() if e.line.group not in et.HOLD]
+    i = next(i for i, (e, _, _) in enumerate(rows) if e.line.role == "on")
+    e = rows[i][0]
+    rows[i] = (replace(e, line=replace(e.line, role=replacement)), None, None)
+    monkeypatch.setattr(et.wk262, "_checked", lambda *_: rows)
+    monkeypatch.setattr(
+        et, "_calibrate", lambda *_: pytest.fail("trained with invalid roles")
+    )
+    with pytest.raises(Invalid, match="^wk276_roles$"):
+        et.fit((), [])
+
+
+def test_zero_observed_controls_has_no_margin_to_rank():
+    assert (
+        et._ranking(
+            np.full(3, -1.0), np.array(["rival", "bare", "quote"]), np.zeros(3, bool)
+        )
+        == []
+    )

@@ -29,7 +29,7 @@ COLUMNS = dict(
     p12="p12", segmental="wk276-early-token", union="first-p12-or-wk276-early-token"
 )
 _SOURCES = {
-    "early_token.py": "1f9b766d61c40d3352e6c20d8fa046ba636d52281b24b4b4aade3a7938521848",
+    "early_token.py": "78b9f89dd1c2824d1d45c9c032e07f48979882bd3d039f33101a65ecaf4c11c8",
     "mel_causal.py": "fb7acf882dca958c76cc1d4950e74f04075172640090cc39482ba5decb91dd2d",
     "wake_alignment_store.py": "35e12c35409c710690b4914043bfd422388d91cfe869af2ba5519737b032e3b1",
     "segmental_name.py": "6a76b1552e550ad8790f174287a0a0d144c8d65e5de3f5789d5c9ad125b74284",
