@@ -28,6 +28,7 @@ import measure
 import switch_challenge_bank as bank
 import voice_design_outcomes as vd
 from experiment import Invalid, require
+from journey_effects_house import uint
 
 SCHEMA = "nexa-synthetic-journey-in614-r1"
 _GOALS = {"state": "f08", "on": "f01", "off": "f02", "none": None}
@@ -88,6 +89,26 @@ def _client(row, publication, decision):
     return request, returned, usable
 
 
+def _decisions(events):
+    """Use typed decision boundaries in both projections, excluding status patches."""
+    turns = [
+        (i, e["body"]["value"])
+        for i, e in enumerate(events)
+        if e["event"] == "turn" and "admitted" in e["body"]["value"]
+    ]
+    # Like journey_reasons, accept unfamiliar strings without assigning a meaning.
+    for _, value in turns:
+        require(
+            type(value["admitted"]) is bool
+            and all(
+                value.get(k) is None or type(value[k]) is str
+                for k in ("kind", "path", "reason", "wake_gate", "multi_rate_gate")
+            ),
+            "fj622_decision",
+        )
+    return turns
+
+
 def _evaluate(case, row):
     w = journey_effects._check(case, row, vd._oracle)
     t = journey_clock._check(case, row, vd._oracle)
@@ -103,15 +124,16 @@ def _evaluate(case, row):
         all(
             type(p["leading_speech_cut"]) is type(p["ambiguous"]) is bool
             and type(p["shadow"]) is str
+            and uint(p["shadow_ms"])
+            and type(p["rate"]) is int
+            and p["rate"] == 16000
+            and type(p["samples"]) is int
+            and p["samples"] > 0
             for _, p in commands
         ),
         "fj622_publication",
     )
-    turns = [
-        (i, e["body"]["value"])
-        for i, e in enumerate(events)
-        if e["event"] == "turn" and "admitted" in e["body"]["value"]
-    ]
+    turns = _decisions(events)
     publication = commands[0] if commands else None
     pub = publication[1] if publication else {}
     decision, turn = turns[0] if turns else (len(events), {})

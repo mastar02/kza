@@ -103,14 +103,8 @@ def _metrics(case, view, joins, tracks):
     first = next(
         (i for i in intervals if events[i]["body"]["kind"] in signal.COMMANDS), None
     )
-    decision = next(
-        (
-            i
-            for i, e in enumerate(events)
-            if e["event"] == "turn" and "admitted" in e["body"]["value"]
-        ),
-        len(events),
-    )
+    turns = effects._decisions(events)
+    decision = turns[0][0] if turns else len(events)
     interval = intervals.get(first, {})
     status = interval.get("status")
     pub = events[first]["body"] if first is not None else {}

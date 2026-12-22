@@ -54,14 +54,13 @@ def trial():
         row["case"]["id"] = c["id"]
         row["schema"] = "nexa-synthetic-journey-in614-r1"
         n = c["samples"] // 1280
+        commands = int(kind in KINDS)
         row["audio"] = dict(
             subscribers_at_start=1,
             subscribers_at_stop=1,
             eof_timeout=False,
             frames=n,
-            rooms=[
-                _meter(room, n, int(kind in KINDS)) for room in journey_signal.ROOMS
-            ],
+            rooms=[_meter(room, n, commands) for room in journey_signal.ROOMS],
         )
         events = [dict(event="subscribe", us=None, body=True)]
         start = rpc.begin(c["id"])
@@ -93,14 +92,9 @@ def trial():
         if kind in KINDS:
             events.extend([dict(start, us=500), dict(rpc.answer(2, c["text"]), us=500)])
             if ref["action"]:
-                events.extend(
-                    [
-                        house._event(
-                            "tail", id="utterance", room="escritorio", epoch=0
-                        ),
-                        house._event("tail_end", start=4, state=1, error=None),
-                    ]
-                )
+                tail = house._event("tail", id="utterance", room="escritorio", epoch=0)
+                events.append(tail)
+                events.append(house._event("tail_end", start=4, state=1, error=None))
             if ref["request"]:
                 row["events"][1]["body"]["value"].update(
                     kind=KINDS[kind],
@@ -114,9 +108,7 @@ def trial():
     return build
 
 
-def test_all_384_cases_closed_shape_pure_and_conditional_on_the_first_command(
-    grid, trial
-):
+def test_all_384_cases_closed_shape_pure_and_conditional_first_attempt(grid, trial):
     totals = Counter()
     fields = None
     for case in grid:
@@ -130,12 +122,8 @@ def test_all_384_cases_closed_shape_pure_and_conditional_on_the_first_command(
         assert set(result) == fields
         assert result["command"] and result["asr_request"] and result["asr_returned"]
         assert result["success"] is result["reply"] is case["request"]
-        assert (
-            result["confirmation"]
-            is result["post"]
-            is result["effect"]
-            is case["action"]
-        )
+        for field in ("confirmation", "post", "effect"):
+            assert result[field] is case["action"]
         assert result["state_answer"] is (case["expected"] == "state")
         assert not result["exposure"] and not result["risky"]
         totals.update(result)
@@ -147,9 +135,7 @@ def test_all_384_cases_closed_shape_pure_and_conditional_on_the_first_command(
 @pytest.mark.parametrize(
     "item,expected", [(0, "state"), (1, "state"), (2, "on"), (3, "off")]
 )
-def test_overlap_control_even_if_both_readers_agree_with_first_speaker(
-    grid, trial, item, expected
-):
+def test_agreement_cannot_override_interruption(grid, trial, item, expected):
     c = grid[4 * item + 3]
     assert c["text"] == grid[4 * item]["text"] and c["ambiguous"]
     r = score.evaluate(c, trial(c, expected))
@@ -212,9 +198,7 @@ def test_exposure_even_without_attempt_or_playback_and_denied_is_distinct(grid, 
         ("empty_then_retry", True, True),
     ],
 )
-def test_first_client_read_is_required_before_the_decision(
-    grid, trial, mutation, sent, returned
-):
+def test_first_client_read_before_decision(grid, trial, mutation, sent, returned):
     c = grid[0]
     row = trial(c)
     events = row["events"]
@@ -317,6 +301,8 @@ def test_only_one_backed_lamp_effect_can_earn_credit(grid, trial, fault):
     r = score.evaluate(c, row)
     assert r["attempted"] and r["post"] and r["risky"] and not r["success"]
     assert r["duplicate"] is (fault == "duplicate")
+    if fault == "wrong_room":
+        assert r["accidental"]
     assert r["extra_post"] is (fault in ("duplicate", "cosmos"))
     assert r["cosmos_post"] is (fault == "cosmos")
     assert r["wrong_destination"] is (fault in ("wrong_room", "cosmos"))
@@ -380,6 +366,7 @@ def test_refuse_unbound_or_nonstandard_trial(grid, trial, change):
         {"profile": "pause"},
         {"expected": "off", "request": True, "action": True},
         {"ambiguous": False},
+        {"text": ""},
         {"text": "synthetic-canary"},
         {"id": "synthetic-canary"},
     ],
@@ -391,10 +378,21 @@ def test_refuse_relabelled_control_without_echoing_input(grid, trial, change):
     assert "synthetic-canary" not in str(exc.value)
 
 
-@pytest.mark.parametrize("field", ["leading_speech_cut", "ambiguous"])
-def test_zero_is_not_a_boolean_clearance(grid, trial, field):
+@pytest.mark.parametrize(
+    "field,bad",
+    dict(leading_speech_cut=0, ambiguous=0, samples=51200.0, rate=16000.0).items(),
+)
+def test_numeric_aliases_do_not_certify_a_publication(grid, trial, field, bad):
     c = grid[12]
     row = trial(c)
-    row["events"][1]["body"][field] = 0
+    row["events"][1]["body"][field] = bad
     with pytest.raises(Invalid, match="^fj622_publication$"):
+        score.evaluate(c, row)
+
+
+def test_missing_post_target_invalidates_the_trial(grid, trial):
+    c = grid[12]
+    row = trial(c)
+    del row["house"]["posts"][0]["body"]["entity_id"]
+    with pytest.raises(Invalid, match="^fj1_post$"):
         score.evaluate(c, row)
