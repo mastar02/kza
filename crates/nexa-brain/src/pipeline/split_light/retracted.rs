@@ -199,13 +199,7 @@ fn corrective_tail(tail: &str) -> bool {
     // Other questions do not identify a replacement.
     let question = tail.strip_prefix('¿').unwrap_or(tail);
     let question = question.strip_suffix('?').unwrap_or(question);
-    ["la ", "las ", "la luz ", "las luces "]
-        .into_iter()
-        .any(|noun| {
-            question
-                .strip_prefix(noun)
-                .is_some_and(Brain::names_light_location)
-        })
+    Brain::questions_light_destination(question)
 }
 
 /// A repair after a complete light instruction cannot be sent to chat to
@@ -229,9 +223,13 @@ pub(in crate::pipeline) fn restarted_light_request(text: &str) -> bool {
         if !corrective_tail(tail) {
             return false;
         }
-        let separator = &rest[..rest.len() - tail.len()];
-        let final_mark = text.ends_with('!') && !rest.contains(['¡', '.', '…']);
-        repair_boundary(&text[..end], separator.contains('!'), final_mark)
+        // A mark before the next sentence closes the innermost open
+        // exclamation once. Never borrow one from a later instruction.
+        let closes = rest
+            .split(['¡', '.', '…', ';', '¿', '?'])
+            .next()
+            .is_some_and(|part| part.contains('!'));
+        repair_boundary(&text[..end], false, closes)
             .is_some_and(|(prefix, closed)| light_clause(prefix, closed))
     })
 }

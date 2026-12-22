@@ -184,7 +184,6 @@ async fn a_replacement_cannot_generate_an_acknowledgement_or_a_tool_offer() -> R
                 ("shadow", PLAIN, Shadow(corrected)),
             ] {
                 for answer in [Answer::Free, Answer::Offer] {
-                    eprintln!("FT241 correction={label} readings={heard}");
                     if reached_model(primary, input, answer, private).await? {
                         escaped.push((label, heard, answer, private));
                     }
@@ -228,12 +227,15 @@ async fn a_masculine_room_question_cannot_generate_a_false_acknowledgement() -> 
         ("room", ROOM_QUESTION),
         ("object", "Nexa, apagá la luz. Perdón, ¿el del living?"),
         ("switch", "Nexa, apagá el escritorio. Perdón, ¿el living?"),
+        ("kitchen", "Nexa, apagá la luz. Perdón, ¿la cocina?"),
+        ("en", "Nexa, apagá la luz. Perdón, ¿en el hall?"),
     ] {
         for private in [false, true] {
             for (heard, input) in [("single", Direct), ("both", Shadow(question))] {
-                eprintln!("FT252 correction={label} readings={heard}");
-                if reached_model(question, input, Answer::Free, private).await? {
-                    escaped.push((label, heard, private));
+                for answer in [Answer::Free, Answer::Offer] {
+                    if reached_model(question, input, answer, private).await? {
+                        escaped.push((label, heard, answer, private));
+                    }
                 }
             }
         }
