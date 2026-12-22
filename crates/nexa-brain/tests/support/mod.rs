@@ -48,7 +48,11 @@ type Reply<T> = std::result::Result<Response<T>, Status>;
 type Stream<T> = StreamOf<std::result::Result<T, Status>>;
 
 #[derive(Debug)]
-pub struct TestClock(AtomicI64, std::sync::OnceLock<std::time::Instant>);
+pub struct TestClock(
+    AtomicI64,
+    std::sync::OnceLock<std::time::Instant>,
+    Option<nexa_household::SystemClock>,
+);
 
 impl TestClock {
     pub fn advance(&self, seconds: i64) {
@@ -76,6 +80,9 @@ impl TestClock {
 
 impl Clock for TestClock {
     fn now(&self) -> i64 {
+        if let Some(clock) = &self.2 {
+            return clock.now();
+        }
         let elapsed = self.1.get().map_or(0, |start| {
             i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX)
         });
@@ -83,6 +90,9 @@ impl Clock for TestClock {
     }
 
     fn monotonic(&self) -> Duration {
+        if let Some(clock) = &self.2 {
+            return clock.monotonic();
+        }
         Duration::from_millis(u64::try_from(self.now() - 1_800_000_000_000).unwrap_or_default())
     }
 }
@@ -843,6 +853,19 @@ impl Harness {
         frames: u32,
         clients: impl FnOnce(UdsAudio, UdsMl) -> (Arc<dyn AudioClient>, Arc<dyn MlClient>),
     ) -> Result<Self> {
+        Self::start_timed(configure, ha, hits, sync, frames, clients, None).await
+    }
+
+    // Native audiod timestamps require the same wall clock from startup.
+    pub(super) async fn start_timed(
+        configure: impl FnOnce(&mut LoadedBundle),
+        ha: bool,
+        hits: Vec<MemorySearchHit>,
+        sync: bool,
+        frames: u32,
+        clients: impl FnOnce(UdsAudio, UdsMl) -> (Arc<dyn AudioClient>, Arc<dyn MlClient>),
+        native_clock: Option<nexa_household::SystemClock>,
+    ) -> Result<Self> {
         // The short base keeps UDS paths within sun_path on both macOS and Linux.
         let dir = tempfile::tempdir_in("/tmp")?;
         let mut config = bundle(dir.path())?;
@@ -930,6 +953,7 @@ impl Harness {
         let clock = Arc::new(TestClock(
             AtomicI64::new(1_800_000_000_000),
             Default::default(),
+            native_clock,
         ));
         let (audio, ml) = clients(
             UdsAudio(v1::audio_service_client::AudioServiceClient::new(
