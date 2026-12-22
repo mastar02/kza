@@ -38,7 +38,7 @@ struct History {
     counts: VoiceCounts,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VoiceCounts {
     pub connected: bool,
     pub stream_losses: u64,
@@ -55,6 +55,20 @@ pub(crate) struct VoiceCounts {
     pub invalid: u64,
     pub duplicate_captures: u64,
     pub stale_captures: u64,
+    pub wake_receipt_replied: u64,
+    pub wake_receipt_unconfirmed: u64,
+    pub wake_receipt_busy: u64,
+}
+
+/// Transport outcomes only. None establishes a release or permission to act.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WakeReceipt {
+    /// The RPC returned successfully, including a deliberate no-op.
+    Replied,
+    /// The RPC failed or timed out.
+    Unconfirmed,
+    /// No local slot was available to send the notice.
+    Busy,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -267,6 +281,19 @@ impl Events {
         *count = count.saturating_add(1);
     }
 
+    pub(crate) fn wake_receipt(&self, status: WakeReceipt) {
+        let mut history = self
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = match status {
+            WakeReceipt::Replied => &mut history.counts.wake_receipt_replied,
+            WakeReceipt::Unconfirmed => &mut history.counts.wake_receipt_unconfirmed,
+            WakeReceipt::Busy => &mut history.counts.wake_receipt_busy,
+        };
+        *count = count.saturating_add(1);
+    }
+
     pub(crate) fn counts(&self) -> VoiceCounts {
         self.history
             .lock()
@@ -295,6 +322,65 @@ impl Events {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_receipts_only_increment_their_own_counter_without_publishing() {
+        use WakeReceipt::{Busy, Replied, Unconfirmed};
+
+        let events = Events::default();
+        events.publish(
+            LiveEventKind::Turn,
+            "living",
+            "fixture",
+            10,
+            json!({"admitted":false,"reason":"unverified_wake"}),
+        );
+        let observer = events.clone();
+        let mut stream = observer.subscribe();
+        for status in [Replied, Unconfirmed, Busy, Busy, Unconfirmed, Busy] {
+            events.wake_receipt(status);
+        }
+        assert_eq!(
+            observer.counts(),
+            VoiceCounts {
+                rejected: 1,
+                unverified_wake: 1,
+                wake_receipt_replied: 1,
+                wake_receipt_unconfirmed: 2,
+                wake_receipt_busy: 3,
+                ..Default::default()
+            }
+        );
+        assert_eq!(observer.conversations("", CAPACITY), json!([]));
+        assert!(matches!(
+            stream.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn wake_receipts_saturate_even_across_a_counter_snapshot() {
+        use WakeReceipt::{Busy, Replied, Unconfirmed};
+
+        let events = Events::default();
+        let counts = |value| VoiceCounts {
+            wake_receipt_replied: value,
+            wake_receipt_unconfirmed: value,
+            wake_receipt_busy: value,
+            ..Default::default()
+        };
+        events
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .counts = counts(u64::MAX - 1);
+        for _ in 0..2 {
+            for status in [Replied, Unconfirmed, Busy] {
+                events.wake_receipt(status);
+            }
+            assert_eq!(events.counts(), counts(u64::MAX));
+        }
+    }
 
     #[test]
     fn a_late_receipt_refreshes_only_a_retained_turn_without_republishing_its_text() {
