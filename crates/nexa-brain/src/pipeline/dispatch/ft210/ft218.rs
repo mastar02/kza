@@ -402,3 +402,33 @@ async fn characterize_separate_exclamations_without_granting_a_model_action()
     }
     Ok(())
 }
+
+// A response to a switch could falsely imply success even with an unusable
+// model window. A refusal or local clarification is safe here. This test
+// never requires a switch to be admitted, even with a static grant.
+#[tokio::test]
+async fn a_separately_exclaimed_switch_with_a_shadow_must_not_go_to_chat() -> Result<(), BrainError>
+{
+    let mut escaped = Vec::new();
+    for private in [true, false] {
+        for policy in [Group, Plan, NoGrant] {
+            for (label, shadow) in [("same_exclamation", EXCLAIMED), ("plain_verifier", PLAIN)] {
+                let result = trial(
+                    label,
+                    Off,
+                    (EXCLAIMED, shadow),
+                    Shadow,
+                    policy,
+                    private,
+                    Context::Clear,
+                )
+                .await?;
+                if result.model {
+                    escaped.push((label, policy, private));
+                }
+            }
+        }
+    }
+    assert!(escaped.is_empty(), "{escaped:?}");
+    Ok(())
+}
