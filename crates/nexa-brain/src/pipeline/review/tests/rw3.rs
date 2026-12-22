@@ -1,6 +1,7 @@
 //! RW3. Exercise the actual private review consumer on Tokio's paused clock.
 mod metrics;
 mod overlap;
+mod rv440;
 mod rw14;
 mod rw15;
 mod rw16;
