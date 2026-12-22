@@ -184,6 +184,7 @@ LP203 = "3182fd95"
 HF287 = "f9b8fcf2"
 AM1 = "796074cc"
 HF466 = "49891340"
+AF517 = "b6a65768"
 # SHA-256 of each scoped Git inventory (63 to 98 entries), independent
 # of the reader's allowlist. These certify provenance, not verifier timing.
 GIT_INVENTORIES = {
@@ -204,6 +205,7 @@ GIT_INVENTORIES = {
     LP203: "32eb7da364cb24b086959f9b1ca38b10333ebcb74895de15003dd406319e61e3",
     HF287: "ef5c322dadfc99a6e981f1e264ec96cb35f63d1a2081fd485125f7e0a857d8c4",
     AM1: "b696dbaeb15904140030e31cc0408f3d00ef823c2084999f6c19179732d8ee6b",
+    AF517: "53d6b986dc10b6634cd6714b9e3e76f29bcb5db7cd841ed88f417f5a8a1e77c5",
     HF466: "fe335160d5ba9588ed071ef70aa829908c312574dfb5c9db8bebbc1d9d08ed4b",
 }
 HF84_ARBITER = "2d16295d2b0407c67b6d8f061abbad05d08fb71fa0972745cc730e2eea41def6"
@@ -601,7 +603,17 @@ LAB_ONLY = (
     SOFT_PAIRS_DIR + "/mixed.rs",
     SOFT_PAIRS_DIR + "/timing.rs",
 )
-RETIREMENT = (LP180_FILES["runtime.rs"], AM1_RUNTIME, HF466_RUNTIME)
+AF517_RUNTIME = "a92f31472704658a3e24c02d4180615088c7289c482ff8f008cd3b562b87c1ee"
+# Independent Git inventories at 4b13bf9a and b6a65768. The set of paths
+# stays fixed. An absent, swapped or independently changed file must fail.
+BEFORE_AF517 = {
+    "runtime.rs": HF466_RUNTIME,
+    "command_tail.rs": "48bfbffea0bd319e13a7ddcea2d314750bd30eff5b178aba60e626e3f9b0b720",
+    "grpc.rs": "cab7e58c16bea935a396bb595d765aeb94059041bc85ca0dc3effc5c83738dd2",
+    TURN_WIRE[0]: "33f4cdb2649f6c4a71534a00ff16155c60159c5d1016a088a8cc712be31a2325",
+}
+LAB_RUNTIMES = (HF466_RUNTIME, AF517_RUNTIME)
+RETIREMENT = (LP180_FILES["runtime.rs"], AM1_RUNTIME, *LAB_RUNTIMES)
 
 
 # Earlier integrations of the echo handoff (c8a6eb56), primary clock
@@ -656,7 +668,8 @@ def _references():
             yield HF287, BEFORE_AM1, soft
             ambient = (*soft, *AMBIENT)
             yield AM1, BEFORE_HF466, ambient
-            yield HF466, {}, (*ambient, *LAB_ONLY)
+            yield HF466, BEFORE_AF517, (*ambient, *LAB_ONLY)
+            yield AF517, {}, (*ambient, *LAB_ONLY)
 
 
 def _key(name):
@@ -683,16 +696,16 @@ def _view(monkeypatch, overlay):
     layout = _LAYOUTS.get(frozenset(overlay.items()))
     if layout is not None:
         ref, files = layout
-        if ref != HF466:
+        if ref not in (HF466, AF517):
             absent.update(root / _key(name) for name in (*LAB_ONLY, SOFT_PAIRS_DIR))
             if LATE in files:
                 pins.setdefault(root / _key("arbiter.rs"), HF168_ARBITER)
-        if ref not in (AM1, HF466):
+        if ref not in (AM1, HF466, AF517):
             absent.update(root / _key(name) for name in (*AMBIENT, AMBIENT_DIR))
             for name, digest in BEFORE_AM1.items():
                 if name in CORE or name in files or overlay == HF25:
                     pins.setdefault(root / _key(name), digest)
-        if ref not in (LP180, LP203, HF287, AM1, HF466):
+        if ref not in (LP180, LP203, HF287, AM1, HF466, AF517):
             # Exact older layouts must not inherit the new retirement rule
             # or the new HF128 assertion. Preserve earlier overrides.
             for name in (GUARD, HF128):
@@ -722,6 +735,12 @@ def _view(monkeypatch, overlay):
         if HF128 not in files:
             pins.setdefault(root / _key(HANDOFF), BEFORE_HF135[HANDOFF])
             absent.update(root / _key(name) for name in (HANDOFF_DIR, HF128))
+        # AF517 also changed audio.proto. Preserve the earlier HF31 wire
+        # for pre-AM1 layouts before filling any unchanged historical files.
+        if ref != AF517:
+            for name, digest in BEFORE_AF517.items():
+                if name in files or overlay == HF25:
+                    pins.setdefault(root / _key(name), digest)
 
     # Initial omissions belong only to exact layouts. Later edits to absent
     # apply to every overlay. Model only the module trees the binders inspect.
@@ -796,10 +815,10 @@ def _full_signature(info):
     assert not soft or present == edge
     ambient = {_key(name) for name in AMBIENT}
     assert inventory.keys() & ambient == (
-        ambient if runtime in (AM1_RUNTIME, HF466_RUNTIME) else set()
+        ambient if runtime in (AM1_RUNTIME, *LAB_RUNTIMES) else set()
     )
     lab = {_key(name) for name in LAB_ONLY}
-    assert inventory.keys() & lab == (lab if runtime == HF466_RUNTIME else set())
+    assert inventory.keys() & lab == (lab if runtime in LAB_RUNTIMES else set())
     assert len(inventory) == (
         63
         + int(_key(HF128) in inventory)
@@ -925,6 +944,7 @@ def test_new_floor_requires_all_the_paired_s16_sources(
             HF287,
             AM1,
             HF466,
+            AF517,
         )
         for name in (
             *CORE,
@@ -989,6 +1009,7 @@ def test_original_cap_cannot_take_just_one_new_dependency(monkeypatch, name):
         BEFORE_HF287,
         BEFORE_AM1,
         BEFORE_HF466,
+        BEFORE_AF517,
         {},
     ],
     ids=[
@@ -1011,6 +1032,7 @@ def test_original_cap_cannot_take_just_one_new_dependency(monkeypatch, name):
         HF287,
         AM1,
         HF466,
+        AF517,
     ],
 )
 @pytest.mark.parametrize(
@@ -1066,6 +1088,7 @@ def test_only_matching_proto_trees_belong_to_each_runtime(
         BEFORE_HF287,
         BEFORE_AM1,
         BEFORE_HF466,
+        BEFORE_AF517,
         {},
     ],
     ids=[
@@ -1089,6 +1112,7 @@ def test_only_matching_proto_trees_belong_to_each_runtime(
         HF287,
         AM1,
         HF466,
+        AF517,
     ],
 )
 @pytest.mark.parametrize(
@@ -1239,7 +1263,7 @@ def test_repinning_the_current_handoff_keeps_the_live_tree(monkeypatch):
     monkeypatch.setattr(hf, "_source", dict)
     digest = study.exp.digest(study.exp.ROOT / _key(HANDOFF))
     _view(monkeypatch, {HANDOFF: digest})
-    assert _full_signature(study._source()["hf6"]) == GIT_INVENTORIES[HF466]
+    assert _full_signature(study._source()["hf6"]) == GIT_INVENTORIES[AF517]
 
 
 def test_noncanonical_view_tracks_late_absences_and_restores_source(monkeypatch):
@@ -1431,6 +1455,11 @@ def test_missing_handoff_tree_rejects_linked_runtime_parent(monkeypatch, overlay
             "9ab95d940575165cc33da9370d4fa198f630583f20fcf24a71086344ffd6e8fc",
             "19874454d4dfec54bf13b1c912a88b383c4dc66f68b60d5fab076150e909bf90",
         ),
+        (
+            AF517,
+            "0cbbc2ef132ad7f1841d1ee98dc9f405454d570b900434fe52c89499f8285fad",
+            "4e12e311787c7c4f3f09ac71dfef3de20b116f06b97cd32d62234ca966b0e90d",
+        ),
     ],
     ids=(
         "hf135",
@@ -1445,6 +1474,7 @@ def test_missing_handoff_tree_rejects_linked_runtime_parent(monkeypatch, overlay
         "hf287",
         "am1",
         "hf466",
+        "af517",
     ),
 )
 def test_handoff_parent_and_child_are_atomic(
@@ -1492,6 +1522,7 @@ def test_handoff_parent_and_child_are_atomic(
         BEFORE_HF287,
         BEFORE_AM1,
         BEFORE_HF466,
+        BEFORE_AF517,
         {},
     ),
     ids=(
@@ -1507,6 +1538,7 @@ def test_handoff_parent_and_child_are_atomic(
         "hf287",
         "am1",
         "hf466",
+        "af517",
     ),
 )
 def test_handoff_module_tree_is_closed(monkeypatch, mutation, overlay):
@@ -1733,7 +1765,7 @@ def test_secondary_retirement_requires_the_whole_git_trio(monkeypatch):
     root = study.exp.ROOT
     assert {
         name: sha((root / _key(name)).read_bytes()) for name in LP180_FILES
-    } == LP180_FILES | {"runtime.rs": HF466_RUNTIME}
+    } == LP180_FILES | {"runtime.rs": AF517_RUNTIME}
     # 4c61f446 has the final guard but neither the persistent horizon nor its
     # HF128 test. Cross every actual version, including that intermediate tree.
     interim = {
@@ -1772,7 +1804,8 @@ def test_secondary_retirement_requires_the_whole_git_trio(monkeypatch):
         (LP203, BEFORE_HF287),
         (HF287, BEFORE_AM1),
         (AM1, BEFORE_HF466),
-        (HF466, {}),
+        (HF466, BEFORE_AF517),
+        (AF517, {}),
     ],
 )
 def test_full_inventory_rejects_absent_or_borrowed_handoff(
@@ -1782,7 +1815,7 @@ def test_full_inventory_rejects_absent_or_borrowed_handoff(
     expected = _inventory(study._source()["hf6"])
     assert _full_signature(expected) == GIT_INVENTORIES[ref]
     module = tmp_path / _key(HF128)
-    if ref in (LP180, LP203, HF287, AM1, HF466):
+    if ref in (LP180, LP203, HF287, AM1, HF466, AF517):
         module.parent.rename(tmp_path / "removed")
         del expected[_key(HF128)]
     else:
@@ -1812,7 +1845,8 @@ def test_full_inventory_rejects_absent_or_borrowed_handoff(
         (LP203, BEFORE_HF287),
         (HF287, BEFORE_AM1),
         (AM1, BEFORE_HF466),
-        (HF466, {}),
+        (HF466, BEFORE_AF517),
+        (AF517, {}),
     ],
 )
 def test_joint_branches_require_the_matching_runtime_and_arbiter(
@@ -1824,7 +1858,7 @@ def test_joint_branches_require_the_matching_runtime_and_arbiter(
         live = study._source()["hf6"]
     assert _full_signature(live) == GIT_INVENTORIES[ref]
     assert live[_key("arbiter.rs")] == (
-        HF466_ARBITER if ref == HF466 else HF168_ARBITER
+        HF466_ARBITER if ref in (HF466, AF517) else HF168_ARBITER
     )
     base = study.exp.ROOT / NATIVE
     before_quiet = []
@@ -1939,7 +1973,8 @@ def test_absent_branches_reject_even_dangling_links(
         (LP203, BEFORE_HF287),
         (HF287, BEFORE_AM1),
         (AM1, BEFORE_HF466),
-        (HF466, {}),
+        (HF466, BEFORE_AF517),
+        (AF517, {}),
     ],
 )
 def test_joint_ancestors_cannot_redirect_source_reads(
@@ -2008,7 +2043,8 @@ def test_joint_ancestors_cannot_redirect_source_reads(
         (LP203, BEFORE_HF287),
         (HF287, BEFORE_AM1),
         (AM1, BEFORE_HF466),
-        (HF466, {}),
+        (HF466, BEFORE_AF517),
+        (AF517, {}),
     ],
 )
 def test_room_pipeline_fixtures_are_outside_the_hf6_inventory(
@@ -2067,6 +2103,41 @@ def test_joint_scope_closes_each_directory_and_rejects_inversions(
         second.rename(first)
         saved.rename(second)
     assert study._source()["hf6"] == scoped_tree
+
+
+# Undo only the hunks changed in AF517, bottom to top. Both complete
+# inventories are checked independently, without Git or a digest stub.
+_RECEIPT_HUNKS = {
+    "runtime.rs": (
+        (3615, 12, b""),
+        (2702, 15, b"        tails.frame(speech, rms, speaking);\n"),
+    ),
+    "grpc.rs": ((1186, 11, b""),),
+    TURN_WIRE[0]: ((363, 6, b""), (27, 9, b"")),
+    "command_tail.rs": (
+        (361, 1, b""),
+        (317, 1, b""),
+        (
+            300,
+            16,
+            b"            room.entries\n                .retain_mut(|entry| entry.observe(now, voiced, rms == 0.0));\n",
+        ),
+        (296, 1, b""),
+        (282, 12, b""),
+        (263, 1, b""),
+        (142, 41, b""),
+        (31, 1, b""),
+    ),
+}
+
+
+def _before_receipt(name, raw):
+    lines = raw.splitlines(keepends=True)
+    for start, count, previous in _RECEIPT_HUNKS[name]:
+        lines[start - 1 : start - 1 + count] = [previous]
+    restored = b"".join(lines)
+    assert sha(restored) == BEFORE_AF517[name]
+    return restored
 
 
 def _before_lab(name, raw):
@@ -2180,7 +2251,9 @@ def test_lp138_rejects_changed_missing_extra_or_linked_files_on_disk(
     runtime = tmp_path / _key("runtime.rs")
     latest = runtime.read_bytes()
     current = _before_receipt_horizon(
-        _before_ambient_runtime(_before_lab("runtime.rs", latest))
+        _before_ambient_runtime(
+            _before_lab("runtime.rs", _before_receipt("runtime.rs", latest))
+        )
     )
     runtime.write_bytes(current)
     with pytest.raises(Invalid, match="^hf6_raw$"):
@@ -2334,6 +2407,26 @@ def _check_playback_ancestors(monkeypatch, runtime, current):
         assert _full_signature(study._source()["hf6"]) == GIT_INVENTORIES[LP138]
 
 
+def _permutation_view(patch, overlay):
+    """Only synthetic pins vary within one exhaustive permutation matrix."""
+    from functools import cache
+
+    # Cache the disk digest *under* _view, never its mutable pin lookup.
+    patch.setattr(study.exp, "digest", cache(study.exp.digest))
+    pins, _ = _view(patch, overlay)
+    for name in ("exists", "is_file", "is_dir", "is_symlink"):
+        patch.setattr(Path, name, cache(getattr(Path, name)))
+
+    listing = Path.iterdir
+
+    @cache
+    def children(path):
+        return tuple(listing(path))
+
+    patch.setattr(Path, "iterdir", lambda path: iter(children(path)))
+    return pins
+
+
 @pytest.mark.parametrize(
     "overlay",
     (
@@ -2347,6 +2440,7 @@ def _check_playback_ancestors(monkeypatch, runtime, current):
         BEFORE_HF287,
         BEFORE_AM1,
         BEFORE_HF466,
+        BEFORE_AF517,
         {},
     ),
     ids=(
@@ -2361,31 +2455,51 @@ def _check_playback_ancestors(monkeypatch, runtime, current):
         "hf287",
         "am1",
         "hf466",
+        "af517",
     ),
 )
 def test_lp131_rejects_permuted_modules(monkeypatch, overlay):
+    from math import factorial
+
     monkeypatch.setattr(hf, "_source", dict)
-    pins, _ = _view(monkeypatch, overlay)
+    ref, files = _LAYOUTS[frozenset(overlay.items())]
     modules = QUIET_MODULES if overlay == BEFORE_LP138 else (*QUIET_MODULES, RISE)
-    _, files = _LAYOUTS[frozenset(overlay.items())]
     modules = (*modules, *(name for name in (LATE, *EDGE) if name in files))
     paths = tuple(study.exp.ROOT / _key(name) for name in modules)
-    digests = tuple(map(study.exp.digest, paths))
-    # Keep the seven-module permutations and swap the new leaf with each
-    # companion separately, avoiding a factorial increase for each new leaf.
-    if SOFT_TEST in files:
-        soft = study.exp.ROOT / _key(SOFT_TEST)
-        for path, pin in zip(paths, digests, strict=True):
-            with monkeypatch.context() as patch:
-                patch.setitem(pins, path, study.exp.digest(soft))
-                patch.setitem(pins, soft, pin)
+
+    def uncached():
+        with monkeypatch.context() as direct:
+            _view(direct, overlay)
+            return study._source()["hf6"]
+
+    original = uncached()
+    assert _full_signature(original) == GIT_INVENTORIES[ref]
+    with monkeypatch.context() as view:
+        pins = _permutation_view(view, overlay)
+        digests = tuple(map(study.exp.digest, paths))
+        assert len(set(digests)) == len(paths)
+        assert study._source()["hf6"] == original
+        # Keep the seven-module permutations and swap the new leaf with each
+        # companion separately, avoiding a factorial increase for each new leaf.
+        if SOFT_TEST in files:
+            soft = study.exp.ROOT / _key(SOFT_TEST)
+            for path, pin in zip(paths, digests, strict=True):
+                with monkeypatch.context() as patch:
+                    patch.setitem(pins, path, study.exp.digest(soft))
+                    patch.setitem(pins, soft, pin)
+                    with pytest.raises(Invalid, match="^hf6_raw$"):
+                        study._source()
+        rejected = 0
+        for order in permutations(digests):
+            if order != digests:
+                pins.update(zip(paths, order, strict=True))
                 with pytest.raises(Invalid, match="^hf6_raw$"):
                     study._source()
-    for order in permutations(digests):
-        if order != digests:
-            pins.update(zip(paths, order, strict=True))
-            with pytest.raises(Invalid, match="hf6_raw"):
-                study._source()
+                rejected += 1
+        assert rejected == factorial(len(paths)) - 1
+        pins.update(zip(paths, digests, strict=True))
+        assert study._source()["hf6"] == original
+    assert uncached() == original
 
 
 @pytest.mark.parametrize("name", QUIET_DIRS)
@@ -2403,6 +2517,7 @@ def test_lp131_rejects_permuted_modules(monkeypatch, overlay):
         BEFORE_HF287,
         BEFORE_AM1,
         BEFORE_HF466,
+        BEFORE_AF517,
         {},
     ),
     ids=(
@@ -2417,6 +2532,7 @@ def test_lp131_rejects_permuted_modules(monkeypatch, overlay):
         "hf287",
         "am1",
         "hf466",
+        "af517",
     ),
 )
 def test_lp131_requires_closed_module_tree(monkeypatch, name, mutation, overlay):
@@ -2504,6 +2620,7 @@ def test_cap_and_margin_match_independent_git_inventories(monkeypatch):
         (HF287, LP203),
         (AM1, HF287),
         (HF466, AM1),
+        (AF517, HF466),
     ],
 )
 def test_cli_with_doubles_reuse_and_verified_without_engine(
@@ -2566,7 +2683,9 @@ def test_cli_with_doubles_reuse_and_verified_without_engine(
     if current == HF135_LP:
         for name in QUIET_MODULES:
             del inventory[_key(name)]
-    if current == HF466:
+    if current == AF517:
+        inventory.update({_key(name): pin for name, pin in BEFORE_AF517.items()})
+    elif current == HF466:
         for name in LAB_ONLY:
             del inventory[_key(name)]
         inventory.update({_key(name): pin for name, pin in BEFORE_HF466.items()})
@@ -2639,3 +2758,163 @@ def test_cli_with_doubles_reuse_and_verified_without_engine(
     (root / "tune/tune-1-000-0.wav").write_bytes(b"invalid")
     with pytest.raises(Invalid, match="ep_wav"):
         study.run(root, out, seal)
+
+
+def test_cli_phase_windows_and_weights_match_scalar_and_event_oracles():
+    # Exactly representable half-integers straddle both clipping boundaries.
+    # An uneven final block also exercises windows spanning two blocks.
+    values = [-65539, -65535, -3, -1, 0, 1, 3, 65533, 65535, 65539]
+    src = np.resize(np.array(values, dtype="<f4") / 131072.0, hf.N + 3)
+    gain, onset = 65536.0, 1600
+    expected = np.array(
+        [max(-32768, min(32767, round(float(x) * gain))) for x in src], "<i2"
+    )
+
+    class Window:
+        def observe(self, index, delta, pcm, padded=False):
+            assert pcm.dtype == np.dtype("<i2") and pcm.shape == (hf.N,)
+            return index, delta, pcm, padded
+
+    lookup = study._voice(Window(), 3, src, onset, gain)
+    n, end = hf.N, len(src)
+    for stop in (-1, 0, 1, n - 1, n, n + 1, end, end + 1, end + n - 1, end + n):
+        index, delta, pcm, pad = lookup(stop - onset)
+        assert (index, delta, pad) == (3, stop - onset, not n <= stop <= end)
+        window = np.zeros(n, "<i2")
+        a, b = max(0, stop - n), min(stop, end)
+        if a < b:
+            window[a + n - stop : b + n - stop] = expected[a:b]
+        assert pcm.tobytes() == window.tobytes()
+    wrap = study._control(Window(), 4, expected[:n])
+    for shift in (-n - 1, -1, 0, 1, n, n + 1):
+        assert (
+            wrap(shift)[2].tobytes() == expected[(np.arange(n) + shift) % n].tobytes()
+        )
+
+    # A single nonzero sample must still get its own cold verification.
+    pool = study.Pool(prior=bytes(2 * study.STRIDE))
+    pins = []
+    for i, last in enumerate((0, -1, 0)):
+        window = np.zeros(n, "<i2")
+        window[-1] = last
+        pins.append(sha(window.tobytes()))
+        assert pool.observe(0, i, window, True).silent is (last == 0)
+    assert list(pool.entries) == pins[:2]
+    assert pool.receipt(3)["reused"] == 1
+
+    direct, grouped = ev.Table(), study._Strata()
+    observations = (ev.Check(True), ev.Check(False, True, True), ev.Check(None))
+    for voice in (0, 1, 1):
+        for length in ev.LENGTHS:
+            for start, axes in ev.placements(length, end):
+                tally = ev.classify(length, start, end, lambda d: observations[d % 3])
+                direct.add(tally, voice=voice, n=length, **axes)
+                grouped.add(tally, voice=voice, n=length, **axes)
+    assert encode(grouped.report()) == encode(direct.report())
+
+
+def _pool_state(pool):
+    return tuple(pool.entries.items()), bytes(pool.scores), pool.trace.digest()
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("last", [0, -1])
+def test_s16_pool_rejects_malformed_windows_without_touching_any_index(replay, last):
+    session = Cold()
+    pool = (
+        study.Pool(prior=bytes(study.STRIDE)) if replay else study.Pool(session=session)
+    )
+    pcm = np.zeros(hf.N, "<i2")
+    pcm[-1] = last
+    pcm.flags.writeable = False
+    pool.observe(0, -1, pcm)
+    before = _pool_state(pool), session.count
+    # Each alias has the exact bytes of an existing entry. A cache hit
+    # must still check the layout, even when cold inference is bypassed.
+    aliases = (
+        pcm.reshape(1, hf.N),
+        pcm.reshape(-1, 2),
+        pcm.view("<u2"),
+        pcm.view(">i2"),
+        pcm.view("<f2"),
+        pcm.view("<i4"),
+    )
+    assert all(alias.tobytes() == pcm.tobytes() for alias in aliases)
+    for bad in (*aliases, pcm[:-1], np.zeros(hf.N + 1, "<i2"), memoryview(pcm), None):
+        with pytest.raises(Invalid, match="^hf6_s16$"):
+            pool.observe(1, 9, bad, padded=True)
+        assert (_pool_state(pool), session.count) == before
+        with pytest.raises(Invalid, match="^hf6_s16$"):
+            study._control(pool, 2, bad)(0)
+        assert (_pool_state(pool), session.count) == before
+    assert pool.observe(1, 9, pcm, padded=True).silent is (last == 0)
+    assert pool.receipt(2)["reused"] == 1
+
+
+def test_s16_pool_lookup_binds_each_position_independently_of_padding():
+    from hashlib import sha256
+
+    # Construct the wire and its expected digest independently of the HF6
+    # encoding helpers, including signed offsets and little-endian S16 rails.
+    quiet = bytes(2 * hf.N)
+    voice = b"\x00\x80" + quiet[2:-2] + b"\xff\x7f"
+    scores = bytes(hf.FRAMES * 4) + b"\x00\x00\x00\x3f" * 3 + bytes(4 * (hf.FRAMES - 3))
+    pool = study.Pool(prior=scores)
+    events = [
+        (5, -33_000, quiet, True),
+        (8, 129, voice, False),
+        (5, -32_000, quiet, False),
+        (8, 0, voice, True),
+        (10, 129, voice, False),
+        (11, 0, quiet, True),
+    ]
+    trace = sha256()
+    for wave, delta, raw, padded in events:
+        pcm = np.frombuffer(raw, dtype="<i2")
+        observed = pool.observe(wave, delta, pcm, padded)
+        assert observed == ev.Check(raw == voice, padded, raw == quiet)
+        trace.update(wave.to_bytes(4, "little"))
+        trace.update(delta.to_bytes(8, "little", signed=True))
+        trace.update(sha256(raw).digest())
+    order = "".join(sha256(raw).hexdigest() + "\n" for raw in (quiet, voice))
+    assert pool.receipt(len(events)) == dict(
+        unique_windows=2,
+        calls=2 * (hf.N // hf.BLOCK),
+        reused=4,
+        windows_in_both_runs=6,
+        pcm_order=sha256(order.encode("ascii")).hexdigest(),
+        lookup=trace.hexdigest(),
+        peaks=sha256(scores).hexdigest(),
+    )
+
+
+@pytest.mark.parametrize(
+    "second,reason",
+    [
+        (bytes(study.STRIDE - 1), "hf6_missing"),
+        (bytes(study.STRIDE - 4) + b"\0\0\xc0\x7f", "hf6_scores"),
+    ],
+    ids=("short", "nan"),
+)
+def test_s16_invalid_second_prior_cannot_extend_the_lookup(second, reason):
+    pool = study.Pool(prior=bytes(study.STRIDE) + second)
+    pcm = np.zeros(hf.N, "<i2")
+    pool.observe(1, 0, pcm)
+    pool.observe(2, -1, pcm, padded=True)
+    before = _pool_state(pool)
+    pcm[-1] = 1
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        pool.observe(3, 1, pcm)
+    assert _pool_state(pool) == before
+
+
+@pytest.mark.parametrize("extra", [1, study.STRIDE])
+def test_s16_reuse_does_not_consume_excess_prior(extra):
+    pool = study.Pool(prior=bytes(study.STRIDE + extra))
+    pcm = np.zeros(hf.N, "<i2")
+    pool.observe(1, -10, pcm, padded=True)
+    pool.observe(1, 0, pcm)
+    before = _pool_state(pool)
+    with pytest.raises(Invalid, match="^hf6_unused$"):
+        pool.receipt(2)
+    assert _pool_state(pool) == before
