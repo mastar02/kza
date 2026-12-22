@@ -88,6 +88,14 @@ pub(crate) struct Streams {
 }
 
 impl Streams {
+    #[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+    pub(crate) fn unrotated(inputs: &[Input; 4]) -> Self {
+        Self {
+            by_role: inputs.each_ref().map(|v| v.pcm.clone()),
+            rotation: 0,
+        }
+    }
+
     pub(crate) fn annotate(&self, u: &AudioUtterance, event: &mut Value) {
         assert_eq!(u.sample_rate, 16_000);
         assert!(u.parakeet_shadow_text.is_empty() && u.parakeet_latency_ms == 0);

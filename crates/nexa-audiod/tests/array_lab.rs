@@ -33,6 +33,14 @@ use tonic::Request;
 #[path = "array_lab/controls.rs"]
 mod controls;
 
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[path = "array_lab/clock.rs"]
+mod clock;
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[path = "array_lab/objection.rs"]
+mod objection;
+
 #[path = "array_lab/measured.rs"]
 mod measured;
 
@@ -782,6 +790,7 @@ async fn synthetic_array_controls() {
     let observed = BufWriter::new(File::create_new(path("NEXA_ARRAY_RESULTS")).unwrap());
     controls::run(&plan, &pcm, (vad, wake, probe), traces, observed).await;
 }
+
 #[cfg(feature = "voice-lab")]
 #[path = "array_lab/clock_lane.rs"]
 mod clock_lane;
