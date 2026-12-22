@@ -150,6 +150,8 @@ class Observer:
         self.build_ns = []
         self.advance_ns = []
         self.combined_ns = []
+        self.p12_after_union = []
+        self.vosk_after_union = []
         self.cpu_ns = 0
 
     def _advance(self, decoder, frame):
@@ -225,12 +227,18 @@ class Observer:
                 )
                 if tick == 1:
                     self.first_ns.append(self.advance_ns[-1])
+                if step is not None and not combined:
+                    self.vosk_after_union.append(self.advance_ns[-1])
             if step is None:
                 if decoder is None:
                     break
                 continue
             # Both decisions are defined on the same closed frame. Charge
             # its complete serial cost even when Vosk is first in that frame.
+            # Frames after the first decision serve the isolated readers
+            # and the parity check. Keep them out of the union's budget.
+            if not combined:
+                p12_start = perf_counter_ns()
             try:
                 value = step(frame)
                 if first is None and value >= self.joint.gate:
@@ -244,6 +252,8 @@ class Observer:
                 )
                 if tick == 1:
                     self.first_union_ns.append(self.combined_ns[-1])
+            else:
+                self.p12_after_union.append(perf_counter_ns() - p12_start)
         self.cpu_ns += process_time_ns() - cpu
         # Check unused samples only after Vosk stops. The bank is all S16.
         if end < len(frames):
@@ -270,6 +280,12 @@ class Observer:
             first_union_ns=_quantiles(self.first_union_ns),
             advance_ns=_quantiles(self.advance_ns),
             union_ns=_quantiles(self.combined_ns),
+            p12_after_union_ns=_quantiles(self.p12_after_union)
+            if self.p12_after_union
+            else None,
+            vosk_after_union_ns=_quantiles(self.vosk_after_union)
+            if self.vosk_after_union
+            else None,
             readers_cpu_ns=self.cpu_ns,
         )
 
@@ -463,7 +479,7 @@ def run(root):
         raise Invalid("vk658_changed") from None
     require(source == final, "vk658_changed")
     return dict(
-        schema="nexa-synthetic-vosk-prefix-v3",
+        schema="nexa-synthetic-vosk-prefix-v4",
         cpu_ns=process_time_ns() - cpu,
         wall_ns=perf_counter_ns() - wall,
         process_peak_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,

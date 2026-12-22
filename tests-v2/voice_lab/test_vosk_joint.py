@@ -92,6 +92,15 @@ def test_one_shared_clock_until_first_hit_and_complete_isolated_readers(
         assert probe(_wave(18)) == hit
     assert pair.ticks == [18, 18] and pair.matched == 2
     times = probe.timing(2)
+    for label, count in (
+        ("p12_after_union_ns", 18 - joint),
+        ("vosk_after_union_ns", max(0, n - joint)),
+    ):
+        if count:
+            assert times[label]["n"] == count * 2
+            assert times[label]["max"] < 50_000_000
+        else:
+            assert times[label] is None
     for key, count in [("create_ns", 1), ("advance_ns", n), ("union_ns", joint)]:
         assert times[key]["n"] == count * 2
         assert times[key]["max"] >= 50_000_000
@@ -151,6 +160,8 @@ def test_union_pays_both_steps_through_vosk_hit_and_stops_before_later_p12_hit(
     assert times["first_union_ns"]["p99"] == 23 * ms
     assert times["union_ns"]["overdue"] == 1
     assert times["union_ns"]["p99"] == 80 * ms
+    assert times["vosk_after_union_ns"] is None
+    assert times["p12_after_union_ns"] == vk._quantiles([90 * ms] * 3)
     assert times["readers_cpu_ns"] == (23 + 13 * 5 + 80 + 3 * 90) * ms
 
 
