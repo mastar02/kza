@@ -63,7 +63,8 @@ def _assets(root, binary):
         binary=binary,
     )
     require(
-        Path(__file__) == files["code"]
+        isinstance(binary, Path)
+        and Path(__file__) == files["code"]
         and all(path.is_file() and path.resolve() == path for path in files.values()),
         "wk475_files",
     )
@@ -240,6 +241,8 @@ def main(argv=None):
         else:
             [plan] = a.acquire or [None]
             pin = asyncio.run(stop.run(a.root, folder, *args, pin=plan))
+        # As in WT136/307, a stop after the final rename leaves a complete
+        # folder recoverable via --verify, but cannot certify this acquisition.
         require(not stop.requested, "wk475_stopped")
         print(pin, flush=True)
     except (Exception, KeyboardInterrupt, asyncio.CancelledError):
@@ -249,6 +252,8 @@ def main(argv=None):
         os.umask(mask)
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
+    # A stop during the write can leave a visible pin. Consumers must
+    # require a zero exit status as well as the expected digest.
     if stop.requested:
         print("wk475_failure", file=sys.stderr)
         return 1
