@@ -141,22 +141,23 @@ impl CommandTails {
 
     /// Mark only an exact, still pending observation. This never changes
     /// the tail verdict and has no effect on an already completed tail.
+    /// The result counts a new mark locally, never a release or an RPC reply.
     pub(crate) fn rejected_wake(
         &self,
         request: &nexa_proto::v1::ReleaseRejectedWakeRequest,
         capture: &watch::Receiver<CaptureControlStatus>,
-    ) {
+    ) -> bool {
         let Ok(id) = Uuid::try_parse(&request.utterance_id) else {
-            return;
+            return false;
         };
         if id.is_nil() || id.to_string() != request.utterance_id {
-            return;
+            return false;
         }
         let Ok(mut rooms) = self.0.lock() else {
-            return;
+            return false;
         };
         let Some(room) = rooms.get_mut(&request.room_id) else {
-            return;
+            return false;
         };
         if room.epoch != request.capture_epoch
             || running_epoch(&capture.borrow()) != Some(room.epoch)
@@ -166,14 +167,17 @@ impl CommandTails {
             || room.closed.has_changed().is_err()
             || room.shutdown.has_changed().is_err()
         {
-            return;
+            return false;
         }
         if let Some(entry) = room.entries.iter_mut().find(|entry| entry.id == id)
+            && !entry.rejected
             && entry.done.borrow().is_none()
             && Instant::now() < entry.deadline
         {
             entry.rejected = true;
+            return true;
         }
+        false
     }
 
     fn find(&self, request: &WaitForCommandTailRequest) -> Option<Reader> {

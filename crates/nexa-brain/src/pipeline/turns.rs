@@ -1051,10 +1051,15 @@ impl Brain {
                 tokio::select! {
                     biased;
                     _ = self.shutdown.cancelled() => (),
-                    _ = tokio::time::timeout(
+                    sent = tokio::time::timeout(
                         crate::clients::REJECTED_WAKE_RPC,
                         self.audio.release_rejected_wake(request),
-                    ) => (),
+                    ) => {
+                        if !matches!(sent, Ok(Ok(()))) {
+                            // No peer error body, identity, text or retry.
+                            tracing::warn!("negative wake receipt unconfirmed");
+                        }
+                    },
                 }
                 return;
             }

@@ -25,9 +25,11 @@ async fn only_the_matching_parent_on_the_original_quiet_boundary() {
         let m = lab.open();
         let (id, read, notice) = pending(&m);
         assert_eq!(remaining(&m, id, received_after), 0);
-        for _ in 0..2 {
-            lab.tails.rejected_wake(&notice, &lab.status.subscribe());
-        }
+        assert_eq!(
+            lab.tails.rejected_wake(&notice, &lab.status.subscribe()),
+            received_after < FRAMES,
+        );
+        assert!(!lab.tails.rejected_wake(&notice, &lab.status.subscribe()));
         if received_after < FRAMES {
             assert!(lab.tails.find(&read).unwrap().done.borrow().is_none());
             assert_eq!(remaining(&m, id, FRAMES - 1 - received_after), 0);
@@ -55,7 +57,14 @@ async fn marks_cannot_follow_a_replacement_or_resurrect_an_old_id() {
     for gap in [false, true] {
         let old = lab.open();
         old.begin(a);
-        lab.tails.rejected_wake(&mark_a, &lab.status.subscribe());
+        assert!(lab.tails.rejected_wake(&mark_a, &lab.status.subscribe()));
+        old.update(|room| {
+            assert!(
+                room.entries
+                    .iter()
+                    .any(|entry| entry.id == a && entry.rejected)
+            );
+        });
         let fresh = if gap {
             old.gap();
             old
@@ -106,7 +115,7 @@ async fn wrong_or_noncanonical_identity_does_not_mark_a_live_ticket() {
             ..request.clone()
         },
     ] {
-        lab.tails.rejected_wake(&bad, &lab.status.subscribe());
+        assert!(!lab.tails.rejected_wake(&bad, &lab.status.subscribe()));
     }
     m.update(|room| {
         assert_eq!(room.entries.len(), 2);
@@ -131,6 +140,51 @@ async fn invalid_or_unseen_final_capture_status_cannot_release() {
     lab.tails.rejected_wake(&notice, &rx);
     assert_eq!(remaining(&m, id, FRAMES), 0);
     assert_eq!(lab.wait(&read).await, State::Quiet);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_notice_cannot_mark_an_expired_or_closed_observation_before_its_next_frame() {
+    for cause in [
+        "deadline",
+        "revoked",
+        "closed",
+        "shutdown",
+        "room_gone",
+        "stop_gone",
+    ] {
+        let lab = Lab::new();
+        let m = lab
+            .tails
+            .open(ROOM, EPOCH, lab.room.subscribe(), lab.shutdown.subscribe());
+        let (id, _, notice) = pending(&m);
+        let capture = lab.status.subscribe();
+        assert_eq!(remaining(&m, id, FRAMES - 1), 0);
+        match cause {
+            "deadline" => advance(PENDING).await,
+            "revoked" => {
+                lab.status.send_modify(|state| state.revision += 1);
+            }
+            "closed" => {
+                lab.room.send_replace(true);
+            }
+            "shutdown" => {
+                lab.shutdown.send_replace(true);
+            }
+            "room_gone" => drop(lab.room),
+            "stop_gone" => drop(lab.shutdown),
+            _ => unreachable!(),
+        }
+        assert!(!lab.tails.rejected_wake(&notice, &capture), "{cause}");
+        let mut found = false;
+        m.update(|room| {
+            found = room
+                .entries
+                .iter()
+                .any(|entry| entry.id == id && !entry.rejected);
+        });
+        assert!(found, "{cause}");
+        assert_eq!(remaining(&m, id, 1), 0, "{cause}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

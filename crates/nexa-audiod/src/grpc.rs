@@ -1187,8 +1187,10 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         &self,
         request: Request<nexa_proto::v1::ReleaseRejectedWakeRequest>,
     ) -> Result<Response<Empty>, Status> {
-        self.command_tails
+        let marked = self
+            .command_tails
             .rejected_wake(request.get_ref(), &self.capture_status);
+        tracing::info!(marked, "negative wake receipt");
         Ok(Response::new(Empty {}))
     }
 

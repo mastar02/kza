@@ -27,7 +27,10 @@ service AudioService {
   // Best effort. Brain silently rejected this exact primary wake and did
   // not open a follow-up. Audiod may retire only its matching, still idle
   // opportunity after local quiet evidence. No acceptance, replay or new
-  // capture is requested. Failures leave the existing expiry unchanged.
+  // capture is requested. Only the original pending tail may be marked,
+  // before both its deadline and the first verdict. Missing, duplicate,
+  // invalid and late notices are ignored. Empty never reports whether a
+  // parent exists, a notice was marked or a continuation was retired.
   rpc ReleaseRejectedWake(ReleaseRejectedWakeRequest) returns (Empty);
 
   // Streaming PCM playback from nexa-brain -> nexa-audiod (24kHz mono f32le).
