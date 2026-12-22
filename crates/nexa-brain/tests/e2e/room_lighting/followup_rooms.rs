@@ -69,6 +69,14 @@ struct Lab {
 
 impl Lab {
     async fn open(initial: [bool; 4]) -> Result<Self> {
+        Self::open_for(initial, None, |_| {}).await
+    }
+
+    async fn open_for(
+        initial: [bool; 4],
+        clock: Option<nexa_household::SystemClock>,
+        configure: impl FnOnce(&mut nexa_config::LoadedBundle),
+    ) -> Result<Self> {
         let ha = MockServer::start().await;
         let lamps = Arc::new(initial.map(AtomicBool::new));
         let states = lamps.clone();
@@ -114,7 +122,7 @@ impl Lab {
                     .await;
             }
         }
-        let mut h = Harness::start_with_sync(|cfg| {
+        let setup = |cfg: &mut nexa_config::LoadedBundle| {
             cfg.core.home_assistant.url = ha.uri();
             cfg.core.llm.fast_router_url = format!("{}/fast/v1", ha.uri());
             cfg.core.llm.cloud_gateway_url = format!("{}/cloud/v1", ha.uri());
@@ -129,7 +137,17 @@ impl Lab {
                         .insert(id.into(), vec!["turn_off".into(), "turn_on".into()]);
                 }
             }
-        })
+            configure(cfg);
+        };
+        let mut h = Harness::start_timed(
+            setup,
+            true,
+            Vec::new(),
+            true,
+            1,
+            |audio, ml| (Arc::new(audio), Arc::new(ml)),
+            clock,
+        )
         .await?;
         private_review::private_mode(&mut h, true).await?;
         tokio::time::timeout(Duration::from_secs(4), async {

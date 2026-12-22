@@ -3,6 +3,9 @@
 use super::*;
 use tokio::sync::oneshot;
 
+#[path = "af509/contexts.rs"]
+mod contexts;
+
 fn receipt(u: &v1::AudioUtterance) -> v1::ReleaseRejectedWakeRequest {
     v1::ReleaseRejectedWakeRequest {
         utterance_id: u.utterance_id.clone(),
@@ -20,18 +23,23 @@ async fn only_the_denied_wake_is_released_and_the_next_command_stays_live() -> R
         let (tx, entered) = oneshot::channel();
         let (reply, rx) = oneshot::channel();
         let mut held = None;
-        if peer != "old" {
-            *lab.h.tail.next_release.lock().await = Some((tx, rx));
-            match peer {
-                "ok" => assert!(reply.send(Ok(())).is_ok()),
-                "error" => assert!(
-                    reply
-                        .send(Err(tonic::Status::unavailable("test fault")))
-                        .is_ok()
-                ),
-                "stalled" => held = Some(reply),
-                _ => unreachable!(),
-            }
+        // Script even an old server's UNIMPLEMENTED reply. Observe the
+        // actual receipt before the next command can race shutdown.
+        *lab.h.tail.next_release.lock().await = Some((tx, rx));
+        match peer {
+            "ok" => assert!(reply.send(Ok(())).is_ok()),
+            "error" => assert!(
+                reply
+                    .send(Err(tonic::Status::unavailable("test fault")))
+                    .is_ok()
+            ),
+            "old" => assert!(
+                reply
+                    .send(Err(tonic::Status::unimplemented("old audio service")))
+                    .is_ok()
+            ),
+            "stalled" => held = Some(reply),
+            _ => unreachable!(),
         }
         let mut first = packet(&lab.h, FIRST, Kind::Command, "");
         first.capture_epoch = 0;
@@ -44,13 +52,11 @@ async fn only_the_denied_wake_is_released_and_the_next_command_stays_live() -> R
         let denied = lab.observe(&first, false, [true; 4]).await?;
         silent(&lab, &denied, "voice_rejected", 1);
         missing_name(&mut watch, FIRST).await?;
-        if peer != "old" {
-            let at = tokio::time::timeout(Duration::from_secs(3), entered).await??;
-            eprintln!(
-                "AF509 synthetic delivery to RPC: {:?}",
-                at.duration_since(started)
-            );
-        }
+        let at = tokio::time::timeout(Duration::from_secs(3), entered).await??;
+        eprintln!(
+            "AF509 synthetic delivery to RPC: {:?}",
+            at.duration_since(started)
+        );
         // Cover both a new burst and a still-linked but explicitly
         // addressed Command. Neither may produce a rejection receipt.
         let parent = if matches!(peer, "ok" | "error") {

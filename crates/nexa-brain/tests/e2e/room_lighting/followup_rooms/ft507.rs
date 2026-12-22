@@ -4,6 +4,8 @@ use super::*;
 
 #[path = "ft507/af509.rs"]
 mod af509;
+#[path = "ft507/af513.rs"]
+mod af513;
 
 const DESK: usize = 2;
 const FIRST: &str = "denied";
@@ -63,6 +65,7 @@ async fn missing_name(watch: &mut tonic::Streaming<v1::LiveRuntimeEvent>, id: &s
     assert_eq!(msg.room_id, wake.room_id);
     let turn: Value = serde_json::from_str(&msg.payload_json)?;
     assert_eq!(turn["kind"], Kind::Command.as_str_name());
+    assert_eq!(turn["admitted"], false);
     assert_eq!(turn["reason"], "unverified_wake");
     assert_eq!(turn["wake_gate"], "missing_initial_name");
     assert!(turn.get("transcript").is_some_and(Value::is_null));
