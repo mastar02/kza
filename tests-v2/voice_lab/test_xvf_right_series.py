@@ -3,6 +3,7 @@
 from copy import deepcopy
 from itertools import pairwise
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -113,6 +114,7 @@ def test_closed_poll_and_time_limits_and_no_imputed_low_count():
     data = summarize(watch, rows)["profiles"]["auto"]
     assert data["counts"]["raw_mismatch"] == 1500
     assert data["target_bracketed_polls"] == 30
+    assert data["other_room_unavailable_polls"] == 783
     assert "low_frames" not in data["counts"]
 
 
@@ -121,7 +123,7 @@ def reject(rows):
         summarize(watch, rows)
 
 
-def test_fixed_order_required_even_if_the_same_profile_repeats():
+def test_complete_envelopes_must_be_chronological_even_with_repeated_profiles():
     rows = series()
     reject(tuple(rows))
     reject(rows[:-1])
@@ -130,8 +132,49 @@ def test_fixed_order_required_even_if_the_same_profile_repeats():
         swapped = rows.copy()
         swapped[i], swapped[j] = swapped[j], swapped[i]
         reject(swapped)
-    # Perfectly ordered timestamps, valid flags, wrong profile sequence.
-    rows[0]["result"], rows[1]["result"] = rows[1]["result"], rows[0]["result"]
+
+
+@pytest.mark.parametrize("i,j", [(0, 1), (2, 4)])
+def test_wrong_profile_order_with_unchanged_clocks(i, j):
+    # Fast and auto even have the same route-written flag.
+    rows = series()
+    rows[i]["result"], rows[j]["result"] = rows[j]["result"], rows[i]["result"]
+    reject(rows)
+
+
+@pytest.mark.parametrize("i,j", [(0, 3), (1, 2)])
+def test_same_profile_payload_swap_preserves_totals_and_reverses_contrasts(i, j):
+    # Only the caller can bind a v5 result to a specific acquisition.
+    rows = series()
+    rows[i]["result"]["counts"].update(raw_peer_raised=1799, raw_peer_strong=599)
+    rows[j]["result"]["counts"].update(raw_peer_raised=1810, raw_peer_strong=610)
+    expected = summarize(watch, rows)
+    contrast = expected["profiles"][ORDER[i]]["right_minus_left"]
+    assert contrast == dict(raised=[-1, 10], strong=[-1, 10])
+    rows[i]["result"], rows[j]["result"] = rows[j]["result"], rows[i]["result"]
+    contrast.update(raised=[10, -1], strong=[10, -1])
+    assert summarize(watch, rows) == expected
+
+
+@pytest.mark.parametrize(
+    "seconds,limit", [(120, 363), (259, 780), (260, 783), (261, 783), (305, 783)]
+)
+def test_other_room_poll_budget_is_dynamic_then_capped(seconds, limit):
+    rows = series()
+    last = rows[-1]
+    last["end"] = last["start"] + seconds
+    last["result"]["other_room_unavailable_polls"] = limit
+    profile = summarize(watch, rows)["profiles"]["auto"]
+    assert profile["other_room_unavailable_polls"] == limit
+    last["result"]["other_room_unavailable_polls"] += 1
+    reject(rows)
+
+
+def test_end_has_its_own_exclusive_uint64_limit():
+    rows = series()
+    rows[-1].update(start=2**64 - 121, end=2**64 - 1)
+    summarize(watch, rows)
+    rows[-1]["end"] += 1
     reject(rows)
 
 
@@ -140,6 +183,7 @@ def test_fixed_order_required_even_if_the_same_profile_repeats():
     [
         (0, dict(start=-1)),
         (0, dict(start=False)),
+        (0, dict(end=True)),
         (0, dict(end=120.0)),
         (0, dict(end=119)),
         (1, dict(start=239)),
@@ -161,20 +205,14 @@ def test_invalid_envelope_overlap_and_clocks(index, edits):
         dict(schema="xvf-right-hf110-v4"),
         dict(profile="reference", trial_route_written=False),
         dict(room="living"),
-        dict(room="sentinel"),
         dict(profile=None),
         dict(blocks=10),
         dict(blocks=2.0),
         dict(reference_confirmed=1),
-        dict(reference_confirmed=False),
         dict(trial_route_written=1),
-        dict(trial_route_written=False),
         dict(recognized_speech_measured=0),
-        dict(recognized_speech_measured=True),
-        dict(target_bracketed_polls=31),
         dict(target_bracketed_polls=-1),
         dict(target_bracketed_polls=True),
-        dict(other_room_unavailable_polls=3 * 241 + 1),
         dict(other_room_unavailable_polls=False),
         dict(other_room_unavailable_polls=-1),
         dict(counts=[]),
@@ -187,7 +225,37 @@ def test_trial_rejects_substitution_bad_restore_and_out_of_budget(edits):
     reject(rows)
 
 
-def test_no_missing_keys_even_if_zero_and_no_writes_in_reference():
+@pytest.mark.parametrize("index", range(len(ORDER)))
+@pytest.mark.parametrize(
+    "key,bad",
+    [
+        ("reference_confirmed", False),
+        ("recognized_speech_measured", True),
+        ("target_bracketed_polls", 31),
+        ("other_room_unavailable_polls", 724),
+    ],
+)
+def test_each_acquisition_must_meet_its_own_limits(index, key, bad):
+    rows = series()
+    rows[index]["result"][key] = bad
+    reject(rows)
+
+
+@pytest.mark.parametrize("index", range(len(ORDER)))
+def test_only_non_reference_phases_must_write_a_route(index):
+    rows = series()
+    rows[index]["result"]["trial_route_written"] = ORDER[index] == "reference"
+    reject(rows)
+
+
+def test_same_unknown_room_is_not_a_valid_series():
+    reject(series("sentinel"))
+    rows = series()
+    rows[0]["result"]["room"] = "sentinel"
+    reject(rows)
+
+
+def test_no_missing_keys_even_if_zero():
     for path in ((), ("result",), ("result", "counts")):
         rows = series()
         obj = rows[0]
@@ -197,8 +265,6 @@ def test_no_missing_keys_even_if_zero_and_no_writes_in_reference():
             del obj[k]
             reject(rows)
             obj[k] = v
-    rows[0]["result"]["trial_route_written"] = True
-    reject(rows)
 
 
 @pytest.mark.parametrize(
@@ -234,14 +300,34 @@ def test_validate_each_replica_before_summing_even_when_totals_could_pass(edits)
     reject(rows)
 
 
-def test_wire_order_and_bracket_ceilings(monkeypatch):
+def test_watch_requires_matching_tags_and_callable_parser():
     rows = series()
-    rows[-1]["end"] += 65
-    rows[-1]["result"]["other_room_unavailable_polls"] = 3 * (1 + 4 * 65) + 1
-    reject(rows)
-    rows[-1]["result"]["other_room_unavailable_polls"] = 0
-    monkeypatch.setattr(watch, "_RAW_PAIRS", watch._RAW_PAIRS[::-1])
-    reject(rows)
+    for tags, parser in (
+        (watch._RAW_PAIRS[::-1], watch._raw_pair_counts),
+        (watch._RAW_PAIRS, None),
+    ):
+        incompatible = SimpleNamespace(_RAW_PAIRS=tags, _raw_pair_counts=parser)
+        with pytest.raises(ValueError, match="^hf473_invalid$"):
+            summarize(incompatible, rows)
+
+
+def test_watch_must_round_trip_the_exact_counts():
+    rows = series()
+
+    def shifted(*args):
+        decoded = watch._raw_pair_counts(*args)
+        return dict(decoded, raw_peer_strong=decoded["raw_peer_strong"] + 1)
+
+    # Both values are feasible. Only equality with the input fails.
+    shifted_rows = deepcopy(rows)
+    for row in shifted_rows:
+        row["result"]["counts"]["raw_peer_strong"] += 1
+    summarize(watch, shifted_rows)
+    inconsistent = SimpleNamespace(
+        _RAW_PAIRS=watch._RAW_PAIRS, _raw_pair_counts=shifted
+    )
+    with pytest.raises(ValueError, match="^hf473_invalid$"):
+        summarize(inconsistent, rows)
 
 
 def test_subblocks_cannot_use_the_same_nonfloor_peer_frame_twice():
