@@ -536,6 +536,16 @@ pub(super) fn separated_light_request(text: &str) -> bool {
         })
 }
 
+/// Share exactly the same complete clause with the veto. Parsing its
+/// shape neither resolves a room nor grants a second path to execution.
+pub(super) fn exclaimed_switch<'a>(text: &'a str, room: &str) -> Option<(&'a str, Operation)> {
+    let body = text
+        .strip_prefix("¡nexa!")
+        .or_else(|| text.strip_prefix("nexa!"))?;
+    let body = body.strip_prefix(' ').unwrap_or(body);
+    Some((body, super::followup::short_switch(body, room)?))
+}
+
 fn separated_courtesy(text: &str, room: &str) -> Option<HomeCommand> {
     let (core, op) = separated_clause(text)?;
     let GrammarMatch::Command(command) = CommandGrammar::default().parse(core, Some(room)) else {
@@ -715,13 +725,8 @@ impl Brain {
         {
             return None;
         }
-        let text = &turn.decision.normalized_text;
-        let body = text
-            .strip_prefix("¡nexa!")
-            .or_else(|| text.strip_prefix("nexa!"))?;
-        let body = body.strip_prefix(' ').unwrap_or(body);
         let room = u.room_id.as_str();
-        let expected = super::followup::short_switch(body, room)?;
+        let (body, expected) = exclaimed_switch(&turn.decision.normalized_text, room)?;
         let GrammarMatch::Command(command) = CommandGrammar::default().parse(body, Some(room))
         else {
             return None;

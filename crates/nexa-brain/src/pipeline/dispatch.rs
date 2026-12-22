@@ -1543,6 +1543,15 @@ impl Brain {
             Some("unverified_light_courtesy")
         } else if admitted
             && notice.is_none()
+            && matches!(routed.route, Route::SlowLlm)
+            && super::split_light::exclaimed_switch(&routed.decision.normalized_text, room)
+                .is_some()
+        {
+            // An exact switch after an exclamation is not a chat topic
+            // merely because its independent verification failed.
+            Some("unverified_exclaimed_switch")
+        } else if admitted
+            && notice.is_none()
             && name == Address::Nexa
             && matches!(routed.route, Route::SlowLlm)
             && super::split_light::incomplete_light_correction(&routed.decision.normalized_text)

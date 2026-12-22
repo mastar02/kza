@@ -158,6 +158,10 @@ async fn trial(
         admitted,
     } = prepare(&brain, &script, &u, generation).await?;
     assert_eq!(payload["kind"], u.kind().as_str_name());
+    if payload["reason"] == "unverified_exclaimed_switch" {
+        assert!(!admitted && prepared.is_none());
+        assert!(payload["transcript"].is_null() && payload["normalized"].is_null());
+    }
     let mut out = Outcome {
         admitted,
         direct: false,
