@@ -2680,7 +2680,21 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }
         // Output in this room can mask speech even without a correlated
         // echo, including when barge-in has no playback reference.
-        tails.frame(speech, rms, speaking);
+        let rejected_and_quiet = if let Some((expires, parent)) = continuation {
+            tails.frame_with_parent(speech, rms, speaking, Some(parent))
+                && follow_up_window_open
+                && !follow_up_segment_active
+                && !speaking
+                && current.is_none()
+                && provisional.is_none()
+                && standby.is_none()
+                && non_wake.is_none()
+                && Instant::now() < expires
+                && gate.epoch() == Some(epoch)
+        } else {
+            tails.frame(speech, rms, speaking);
+            false
+        };
         let observed = AmbientStamp::now();
         let now = observed.at;
         let frame_time = FrameTime::captured(now, queued_at, arrived).in_epoch(epoch);
@@ -3562,6 +3576,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             .as_mut()
             .filter(|_| kind == UtteranceKind::Ambient);
         if non_wake.is_none() && !voiced {
+            // Retire a rejected parent only at the idle end of its own
+            // quiet tail. This frame keeps every follow-up veto, including
+            // ambient pre-roll. Never truncate or reinterpret a segment.
+            if rejected_and_quiet && kind == UtteranceKind::FollowUp {
+                continuation = None;
+            }
             if let Some(step) = diagnostic {
                 *step = if vad {
                     AmbientStep::LevelRejected

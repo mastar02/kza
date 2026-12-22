@@ -28,6 +28,7 @@ struct Decision {
 #[derive(Debug)]
 struct Observation {
     id: Uuid,
+    rejected: bool,
     deadline: Instant,
     frames: u8,
     voiced: bool,
@@ -138,6 +139,43 @@ impl CommandTails {
         }
     }
 
+    /// Mark only an exact, still pending observation. This never changes
+    /// the tail verdict and has no effect on an already completed tail.
+    pub(crate) fn rejected_wake(
+        &self,
+        request: &nexa_proto::v1::ReleaseRejectedWakeRequest,
+        capture: &watch::Receiver<CaptureControlStatus>,
+    ) {
+        let Ok(id) = Uuid::try_parse(&request.utterance_id) else {
+            return;
+        };
+        if id.is_nil() || id.to_string() != request.utterance_id {
+            return;
+        }
+        let Ok(mut rooms) = self.0.lock() else {
+            return;
+        };
+        let Some(room) = rooms.get_mut(&request.room_id) else {
+            return;
+        };
+        if room.epoch != request.capture_epoch
+            || running_epoch(&capture.borrow()) != Some(room.epoch)
+            || capture.has_changed().is_err()
+            || *room.closed.borrow()
+            || *room.shutdown.borrow()
+            || room.closed.has_changed().is_err()
+            || room.shutdown.has_changed().is_err()
+        {
+            return;
+        }
+        if let Some(entry) = room.entries.iter_mut().find(|entry| entry.id == id)
+            && entry.done.borrow().is_none()
+            && Instant::now() < entry.deadline
+        {
+            entry.rejected = true;
+        }
+    }
+
     fn find(&self, request: &WaitForCommandTailRequest) -> Option<Reader> {
         let id = Uuid::try_parse(&request.utterance_id).ok()?;
         if id.to_string() != request.utterance_id {
@@ -218,6 +256,7 @@ impl Monitor<'_> {
             if entries.len() < PER_ROOM && !entries.iter().any(|entry| entry.id == id) {
                 entries.push(Observation {
                     id,
+                    rejected: false,
                     deadline: now + PENDING,
                     frames: 0,
                     // The closing frame and the first subsequent frame can
@@ -236,14 +275,42 @@ impl Monitor<'_> {
     /// Called once per complete input frame, before routing or begin().
     /// A masked echo cannot prove that no one was speaking.
     pub(crate) fn frame(&self, vad: f32, rms: f32, masked: bool) {
+        self.frame_with_parent(vad, rms, masked, None);
+    }
+
+    /// Return true once, on the frame that *first* proves a rejected
+    /// parent's tail quiet. No release is queued for a future frame.
+    pub(crate) fn frame_with_parent(
+        &self,
+        vad: f32,
+        rms: f32,
+        masked: bool,
+        parent: Option<Uuid>,
+    ) -> bool {
         let voiced = (!masked && (0.0..=1.0).contains(&vad) && rms.is_finite() && rms >= 0.0)
             .then_some(vad >= 0.35 && rms >= 0.002);
+        let mut release = false;
         self.update(|room| {
             let now = Instant::now();
             room.last_voiced = voiced == Some(true);
-            room.entries
-                .retain_mut(|entry| entry.observe(now, voiced, rms == 0.0));
+            room.entries.retain_mut(|entry| {
+                let pending =
+                    entry.rejected && parent == Some(entry.id) && entry.done.borrow().is_none();
+                let retain = entry.observe(now, voiced, rms == 0.0);
+                if pending
+                    && retain
+                    && entry.done.borrow().is_some_and(|d| d.state == State::Quiet)
+                    && !*room.closed.borrow()
+                    && !*room.shutdown.borrow()
+                    && room.closed.has_changed().is_ok()
+                    && room.shutdown.has_changed().is_ok()
+                {
+                    release = true;
+                }
+                retain
+            });
         });
+        release
     }
 
     pub(crate) fn gap(&self) {
