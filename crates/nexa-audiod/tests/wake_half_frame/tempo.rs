@@ -1,5 +1,5 @@
 //! WA575. Two equal-rate clocks. No fill, lookahead, last-frame padding or
-//! action. Number outputs from 0; output j arrives on input floor((8*j+7)/9).
+//! action. Both indices start at 0. Output j arrives on input floor((8*j+7)/9).
 use super::{Case, Context, FRAME, SHA256, Serialize, WakeEngine, Write, expand, hex};
 
 const LENGTH: usize = 1440;
@@ -137,7 +137,7 @@ mod tests {
         votes: Vec<f32>,
         received: Vec<f32>,
         resets: usize,
-        fail: bool,
+        fail: Option<usize>,
     }
 
     impl WakeEngine for Probe {
@@ -146,7 +146,7 @@ mod tests {
             self.resets += 1;
         }
         fn wake_score(&mut self, frame: &[f32]) -> Result<f32, AudioError> {
-            if self.fail {
+            if self.fail == Some(self.received.len() / FRAME) {
                 return Err(AudioError::Unavailable);
             }
             assert_eq!(frame.len(), FRAME);
@@ -215,26 +215,80 @@ mod tests {
     #[test]
     fn both_models_must_return_valid_results_on_every_consumed_frame() {
         for side in 0..2 {
-            for value in [None, Some(f32::NAN), Some(-0.001), Some(1.001)] {
+            for value in [
+                None,
+                Some(f32::NAN),
+                Some(f32::INFINITY),
+                Some(f32::NEG_INFINITY),
+                Some(-0.001),
+                Some(1.001),
+            ] {
                 assert!(
                     catch_unwind(|| {
                         let mut models = <[Probe; 2]>::default();
-                        models[side].fail = value.is_none();
+                        models[side].fail = value.is_none().then_some(1);
                         models[side].votes = vec![0., value.unwrap_or(0.)];
                         run(&[0.; 2 * FRAME], &mut models)
                     })
                     .is_err()
                 );
             }
+            for output in [0, 7, 8] {
+                let mut out = Vec::new();
+                let result = catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut models = <[Probe; 2]>::default();
+                    models[side].fail = Some(output);
+                    let case = Case {
+                        id: "synthetic".into(),
+                        sha256: "test".into(),
+                        samples: 8 * FRAME,
+                    };
+                    write_row(&case, &[0.; 8 * FRAME], &mut models, &mut out);
+                }));
+                assert!(result.is_err() && out.is_empty());
+            }
         }
         for pcm in [
             &[][..],
             &[0.; FRAME - 1],
+            &[0.; FRAME + 1],
+            &[-1.0001; FRAME],
             &[1.; FRAME],
             &[f32::NAN; FRAME],
             &[0.001; FRAME],
         ] {
             assert!(catch_unwind(|| run(pcm, &mut <[Probe; 2]>::default())).is_err());
         }
+    }
+
+    #[test]
+    fn complete_input_must_match_the_announced_length() {
+        let wrong = Case {
+            id: "synthetic".into(),
+            sha256: "test".into(),
+            samples: 2 * FRAME,
+        };
+        assert!(
+            catch_unwind(|| write_row(
+                &wrong,
+                &[0.; FRAME],
+                &mut <[Probe; 2]>::default(),
+                &mut Vec::new()
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_digest_witnesses_bits_even_when_the_decisions_agree() {
+        let mut models = <[Probe; 2]>::default();
+        let mut positive = run(&[0.; FRAME], &mut models);
+        models[1].votes = vec![-0.0];
+        let mut negative = run(&[0.; FRAME], &mut models);
+        assert_ne!(
+            positive.as_object_mut().unwrap().remove("trace_sha256"),
+            negative.as_object_mut().unwrap().remove("trace_sha256")
+        );
+        assert_eq!(positive, negative);
     }
 }

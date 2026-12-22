@@ -92,6 +92,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_positive_match_uses_the_nearest_admissible_offset() {
+        let mut frame = [0; 1280];
+        frame[4] = -1;
+        let mut reference = [0; HOP];
+        reference[0] = 1;
+        // Offset five is silent and four has opposite sign.
+        for (center, want) in [(4, 4), (2, 4), (7, 5)] {
+            assert_eq!(best(&frame, &reference, center, 4, 5), want);
+        }
+    }
+
+    #[test]
     fn silence_and_constant_rails_choose_the_centers() {
         for level in [0, i16::MIN, i16::MAX] {
             let frame = [level; 1280];

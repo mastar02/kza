@@ -774,6 +774,44 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_tempo_transport_preserves_order_anchors_and_the_sealed_waves() {
+        let bank = Mini::new();
+        let mut first = String::new();
+        for reverse in [false, true] {
+            let file = bank.root.join(format!("wk554-wa575-{reverse}.jsonl"));
+            acquire_rows(
+                &bank.root,
+                &file,
+                &bank.ort(),
+                reverse,
+                &bank.pins(),
+                |_| <[Marker; 2]>::default(),
+                tempo::write_row,
+            );
+            let raw = fs::read_to_string(&file).unwrap();
+            assert!(raw.ends_with('\n'));
+            assert_eq!(file.metadata().unwrap().mode() & 0o7777, 0o600);
+            if reverse {
+                assert!(raw.lines().rev().eq(first.lines()));
+            } else {
+                first.clone_from(&raw);
+            }
+        }
+        assert_eq!(first.lines().count(), bank.rows.len());
+        let mut hashes = HashSet::new();
+        for (line, source) in first.lines().zip(&bank.rows) {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            for k in ["id", "sha256", "samples"] {
+                assert_eq!(row[k], source[k]);
+            }
+            assert_eq!(row["outputs"], 2);
+            assert_eq!(row["discarded"], 320);
+            let pin = row["pcm_sha256"].as_str().unwrap();
+            assert!(pin.len() == 64 && hashes.insert(pin.to_owned()));
+        }
+    }
+
+    #[test]
     fn acquires_every_wave_in_both_orders_and_never_replaces_output() {
         let bank = Mini::new();
         let mut forward = String::new();
