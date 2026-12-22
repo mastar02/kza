@@ -171,10 +171,15 @@ impl Brain {
             {
                 return true;
             }
-            // Keep the established form at its original floor. A courtesy
-            // after the room needs an uncontested source and two intact clauses.
+            // Only the original plain named question keeps its lower floor.
+            // Match the personal form on all agreed words, before courtesy removal.
+            let personal = input
+                .strip_prefix("me decis ")
+                .is_some_and(|status| named_light_status(status, room));
             let named = named_light_status(&input, room)
-                || (unique && named_light_status(&core, room) && words(verified) == core);
+                || (unique
+                    && (named_light_status(&core, room) || personal)
+                    && words(verified) == core);
             if let Some(query @ HomeStateQuery::Light(target)) =
                 self.router.home_state_query(turn, room).as_ref()
                 && target == room

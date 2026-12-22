@@ -556,12 +556,17 @@ async fn vf106_two_readings_cannot_restore_a_missing_guard() -> Result {
     let status = "Nexa como esta la luz del escritorio por favor";
     let short = "Nexa, ¿cómo está la luz del escritorio, porfa?";
     let short_plain = "Nexa como esta la luz del escritorio porfa";
+    let paused = "Nexa… ¿cómo está la luz del escritorio, por favor?";
+    let personal = "Nexa, ¿me decís cómo está la luz del escritorio?";
+    let personal_plain = "Nexa me decis como esta la luz del escritorio";
     for (i, (first, other)) in [
         (ask, status),
         (status, ask),
         (short, short),
         (short, short_plain),
         (short_plain, short),
+        (paused, status),
+        (personal, personal_plain),
     ]
     .into_iter()
     .enumerate()
@@ -581,6 +586,8 @@ async fn vf106_two_readings_cannot_restore_a_missing_guard() -> Result {
         (ask, status),
         (status, ask),
         (short, short),
+        (paused, status),
+        (personal, personal_plain),
         ("Nexa, ¿podrías apagar la luz?", unmarked),
         (unmarked, "Nexa, ¿podrías apagar la luz?"),
     ]
@@ -600,11 +607,29 @@ async fn vf106_two_readings_cannot_restore_a_missing_guard() -> Result {
             rejected(&mut events, &id, check == 3).await?;
         }
     }
+    // A clause can be vetoed even before the local question grammar.
+    // Two identical readings must never override that earlier decision.
+    for (i, text) in [
+        "Nexa, no me decís cómo está la luz del escritorio.",
+        "Nexa, ¿le decís a Juan cómo está la luz del escritorio?",
+        "Nexa, ella preguntó cómo está la luz del escritorio, por favor.",
+        "Nexa, ¿me decís cómo está la luz del escritorio y la apagás?",
+        "Nexa, ¿me decís cómo está la luz del escritorio? Cancelá.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("in577-clause-{i}");
+        h.capture_clip(text, multi_rate_clip(&h, &id, text)).await?;
+        rejected(&mut events, &id, false).await?;
+    }
     for (i, (a, b)) in [
         (ask, "Nexa, cómo está la luz del escritorio. Por favor."),
         (status, "Nexa, «cómo está la luz del escritorio por favor»"),
         (short, "Nexa como esta la luz del living porfa"),
         (short, "Nexa como esta la luz del escritorio porfa porfa"),
+        (paused, "Nexa… «cómo está la luz del escritorio, por favor»"),
+        (personal, "Nexa, «me decís cómo está la luz del escritorio»"),
         (unmarked, "Nexa, ¿podrías prender la luz?"),
         (unmarked, "Nexa podrias apagar las luces"),
     ]

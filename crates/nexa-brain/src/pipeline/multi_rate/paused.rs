@@ -223,8 +223,16 @@ impl Brain {
             }
             _ => return false,
         }
-        // Full words already agree, including any courtesy. Only these two
-        // local reads may trim a terminal courtesy comma on each surface.
+        // Full words already agree. Allow a courtesy comma for the scoped
+        // open question only if both original clauses independently parse.
+        let query = self.router.home_state_query(turn, room);
+        let polite_light = matches!(query, Some(HomeStateQuery::Light(_)))
+            && text.strip_suffix(" por favor").is_some_and(|status| {
+                super::named_light_status(status, room)
+                    && [first.core, second.core]
+                        .into_iter()
+                        .all(|s| super::question(s).is_some_and(|q| words(q) == status))
+            });
         let direct: Option<fn(&str) -> bool> = match turn.route {
             Route::Time(ClockQuery::Time) => Some(super::direct_time),
             Route::Weather(WeatherHorizon::Current) => Some(super::direct_weather),
@@ -239,7 +247,7 @@ impl Brain {
             if core != words(b) || !check(&core) {
                 return false;
             }
-        } else if first.core.contains(',') || second.core.contains(',') {
+        } else if !polite_light && (first.core.contains(',') || second.core.contains(',')) {
             return false;
         }
         let other = self.router.route(
@@ -258,7 +266,7 @@ impl Brain {
         // A statement about a room is not a question. For yes/no forms
         // check both sets of original marks, including the opening ¿.
         // Both readers must resolve an identical local read, never a switch.
-        if let Some(query @ HomeStateQuery::Light(_)) = self.router.home_state_query(turn, room) {
+        if let Some(query @ HomeStateQuery::Light(_)) = query {
             let explicit = |s: &str| {
                 if let Some(tail) = s.strip_prefix("¿nexa, ") {
                     // Remove only the vocative inside the original question.
@@ -270,7 +278,8 @@ impl Brain {
             };
             if !matches!(&query, HomeStateQuery::Light(target) if target == room)
                 || self.router.home_state_query(&other, room).as_ref() != Some(&query)
-                || !(super::direct_light_status(&text)
+                || !(polite_light
+                    || super::direct_light_status(&text)
                     || super::named_light_status(&text, room)
                     || super::named_plural_status(&text, room)
                     || (explicit(&turn.decision.normalized_text) && explicit(shadow)))
