@@ -141,7 +141,33 @@ def _reads(raw, trials, paired, counts):
         counts["without_reads_multiple_done"] += 1
 
 
-def _measure(row, counts):
+def _joint(a, b, paired, rounding, counts):
+    # One sparse cell per eligible crop. A and B are the two neutral channels.
+    # PW1 availability is independent of whether both replays supplied VAD.
+    ma, mb = a["trial_margin"], b["trial_margin"]
+    sa, sb = a["trial_signal"], b["trial_signal"]
+    if "levels" in (sa, sb):
+        vad = "incomplete"
+    elif sa == "sustained":
+        vad = "both" if sb == "sustained" else "a_only"
+    else:
+        vad = "b_only" if sb == "sustained" else "neither"
+    pair = "paired" if paired else "unpaired"
+    counts[f"joint_cell_{pair}_{rounding}_a_{ma}_b_{mb}_vad_{vad}"] += 1
+
+    # These subsets overlap the cells. "four" means peak magnitude < 8192
+    # S16 units throughout. Silence and safe gain cannot be inferred.
+    if (ma == "rail") != (mb == "rail"):
+        counts["joint_rail_a_only" if ma == "rail" else "joint_rail_b_only"] += 1
+    if ma == "four" and vad == "b_only":
+        counts["joint_weak_a_b_only"] += 1
+        counts[f"joint_weak_a_{sa}_b_sustained"] += 1
+    if mb == "four" and vad == "a_only":
+        counts["joint_weak_b_a_only"] += 1
+        counts[f"joint_weak_b_{sb}_a_sustained"] += 1
+
+
+def _measure(row, counts, joint_channels=False):
     contrast = row["channel_contrast"]
     kind = row["kind"]
     pair = row["pair_available"]
@@ -176,6 +202,8 @@ def _measure(row, counts):
     if measured:
         counts["both_levels"] += 1
         counts["paired" if pair else "both_levels_without_pair"] += 1
+        if joint_channels and kind == "command":
+            _joint(views[0], views[1], pair, bound, counts)
     # Both VAD denominators must be observed. "No measurement" is never
     # treated as quiet. These counts overlap when three profiles are present.
     for name, (_, candidate) in zip(PROFILES[1:], values[1:], strict=True):
@@ -232,7 +260,16 @@ def _time(x):
 
 
 class _Scan:
-    def __init__(self, window, live, deliveries, command_origin, read_coverage):
+    def __init__(
+        self,
+        window,
+        live,
+        deliveries,
+        command_origin,
+        read_coverage,
+        joint_channels=False,
+    ):
+        self.joint_channels = joint_channels
         self.flags = FLAGS
         self.fields = {
             "index",
@@ -320,7 +357,8 @@ class _Scan:
             self.seen.add(k)
             previous = k
             self.sessions += int(kind == "conversation")
-            _measure(row, self.counts[room].setdefault(_group(row), Counter()))
+            counts = self.counts[room].setdefault(_group(row), Counter())
+            _measure(row, counts, self.joint_channels)
             # Expiry projected from the minimum of two clocks can round
             # down by a second on the second read. Check both, hash neither.
             signed = {key: v for key, v in row.items() if key != "expires_at"}
@@ -360,6 +398,7 @@ def collect(
     *,
     command_origin=False,
     read_coverage=False,
+    joint_channels=False,
     clock=time.time,
     monotonic=time.monotonic,
 ):
@@ -371,9 +410,16 @@ def collect(
     two unavailable rereads with stored trial states, even without pair data.
     Only rows with four terminal trials contribute to exclusive outcomes.
     Individual trial counts apply regardless of the other trials' states.
+
+    joint_channels=True adds only local counts for commands with both levels.
+    Only joint_cell_* keys partition both_levels. A is neutral and B is
+    other_neutral. An exclusive sustained run needs VAD on both sides.
+    No wire flag or additional observation is requested.
     """
     try:
-        _need(type(command_origin) is type(read_coverage) is bool)
+        _need(
+            type(command_origin) is type(read_coverage) is type(joint_channels) is bool
+        )
         _need(not read_coverage or command_origin)
         begin, started = clock(), monotonic()
         window = _status(api())
@@ -381,9 +427,9 @@ def collect(
         deliveries = set()
 
         def scan():
-            return _Scan(window, live, deliveries, command_origin, read_coverage).read(
-                api, ws, clock
-            )
+            return _Scan(
+                window, live, deliveries, command_origin, read_coverage, joint_channels
+            ).read(api, ws, clock)
 
         first, end, _ = scan()
         second, deadline, counts = scan()
