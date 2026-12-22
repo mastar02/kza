@@ -30,6 +30,7 @@ import prompt_reference as prompt
 
 # These pins bind receipts to builds verified outside this reader.
 CANDIDATES = {
+    "15ac51117d34eb5ba141ed41ae85bf9b7e41bc44": "400da54fd29d7467e5906724685751e020b90307011f8a840e5a6b55fb9935fa",
     "178b4039359595b73c42275abc68bb6630c25291": "e8cdc6ac1298570e8895fb75615602ee079e77ef5f6c9bdac3ef92d9a8081794",
     "96b0f0c69990ec072072ddc8bed7b7758a06dc02": "b3a81ae61537f0e5ba9a066c6505c0e88bf275177e554e86c6fe6a1a8c684aa7",
     "5c2f16c732f93ed156f76dbb2cb02e5cfd03e6c8": "06aabbd0616a067154f5f4ca8ab978f20852bd75ebeff671df1e00153af3be13",
