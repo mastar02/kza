@@ -45,8 +45,8 @@ impl Stream {
         // when the final samples will never reach the model.
         let mut buf = [0u8; 2 * LENGTH];
         for block in &pair {
-            for (bytes, v) in buf.chunks_exact_mut(2).zip(block) {
-                bytes.copy_from_slice(&v.to_le_bytes());
+            for (bytes, v) in buf.as_chunks_mut::<2>().0.iter_mut().zip(block) {
+                *bytes = v.to_le_bytes();
             }
             self.pcm.update(&buf);
         }
