@@ -297,19 +297,23 @@ fn prefix(text: &str) -> Prefix {
             "por" => {
                 // Skip only the pair, never a free preposition ("por casa").
                 let next = tail.trim_start_matches(boundary);
+                if tail[..tail.len() - next.len()].contains(QUOTES) {
+                    return if modal {
+                        Prefix::QuotedRequest
+                    } else {
+                        Prefix::Other
+                    };
+                }
                 let Some(courtesy @ ("favor" | "fa")) = next.split(boundary).next() else {
                     return Prefix::Plain;
                 };
-                if tail[..tail.len() - next.len()].contains(QUOTES) {
-                    return Prefix::Other;
-                }
                 rest = &next[courtesy.len()..];
                 continue;
             }
-            "podes" | "podrias" | "puedes" | "podras" => modal = true,
+            "podes" | "podrias" | "puedes" | "podras" | "queres" | "quieres" => modal = true,
             // Even punctuation outside the household parser's short list
             // can precede a quoted request. This pass can only veto.
-            "no" | "nexa" | "ok" | "hey" => (),
+            "me" | "nos" | "le" | "les" | "no" | "nexa" | "ok" | "hey" => (),
             filler if nexa_nlu::normalize::ADDRESS_FILLERS.contains(&filler) => (),
             _ => return Prefix::Plain,
         }
@@ -319,6 +323,15 @@ fn prefix(text: &str) -> Prefix {
 
 fn address(text: &str) -> Address {
     inspect_address(text).0
+}
+
+// "Casa" is also an ordinary destination ("la luz de casa"). Only
+// count a separate vocative here, before words() erases the pauses.
+// Literal reminder titles and announcements keep their content.
+fn separate_house_address(text: &str) -> bool {
+    text.split([',', ';', ':', '—', '–', '…', '!', '?', '.', '-'])
+        .skip(1)
+        .any(|clause| without_courtesies(&words(clause)) == "casa")
 }
 
 // Keep exact verification separate from negative evidence. Neither the
@@ -1366,7 +1379,14 @@ impl Brain {
         // inside a reminder or message is not by itself an addressee.
         // Consent to retain audio must not change the recipient of a command.
         let foreign_tail = foreign_recipient(&primary) || foreign_recipient(&shadow);
-        let rival = foreign_tail || rival_inside(&primary) || rival_inside(&shadow);
+        let shadow_text = normalize_utterance(&utterance.parakeet_shadow_text);
+        let (shadow_name, shadow_quoted) = inspect_address(&shadow_text);
+        let quoted_request = quoted || shadow_quoted;
+        let rival = foreign_tail
+            || rival_inside(&primary)
+            || rival_inside(&shadow)
+            || separate_house_address(&routed.decision.normalized_text)
+            || separate_house_address(&shadow_text);
         // Local answers can disclose private information or start a new
         // listening window. Check the recipient even for a notice on a
         // rejected light request. Literal message bodies remain distinct.
@@ -1380,7 +1400,7 @@ impl Brain {
             | Route::RoomRequired => true,
             // Keep the original route during admission. Some state and
             // clock questions are only resolved just before answering.
-            Route::SlowLlm if rival => {
+            Route::SlowLlm if rival || quoted_request => {
                 self.router
                     .home_state_query(&routed, query_source)
                     .is_some()
@@ -1400,9 +1420,6 @@ impl Brain {
             ),
             _ => false,
         };
-        let (shadow_name, shadow_quoted) =
-            inspect_address(&normalize_utterance(&utterance.parakeet_shadow_text));
-        let quoted_request = quoted || shadow_quoted;
         let conflicting_address =
             (protected && shadow_name == Address::Other) || (rival && checks_recipient);
         // A legacy secondary conflict already has its own diagnostic.
