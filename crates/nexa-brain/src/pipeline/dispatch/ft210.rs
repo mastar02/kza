@@ -630,11 +630,15 @@ async fn af509_release_is_fresh_and_scoped_to_the_same_subscription() -> Result<
         let ControlFlow::Break(rejected) = result else {
             panic!("unexpected admission for {scenario}");
         };
-        assert_eq!(
-            matches!(rejected, VoiceDrop::ReleaseWake(_)),
-            scenario == "fresh",
-            "{scenario}"
-        );
+        match rejected {
+            VoiceDrop::ReleaseWake(mark) => {
+                assert_eq!(scenario, "fresh");
+                assert_eq!(mark.utterance_id, u.utterance_id);
+                assert_eq!(mark.room_id, u.room_id);
+                assert_eq!(mark.capture_epoch, u.capture_epoch);
+            }
+            VoiceDrop::Silent => assert_ne!(scenario, "fresh"),
+        }
     }
     Ok(())
 }
