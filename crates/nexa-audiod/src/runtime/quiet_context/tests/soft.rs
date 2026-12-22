@@ -16,7 +16,12 @@ fn observed(p: Pulse) -> Scene {
     let mut history = History::default();
     for ((pcm, vote, origin), (quarters, vad)) in scene.frames.iter_mut().zip(p) {
         *vote = (PREROLL_VAD_THRESHOLD..=1.).contains(&vad);
-        for (part, level) in pcm.chunks_exact_mut(FRAME / 4).zip(quarters) {
+        for (part, level) in pcm
+            .as_chunks_mut::<{ FRAME / 4 }>()
+            .0
+            .iter_mut()
+            .zip(quarters)
+        {
             for pair in part.as_chunks_mut::<2>().0 {
                 *pair = [level, -level];
             }
@@ -195,6 +200,36 @@ fn first_window_must_be_lower_and_no_gap_can_hide_in_a_loud_frame() {
             reject(p);
         }
     }
+}
+
+#[test]
+fn reject_sparse_impulses_despite_a_quiet_floor_and_loud_averages() {
+    // The relative bridge is just .0009 here. Even when every window
+    // meets it, a train of separated peaks is not a sustained onset.
+    let mut p = rising(0.0002);
+    let bridge = p[START].0[1];
+    for frame in &mut p[START + 1..=START + 3] {
+        frame.0 = [bridge, bridge, bridge, 0.012];
+    }
+    reject(p);
+    for i in START + 1..=START + 3 {
+        let mut p = rising(0.0002);
+        p[i].0 = [0.009, 0.004, 0.004, 0.009];
+        reject(p);
+    }
+    let mut p = rising(0.0002);
+    p[START].0 = [0.0002, 0.009, bridge, 0.006];
+    reject(p);
+}
+
+#[test]
+fn quiet_dip_after_confirmation_starts_is_only_one_window_total() {
+    let mut p = rising(0.0002);
+    p[START + 1].0[3] = 0.004;
+    p[START + 3].0[0] = 0.004_f32.next_up();
+    ordinary(p);
+    p[START + 3].0[0] = 0.004;
+    reject(p);
 }
 
 #[test]

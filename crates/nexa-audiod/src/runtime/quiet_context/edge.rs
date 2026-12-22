@@ -38,6 +38,8 @@ impl History {
         // impulse. Require one crossing, followed by contiguous 20 ms windows.
         let threshold = 1.5 * floor;
         let mut crossed = false;
+        let mut audible = false;
+        let mut dip = false;
         for (i, window) in frames
             .range(first..first + 4)
             .flat_map(|(pcm, _, _)| pcm.as_chunks::<WINDOW>().0)
@@ -52,6 +54,16 @@ impl History {
             {
                 return false;
             }
+            // A very quiet floor can leave a relative bridge below
+            // the absolute quiet ceiling. Once the rise clears that
+            // ceiling, allow a single 20 ms dip only in the confirmations.
+            if audible && level <= 0.004 {
+                if i <= 3 || dip {
+                    return false;
+                }
+                dip = true;
+            }
+            audible |= level > 0.004;
             crossed |= level >= threshold;
         }
         crossed
