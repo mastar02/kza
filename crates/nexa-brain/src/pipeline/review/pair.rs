@@ -9,8 +9,13 @@ use nexa_proto::{
     pair::{self, Opener},
     v1::{AmbientControlStatus, ReviewFetch, ReviewGrant, ReviewSealed},
 };
-use std::{sync::Arc, time::Duration};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use tokio::sync::Notify;
 
 const MAX_ROOMS: usize = 4;
 const MAX_EXCHANGES: usize = MAX_ROOMS * pair::IN_FLIGHT_PER_ROOM;
@@ -27,11 +32,21 @@ pub(crate) enum Delivery {
     Rejected,
 }
 
-struct Offer {
+// The strong reference moves from the queue to Pending and lives through
+// acceptance. An expired ticket cannot release its replacement's permit.
+struct Permit {
     room: usize,
-    permit: OwnedSemaphorePermit,
     until: Instant,
+}
+
+struct Offer {
+    permit: Arc<Permit>,
     request: ReviewFetch,
+}
+
+struct Inbox {
+    offers: VecDeque<Offer>,
+    capacity: [[Weak<Permit>; pair::IN_FLIGHT_PER_ROOM]; MAX_ROOMS],
 }
 
 pub(super) struct Sink {
@@ -39,13 +54,16 @@ pub(super) struct Sink {
     since: u64,
     epoch: u64,
     cancelled: CancellationToken,
-    out: mpsc::Sender<Offer>,
-    capacity: [Arc<Semaphore>; MAX_ROOMS],
+    // Only accessed under Review's existing state lock. The producer has
+    // a shared reference to Sink and never waits for the transport.
+    inbox: RefCell<Inbox>,
+    ready: Arc<Notify>,
 }
 
 impl Drop for Sink {
     fn drop(&mut self) {
         self.cancelled.cancel();
+        self.ready.notify_one();
     }
 }
 
@@ -67,20 +85,32 @@ impl Sink {
         let Some(index) = ROOMS.iter().position(|id| *id == u.room_id) else {
             return;
         };
-        let Ok(permit) = Arc::clone(&self.capacity[index]).try_acquire_owned() else {
+        let Ok(mut inbox) = self.inbox.try_borrow_mut() else {
             return;
         };
-        let Ok(slot) = self.out.try_reserve() else {
+        // Expire queued offers and reclaim this room's seat even if the
+        // consumer is between polls. No access to pending transport keys.
+        let clock = Instant::now();
+        inbox.offers.retain(|o| o.permit.until > clock);
+        if inbox.offers.len() >= MAX_EXCHANGES {
+            return;
+        }
+        let Some(seat) = inbox.capacity[index]
+            .iter_mut()
+            .find(|seat| seat.upgrade().is_none_or(|p| p.until <= clock))
+        else {
             return;
         };
-        let until = Instant::now() + TRANSIT;
         let Some(parent) = archive.other_request(room, u, now) else {
             return;
         };
-        slot.send(Offer {
+        let permit = Arc::new(Permit {
             room,
+            until: clock + TRANSIT,
+        });
+        *seat = Arc::downgrade(&permit);
+        inbox.offers.push_back(Offer {
             permit,
-            until,
             request: ReviewFetch {
                 session: self.id.to_vec(),
                 utterance_id: u.utterance_id.clone(),
@@ -95,14 +125,13 @@ impl Sink {
                 ticket: parent.index,
             },
         });
+        self.ready.notify_one();
     }
 }
 
 struct Pending {
-    room: usize,
-    _permit: OwnedSemaphorePermit,
+    permit: Arc<Permit>,
     ticket: u64,
-    until: Instant,
     key: Opener,
 }
 
@@ -110,7 +139,7 @@ pub(crate) struct Session {
     owner: Arc<Review>,
     grant: ReviewGrant,
     control: AmbientControlStatus,
-    offers: mpsc::Receiver<Offer>,
+    ready: Arc<Notify>,
     pub(crate) cancelled: CancellationToken,
     pending: Vec<Pending>,
     capped: capped::Renewals,
@@ -148,7 +177,7 @@ impl Review {
         if id == [0; 16] || room_ids.is_empty() || room_ids.len() > MAX_ROOMS {
             return None;
         }
-        let (out, offers) = mpsc::channel(MAX_EXCHANGES);
+        let ready = Arc::new(Notify::new());
         let mut state = self.lock();
         if !state.private_ready() || state.pair.is_some() {
             return None;
@@ -167,13 +196,16 @@ impl Review {
             since: now,
             epoch,
             cancelled: cancelled.clone(),
-            out,
-            capacity: std::array::from_fn(|_| Arc::new(Semaphore::new(pair::IN_FLIGHT_PER_ROOM))),
+            inbox: RefCell::new(Inbox {
+                offers: VecDeque::with_capacity(MAX_EXCHANGES),
+                capacity: Default::default(),
+            }),
+            ready: Arc::clone(&ready),
         });
         Some(Session {
             owner: Arc::clone(self),
             control,
-            offers,
+            ready,
             cancelled,
             pending: Vec::with_capacity(MAX_EXCHANGES),
             capped: capped::Renewals::default(),
@@ -232,30 +264,36 @@ impl Session {
 
     fn release_expired(&mut self) {
         let now = Instant::now();
-        self.pending.retain(|p| p.until > now);
+        self.pending.retain(|p| p.permit.until > now);
     }
 
     async fn next_offer(&mut self) -> Option<Offer> {
         loop {
-            // A full room cannot enqueue the offer that would wake recv().
-            // Sweep on resumption too: another transport branch may have
-            // cancelled the wait. Never restart a ticket's absolute deadline.
             self.release_expired();
-            let Some(until) = self.pending.iter().map(|p| p.until).min() else {
-                return self.offers.recv().await;
-            };
-            if let Ok(offer) = tokio::time::timeout_at(until, self.offers.recv()).await {
-                return offer;
+            {
+                let mut state = self.owner.lock();
+                if !self.current(&state) {
+                    return None;
+                }
+                let inbox = state.pair.as_mut()?.inbox.get_mut();
+                if let Some(offer) = inbox.offers.pop_front() {
+                    return Some(offer);
+                }
+            }
+            // One consumer. A notification between the empty check and
+            // this wait is retained; the queue owns all actual offers.
+            let ready = self.ready.notified();
+            if let Some(until) = self.pending.iter().map(|p| p.permit.until).min() {
+                let _ = tokio::time::timeout_at(until, ready).await;
+            } else {
+                ready.await;
             }
         }
     }
 
     pub(crate) async fn next(&mut self) -> Option<ReviewFetch> {
         while let Some(mut offer) = self.next_offer().await {
-            if !self.current(&self.owner.lock()) {
-                return None;
-            }
-            if offer.until <= Instant::now() {
+            if offer.permit.until <= Instant::now() {
                 continue;
             }
             // A prior sealed reply may already be on the wire when the
@@ -268,10 +306,16 @@ impl Session {
             let Some(key) = pair::request(&mut offer.request) else {
                 continue;
             };
+            // Serialize the handoff into Pending with lease revocation.
+            let state = self.owner.lock();
+            if !self.current(&state) {
+                return None;
+            }
+            if offer.permit.until <= Instant::now() {
+                continue;
+            }
             self.pending.push(Pending {
-                room: offer.room,
-                _permit: offer.permit,
-                until: offer.until,
+                permit: offer.permit,
                 ticket: offer.request.ticket,
                 key,
             });
@@ -296,7 +340,7 @@ impl Session {
             return Delivery::Rejected;
         };
         let receipt = self.pending.swap_remove(i);
-        if receipt.until <= Instant::now() {
+        if receipt.permit.until <= Instant::now() {
             return Delivery::Rejected;
         }
         // Authenticate outside the window lock. Recheck the *same* lease under
@@ -305,15 +349,20 @@ impl Session {
             return Delivery::Rejected;
         };
         let mut state = self.owner.lock();
-        if receipt.until <= Instant::now() || !self.current(&state) {
+        if receipt.permit.until <= Instant::now() || !self.current(&state) {
             return Delivery::Rejected;
         }
         let Some(archive) = state.window.as_mut().and_then(|w| w.archive.as_mut()) else {
             return Delivery::Rejected;
         };
         let retained = archive.retained_rows();
-        let delivery =
-            archive.attach_other_until(receipt.room, receipt.ticket, &pcm, now, receipt.until);
+        let delivery = archive.attach_other_until(
+            receipt.permit.room,
+            receipt.ticket,
+            &pcm,
+            now,
+            receipt.permit.until,
+        );
         match delivery {
             Delivery::Attached => self.owner.change.notify_one(),
             Delivery::NoSpace | Delivery::Rejected => self

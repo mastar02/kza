@@ -413,6 +413,7 @@ async fn silent_tickets_allow_replacement_between_expiry_and_the_next_poll() {
     assert!(!session.accept(pair::seal(&expired, payload()).unwrap(), &clear, 14_102));
     // Even after both live permits return, never replay the discarded offer.
     assert!(session.next().now_or_never().is_none());
+    advance(Duration::from_millis(1)).await;
     timed_attempt(&r, 2_003);
     let fresh = session.next().now_or_never().unwrap().unwrap();
     assert_eq!(fresh.captured_at_unix_ms, 14_003);
@@ -504,10 +505,40 @@ async fn silent_tickets_late_reply_cannot_release_a_replacement_before_polling()
     assert_eq!(replacement.captured_at_unix_ms, 14_000);
     assert!(session.next().now_or_never().is_none());
     assert!(session.accept(pair::seal(&live, payload()).unwrap(), &clear, 14_101));
+    advance(Duration::from_millis(1)).await;
     timed_attempt(&r, 2_002);
     let _pause = r.register_change().unwrap();
     assert!(matches!(session.next().now_or_never(), Some(None)));
     assert!(!session.accept(pair::seal(&replacement, payload()).unwrap(), &clear, 14_102));
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_tickets_queued_replacements_spend_their_own_transit_budget() {
+    use futures_util::FutureExt;
+    use tokio::time::advance;
+
+    for remaining in [79, 80] {
+        let (_dir, r) = opened(true).await;
+        let clear = AmbientControlStatus::default();
+        let mut session = r.pair_session(0, 10_001, clear).unwrap();
+        let _old = two_silent_tickets(&r, &mut session).await;
+        advance(Duration::from_millis(1_920)).await;
+        timed_attempt(&r, 2_000);
+        advance(Duration::from_millis(80)).await;
+        timed_attempt(&r, 2_080);
+        // The first replacement expires in the queue at exactly 4 s.
+        // The second can still be issued but has only 80 ms left.
+        advance(Duration::from_millis(1_920)).await;
+        let request = session.next().now_or_never().unwrap().unwrap();
+        assert_eq!(request.captured_at_unix_ms, 14_080);
+        assert!(session.next().now_or_never().is_none());
+        let reply = pair::seal(&request, payload()).unwrap();
+        advance(Duration::from_millis(remaining)).await;
+        assert_eq!(
+            session.accept(reply, &clear, 16_100 + remaining),
+            remaining == 79
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
