@@ -46,6 +46,11 @@ def _catalog():
 
 def _checked(bank, spans):
     require(
+        HOLD == (0, 7, 14, 21, 28, 35)
+        and _GROUPS == tuple(g for g in range(60) if g not in HOLD),
+        "wk262_hold",
+    )
+    require(
         type(bank) is tuple and type(spans) is list and len(bank) == len(spans) == 3240,
         "wk262_inventory",
     )

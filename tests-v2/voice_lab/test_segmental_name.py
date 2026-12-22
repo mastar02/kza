@@ -211,6 +211,15 @@ def test_authenticated_shape_and_held_rows_are_checked_before_fitting(
     bank = tuple((e, (i + 1).to_bytes(10, "little")) for i, e in enumerate(catalog))
     spans = [[[t, j, j + 1] for j, t in enumerate(s.dec.labels(e))] for e in catalog]
     selected = s._checked(bank, spans)
+    with monkeypatch.context() as temp:
+        temp.setattr(s, "HOLD", (1, 7, 14, 21, 28, 35))
+        temp.setattr(s, "_GROUPS", tuple(g for g in range(60) if g not in s.HOLD))
+        with pytest.raises(Invalid, match="wk262_hold"):
+            s.fit(bank, spans)
+    with monkeypatch.context() as temp:
+        temp.setattr(s, "_GROUPS", s._GROUPS[1:] + (0,))
+        with pytest.raises(Invalid, match="wk262_hold"):
+            s.fit(bank, spans)
     assert len(selected) == 2916 and all(
         e.line.group not in s.HOLD for e, _, _ in selected
     )
