@@ -190,8 +190,14 @@ impl Fixture {
         assert_eq!(fields["room_id"], "living");
         assert_eq!(fields["utterance_id"], id);
         assert_eq!(fields["status"], status, "{case}");
-        assert!(fields["queue_ms"].is_u64(), "{case}");
-        assert!(fields["latency_ms"].is_u64(), "{case}");
+        // Duration::as_millis returns u128. The pinned tracing subscriber
+        // formats u128 through record_debug, even in JSON.
+        for key in ["queue_ms", "latency_ms"] {
+            let raw = fields[key].as_str().ok_or("missing millisecond field")?;
+            let ms = raw.parse::<u128>()?;
+            assert_eq!(ms.to_string(), raw, "{case}: {key}");
+            assert!(ms <= Duration::MAX.as_millis(), "{case}: {key}");
+        }
         assert_eq!(
             fields.get("noise_reason"),
             reason.map(Value::from).as_ref(),
