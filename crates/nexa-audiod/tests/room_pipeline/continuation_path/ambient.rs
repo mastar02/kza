@@ -7,6 +7,8 @@ enum Case {
     Released(usize),
     CommandsOnly,
     Renew,
+    Grant,
+    Revoke,
     NoReceipt,
     LastOnset,
 }
@@ -19,6 +21,42 @@ async fn subscribe(service: &Service, include_ambient: bool) -> Stream {
         .await
         .unwrap()
         .into_inner()
+}
+
+// The source acknowledges the sentinel after push, not merely after
+// dequeuing it. This also fences the preceding pushes in the same ring.
+struct Buffered {
+    rx: mpsc::Receiver<Result<f32, AudioError>>,
+    queued: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl CaptureSource for Buffered {
+    async fn start(&mut self) -> Result<(), AudioError> {
+        Ok(())
+    }
+
+    async fn run(
+        &mut self,
+        mut producer: CaptureProducer,
+        _: Arc<CaptureCounters>,
+    ) -> Result<(), AudioError> {
+        loop {
+            let sample = self.rx.recv().await.ok_or(AudioError::Unavailable)??;
+            match producer.push(&[sample; FRAME_SAMPLES]).await {
+                Ok(()) => {
+                    if sample.to_bits() == 0.006_f32.to_bits() {
+                        self.queued.take().unwrap().send(()).unwrap();
+                    }
+                }
+                Err(PushError::Closed) => return Ok(()),
+                Err(PushError::Full) => return Err(AudioError::Unavailable),
+            }
+        }
+    }
+
+    async fn stop(&mut self) -> Result<(), AudioError> {
+        Ok(())
+    }
 }
 
 struct Input {
@@ -58,20 +96,24 @@ fn exact_pcm(u: &AudioUtterance, prefix: &[f32], body: &[f32]) {
 async fn exercise(case: Case) {
     let (_, service) = services();
     let mut commands = subscribe(&service, false).await;
-    let mut review = if case == Case::CommandsOnly {
+    let mut review = if matches!(case, Case::CommandsOnly | Case::Grant) {
         None
     } else {
         Some(subscribe(&service, true).await)
     };
     let (stop, shutdown) = watch::channel(false);
     let (tx, rx) = mpsc::channel(1);
+    let (queued, fence) = tokio::sync::oneshot::channel();
     let mut input = Input { tx, count: 0 };
     let (arrived, held) = tokio::sync::oneshot::channel();
     let (resume, resume_rx) = std::sync::mpsc::channel();
     let calls = Arc::new(AtomicUsize::new(0));
     let pipeline = RoomPipeline::new(
         &room(DESK),
-        FrameSource(rx),
+        Buffered {
+            rx,
+            queued: Some(queued),
+        },
         Detector,
         BoundaryDetector {
             arrived: Some(arrived),
@@ -126,12 +168,16 @@ async fn exercise(case: Case) {
         }
     );
 
+    let mut child = None;
     let linked = last_onset || case == Case::NoReceipt;
     if linked {
         input.feed(&speech[usize::from(last_onset)..]).await;
         input.feed(&marked::<8>(60)).await;
         let follow = commands.next().await.unwrap().unwrap();
         assert_eq!(follow.kind(), FollowUp);
+        assert!(!follow.utterance_id.is_empty());
+        assert_ne!(follow.utterance_id, first.utterance_id);
+        child = Some(follow.utterance_id.clone());
         assert_eq!(follow.follow_up_of, first.utterance_id);
         assert_eq!(follow.room_id, DESK);
         assert_eq!(follow.capture_epoch, first.capture_epoch);
@@ -141,25 +187,26 @@ async fn exercise(case: Case) {
         exact_pcm(&follow, &quiet[end - 4..end], &speech);
     }
 
-    if case == Case::Renew {
-        // Nine votes from the retiring generation and a frame in inference.
-        // A subsequent receive proves the sentinel was pushed before retirement.
+    if matches!(case, Case::Renew | Case::Grant | Case::Revoke) {
+        // Hold inference over an audience change with two later frames
+        // already in the ring. None may enter a newly authorized clip.
         input.feed(&marked::<9>(3_000)).await;
         input.feed(&[0.004]).await;
         held.await.unwrap();
         input.feed(&[0.005, 0.006]).await;
-        while input.tx.capacity() != input.tx.max_capacity() {
-            tokio::task::yield_now().await;
-        }
+        fence.await.unwrap();
+        assert_eq!(review.is_some(), case != Case::Grant);
         drop(review.take());
-        review = Some(subscribe(&service, true).await);
+        if case != Case::Revoke {
+            review = Some(subscribe(&service, true).await);
+        }
         resume.send(()).unwrap();
         wait_for_frames(&service, input.count).await;
     }
 
     let gap = match case {
         Case::Released(n) => n,
-        Case::Renew => 2,
+        Case::Renew | Case::Grant | Case::Revoke => 2,
         _ => 0,
     };
     let fresh = marked::<7>(110);
@@ -175,7 +222,9 @@ async fn exercise(case: Case) {
         let ambient = stream.next().now_or_never().unwrap().unwrap().unwrap();
         assert_eq!(ambient.kind(), UtteranceKind::Ambient);
         assert_eq!(ambient.room_id, DESK);
+        assert!(!ambient.utterance_id.is_empty());
         assert_ne!(ambient.utterance_id, first.utterance_id);
+        assert_ne!(Some(&ambient.utterance_id), child.as_ref());
         assert_eq!(ambient.capture_epoch, first.capture_epoch);
         assert!(ambient.follow_up_of.is_empty() && !ambient.continues_segment);
         assert!(!ambient.uncontested_wake && ambient.wake_score == 0.);
@@ -190,7 +239,8 @@ async fn exercise(case: Case) {
         assert!(stream.next().now_or_never().is_none());
     }
     assert_eq!(calls.load(Ordering::Relaxed), 0);
-    let published = 1 + usize::from(linked) + usize::from(case != Case::CommandsOnly);
+    let published =
+        1 + usize::from(linked) + usize::from(!matches!(case, Case::CommandsOnly | Case::Revoke));
     let health = service
         .get_health(Request::new(Empty {}))
         .await
@@ -227,6 +277,8 @@ async fn release_cannot_replace_ambient_opt_in_or_bridge_a_change_of_audience() 
     tokio::time::timeout(Duration::from_secs(5), async {
         exercise(Case::CommandsOnly).await;
         exercise(Case::Renew).await;
+        exercise(Case::Grant).await;
+        exercise(Case::Revoke).await;
     })
     .await
     .unwrap();
