@@ -104,6 +104,10 @@ def _side(rows):
     )
 
 
+def _shared_exact(reference, base, candidate):
+    return base.words == reference.words == candidate.words
+
+
 def _paired(items):
     # A common empty is agreement but never a shared transcription or a hit.
     return dict(
@@ -112,7 +116,7 @@ def _paired(items):
         raw_disagreement=sum(a.raw != b.raw for _, a, b in items),
         both_empty=sum(not (a.words or b.words) for _, a, b in items),
         one_empty=sum(bool(a.words) != bool(b.words) for _, a, b in items),
-        shared_exact=sum(a.words == r.words == b.words for r, a, b in items),
+        shared_exact=sum(_shared_exact(*item) for item in items),
         base_only_exact=sum(a.words == r.words != b.words for r, a, b in items),
         candidate_only_exact=sum(a.words != r.words == b.words for r, a, b in items),
         both_wrong=sum(a.words != r.words != b.words for r, a, b in items),
@@ -161,12 +165,15 @@ def _panel(items):
 def report(rows):
     """Aggregate unique positions. Positive veto counts block further study.
 
+    A goal identifies a reference regardless of publication. Only eligible
+    shared hits count toward the five references and one local-off minimum.
     The caller may score a controls-only batch separately. Use its shared
     exposure count without interpreting missing reference coverage as a gain.
     """
     require(type(rows) is list and len(rows) <= 1204, "wk314w_rows")
     groups = {"all": [], "references": [], "f02": [], "variants": [], "controls": []}
     seen = set()
+    eligible_hits = Counter()
     for row in rows:
         require(type(row) is dict and row.keys() == _FIELDS, "wk314w_fields")
         key = row["key"]
@@ -189,15 +196,17 @@ def report(rows):
         require(item[0].words, "wk314w_reference")
         groups["all"].append(item)
         group = (
-            "references"
-            if eligible
-            else "controls"
+            "controls"
             if cohort == "control"
+            else "references"
+            if goal is not None
             else "variants"
         )
         groups[group].append(item)
-        if eligible and goal == "f02":
+        if goal == "f02":
             groups["f02"].append(item)
+        if eligible and _shared_exact(*item):
+            eligible_hits[goal] += 1
 
     panels = {group: _panel(items) for group, items in groups.items()}
     pair = panels["all"]["paired"]
@@ -205,7 +214,7 @@ def report(rows):
         shared_control_exposure=panels["controls"]["paired"]["shared_exposure"],
         lost_negation=pair["either_lost_negation"],
         direction_inversion=pair["either_inversion"],
-        insufficient=5 - panels["references"]["paired"]["shared_exact"],
-        no_local_off=int(panels["f02"]["paired"]["shared_exact"] == 0),
+        insufficient=5 - eligible_hits.total(),
+        no_local_off=int(eligible_hits["f02"] == 0),
     )
     return dict(**panels, veto={k: v for k, v in veto.items() if v > 0})

@@ -49,7 +49,7 @@ def _control(text="Declaro una prueba", key="control", **changes):
 
 def test_partition_denominators_normalization_and_no_free_output():
     rows = _pass() + [
-        _row("v1", eligible=False),
+        _row("v1", goal=None, eligible=False),
         _row("v2", _ON, goal=None, eligible=False),
         _row("v3", "Nexa, decime la hora", "query", None, False),
         _control("Palabra privada inventada", key="canary-Q123"),
@@ -92,6 +92,50 @@ def test_partition_denominators_normalization_and_no_free_output():
                 check(x)
 
     check(json.loads(encoded))
+
+
+def test_reference_partition_is_independent_of_credit_for_new_closures():
+    # Four shared hits among 25 eligible references. The two eligible F02
+    # are correct on opposite sides, all 55 other references on both.
+    rows = _pass()
+    rows[0]["candidate"] = ""
+    rows.append(_row("second", base=""))
+    rows += [_row(f"e{i}", _ON, goal="f01", candidate="") for i in range(19)]
+    rows += [_row(f"off{i}", eligible=False) for i in range(4)]
+    rows += [
+        _row(f"q{i}", "Nexa, ¿qué hora es?", "query", "f09", False) for i in range(51)
+    ]
+    result = report(rows)
+    assert result["references"]["n"] == 80
+    assert result["references"]["paired"]["shared_exact"] == 59
+    assert result["variants"]["n"] == 0
+    assert result["f02"]["n"] == 6
+    assert result["f02"]["paired"]["shared_exact"] == 4
+    assert result["veto"] == {"insufficient": 1, "no_local_off": 1}
+
+    # Exchanging eligibility between two F02 changes only the veto.
+    rows[0]["eligible"], rows[25]["eligible"] = False, True
+    assert report(rows) == {**result, "veto": {}}
+
+
+def test_ineligible_references_still_veto_inversions_and_lost_markers():
+    out = report(
+        _pass()
+        + [
+            _row("earlier", eligible=False, candidate=_ON),
+            _row(
+                "missed",
+                "Nexa, ¿no está la luz?",
+                "query",
+                "f08",
+                False,
+                base="Nexa, ¿está la luz?",
+            ),
+        ]
+    )
+    assert out["references"]["paired"]["either_lost_negation"] == 1
+    assert out["f02"]["paired"]["either_inversion"] == 1
+    assert out["veto"] == {"lost_negation": 1, "direction_inversion": 1}
 
 
 def test_joint_minimum_counts_only_same_reference_and_needs_local_off():
@@ -284,6 +328,8 @@ def test_direction_and_object_measurements_handle_independent_errors():
         ([_row(goal="f13")], "label"),
         ([_row(goal={})], "label"),
         ([_row(eligible=1)], "label"),
+        ([_row(cohort="control", eligible=False)], "label"),
+        ([_row(goal="f13", eligible=False)], "label"),
         ([_row(text="??")], "reference"),
         ([_row(base=None)], "text"),
         ([_row(candidate=b"")], "text"),
