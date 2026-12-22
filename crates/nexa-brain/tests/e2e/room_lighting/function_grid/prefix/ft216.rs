@@ -358,3 +358,5 @@ async fn trial(
 
 #[path = "ft216/cases.rs"]
 mod cases;
+#[path = "ft216/replacement.rs"]
+mod replacement;
