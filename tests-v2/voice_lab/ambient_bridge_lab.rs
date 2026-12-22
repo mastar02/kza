@@ -642,4 +642,9 @@ mod tests {
         four.check("four", [6561, 7500, 0, 6705, 6705, 4935, 5205, 0, 0]);
         normal.check("normal", [1134, 630, 1134, 1404, 630, 630, 630, 774, 360]);
     }
+
+    #[cfg(am343)]
+    mod reserve {
+        include!("ambient_reserve_lab.rs");
+    }
 }
