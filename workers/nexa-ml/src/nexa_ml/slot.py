@@ -85,6 +85,44 @@ def _default_unload(model: Any) -> None:
         close()
 
 
+class _SlotFuture(asyncio.Future[Any]):
+    """Propagate cancellation to the lane before returning to the caller.
+
+    asyncio.wrap_future defers cancellation to the next event loop turn.
+    The worker could already have picked up a cancelled waiting job by then.
+    """
+
+    def __init__(self, job: concurrent.futures.Future[Any]) -> None:
+        super().__init__()
+        self._job: concurrent.futures.Future[Any] | None = job
+        job.add_done_callback(self._completed)
+
+    def cancel(self, msg: object = None) -> bool:
+        if self._job is not None:
+            # A job which won the race and started running still owns its
+            # reservation until the native completion callback.
+            self._job.cancel()
+        return super().cancel(msg)
+
+    def _completed(self, job: concurrent.futures.Future[Any]) -> None:
+        try:
+            self.get_loop().call_soon_threadsafe(self._deliver, job)
+        except RuntimeError:
+            # The event loop already closed during shutdown.
+            self._job = None
+
+    def _deliver(self, job: concurrent.futures.Future[Any]) -> None:
+        self._job = None
+        if self.done():
+            return
+        if job.cancelled():
+            super().cancel()
+        elif (error := job.exception()) is not None:
+            self.set_exception(error)
+        else:
+            self.set_result(job.result())
+
+
 class _Lane:
     """One bounded FIFO per dedicated model, with at most one submitted drain.
 
@@ -244,7 +282,7 @@ class ModelSlot:
                 self._release()
                 raise
             cf.add_done_callback(release_threadsafe)
-            return asyncio.wrap_future(cf)
+            return _SlotFuture(cf)
 
         def serialised() -> Any:
             with self._thread_lock:
