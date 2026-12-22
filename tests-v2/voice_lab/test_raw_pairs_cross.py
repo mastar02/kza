@@ -145,3 +145,11 @@ def test_private_workdir_and_cleanup_without_rustc(monkeypatch, compile_failed):
         assert cross._native(b"source", b"payload") == b"1"
         assert folders[0] == folders[1]
     assert not folders[0].exists()
+
+
+def test_reader_bytes_are_checked_before_loading(monkeypatch, tmp_path):
+    path = tmp_path / "reader.py"
+    path.write_bytes(cross.WATCH.read_bytes() + b"\nraise AssertionError\n")
+    monkeypatch.setattr(cross, "WATCH", path)
+    with pytest.raises(ValueError, match="^reader$"):
+        cross._sources()
