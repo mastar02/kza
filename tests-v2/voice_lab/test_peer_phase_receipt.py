@@ -1,6 +1,6 @@
 """AF517. Check the four coupled audio-service changes in physical trees."""
 
-from itertools import product
+from itertools import combinations, product
 
 import pytest
 
@@ -8,8 +8,10 @@ from experiment import Invalid
 from hybrid_run import sha
 import peer_phase as study
 import test_peer_phase as history
+import test_peer_phase_ambient as ambient
 
 receipt_tree = history.scoped_tree
+lab_tree = ambient.lab_tree
 _CHANGED = tuple(history.BEFORE_AF517)
 
 
@@ -39,7 +41,7 @@ def test_only_original_or_complete_receipt_trees_are_accepted(
     assert history._full_signature(expected) == history.GIT_INVENTORIES[ref]
 
 
-@pytest.mark.parametrize("name", _CHANGED)
+@pytest.mark.parametrize("name", (*_CHANGED, *history.LAB_ONLY, *history.AMBIENT))
 def test_each_receipt_source_requires_the_original_regular_bytes(
     receipt_tree, tmp_path, name
 ):
@@ -48,12 +50,32 @@ def test_each_receipt_source_requires_the_original_regular_bytes(
     path.rename(moved)
     with pytest.raises(Invalid, match="^hf6_raw$"):
         study._source()
-    path.symlink_to(moved)
-    with pytest.raises(Invalid, match="^hf6_raw$"):
-        study._source()
-    path.unlink()
+    for target in (moved, tmp_path / "absent"):
+        path.symlink_to(target)
+        with pytest.raises(Invalid, match="^hf6_raw$"):
+            study._source()
+        path.unlink()
     path.write_bytes(moved.read_bytes() + b"\n")
     with pytest.raises(Invalid, match="^hf6_raw$"):
         study._source()
     moved.replace(path)
     assert study._source()["hf6"] == receipt_tree
+
+
+@pytest.mark.parametrize("fixture", ("lab_tree", "receipt_tree"))
+@pytest.mark.parametrize("left,right", tuple(combinations(_CHANGED, 2)))
+def test_receipt_pins_bind_each_digest_to_its_path(
+    tmp_path, request, fixture, left, right
+):
+    # Preserve the multiset of actual source bytes in each complete revision.
+    expected = request.getfixturevalue(fixture)
+    a, b = (tmp_path / history._key(name) for name in (left, right))
+    first, second = a.read_bytes(), b.read_bytes()
+    assert first != second
+    a.write_bytes(second)
+    b.write_bytes(first)
+    with pytest.raises(Invalid, match="^hf6_raw$"):
+        study._source()
+    a.write_bytes(first)
+    b.write_bytes(second)
+    assert study._source()["hf6"] == expected

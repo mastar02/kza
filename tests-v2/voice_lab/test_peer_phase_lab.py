@@ -1,6 +1,7 @@
 """HF466. Cross the six changed files on disk using the current HF6 reader."""
 
 from itertools import product
+from pathlib import Path
 
 import pytest
 
@@ -63,7 +64,7 @@ def test_lab_rejects_missing_modified_or_linked_files(tmp_path, lab_tree, name):
     assert study._source()["hf6"] == lab_tree
 
 
-@pytest.mark.parametrize("fixture", ("lab_tree", "am1_tree"))
+@pytest.mark.parametrize("fixture", ("receipt_tree", "lab_tree", "am1_tree"))
 def test_closed_soft_pairs_branch_rejects_redirects_before_reading(
     tmp_path, request, monkeypatch, fixture
 ):
@@ -74,14 +75,14 @@ def test_closed_soft_pairs_branch_rejects_redirects_before_reading(
     with pytest.raises(Invalid, match="^hf6_raw$"):
         study._source()
     extra.unlink()
-    digest = study.exp.digest
+    original_open = Path.open
     reads = []
 
-    def observe(path):
+    def observe(path, *args, **kwargs):
         reads.append(path)
-        return digest(path)
+        return original_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(study.exp, "digest", observe)
+    monkeypatch.setattr(Path, "open", observe)
     for path in (folder, folder.parent):
         saved = path.rename(tmp_path / "saved")
         for target in (saved, tmp_path / "absent"):
@@ -89,10 +90,14 @@ def test_closed_soft_pairs_branch_rejects_redirects_before_reading(
             reads.clear()
             with pytest.raises(Invalid, match="^hf6_raw$"):
                 study._source()
-            assert not any(p.is_relative_to(path) for p in reads)
+            assert not any(
+                p.is_relative_to(path) or p.is_relative_to(target) for p in reads
+            )
             path.unlink()
         saved.rename(path)
+    reads.clear()
     assert study._source()["hf6"] == expected
+    assert set(folder.iterdir()).issubset(reads)
 
 
 def test_am1_rejects_orphans_or_partial_soft_pairs(tmp_path, am1_tree):
