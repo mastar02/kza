@@ -1,5 +1,6 @@
 """WT277-A. Invented S16 ramps, no archived files or ASR sessions."""
 
+from collections import OrderedDict
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -86,7 +87,7 @@ def _bank(monkeypatch, *, complete=False):
             k: dict(text=SECRET, status="ok", tokens=5 if name == "q17" else None)
             for k in old_keys
         }
-        source[name] = (column, deepcopy(column))
+        source[name] = (column, column if name == "turbo" else deepcopy(column))
     first = layout[0]["native"]["key"]
     source["q17"][0][first].update(status="truncated", tokens=64)
     source["q17"][1][first].update(text="", status="empty", tokens=1)
@@ -238,6 +239,8 @@ def test_seals(bank, fault, reason):
         ("shape", "wt102_pcm"),
         ("writeable", "wt102_pcm"),
         ("reader", "wt277a_reviewers"),
+        ("list_pair", "wt277a_pair"),
+        ("bad_column", "wt277a_order"),
         ("pass", "wt277a_pair"),
         ("reverse", "wt277a_order"),
         ("omitted", "wt277a_order"),
@@ -277,6 +280,11 @@ def test_binding(monkeypatch, bank, fault, reason):
         pcm[bank.first] = x.copy()
     elif fault == "reader":
         del bank.source["nano"]
+    elif fault == "list_pair":
+        bank.source["nano"] = list(bank.source["nano"])
+    elif fault == "bad_column":
+        a, b = bank.source["nano"]
+        bank.source["nano"] = (a, list(b))
     elif fault == "pass":
         bank.source["nano"] = bank.source["nano"][:1]
     elif fault == "reverse":
@@ -290,3 +298,94 @@ def test_binding(monkeypatch, bank, fault, reason):
         bank.source["nano"][1][bank.first]["text"] = ""
     with pytest.raises(Invalid, match=reason):
         lab.load(*bank.args)
+
+
+def test_turbo_is_part_of_the_envelope_but_never_a_reviewer(bank):
+    expected = lab.load(*bank.args)
+    # This is one verified original held fixed in both columns by FT59.
+    a, b = bank.source["turbo"]
+    assert a is b
+    a[bank.first].update(text="", status="empty")
+    assert lab.load(*bank.args) == expected
+    del bank.source["turbo"]
+    with pytest.raises(Invalid, match="wt277a_reviewers"):
+        lab.load(*bank.args)
+
+
+@pytest.mark.parametrize(
+    ("pins", "code"),
+    [
+        (None, "wt277a_pins"),
+        (list(PINS.items()), "wt277a_pins"),
+        (OrderedDict(PINS), "wt277a_pins"),
+        ({np.str_(k): v for k, v in PINS.items()}, "wt277a_pins"),
+        (dict(PINS, nano=np.str_(PINS["nano"])), "ft59i_pins"),
+    ],
+)
+def test_plain_pin_types_only(bank, pins, code):
+    with pytest.raises(Invalid, match=code):
+        lab.load(*bank.args[:-1], pins)
+
+
+@pytest.mark.parametrize(
+    ("begin", "end"),
+    [
+        (False, 14 * F),
+        (0, True),
+        (-1, 14 * F),
+        (0, 38 * F + 1),
+        (F, F),
+        (2 * F, F),
+    ],
+)
+def test_historical_bounds_even_with_the_matching_slice_digest(
+    monkeypatch, bank, begin, end
+):
+    # Keep both hashes consistent even for a slice Python truncates silently.
+    wave = bank.args[1][0][1]
+    old = next(iter(bank.ledger.values()))
+    old.update(begin=begin, end=end, key=sha(wave[int(begin) : int(end)]))
+    monkeypatch.setattr(lab.replay, "LEDGER", sha(encode(bank.ledger)))
+    with pytest.raises(Invalid, match="wt277a_historical"):
+        lab.load(*bank.args)
+
+
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        ("io", "wt277a_invalid"),
+        ("wrapped_io", "ft59i_invalid"),
+        ("malformed", "wt277a_invalid"),
+    ],
+)
+def test_failure_detaches_reader_and_active_caller(monkeypatch, bank, failure, code):
+    def unreadable(*args):
+        raise OSError(SECRET)
+
+    if failure == "malformed":
+        bank.args[3][0]["native"] = [SECRET]
+    else:
+        # The historical public reader translates _load errors with from None.
+        target = "_load" if failure == "wrapped_io" else "load"
+        monkeypatch.setattr(lab.replay, target, unreadable)
+
+    try:
+        raise ValueError(SECRET)
+    except ValueError:
+        with pytest.raises(Invalid) as caught:
+            lab.load(*bank.args)
+    error = caught.value
+    assert error.args == (code,)
+    assert error.__context__ is error.__cause__ is None
+    trace = error.__traceback__
+    while trace:
+        if trace.tb_frame.f_globals is vars(lab):
+            assert not {
+                "slots",
+                "layout",
+                "pcm",
+                "source",
+                "root",
+                "pins",
+            }.intersection(trace.tb_frame.f_locals)
+        trace = trace.tb_next
