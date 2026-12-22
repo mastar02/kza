@@ -342,3 +342,204 @@ async fn rw31_no_space_consumes_the_ticket_and_only_expiry_interrupts() -> Resul
     }
     Ok(())
 }
+
+// RV545. Force h2 backpressure without relying on how much fits in a socket.
+// Production audiod continuously reads with a two-second renewal budget
+// and hyper 1.13's default 2 MiB stream window. Our synthetic peer stops
+// reading with a 32-byte window, but keeps the UDS and request side open.
+#[tokio::test]
+async fn rv545_an_undrained_renewal_holds_ingress_across_pause() -> Result<(), BrainError> {
+    use crate::{clients::MemoryClient, control::BoundControl};
+    use hyper_util::rt::TokioIo;
+    use nexa_proto::{sockets, v1::review_ingress_client::ReviewIngressClient};
+    use tokio::{
+        net::{UnixListener, UnixStream},
+        sync::Notify,
+    };
+    use tokio_stream::StreamExt;
+    use tonic::transport::{Channel, Endpoint, Uri};
+
+    #[derive(Debug, Default)]
+    struct Ambient(Notify);
+
+    #[tonic::async_trait]
+    impl MemoryClient for Ambient {
+        async fn ambient_control(&self) -> Result<AmbientControlStatus, Status> {
+            self.0.notify_one();
+            Ok(Default::default())
+        }
+
+        async fn query(
+            &self,
+            _: v1::QueryMemoryRequest,
+        ) -> Result<v1::QueryMemoryResponse, Status> {
+            unreachable!()
+        }
+
+        async fn observe_voice(
+            &self,
+            _: v1::RecordVoiceObservationRequest,
+        ) -> Result<v1::VoiceObservationReceipt, Status> {
+            unreachable!()
+        }
+    }
+
+    // Keep the request open without sending any sealed replies.
+    async fn connect(channel: Channel) -> Result<tonic::Streaming<v1::ReviewDirective>, Status> {
+        let hello = ReviewFrame {
+            body: Some(Frame::Hello(v1::ReviewHello {
+                capture_epoch: Some(0),
+                cap_levels: true,
+            })),
+        };
+        let output = ReviewIngressClient::new(channel)
+            .max_decoding_message_size(2048)
+            .max_encoding_message_size(224 * 1024)
+            .exchange(tokio_stream::once(hello).chain(tokio_stream::pending()))
+            .await?;
+        Ok(output.into_inner())
+    }
+
+    const LIMIT: Duration = Duration::from_secs(2);
+    async fn next(
+        stream: &mut tonic::Streaming<v1::ReviewDirective>,
+    ) -> Result<Directive, BrainError> {
+        timeout(LIMIT, stream.message())
+            .await??
+            .and_then(|msg| msg.body)
+            .ok_or_else(|| "missing directive".into())
+    }
+
+    async fn refused(path: &std::path::Path) -> Result<(), BrainError> {
+        let refusal = timeout(LIMIT, connect(channel(path)))
+            .await?
+            .err()
+            .ok_or("unexpected second stream")?;
+        assert_eq!(refusal.code(), tonic::Code::Unavailable);
+        Ok(())
+    }
+
+    async fn jump(ms: u64) {
+        tokio::time::pause();
+        advance(Duration::from_millis(ms)).await;
+        tokio::time::resume();
+    }
+
+    // Age the session past the longest command without ever missing a
+    // renewal on a healthy stream. The optional keys stay enabled too.
+    async fn renew_twice(
+        stream: &mut tonic::Streaming<v1::ReviewDirective>,
+        initial: &v1::ReviewGrant,
+    ) -> Result<(), BrainError> {
+        let mut prior = initial.issued_at_unix_ms;
+        for _ in 0..2 {
+            jump(1_050).await;
+            let Directive::Grant(g) = next(stream).await? else {
+                panic!("missing renewal");
+            };
+            assert_eq!(g.session, initial.session);
+            assert!((1..2_000).contains(&(g.issued_at_unix_ms - prior)));
+            assert!(!g.incomplete_keys.is_empty());
+            prior = g.issued_at_unix_ms;
+        }
+        Ok(())
+    }
+
+    let dir = tempfile::tempdir_in("/tmp")?;
+    let mut brain = open(dir.path(), lane(COST)).await?;
+    let ambient = Arc::new(Ambient::default());
+    Arc::get_mut(&mut brain).unwrap().memory = Some(ambient.clone());
+    let path = dir.path().join("run").join(sockets::BRAIN);
+    let bound = BoundControl::bind(&path).await?;
+    let _audio = UnixListener::bind(path.with_file_name(sockets::AUDIO))?;
+    let service = brain.clone();
+    let server = tokio::spawn(async move { bound.serve(service).await });
+    let addr = path.clone();
+    let narrow = Endpoint::from_static("http://[::]:50051")
+        .initial_stream_window_size(32)
+        .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
+            let addr = addr.clone();
+            async move { UnixStream::connect(addr).await.map(TokioIo::new) }
+        }));
+    let mut blocked = timeout(LIMIT, connect(narrow)).await??;
+    let Directive::Grant(grant) = next(&mut blocked).await? else {
+        panic!("missing grant");
+    };
+    // Active and still draining. Reject a competitor but keep renewing.
+    assert!(!brain.review.pair_available());
+    refused(&path).await?;
+    renew_twice(&mut blocked, &grant).await?;
+    let now = brain.now();
+    for i in [2, 1] {
+        brain.review.attempt(&command(i, now), now);
+    }
+    let Directive::Fetch(fetch) = next(&mut blocked).await? else {
+        panic!("missing first fetch");
+    };
+    assert_eq!(fetch.session, grant.session);
+    assert_eq!(fetch.utterance_id, utterance_id(2));
+    assert_eq!(occupancy(&brain).0, 2);
+    // No sealed answer. Leave the second fetch in the stream and wait
+    // for the next renewal, so hyper cannot poll the generator again.
+    assert!(ambient.0.notified().now_or_never().is_some());
+    jump(1_050).await;
+    timeout(LIMIT, ambient.0.notified()).await?;
+    let before_pause = brain.now();
+    assert!(before_pause - now < 2_000);
+    let paused = brain
+        .review
+        .configure(request_state(false, ""), brain.clock.clone())
+        .await?;
+    assert!(!paused.enabled && paused.archive_work.is_none());
+    let resumed = brain
+        .review
+        .configure(all_present(&paused.revision), brain.clock.clone())
+        .await?;
+    assert!(resumed.enabled && brain.review.pair_available());
+    assert_eq!(occupancy(&brain), (0, 0));
+    // Past both offer lifetimes, logical admission is free but the
+    // suspended exchange still holds the service's only transport permit.
+    jump(5_000).await;
+    refused(&path).await?;
+    assert!(brain.review.pair_available());
+    assert!(ambient.0.notified().now_or_never().is_none());
+    // The new window can retain commands while ingress is still occupied.
+    let now = brain.now();
+    brain.review.attempt(&command(0, now), now);
+    assert_eq!(occupancy(&brain).0, 1);
+    let Directive::Fetch(other) = next(&mut blocked).await? else {
+        panic!("missing second fetch");
+    };
+    assert_eq!(other.session, grant.session);
+    assert_eq!(other.utterance_id, utterance_id(1));
+    let Directive::Grant(old) = next(&mut blocked).await? else {
+        panic!("missing pre-pause renewal");
+    };
+    assert_eq!(old.session, grant.session);
+    assert!(!old.incomplete_keys.is_empty());
+    assert!(old.issued_at_unix_ms <= before_pause);
+    assert!(brain.now() - old.issued_at_unix_ms >= 5_000);
+    assert!(timeout(LIMIT, blocked.message()).await??.is_none());
+    let mut output = timeout(LIMIT, connect(channel(&path))).await??;
+    let Directive::Grant(fresh) = next(&mut output).await? else {
+        panic!("missing replacement grant");
+    };
+    assert_ne!(fresh.session, old.session);
+    assert_eq!(occupancy(&brain).0, 1);
+    // The missed ticket is not replayed. Only a later offer reaches audiod.
+    renew_twice(&mut output, &fresh).await?;
+    let now = brain.now();
+    brain.review.attempt(&command(1, now), now);
+    let Directive::Fetch(recovered) = next(&mut output).await? else {
+        panic!("missing new fetch");
+    };
+    assert_eq!(recovered.session, fresh.session);
+    assert_eq!(recovered.utterance_id, utterance_id(1));
+    assert_eq!(recovered.audio_start_bound_unix_ms, now - MS[1]);
+    assert_eq!(recovered.ticket, 2);
+    assert_eq!(occupancy(&brain).0, 2);
+    drop(output);
+    brain.shutdown();
+    timeout(LIMIT, server).await???;
+    Ok(())
+}
