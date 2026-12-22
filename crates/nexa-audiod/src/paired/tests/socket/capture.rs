@@ -13,6 +13,7 @@ use nexa_proto::v1::{
 };
 use tokio_stream::StreamExt;
 
+mod ambient;
 mod coverage;
 mod floor;
 mod peer;
@@ -457,6 +458,20 @@ async fn run(trial: Trial) {
             timeout(Duration::from_millis(40), public.next())
                 .await
                 .is_err()
+        );
+        ambient::second_block(&service, &witness, &feed, &mut public, renew()).await;
+        assert!(
+            timeout(Duration::from_millis(40), stream.message())
+                .await
+                .is_err()
+        );
+        // Expiry during the negative stream check must not explain revocation.
+        assert_eq!(
+            coverage::view(&service, Some(witness.connect_info()), &["am1"])
+                .await
+                .unwrap()
+                .measured_frames,
+            1500
         );
         // Replace only the exact peer. Another live subscription keeps
         // ambient demand high, but cannot extend the previous grant.
