@@ -223,15 +223,35 @@ impl Session {
         {
             return None;
         }
-        self.pending.retain(|p| p.until > Instant::now());
+        self.release_expired();
         self.grant.issued_at_unix_ms = now;
         let mut outbound = self.grant.clone();
         self.capped.issue(&mut outbound);
         Some(outbound)
     }
 
+    fn release_expired(&mut self) {
+        let now = Instant::now();
+        self.pending.retain(|p| p.until > now);
+    }
+
+    async fn next_offer(&mut self) -> Option<Offer> {
+        loop {
+            // A full room cannot enqueue the offer that would wake recv().
+            // Sweep on resumption too: another transport branch may have
+            // cancelled the wait. Never restart a ticket's absolute deadline.
+            self.release_expired();
+            let Some(until) = self.pending.iter().map(|p| p.until).min() else {
+                return self.offers.recv().await;
+            };
+            if let Ok(offer) = tokio::time::timeout_at(until, self.offers.recv()).await {
+                return offer;
+            }
+        }
+    }
+
     pub(crate) async fn next(&mut self) -> Option<ReviewFetch> {
-        while let Some(mut offer) = self.offers.recv().await {
+        while let Some(mut offer) = self.next_offer().await {
             if !self.current(&self.owner.lock()) {
                 return None;
             }
@@ -241,7 +261,7 @@ impl Session {
             // A prior sealed reply may already be on the wire when the
             // same room wins again. Its one-shot key belongs to the row,
             // not the room. Keep its permit until acceptance or expiry.
-            self.pending.retain(|p| p.until > Instant::now());
+            self.release_expired();
             if self.pending.len() >= MAX_EXCHANGES {
                 continue;
             }

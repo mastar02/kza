@@ -321,6 +321,87 @@ async fn periodic_renewal_alone_releases_all_silent_peers_permits() {
     assert!(session.accept(sealed, &clear, 14_100));
 }
 
+fn timed_attempt(r: &Review, ms: u64) {
+    let mut u = turn();
+    u.utterance_id = format!("f6ac0499-e3fb-44c8-9f79-30578185{ms:04x}");
+    u.captured_at_unix_ms += ms;
+    u.audio_start_bound_unix_ms += ms;
+    r.attempt(&u, 12_100 + ms);
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_tickets_release_one_room_permit_at_each_deadline_while_waiting() {
+    use tokio::time::{Instant, sleep_until, timeout_at};
+
+    const { assert!(pair::IN_FLIGHT_PER_ROOM == 2) };
+    let (_dir, r) = opened(true).await;
+    let clear = AmbientControlStatus::default();
+    let mut session = r.pair_session(0, 10_001, clear).unwrap();
+    let start = Instant::now();
+    let at = move |ms| start + Duration::from_millis(ms);
+    // Independent sender: a dropped offer cannot wake the waiting receiver.
+    let sender = tokio::spawn(async move {
+        for ms in [500, 1_500, 2_450, 2_550, 3_450, 3_550] {
+            sleep_until(at(ms)).await;
+            timed_attempt(&r, ms);
+        }
+    });
+    let mut requests = Vec::new();
+    // The transport renews the grant every second, cancelling next().
+    // The two silent tickets expire *between* renewals, at 2.5 s and 3.5 s.
+    for (tick, ms) in [(0, 500), (1_000, 1_500), (2_000, 2_550), (3_000, 3_550)] {
+        if tick > 0 {
+            assert!(timeout_at(at(tick), session.next()).await.is_err());
+        }
+        session.renew(&clear, 12_100 + tick).unwrap();
+        let result = timeout_at(at(ms + 100), session.next()).await;
+        assert!(result.is_ok(), "room still full at {ms} ms");
+        let request = result.unwrap().unwrap();
+        assert_eq!(request.captured_at_unix_ms, 12_000 + ms);
+        requests.push(request);
+    }
+    sender.await.unwrap();
+    // Only the two replacements are current, even in reverse reply order.
+    for (i, request) in requests.iter().enumerate().rev() {
+        let sealed = pair::seal(request, payload()).unwrap();
+        assert_eq!(session.accept(sealed, &clear, 15_700), i >= 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_tickets_expiring_during_cancellation_are_swept_on_resume() {
+    use futures_util::FutureExt;
+    use tokio::time::advance;
+
+    let (_dir, r) = opened(true).await;
+    let clear = AmbientControlStatus::default();
+    let mut session = r.pair_session(0, 10_001, clear).unwrap();
+    for ms in [0, 80] {
+        if ms > 0 {
+            advance(Duration::from_millis(ms)).await;
+        }
+        timed_attempt(&r, ms);
+        assert!(session.next().now_or_never().unwrap().is_some());
+    }
+    // Drop the pending future as the transport does on another directive.
+    assert!(session.next().now_or_never().is_none());
+    advance(Duration::from_millis(1_919)).await;
+    timed_attempt(&r, 1_999);
+    assert!(session.next().now_or_never().is_none());
+    advance(Duration::from_millis(1)).await;
+    // The first permit expires at equality. No renewal, reply or new
+    // request may be needed to return it when polling resumes.
+    assert!(session.next().now_or_never().is_none());
+    timed_attempt(&r, 2_000);
+    let replacement = session.next().now_or_never().unwrap().unwrap();
+    assert_eq!(replacement.captured_at_unix_ms, 14_000);
+    let reply = pair::seal(&replacement, payload()).unwrap();
+    let _pause = r.register_change().unwrap();
+    assert!(session.cancelled.is_cancelled());
+    assert!(session.next().await.is_none());
+    assert!(!session.accept(reply, &clear, 14_101));
+}
+
 #[tokio::test(start_paused = true)]
 async fn monotonic_deadline_and_bad_tags_are_terminal_even_if_wall_time_is_frozen() {
     for delay in [true, false] {
