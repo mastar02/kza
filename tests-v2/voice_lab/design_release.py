@@ -47,6 +47,10 @@ TARGETS = {
         git="5da8a1b5139d91937e4d435c592c60d366fdb571",
         sha256="4a5d9ea155a3c9017df9c9b96ec168bda9667dc9c844e54ece07527dcfd258b7",
     ),
+    "75": dict(
+        git="5c2f16c732f93ed156f76dbb2cb02e5cfd03e6c8",
+        sha256="06aabbd0616a067154f5f4ca8ab978f20852bd75ebeff671df1e00153af3be13",
+    ),
     "134": dict(
         git="609683445f465518d669a9d0d10b3ac6b3207590",
         sha256="b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd",
@@ -65,6 +69,7 @@ _ORACLES = {
     "67": "PJ87",
     "68": "PJ87",
     "73": "PJ87",
+    "75": "PJ87",
     "134": "PJ87",
     "138": "PJ87",
 }
