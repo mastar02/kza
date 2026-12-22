@@ -2680,8 +2680,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }
         // Output in this room can mask speech even without a correlated
         // echo, including when barge-in has no playback reference.
-        let rejected_and_quiet = if let Some((expires, parent)) = continuation {
-            tails.frame_with_parent(speech, rms, speaking, Some(parent))
+        let rejected_parent = if let Some((expires, parent)) = continuation {
+            (tails.frame_with_parent(speech, rms, speaking, Some(parent))
                 && follow_up_window_open
                 && !follow_up_segment_active
                 && !speaking
@@ -2689,11 +2689,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 && provisional.is_none()
                 && standby.is_none()
                 && non_wake.is_none()
-                && Instant::now() < expires
-                && gate.epoch() == Some(epoch)
+                && Instant::now() < expires)
+                .then_some((expires, parent))
         } else {
             tails.frame(speech, rms, speaking);
-            false
+            None
         };
         let observed = AmbientStamp::now();
         let now = observed.at;
@@ -3579,8 +3579,14 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // Retire a rejected parent only at the idle end of its own
             // quiet tail. This frame keeps every follow-up veto, including
             // ambient pre-roll. Never truncate or reinterpret a segment.
-            if rejected_and_quiet && kind == UtteranceKind::FollowUp {
+            if let Some(parent) = rejected_parent
+                && kind == UtteranceKind::FollowUp
+                && continuation == Some(parent)
+                && Instant::now() < parent.0
+                && gate.epoch() == Some(epoch)
+            {
                 continuation = None;
+                tracing::info!("idle follow-up closed after rejected wake");
             }
             if let Some(step) = diagnostic {
                 *step = if vad {

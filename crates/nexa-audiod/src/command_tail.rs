@@ -354,6 +354,7 @@ impl Drop for Monitor<'_> {
 #[cfg(test)]
 mod tests {
     mod pending;
+    mod rejected;
 
     use super::*;
     use nexa_proto::v1::CapturePhase;
