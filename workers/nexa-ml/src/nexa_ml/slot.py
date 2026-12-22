@@ -85,6 +85,62 @@ def _default_unload(model: Any) -> None:
         close()
 
 
+class _Lane:
+    """One bounded FIFO per dedicated model, with at most one submitted drain.
+
+    A cancelled Future in ThreadPoolExecutor still leaves its work item and
+    arguments queued until an earlier inference finishes. Keep the waiting
+    calls here so cancellation can actually release their inputs. The slot
+    reserves capacity on the event loop before calling submit().
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: dict[concurrent.futures.Future[Any], Callable[[], Any]] = {}
+        self._running = False
+
+    def submit(
+        self, executor: concurrent.futures.ThreadPoolExecutor, call: Callable[[], Any]
+    ) -> concurrent.futures.Future[Any]:
+        job: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        job.add_done_callback(self._discard)
+        with self._lock:
+            self._pending[job] = call
+            if not self._running:
+                self._running = True
+                try:
+                    executor.submit(self._drain)
+                except BaseException:
+                    self._running = False
+                    del self._pending[job]
+                    raise
+        return job
+
+    def _discard(self, job: concurrent.futures.Future[Any]) -> None:
+        if job.cancelled():
+            with self._lock:
+                self._pending.pop(job, None)
+
+    def _drain(self) -> None:
+        while True:
+            with self._lock:
+                if not self._pending:
+                    self._running = False
+                    return
+                job = next(iter(self._pending))
+                call = self._pending.pop(job)
+            # Future arbitrates cancellation vs. execution atomically.
+            if job.set_running_or_notify_cancel():
+                try:
+                    result = call()
+                except BaseException as error:
+                    job.set_exception(error)
+                else:
+                    job.set_result(result)
+                    del result
+            del job, call
+
+
 class ModelSlot:
     """Owns one model instance and serialises every access to it.
 
@@ -123,6 +179,7 @@ class ModelSlot:
             self._executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix=f"nexa-ml-{slot_id}"
             )
+        self._lane = _Lane()
         self._thread_lock = threading.Lock()
         self._model: Any = None
         self._state = SlotState.LOADING
@@ -180,7 +237,11 @@ class ModelSlot:
                 pass
 
         if self._executor is not None:
-            cf = self._executor.submit(call)
+            try:
+                cf = self._lane.submit(self._executor, call)
+            except BaseException:
+                self._release()
+                raise
             cf.add_done_callback(release_threadsafe)
             return asyncio.wrap_future(cf)
 
