@@ -88,6 +88,8 @@ def _positions(slots, pcm, layout, cases, ledger):
 
 def _pair(name, pair, historical, eligible):
     require(type(pair) is tuple and len(pair) == 2, "wt277a_pair")
+    # FT59 checks reversed acquisition, then reverses that traversal back to
+    # historical PCM order before returning either map.
     result = []
     stats = {}
     for direction, column in zip(("forward", "reverse"), pair, strict=True):
@@ -107,13 +109,7 @@ def _pair(name, pair, historical, eligible):
     return tuple(result), stats
 
 
-def load(root: Path, slots, pcm, layout, pins):
-    """Return paired native readings and aggregate coverage for BA1 only.
-
-    Each map follows first occurrence in the native column, with None for
-    unlinked keys. Items retain text, status and tokens exactly as checked
-    by FT59. Directional and divergence counts are per distinct native key.
-    """
+def _load(root, slots, pcm, layout, pins):
     require(
         type(pins) is dict
         and pins.keys() == set(REVIEWERS)
@@ -121,28 +117,52 @@ def load(root: Path, slots, pcm, layout, pins):
         "wt277a_pins",
     )
     pins = {name: pins[name] for name in REVIEWERS}
+    ct2_outcome._grid("ba1", slots, pcm, layout)
+    ct2_reads._plan(pcm, "forward")
+    cases, ledger, _, source = replay.load(root, pins)
+    historical, eligible, counts = _positions(slots, pcm, layout, cases, ledger)
+    require(
+        type(source) is dict and source.keys() == {"turbo", *REVIEWERS},
+        "wt277a_reviewers",
+    )
+    # FT59 authenticates Turbo separately. Its two entries alias one
+    # observation, so it is part of the envelope only.
+    readings, reviewers = {}, {}
+    for name in REVIEWERS:
+        readings[name], reviewers[name] = _pair(
+            name, source[name], historical, eligible
+        )
+    return readings, dict(
+        synthetic_only=True,
+        production_authorized_by_report=False,
+        independent_validation=False,
+        ledger_sha256=replay.LEDGER,
+        pins=pins,
+        reviewers=reviewers,
+        **counts,
+    )
+
+
+def load(root: Path, slots, pcm, layout, pins):
+    """Return paired native readings and aggregate coverage for BA1 only.
+
+    Each map follows first occurrence in the native column, with None for
+    unlinked keys. Items retain text, status and tokens exactly as checked
+    by FT59. Directional and divergence counts are per distinct native key.
+    """
     try:
-        ct2_outcome._grid("ba1", slots, pcm, layout)
-        ct2_reads._plan(pcm, "forward")
-        cases, ledger, _, source = replay.load(root, pins)
-        historical, eligible, counts = _positions(slots, pcm, layout, cases, ledger)
-        require(
-            type(source) is dict and source.keys() == {"turbo", *REVIEWERS},
-            "wt277a_reviewers",
-        )
-        readings, reviewers = {}, {}
-        for name in REVIEWERS:
-            readings[name], reviewers[name] = _pair(
-                name, source[name], historical, eligible
-            )
-        return readings, dict(
-            synthetic_only=True,
-            production_authorized_by_report=False,
-            independent_validation=False,
-            ledger_sha256=replay.LEDGER,
-            pins=pins,
-            reviewers=reviewers,
-            **counts,
-        )
+        return _load(root, slots, pcm, layout, pins)
+    except Invalid as error:
+        # The validators report fixed codes. Keep only the code, never a
+        # nested reader exception or its traceback with the source data.
+        failure = Invalid(*error.args)
     except (OSError, *BAD):
-        raise Invalid("wt277a_invalid") from None
+        failure = Invalid("wt277a_invalid")
+    finally:
+        del root, slots, pcm, layout, pins
+    try:
+        raise failure from None
+    finally:
+        # Python may still attach an exception active in the caller.
+        failure.__context__ = None
+        del failure
