@@ -119,6 +119,8 @@ impl Row<'_> {
         // Even an explicit null on a sibling panel is invalid.
         if raw.get("phase_contrast").is_some() != (panel == Panel::PhaseContrast)
             || raw.get("onset_contrast").is_some() != (panel == Panel::OnsetContrast)
+            || self.phase_contrast.is_some() != (panel == Panel::PhaseContrast)
+            || self.onset_contrast.is_some() != (panel == Panel::OnsetContrast)
         {
             return false;
         }

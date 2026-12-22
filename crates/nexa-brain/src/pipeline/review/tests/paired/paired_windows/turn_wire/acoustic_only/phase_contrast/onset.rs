@@ -275,6 +275,10 @@ async fn hf275_full_chain_only_no_conflicts_or_forced_flags() {
         let mut bad = q.clone();
         bad.as_object_mut().unwrap().remove(key);
         deny(bad.to_string());
+        for value in [json!(false), json!(1), json!("true"), Value::Null] {
+            bad[key] = value;
+            deny(bad.to_string());
+        }
     }
     for key in [
         "phase_contrast",
@@ -284,8 +288,10 @@ async fn hf275_full_chain_only_no_conflicts_or_forced_flags() {
         "spanish_pair",
     ] {
         let mut bad = q.clone();
-        bad[key] = json!(true);
-        deny(bad.to_string());
+        for value in [json!(true), json!(false), Value::Null] {
+            bad[key] = value;
+            deny(bad.to_string());
+        }
     }
     for value in [
         Value::Null,
@@ -301,6 +307,10 @@ async fn hf275_full_chain_only_no_conflicts_or_forced_flags() {
     }
     deny(format!(
         r#"{{"onset_contrast":true,{}"#,
+        &q.to_string()[1..]
+    ));
+    deny(format!(
+        r#"{{"onset_contrast":false,{}"#,
         &q.to_string()[1..]
     ));
     deny(
@@ -335,6 +345,14 @@ async fn hf275_inflight_and_stored_ratios_do_not_survive_pause() {
         .configure(request_state(false, ""), Arc::new(TestClock))
         .await
         .unwrap();
+    let mut current = request.clone();
+    current["revision"] = json!(paused.revision);
+    assert_eq!(
+        r.transcript_page(&current.to_string(), AT)
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
     assert_eq!(
         r.transcript_page(&request.to_string(), AT)
             .unwrap_err()

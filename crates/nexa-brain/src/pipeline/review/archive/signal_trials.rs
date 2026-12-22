@@ -548,7 +548,7 @@ pub(super) fn phase_contrast(row: &Segment) -> [Option<[&'static str; 2]>; 4] {
 }
 
 /// The same neutral reference, including when the recording ends during
-/// speech. No inference about the noise after that speech is possible.
+/// speech. This projection contains no measure of the trailing region.
 pub(super) fn onset_contrast(row: &Segment) -> [Option<&'static str>; 4] {
     std::array::from_fn(|slot| {
         let view = row.signals.as_ref()?.views[slot].as_ref()?;

@@ -82,6 +82,24 @@ fn each_onset_requires_its_own_signal_and_a_sustained_anchor() {
 }
 
 #[test]
+fn an_isolated_neutral_label_still_needs_a_sustained_observation() {
+    for paired in [false, true] {
+        let mut r = contrasted();
+        r["pair_available"] = json!(paired);
+        r["onset_contrast"] = json!(["outer_floor", null, null, null]);
+        assert!(page(json!({"rows":[r]})).is_ok());
+        for observation in [
+            trial("absent", "none", "unknown"),
+            trial("done", "quiet", "four"),
+            trial("done", "brief", "four"),
+        ] {
+            r["trial_coverage"][0] = observation;
+            assert_bad_upstream(page(json!({"rows":[r]})));
+        }
+    }
+}
+
+#[test]
 fn malformed_last_row_rejects_the_whole_page_without_echoing_input() {
     let first = contrasted();
     let mut last = first.clone();

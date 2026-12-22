@@ -276,6 +276,29 @@ fn explicit_false_or_null_never_preserves_an_older_negotiation() {
 }
 
 #[test]
+fn text_extensions_reject_even_disabled_contrast_flags() {
+    for branch in [
+        &["spanish_pair"][..],
+        &["literal_probe"],
+        &["literal_probe", "cap_levels"],
+    ] {
+        let mut request =
+            json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
+        for &key in CAPABILITIES[..10].iter().chain(branch) {
+            request[key] = json!(true);
+        }
+        assert!(take_panel(&mut request.clone()).is_ok());
+        for key in ["phase_contrast", "onset_contrast"] {
+            for value in [json!(true), json!(false), Value::Null] {
+                let mut mixed = request.clone();
+                mixed[key] = value;
+                assert!(take_panel(&mut mixed).is_err());
+            }
+        }
+    }
+}
+
+#[test]
 fn ordinary_filters_reject_private_keys_even_in_otherwise_ignored_metadata() {
     // Unlike the private query, the ordinary filter accepts arbitrary
     // metadata here. Change just the key, keeping its value and nesting.
@@ -350,7 +373,7 @@ fn reject(r: &Value) {
 }
 
 #[test]
-fn otherwise_valid_text_rows_reject_even_an_empty_phase_contrast() {
+fn otherwise_valid_text_rows_reject_even_empty_acoustic_contrasts() {
     let original = row();
     for panel in PANELS
         .into_iter()
