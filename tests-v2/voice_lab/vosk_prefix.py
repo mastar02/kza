@@ -90,16 +90,25 @@ class _CrossCheck:
         import p12_frame
         import wake_contrast as wake
 
-        self.reader = p12_frame.Reader(root)
-        self.start = self.reader.start
-        paths = wake.fixed_inputs(root / "assets", False)[0]
-        self.stream = wake.Stream(paths)
-        self.head = wake.detector(paths[wake.REFERENCE])
-        self.gate = wake.GATE_F32
-        self.scan = wake.scan
+        assets = root / "assets"
+        try:
+            before = wake.fixed_inputs(assets, False)
+            paths = before[0]
+            self.reader = p12_frame.Reader(root)
+            self.start = self.reader.start
+            self.stream = wake.Stream(paths)
+            self.head = wake.detector(paths[wake.REFERENCE])
+            self.gate = wake.GATE_F32
+            self.scan = wake.scan
+            require(wake.fixed_inputs(assets, False) == before, "vk663_models")
+        except Exception:
+            raise Invalid("vk663_models") from None
 
     def verify(self, pcm, first):
-        reference = self.scan(self.stream(pcm), self.head)["first"]
+        try:
+            reference = self.scan(self.stream(pcm), self.head)["first"]
+        except Exception:
+            raise Invalid("vk663_frame") from None
         require(reference == first, "vk664_parity")
 
 
@@ -207,23 +216,52 @@ def _quantiles(samples):
 
 
 def _assets(root):
+    require(
+        sys.platform == "linux"
+        and sys.byteorder == "little"
+        and len(os.sched_getaffinity(0)) == 1,
+        "vk658_setup",
+    )
     from importlib.metadata import version
-
     from importlib.util import find_spec
     import segmental_transfer as transfer
 
     source = transfer._scope(root)
-    home = Path(find_spec("vosk").origin).parent
-    require(
-        sys.platform == "linux"
-        and sys.byteorder == "little"
-        and len(os.sched_getaffinity(0)) == 1
-        and exp.digest(exp.LAB / "VOSK_JOINT.md") == JOINT
-        and version("vosk") == "0.3.45"
-        and all(exp.digest(home / k) == v for k, v in BINDINGS.items())
-        and exp.digest(exp.LAB / "VOSK_PREFIX.md") == PLAN,
-        "vk658_setup",
+    try:
+        spec = find_spec("vosk")
+        require(
+            spec is not None and type(spec.origin) is str and spec.origin, "vk658_setup"
+        )
+        home = Path(spec.origin).parent
+        require(
+            exp.digest(exp.LAB / "VOSK_JOINT.md") == JOINT
+            and version("vosk") == "0.3.45"
+            and all(exp.digest(home / k) == v for k, v in BINDINGS.items())
+            and exp.digest(exp.LAB / "VOSK_PREFIX.md") == PLAN,
+            "vk658_setup",
+        )
+    except (ImportError, OSError, ValueError):
+        raise Invalid("vk658_setup") from None
+    try:
+        _model_files(root)
+    except OSError:
+        raise Invalid("vk658_archive") from None
+    source.update(
+        observer=exp.digest(Path(__file__)),
+        plan=PLAN,
+        joint_plan=JOINT,
+        p12=exp.digest(exp.LAB / "p12_frame.py"),
+        cores=1,
+        model=MODEL,
+        archive=ARCHIVE,
+        bindings=BINDINGS,
+        grammar=sha(encode(GRAMMAR)),
+        vosk=version("vosk"),
     )
+    return source
+
+
+def _model_files(root):
     base = root / "assets" / "candidates"
     archive = base / "vosk.zip"
     folder = base / MODEL
@@ -246,19 +284,6 @@ def _assets(root):
             ),
             "vk658_model",
         )
-    source.update(
-        observer=exp.digest(Path(__file__)),
-        plan=PLAN,
-        joint_plan=JOINT,
-        p12=exp.digest(exp.LAB / "p12_frame.py"),
-        cores=1,
-        model=MODEL,
-        archive=ARCHIVE,
-        bindings=BINDINGS,
-        grammar=sha(encode(GRAMMAR)),
-        vosk=version("vosk"),
-    )
-    return source
 
 
 def _pass(root, mode, reverse):
@@ -352,6 +377,10 @@ def main(argv=None):
         # Never echo Vosk, JSON, paths or the text of a downstream exception.
         allowed = {
             "vk658_setup",
+            "vk663_models",
+            "vk663_aborted",
+            "vk663_frame",
+            "vk664_parity",
             "vk658_archive",
             "vk658_model",
             "vk658_dictionary",
