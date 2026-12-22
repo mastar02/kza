@@ -406,6 +406,38 @@ impl Drop for Turn {
     }
 }
 
+// All tasks stay owned by this listener, including during reconnect and
+// shutdown. Only an irrevocably rejected turn with its PCM and lane released
+// may borrow a receipt slot. Keep its permit in the JoinSet result until reap:
+// otherwise a fast reply could fill the voice budget again before join_next.
+struct VoiceJobs {
+    tasks: JoinSet<Option<OwnedSemaphorePermit>>,
+    receipts: Arc<Semaphore>,
+    rooms: usize,
+}
+
+impl VoiceJobs {
+    fn new(rooms: usize) -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            receipts: Arc::new(Semaphore::new(rooms)),
+            rooms,
+        }
+    }
+
+    fn full(&self) -> bool {
+        let notices = self.rooms - self.receipts.available_permits();
+        self.tasks.len().saturating_sub(notices) >= self.rooms.saturating_mul(4)
+    }
+
+    fn spawn(&mut self, work: impl Future<Output = ()> + Send + 'static) {
+        self.tasks.spawn(async move {
+            work.await;
+            None
+        });
+    }
+}
+
 impl Brain {
     /// Subscribe and reconnect until shutdown. Capture work remains bounded by room count.
     pub async fn run_voice(self: Arc<Self>) {
@@ -413,7 +445,7 @@ impl Brain {
     }
 
     async fn listen(self: Arc<Self>) {
-        let mut jobs = JoinSet::new();
+        let mut jobs = VoiceJobs::new(self.config.rooms.rooms.len());
         let mut ambient_rooms: HashMap<String, AmbientRoom> = HashMap::new();
         let (distill_tx, mut distill_rx) = mpsc::channel::<ClosedSession>(DISTILL_QUEUE_CAPACITY);
         if self.config.core.audio.voice_evaluation_only {
@@ -453,7 +485,7 @@ impl Brain {
                         tokio::select! {
                             biased;
                             _ = self.shutdown.cancelled() => break tonic::Code::Cancelled,
-                            Some(result) = jobs.join_next(), if !jobs.is_empty() => {
+                            Some(result) = jobs.tasks.join_next(), if !jobs.tasks.is_empty() => {
                                 if result.is_err() {
                                     self.review.job_failed();
                                     tracing::warn!("voice worker exited unexpectedly");
@@ -496,7 +528,7 @@ impl Brain {
         ambient_rooms.clear();
         drop(distill_tx);
         let grace = async {
-            while let Some(result) = jobs.join_next().await {
+            while let Some(result) = jobs.tasks.join_next().await {
                 if result.is_err() {
                     self.review.job_failed();
                 }
@@ -507,7 +539,7 @@ impl Brain {
             .is_err()
         {
             self.review.job_failed();
-            jobs.shutdown().await;
+            jobs.tasks.shutdown().await;
         }
     }
 
@@ -515,7 +547,7 @@ impl Brain {
         self: &Arc<Self>,
         room_id: String,
         distill_tx: mpsc::Sender<ClosedSession>,
-        jobs: &mut JoinSet<()>,
+        jobs: &mut VoiceJobs,
     ) -> AmbientRoom {
         let (tx, mut rx) = mpsc::channel::<QueuedAmbient>(AMBIENT_ROOM_QUEUE_CAPACITY);
         let brain = Arc::clone(self);
@@ -571,7 +603,7 @@ impl Brain {
     fn accept(
         self: &Arc<Self>,
         utterance: AudioUtterance,
-        jobs: &mut JoinSet<()>,
+        jobs: &mut VoiceJobs,
         ambient_rooms: &mut HashMap<String, AmbientRoom>,
         distill_tx: &mpsc::Sender<ClosedSession>,
         ambient_enabled: bool,
@@ -662,7 +694,7 @@ impl Brain {
                     .active(&utterance, self.clock.monotonic())
             {
                 Some(AdmissionSkip::ExpiredFollowup)
-            } else if jobs.len() >= self.config.rooms.rooms.len().saturating_mul(4) {
+            } else if jobs.full() {
                 Some(AdmissionSkip::QueueFull)
             } else {
                 None
@@ -718,9 +750,9 @@ impl Brain {
                     return;
                 }
             };
-            jobs.spawn(async move {
-                brain.command(utterance, admission).await;
-            });
+            let receipts = Arc::clone(&jobs.receipts);
+            jobs.tasks
+                .spawn(async move { brain.command(utterance, admission, receipts).await });
         }
     }
 
@@ -1021,7 +1053,12 @@ impl Brain {
             .finish_evaluation(&closed, &utterance, text, self.now());
     }
 
-    async fn command(&self, utterance: AudioUtterance, mut admission: Admission) {
+    async fn command(
+        &self,
+        utterance: AudioUtterance,
+        mut admission: Admission,
+        receipts: Arc<Semaphore>,
+    ) -> Option<OwnedSemaphorePermit> {
         let room = &utterance.room_id;
         let deadline = admission.received + TURN_TIMEOUT;
         let admit_by = admission.received + ADMISSION_TIMEOUT;
@@ -1036,18 +1073,24 @@ impl Brain {
         };
         let result = tokio::select! {
             biased;
-            _ = self.shutdown.cancelled() => return,
+            _ = self.shutdown.cancelled() => return None,
             result = tokio::time::timeout_at(admit_by, prepare) => result,
         };
         let (prepared, start) = match result {
             Ok(Ok(ControlFlow::Continue(prepared))) => prepared,
-            Ok(Ok(ControlFlow::Break(VoiceDrop::Silent))) => return,
+            Ok(Ok(ControlFlow::Break(VoiceDrop::Silent))) => return None,
             Ok(Ok(ControlFlow::Break(VoiceDrop::ReleaseWake(request)))) => {
                 // The rejection is final. Neither a stalled peer nor a
                 // transport failure may delay the next admission, retain
                 // audio, or turn this decision into a failed command.
                 drop(admission);
                 drop(utterance);
+                let Ok(permit) = receipts.try_acquire_owned() else {
+                    // The optional notice may be lost. Never wait for capacity
+                    // or retry an acknowledgement from an older subscription.
+                    tracing::warn!("negative wake receipt budget exhausted");
+                    return None;
+                };
                 tokio::select! {
                     biased;
                     _ = self.shutdown.cancelled() => (),
@@ -1061,10 +1104,16 @@ impl Brain {
                         }
                     },
                 }
-                return;
+                return Some(permit);
             }
-            Ok(Err(error)) => return self.voice_failed(&utterance, error.code()),
-            Err(_) => return self.voice_failed(&utterance, tonic::Code::DeadlineExceeded),
+            Ok(Err(error)) => {
+                self.voice_failed(&utterance, error.code());
+                return None;
+            }
+            Err(_) => {
+                self.voice_failed(&utterance, tonic::Code::DeadlineExceeded);
+                return None;
+            }
         };
         // We still own the admission lane. A second voice from this
         // room cannot replace the reservation before drop(admission).
@@ -1076,9 +1125,7 @@ impl Brain {
                 self.active.start_voice(room, &self.shutdown, true, arrival)
             }
         };
-        let Some((turn, previous)) = started else {
-            return;
-        };
+        let (turn, previous) = started?;
         drop(admission);
         if let Some(previous) = previous {
             self.cancel_playback(room, &previous).await;
@@ -1091,7 +1138,7 @@ impl Brain {
                 tracing::info!(room_id = %room, utterance_id = %utterance.utterance_id,
                     code = ?tonic::Code::Cancelled, "Voice turn cancelled");
                 self.event(LiveEventKind::Tts, room, &utterance.utterance_id, json!({"status": "cancelled"}));
-                return;
+                return None;
             }
             result = tokio::time::timeout_at(deadline, async {
                 // Do not hold an admission slot while the earlier speaker
@@ -1105,14 +1152,14 @@ impl Brain {
             }) => result,
         };
         let code = match result {
-            Ok(Ok(())) => return,
+            Ok(Ok(())) => return None,
             // respond can cancel its own token and return in the same poll.
             // play_speech already emitted the terminal TTS event in this case.
             Ok(Err(error)) if super::tts::is_barge_in(&error) => {
                 self.cancel_playback(room, &turn.lease).await;
                 tracing::info!(room_id = %room, utterance_id = %utterance.utterance_id,
                     code = ?error.code(), reason = "barge_in", "Voice turn cancelled");
-                return;
+                return None;
             }
             Ok(Err(error)) => error.code(),
             Err(_) => tonic::Code::DeadlineExceeded,
@@ -1120,6 +1167,7 @@ impl Brain {
         cancel.cancel();
         self.cancel_playback(room, &turn.lease).await;
         self.voice_failed(&utterance, code);
+        None
     }
 
     fn voice_failed(&self, utterance: &AudioUtterance, code: tonic::Code) {
@@ -1438,7 +1486,7 @@ mod tests {
             .ok_or("could not start active turn")?;
         let mut ambient_rooms = HashMap::new();
         let (distill_tx, _distill_rx) = mpsc::channel(1);
-        let mut jobs = JoinSet::new();
+        let mut jobs = VoiceJobs::new(brain.config.rooms.rooms.len());
         let now = brain.now();
         for invalid in ["", "    "] {
             let mut invalid_id = utterance.clone();
@@ -1453,7 +1501,7 @@ mod tests {
             );
         }
         assert_eq!(brain.events.counts().invalid, 2);
-        assert!(jobs.is_empty());
+        assert!(jobs.tasks.is_empty());
         for invalid in [0, now - 75_000, now + 60_000] {
             utterance.captured_at_unix_ms = invalid;
             brain.accept(
@@ -1465,7 +1513,7 @@ mod tests {
             );
         }
         assert_eq!(brain.events.counts().stale_captures, 3);
-        assert!(jobs.is_empty());
+        assert!(jobs.tasks.is_empty());
         utterance.captured_at_unix_ms = now;
         let mut expired = utterance.clone();
         expired.utterance_id = "missed-followup".into();
@@ -1481,7 +1529,7 @@ mod tests {
         expired.kind = UtteranceKind::Command.into();
         brain.accept(expired, &mut jobs, &mut ambient_rooms, &distill_tx, false);
         assert_eq!(brain.events.counts().duplicate_captures, 1);
-        assert!(jobs.is_empty());
+        assert!(jobs.tasks.is_empty());
         let capacity = brain.config.rooms.rooms.len() * 4;
         for _ in 0..capacity {
             jobs.spawn(std::future::pending());
@@ -1493,12 +1541,12 @@ mod tests {
             &distill_tx,
             false,
         );
-        assert_eq!(jobs.len(), capacity);
+        assert_eq!(jobs.tasks.len(), capacity);
         assert_eq!(brain.events.counts().queue_full, 1);
         assert!(!active.lease.cancel.is_cancelled());
         assert!(brain.active.busy(&utterance.room_id));
 
-        jobs.shutdown().await;
+        jobs.tasks.shutdown().await;
         brain.accept(
             utterance.clone(),
             &mut jobs,
@@ -1506,16 +1554,16 @@ mod tests {
             &distill_tx,
             false,
         );
-        assert!(jobs.is_empty());
+        assert!(jobs.tasks.is_empty());
         assert_eq!(brain.events.counts().duplicate_captures, 2);
         utterance.utterance_id = "new-after-recovery".into();
         brain.accept(utterance, &mut jobs, &mut ambient_rooms, &distill_tx, false);
-        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs.tasks.len(), 1);
         assert!(
             !active.lease.cancel.is_cancelled(),
             "pending speech is not yet an interruption"
         );
-        jobs.shutdown().await;
+        jobs.tasks.shutdown().await;
         Ok(())
     }
 

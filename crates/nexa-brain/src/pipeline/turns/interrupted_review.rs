@@ -168,7 +168,7 @@ async fn compare((living, gaps): Sequence, pressure: bool) -> Result<(), BrainEr
     let (distill, mut receiver) = mpsc::channel(1);
     // The current-thread runtime admits the whole burst before either
     // room runs. Closing both senders drains the actual workers in FIFO order.
-    let mut jobs = JoinSet::new();
+    let mut jobs = VoiceJobs::new(brain.config.rooms.rooms.len());
     let mut rooms = HashMap::<String, AmbientRoom>::new();
     let start = brain.now() + 1000;
     tokio::time::advance(Duration::from_secs(18)).await;
@@ -200,9 +200,9 @@ async fn compare((living, gaps): Sequence, pressure: bool) -> Result<(), BrainEr
             );
         }
     }
-    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs.tasks.len(), 2);
     drop(rooms);
-    while let Some(result) = jobs.join_next().await {
+    while let Some(result) = jobs.tasks.join_next().await {
         result?;
     }
     assert!(receiver.try_recv().is_err());
