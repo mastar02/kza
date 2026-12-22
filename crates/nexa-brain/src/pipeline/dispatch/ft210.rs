@@ -15,6 +15,7 @@ use nexa_proto::v1::{self, CommandTailState as Tail};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_stream::wrappers::ReceiverStream;
 
+mod polite;
 mod quoted;
 mod recipient;
 
@@ -114,6 +115,8 @@ impl AudioClient for Script {
 enum Context {
     Clear,
     NoGrant,
+    OnGrant,
+    MissingVerifier,
     Tie,
     Cut,
     Conflict,
@@ -196,7 +199,7 @@ async fn fresh_brain(
     core.audio.wake_threshold = 0.40;
     // Brain only checks whether an ordinary second reader is configured.
     // Feed its scripted result on the utterance, never load a model.
-    if !u.parakeet_shadow_text.is_empty() {
+    if context == Context::MissingVerifier || !u.parakeet_shadow_text.is_empty() {
         core.audio.parakeet_model = "script".into();
     }
     let mut config = LoadedBundle {
@@ -208,10 +211,15 @@ async fn fresh_brain(
         ha_controls: Default::default(),
     };
     if context != Context::NoGrant {
+        let operation = if context == Context::OnGrant {
+            "turn_on"
+        } else {
+            "turn_off"
+        };
         config
             .ha_controls
             .entities
-            .insert(ENTITY.into(), vec!["turn_off".into()]);
+            .insert(ENTITY.into(), vec![operation.into()]);
     }
     let brain = Brain::open(
         config,
