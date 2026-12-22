@@ -327,7 +327,7 @@ async def test_complete_late_model_only_serves_future_requests(lane, clock):
 @pytest.mark.parametrize("stage", ["prepare", "compare"])
 @pytest.mark.parametrize("action", ["cancel", "revoke", "close"])
 async def test_cancellation_and_revocation_clear_all_pending_outputs_and_drain(lane, stage, action, caplog):
-    caplog.set_level("WARNING")
+    caplog.set_level("DEBUG", logger="nexa_ml")
     worker, events = lane
     loop = asyncio.get_running_loop()
     entered, release = asyncio.Event(), threading.Event()
@@ -367,7 +367,7 @@ async def test_cancellation_and_revocation_clear_all_pending_outputs_and_drain(l
     assert q.status == ("closing" if action == "close" else "cancelled")
     assert q.result is q.rates is q.literal is q.spanish_pair is None
     assert stops == [True] and not worker._permit.locked() and worker._spanish is None
-    assert not caplog.records
+    native.check_drain_log(caplog)
     assert events.order.count("decode") == 1
 
 

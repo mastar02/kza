@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -113,6 +113,7 @@ class _Operation:
 class _Preparation:
     """Independent load limits and retry windows for the two optional bundles."""
 
+    reader: Literal["literal", "spanish"]
     limit: float
     retry_at: float = 0.0
 
@@ -171,8 +172,8 @@ class ReviewWhisper:
         self._voice = voice
         self._literal = literal
         self._spanish = spanish
-        self._literal_load = _Preparation(_PREPARE_MAX_S)
-        self._spanish_load = _Preparation(_SPANISH_PREPARE_MAX_S)
+        self._literal_load = _Preparation("literal", _PREPARE_MAX_S)
+        self._spanish_load = _Preparation("spanish", _SPANISH_PREPARE_MAX_S)
         self._executor: ThreadPoolExecutor | None = None
         self._model: Any = None
         self._permit = threading.Lock()
@@ -288,9 +289,8 @@ class ReviewWhisper:
             if not probe.ready:
                 budget.retry_at = time.monotonic() + _ASSET_RETRY_S
             reason = "late" if time.monotonic() >= deadline else "unavailable"
-            reader = "literal" if budget is self._literal_load else "spanish"
             logger.warning(
-                "Private review auxiliary model preparation failed reason=%s reader=%s", reason, reader
+                "Private review auxiliary model preparation failed reason=%s reader=%s", reason, budget.reader
             )
         return False
 

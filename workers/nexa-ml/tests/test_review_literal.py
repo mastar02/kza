@@ -46,8 +46,7 @@ def _check_log(caplog, reason):
     if reason is not None:
         message = f"Private review auxiliary model preparation failed reason={reason} reader=literal"
         expected.append(("nexa_ml.review", logging.WARNING, message))
-    assert caplog.record_tuples == expected
-    assert not any(r.exc_info or r.stack_info for r in caplog.records)
+    replay.check_drain_log(caplog, *expected)
     assert "synthetic-sensitive" not in caplog.text
 
 
@@ -73,7 +72,7 @@ async def test_corrupt_resource_has_bounded_retries_and_closed_diagnostic(
             assert q.rates == replay.RATES and v.text == "review hola mundo"
             assert (q.literal is not None) == (gap == 1) == probe.ready
             assert len(calls) == 1 + int(gap == 1)
-        _check_log(caplog, "unavailable")
+    _check_log(caplog, "unavailable")
 
 
 def test_only_explicit_preparation_can_create_an_engine(ort):
@@ -185,13 +184,13 @@ async def test_setup_or_rate_failure_preserves_required_reads(phase, ort, fakes,
             assert probe.ready
             await replay.transcribe(worker, fixture.signal(), q)
             assert q.literal and len(ort.loads) == 1 and len(ort.calls) == 1
-        reason = "late" if phase == "late" else "unavailable"
-        _check_log(caplog, None if phase == "rejected_rate" else reason)
+    reason = "late" if phase == "late" else "unavailable"
+    _check_log(caplog, None if phase == "rejected_rate" else reason)
 
 
 @pytest.mark.parametrize("phase", ["cancel", "revoke", "close"])
 async def test_cancelled_setup_only_holds_model_and_closed_lane(phase, ort, fakes, monkeypatch, caplog):
-    caplog.set_level(logging.WARNING)
+    caplog.set_level(logging.DEBUG, logger="nexa_ml")
     entered = asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
@@ -229,4 +228,4 @@ async def test_cancelled_setup_only_holds_model_and_closed_lane(phase, ort, fake
     assert checks == [True] and not fakes.review.models[0].calls and not ort.calls
     assert not worker._permit.locked()
     assert q.result is q.rates is q.literal is None
-    assert not caplog.records
+    replay.check_drain_log(caplog)
