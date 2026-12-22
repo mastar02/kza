@@ -298,3 +298,44 @@ async fn a_contended_empty_reader_slot_skips_only_that_soft_window() {
     input.frames(725, false, prior(0));
     input.report(1500, [0; 3], [0; 3], [2, 1, 1]);
 }
+
+#[tokio::test]
+async fn a_fresh_soft_vote_requires_the_meter_at_commit_even_after_a_valid_read() {
+    for busy in [false, true] {
+        let mut input = InputFrames::new();
+        let _grant = input.open(7);
+        input.frames(32, false, prior(0));
+        let bound = prior(0);
+        input.feed(25, Some(2), bound);
+        let first = input.gate().await;
+        // Hold the real meter only while the first (negative) vote returns.
+        // The slot was available and both checks of the permit succeed.
+        let (entered, ready) = oneshot::channel();
+        let (unlock, release) = sync::channel();
+        let mut reader = input.source.hold_test_coverage(entered, release);
+        let before = timeout(Duration::from_secs(2), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.soft_voice.unwrap().opportunities, 1);
+        if !busy {
+            unlock.send(()).unwrap();
+            (&mut reader).await.unwrap();
+        }
+        assert!(first.step(Some(false)).await);
+        input.joined().await;
+        if busy {
+            assert!(!reader.is_finished());
+            unlock.send(()).unwrap();
+            reader.await.unwrap();
+        }
+        assert!(bound.at.elapsed() < Duration::from_millis(500));
+        for i in 1..17 {
+            input.feed(25, Some(2), prior(0));
+            assert!(input.gate().await.step(Some(i % 2 == 1)).await);
+            input.joined().await;
+        }
+        input.frames(750 - 17 * 25, false, prior(0));
+        input.report(750, [0; 3], [0; 3], [17, 17 - u64::from(busy), 8]);
+    }
+}
