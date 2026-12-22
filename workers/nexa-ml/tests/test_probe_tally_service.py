@@ -15,6 +15,7 @@ config, ort, clock = lab.config, lab.ort, native.clock
 _SERVER = "nexa_ml.server"
 _STANDARD = vars(logging.LogRecord("", 0, "", 0, "", (), None)).keys() | {"message", "asctime"}
 _CANARY = "private-synthetic-canary"
+_SINK_CANARY = "synthetic-private"
 _TALLY_FORMAT = "ml_review_probes reader=%s n=32 skipped=%d late=%d unavailable=%d rejected=%d measured=%d"
 _LITERAL = "ml_review_probes reader=literal n=32 skipped=0 late=0 unavailable=0 rejected=0 measured=32"
 _SPANISH = "ml_review_probes reader=spanish n=32 skipped=0 late=0 unavailable=0 rejected=0 measured=32"
@@ -44,7 +45,11 @@ def _check_rpc(record):
 
 def reports(caplog):
     messages = []
+    markers = (_CANARY, _SINK_CANARY, "review hola", lab.ROOT, "Nexa,", "apagá la luz")
     for record in caplog.records:
+        # Formatting can omit args and structured fields even on the root logger.
+        raw = repr(vars(record))
+        assert not any(marker in raw for marker in markers)
         if record.name != "nexa_ml" and not record.name.startswith("nexa_ml."):
             continue
         assert record.name == _SERVER and record.levelno == logging.INFO
@@ -59,13 +64,13 @@ def reports(caplog):
         assert type(reader) is str and reader in ("literal", "spanish")
         assert all(type(n) is int and n >= 0 for n in counts) and sum(counts) == 32
         messages.append(record.getMessage())
-    for value in (_CANARY, "review hola", lab.ROOT, "Nexa,", "apagá la luz"):
-        assert value not in caplog.text
+    assert not any(marker in caplog.text for marker in markers)
     return messages
 
 
 @pytest.fixture
 def rpc(harness, ort, caplog):
+    caplog.set_level(logging.DEBUG)
     caplog.set_level(logging.DEBUG, logger="nexa_ml")
 
     async def call(request, *, timeout=18, status="ok"):
@@ -91,6 +96,8 @@ def send(rpc, clock, monkeypatch):
             raise RuntimeError(_CANARY)
         if fault == "literal_late":
             clock.now += 1
+        if fault == "replay_late":
+            clock.now += 2  # Exhaust the replay deadline before Spanish can start.
         return literal_probe.LiteralReading(len(samples), 1, 0 if fault == "invalid" else 3)
 
     def decode(samples, lead, stop):
@@ -165,28 +172,80 @@ async def test_reader_batches_advance_independently_and_restart_at_zero(
     ]
 
 
+async def test_original_rpc_controls_projection_and_counts_even_with_valid_unsolicited_payloads(
+    send, rpc, harness, monkeypatch, caplog
+):
+    for _ in range(30):
+        await send()
+    lane = harness.runtime.review
+    transcribe = lane.transcribe
+    options, payload = [], []
+
+    async def unsolicited(*args, replay, **kwargs):
+        result = await transcribe(*args, replay=replay, **kwargs)
+        assert replay.include_rates and not replay.include_voice
+        options.append((replay.include_literal, replay.spanish_pair_recipe))
+        if replay.spanish_pair_recipe == 1:
+            # Keep only validated auxiliary values from the same synthetic input.
+            assert replay.literal is not None and replay.spanish_pair is not None
+            payload.append((replay.literal, replay.spanish_pair))
+        else:
+            assert replay.spanish_pair is None
+            assert (replay.literal is not None) is replay.include_literal
+            replay.include_literal = True
+            replay.spanish_pair_recipe = 1
+            replay.literal, replay.spanish_pair = payload[0]
+            replay.literal_stage = replay.spanish_stage = review.ProbeStage.FINISHED
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lane, "transcribe", unsolicited)
+        complete = (await rpc(lab.request())).wake_replay
+        assert all(complete.HasField(field) for field in ("rates", "literal_probe", "spanish_pair"))
+        rates_request = lab.request(enabled=False)
+        rates_request.include_literal_probe = False
+        rates = (await rpc(rates_request)).wake_replay
+        assert reports(caplog) == []  # 31 valid observations for each reader.
+        literal = (await rpc(lab.request(enabled=False))).wake_replay
+        assert options == [(True, 1), (False, 0), (True, 0)]
+        complete.ClearField("spanish_pair")
+        assert literal == complete
+        complete.ClearField("literal_probe")
+        assert rates == complete
+        assert reports(caplog) == [_LITERAL]
+    await send()
+    assert reports(caplog) == [_LITERAL, _SPANISH]
+
+
 async def test_lane_causes_and_returned_but_rejected_pair_cross_the_service_boundary(
     send, monkeypatch, caplog
 ):
     # Distinct totals per cause and reader make swapped counters observable.
     await send(timeout=3, literal=False, spanish=False)
+    for _ in range(6):
+        await send()
     for _ in range(2):
         await send(issue="literal_late", literal=False)
-    for _ in range(3):
+    await send(issue="replay_late", literal=False, spanish=False)
+    for _ in range(4):
         await send(issue="spanish_late", spanish=False)
-    for _ in range(25):
-        await send()
-    assert reports(caplog) == []
+    for _ in range(5):
+        await send(issue="literal_error", literal=False)
+    for _ in range(6):
+        await send(issue="spanish_error", spanish=False)
     compare = review_spanish.SpanishReader.compare
 
     def wrong_length(reader, pcm, *, stop):
         return replace(compare(reader, pcm, stop=stop), samples=len(pcm) + 1)
 
     monkeypatch.setattr(review_spanish.SpanishReader, "compare", wrong_length)
+    for _ in range(6):
+        await send(spanish=False)
+    assert reports(caplog) == []
     await send(spanish=False)
     assert sorted(reports(caplog)) == [
-        "ml_review_probes reader=literal n=32 skipped=1 late=2 unavailable=0 rejected=0 measured=29",
-        "ml_review_probes reader=spanish n=32 skipped=1 late=3 unavailable=0 rejected=1 measured=27",
+        "ml_review_probes reader=literal n=32 skipped=1 late=3 unavailable=5 rejected=0 measured=23",
+        "ml_review_probes reader=spanish n=32 skipped=2 late=4 unavailable=6 rejected=7 measured=13",
     ]
 
 
@@ -204,23 +263,29 @@ async def test_no_credit_to_either_sibling_before_final_wire_and_grant_checks(
     withdrawals = []
 
     def withdraw(response, replay, *args, **kwargs):
+        grant = replay.revoked
+        assert grant is not None and not grant.is_set()
         write(response, replay, *args, **kwargs)
+        assert replay.revoked is grant and not grant.is_set()
         assert response.wake_replay.HasField("literal_probe")
         assert response.wake_replay.HasField("spanish_pair")
-        withdrawals.append(replace_grant)
-        if replace_grant:
-            replay.revoked = threading.Event()
+        withdrawals.append(action)
+        if action == "replace":
+            replay.revoked = threading.Event()  # Unset, but not the RPC's original event.
+        elif action == "remove":
+            replay.revoked = None
         else:
-            replay.revoked.set()
+            grant.set()
 
     with monkeypatch.context() as patch:
         patch.setattr(server, "_write_replay", withdraw)
-        for replace_grant in (False, True):
+        for action in ("revoke", "replace", "remove"):
             result = await rpc(lab.request(), status="cancelled")
-            assert withdrawals[-1] is replace_grant
-            assert not result.HasField("wake_replay")
+            assert withdrawals[-1] == action
+            # Withdrawal after writing suppresses the private projection only.
+            assert result.text == "review hola mundo" and not result.HasField("wake_replay")
             assert reports(caplog) == []
-    assert withdrawals == [False, True]
+    assert withdrawals == ["revoke", "replace", "remove"]
 
     # A replay can remain valid without the optional rates. Even a completed
     # pair in the worker cannot count without those fields in the final result.
@@ -250,6 +315,33 @@ async def test_no_credit_to_either_sibling_before_final_wire_and_grant_checks(
 
     await send()
     assert sorted(reports(caplog)) == [_LITERAL, _SPANISH]
+
+
+@pytest.mark.parametrize("logger", [None, "synthetic.backend"])
+def test_reports_reject_a_sink_diagnostic_even_outside_the_worker(caplog, logger):
+    caplog.set_level(logging.DEBUG)
+    assert reports(caplog) == []
+    logging.getLogger(logger).debug("sink=%s", "synthetic-private")
+    with pytest.raises(AssertionError):
+        reports(caplog)
+
+
+@pytest.mark.parametrize("logger", [None, "synthetic.backend"])
+@pytest.mark.parametrize("hidden", ["args", "extra"])
+@pytest.mark.parametrize("canary", [_SINK_CANARY, _CANARY])
+def test_reports_reject_unrendered_canary_outside_the_worker(caplog, logger, hidden, canary):
+    caplog.set_level(logging.DEBUG)
+    backend = logging.getLogger(logger)
+    for value in ("ordinary", canary):
+        args = {"state": "fallback", "unused": value if hidden == "args" else "ok"}
+        extra = {"context": {"detail": value if hidden == "extra" else "ok"}}
+        backend.debug("sink=%(state)s", args, extra=extra)
+        assert caplog.records[-1].getMessage() == "sink=fallback"
+        if value == "ordinary":
+            assert reports(caplog) == []
+    assert canary not in caplog.text
+    with pytest.raises(AssertionError):
+        reports(caplog)
 
 
 @pytest.mark.parametrize(
@@ -288,7 +380,7 @@ def test_unrendered_payload_is_rejected_even_if_the_public_line_does_not_change(
 
 
 async def test_failed_literal_emission_keeps_the_spanish_batch_and_resets_both_windows(
-    send, caplog, monkeypatch
+    send, caplog, monkeypatch, capsys
 ):
     for _ in range(31):
         await send()
@@ -299,13 +391,14 @@ async def test_failed_literal_emission_keeps_the_spanish_batch_and_resets_both_w
     def sink(message, *args, **kwargs):
         attempted.append((message, args, kwargs))
         if args[0] == "literal":
-            raise OSError(_CANARY)
+            raise OSError(_SINK_CANARY)
         info(message, *args, **kwargs)
 
     # Simulate a propagating sink failure at the same RPC that closes both batches.
     with monkeypatch.context() as patch:
         patch.setattr(server.logger, "info", sink)
         await send(issue="literal_error", literal=False)
+    assert capsys.readouterr() == ("", "")
     assert attempted == [
         (_TALLY_FORMAT, ("literal", 0, 0, 1, 0, 31), {}),
         (_TALLY_FORMAT, ("spanish", 0, 0, 0, 0, 32), {}),
