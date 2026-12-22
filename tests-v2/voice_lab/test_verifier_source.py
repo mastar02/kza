@@ -184,3 +184,57 @@ def test_records_are_parsed_only_after_seal_and_order_check(tmp_path, monkeypatc
     )
     with pytest.raises(Invalid, match="wt453_seals"):
         source._reports(tmp_path)
+
+
+@pytest.mark.parametrize("kind", [True, 2])
+def test_six_matching_entries_still_require_a_command_kind(sample, kind):
+    cases, columns = sample
+    for engine, order in itertools.product(source.ENGINES, source.ORDERS):
+        columns["reference", engine, order]["a"]["clip"]["entry"]["kind"] = kind
+    with pytest.raises(Invalid):
+        source._positions(cases, columns)
+
+
+def test_verify_checks_folder_before_opening_even_a_private_file(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    folder = root / source.OUT
+    body = source.encode(dict(synthetic=True))
+    monkeypatch.setattr(source, "build", lambda *_: body)
+    pin = source.run(root, root, root)
+    assert pin == source.sha(body)
+    assert source.run(root, root, root, pin) == pin
+
+    # Only the folder changed. Check the order of access, not just whether
+    # a final post-read permission check eventually rejects the result.
+    folder.chmod(0o755)
+    reads = []
+    original = source.stage.locked
+
+    def opened(path, *args, **kwargs):
+        reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(source.stage, "locked", opened)
+    with pytest.raises(Invalid):
+        source.run(root, root, root, pin)
+    assert folder / source.FILE not in reads
+
+
+def test_two_replies_for_one_guide_do_not_cover_both_categories(
+    reports, tmp_path, monkeypatch
+):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    cases = {k: dict(expected="ask_climate", reply=k) for k in ("one", "two")}
+    monkeypatch.setattr(source, "_driver", lambda: {})
+    monkeypatch.setattr(source, "_reports", lambda _: reports)
+    monkeypatch.setattr(source.wt.inputs, "bank", lambda _: cases)
+    monkeypatch.setattr(source.wt.prompt, "oracle", lambda c: dict(reply=c["reply"]))
+    monkeypatch.setattr(
+        source,
+        "_column",
+        lambda *_: pytest.fail("incomplete guide set reached column replay"),
+    )
+    with pytest.raises(Invalid, match="wt453_guides"):
+        source.build(root, root, root)
