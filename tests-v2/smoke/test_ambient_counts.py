@@ -474,3 +474,32 @@ def test_rust_duration_millis_extremes():
     for bad in (-1, "-1", last + 1, str(last + 1), True, 0.0, "01", "+1", "1.0", "１"):
         with pytest.raises(ValueError, match="^invalid$"):
             scan(event(latency_ms=bad))
+
+
+def test_no_candidates_can_be_handled_without_masking_malformed_data():
+    with pytest.raises(ac.NoCandidates):
+        scan()
+    with pytest.raises(ValueError) as rejected:
+        scan(b"Ambient segment")
+    assert type(rejected.value) is ValueError
+
+
+def test_sgr_must_never_repair_a_field_or_a_damaged_marker():
+    json_event = json.dumps(event(1, room="hall")).encode()
+    console = (
+        f"INFO nexa_audiod::runtime: Ambient segment room_id=hall utterance_id={UUID(int=1, version=4)} "
+        'duration_ms=4000 latency_ms=0 capped=false status="published"'
+    ).encode()
+    for good in json_event, console:
+        assert scan(good)["global"]["published"] == 1
+        for part in b"hall", b"published", b"Ambient", b"4000":
+            bad = good.replace(part, part[:2] + b"\x1b[0m" + part[2:])
+            assert bad != good
+            with pytest.raises(ValueError, match="^invalid$"):
+                scan(event(2), bad)
+    for bad in (
+        b"\x1b[0m" + json_event,
+        console.replace(b'"published"', b"published"),
+    ):
+        with pytest.raises(ValueError, match="^invalid$"):
+            scan(event(2), bad)

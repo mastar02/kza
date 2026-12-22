@@ -28,6 +28,7 @@ use crate::{
 
 const AMBIENT_CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 const AMBIENT_ROOM_QUEUE_CAPACITY: usize = 32;
+const FILTERED_NOISE: &str = "filtered_noise";
 const AMBIENT_OBSERVATION_BUDGET: Duration = Duration::from_secs(15);
 const DISTILL_QUEUE_CAPACITY: usize = 32;
 const AMBIENT_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
@@ -546,7 +547,7 @@ impl Brain {
                                 code = ?tonic::Code::DeadlineExceeded, "Ambient observation"),
                             Ok(status) => tracing::info!(
                                 %room_id, %utterance_id, queue_ms, latency_ms, status,
-                                noise_reason = rejection.filter(|_| status == "filtered_noise").map(NoiseReason::label),
+                                noise_reason = rejection.filter(|_| status == FILTERED_NOISE).map(NoiseReason::label),
                                 "Ambient observation"),
                             Err(error) => tracing::warn!(%room_id, %utterance_id, queue_ms, latency_ms,
                                 status = "failed_closed", code = ?error.code(), "Ambient observation"),
@@ -878,7 +879,7 @@ impl Brain {
                     // Only the closed cause reaches the existing observation.
                     // No fallback transcription, extra retention or session.
                     *rejection = Some(reason);
-                    return Ok("filtered_noise");
+                    return Ok(FILTERED_NOISE);
                 }
                 SourceKind::MediaTv { .. } => return Ok("filtered_media_tv"),
                 SourceKind::Live => {}
@@ -908,7 +909,7 @@ impl Brain {
         match source {
             // The diagnostic cause requires the private review consent above.
             // Keep the legacy event at its original granularity.
-            SourceKind::Noise(_) => return Ok("filtered_noise"),
+            SourceKind::Noise(_) => return Ok(FILTERED_NOISE),
             SourceKind::MediaTv {
                 confirmed_by_ha: true,
             } => return Ok("filtered_media_tv"),
