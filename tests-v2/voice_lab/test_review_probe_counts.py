@@ -52,7 +52,6 @@ def test_closed_batches_count_unequal_readers_and_keep_setup_separate():
     }
     for ordered in (rows, reversed(rows)):
         assert _read(b"".join(ordered)) == expected
-    assert _read(b"") == {"literal": _ZERO, "spanish": _ZERO}
     assert _read(_PREP) == {"literal": dict(_ZERO, prepare_late=1), "spanish": _ZERO}
 
 
@@ -134,3 +133,73 @@ def test_stream_failure_has_no_partial_output_or_chained_message(failure, capsys
     assert stream.calls == 2
     assert error.value.__context__ is None and error.value.__cause__ is None
     assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("failure", [None, OSError, RuntimeError])
+def test_failed_scan_does_not_keep_the_partial_scan_in_its_exception(failure):
+    class Broken:
+        calls = 0
+
+        def readline(self, size):
+            self.calls += 1
+            if self.calls == 1:
+                return _LITERAL
+            if failure:
+                raise failure("bad sample")
+            return b"bad sample\n"
+
+    error_type = RuntimeError if failure is RuntimeError else ValueError
+    with pytest.raises(error_type) as captured:
+        counts.summarize(Broken())
+    exc = captured.value
+    assert str(exc) == ("probe_reader" if failure is RuntimeError else "probe_counts")
+    assert exc.__cause__ is None and exc.__context__ is None
+    trace = exc.__traceback__.tb_next
+    assert trace is not None and trace.tb_next is None
+    assert trace.tb_frame.f_code is counts.summarize.__code__
+    assert not {"line", "totals", "stream"}.intersection(trace.tb_frame.f_locals)
+
+
+def test_both_setup_outcomes_are_independent():
+    warning = _PREP.replace(b"late", b"unavailable")
+    both = warning + _PREP.replace(b"literal", b"spanish")
+    assert _read(both) == {
+        "literal": dict(_ZERO, prepare_unavailable=1),
+        "spanish": dict(_ZERO, prepare_late=1),
+    }
+
+
+def test_empty_input_is_not_evidence_of_zero_events():
+    with pytest.raises(ValueError, match="^probe_counts$"):
+        _read(b"")
+
+
+def test_batch_matches_real_service_emitter_with_synthetic_stages(caplog):
+    import logging
+    from collections import Counter
+
+    from nexa_ml import server
+
+    stage = server.ProbeStage
+    with caplog.at_level(logging.INFO, logger="nexa_ml.server"):
+        left, right = Counter(), Counter()
+        for index in range(32):
+            server._ProbeTally._add(left, "literal", stage.FINISHED, True)
+            outcome = (
+                stage.SKIPPED
+                if index < 20
+                else stage.LATE
+                if index == 20
+                else stage.UNAVAILABLE
+                if index < 24
+                else stage.FINISHED
+            )
+            server._ProbeTally._add(right, "spanish", outcome, index >= 26)
+    formatter = logging.Formatter("%(levelname)s %(name)s: %(message)s")
+    data = b"".join(
+        (formatter.format(r) + "\n").encode("ascii")
+        for r in caplog.records
+        if r.name == "nexa_ml.server"
+    )
+    assert not left and not right and data == _LITERAL + _SPANISH
+    assert _read(data)["spanish"]["rejected"] == 2

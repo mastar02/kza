@@ -43,20 +43,31 @@ def _add(totals, line):
         raise ValueError
 
 
-def summarize(stream):
-    """Return only fixed counters, or reject the whole input without a payload."""
+def _scan(stream):
     totals = {name: dict.fromkeys(_FIELDS, 0) for name in _READERS}
+    for index in range(_MAX_LINES + 1):
+        line = stream.readline(_LIMIT + 1)
+        if type(line) is not bytes or len(line) > _LIMIT:
+            break
+        if not line and index:
+            return totals
+        if not line or index == _MAX_LINES:
+            break
+        _add(totals, line)
+    raise ValueError
+
+
+def summarize(stream):
+    """Require at least one complete event. Suppress payloads on failure."""
     try:
-        for index in range(_MAX_LINES + 1):
-            line = stream.readline(_LIMIT + 1)
-            if type(line) is not bytes or len(line) > _LIMIT:
-                break
-            if not line:
-                return totals
-            if index == _MAX_LINES:
-                break
-            _add(totals, line)
+        return _scan(stream)
+    except (ValueError, OSError, EOFError):
+        unexpected = False
     except Exception:
-        # Do not propagate stream errors or any valid prefix of a failed scan.
-        pass
+        # Distinguish an internal error without exposing the input or chaining
+        # a stream exception. Raise outside the scope holding the partial tally.
+        unexpected = True
+    del stream
+    if unexpected:
+        raise RuntimeError("probe_reader")
     raise ValueError("probe_counts")
