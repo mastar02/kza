@@ -4,6 +4,8 @@ use super::*;
 
 #[path = "ft507/af509.rs"]
 mod af509;
+#[path = "ft507/af513.rs"]
+mod af513;
 
 const DESK: usize = 2;
 const FIRST: &str = "denied";
