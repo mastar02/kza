@@ -1,4 +1,4 @@
-"""WT136-P. Compare sealed synthetic LP134 series with the PJ87 scorer.
+"""WT136-P. Compare sealed synthetic series from the same build with PJ87.
 
 Use ROOT LABEL and the two complete lists of label=pin acquisitions. The
 original FJ2 service may appear on the left only. A change of engine keeps
@@ -30,6 +30,9 @@ import prompt_reference as prompt
 LP134 = "609683445f465518d669a9d0d10b3ac6b3207590"
 NATIVE = "b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd"
 PLAN = "7ae29926438a4da7859e76255a6ea923a5ea102d88651a237da9601757bc8cfa"
+PJ68 = "8733d94b10ed843a4ac43f19be375b5f7f79bd44"
+PJ68_BINARY = "afe6b9f2a79340251f8d2da9dbdeb855d4c2c825630d6aa4479c844218ba526d"
+PJ68_PLAN = "f736e4b7385f92bbfc7901fe33e1c9e88902e65efec52c7507e3474fe3fe78e0"
 ENGINES = ("base", "wla1", "wla2")
 SCHEMA = "nexa-synthetic-wt136-pair-v1"
 
@@ -59,7 +62,13 @@ def _snapshot(root, paths, wt, binary):
     )
     code = reader._code()
     require(code.get(driver.name) == exp.digest(driver), "wt136_source")
-    target = inputs.target(wt, binary, LP134, NATIVE)
+    target, plan = reader._target(wt, binary)
+    require(
+        (target["git"], target["sha256"], plan)
+        in ((LP134, NATIVE, PLAN), (PJ68, PJ68_BINARY, PJ68_PLAN))
+        and pj._registry().get(target["git"]) == target["sha256"],
+        "wt190_source",
+    )
     stamps = [run._stamp(root, path) for path, _ in paths]
     for path, pin in paths:
         storage.locked(path / "index.json", pin)
@@ -74,10 +83,10 @@ def _snapshot(root, paths, wt, binary):
             adapted_pair_sha256=exp.digest(me),
             matrix=inputs.MATRIX,
             assets=inputs.ASSETS,
-            plan=PLAN,
+            plan=plan,
         ),
         sha(encode(code)),
-        exp.stamps(dict(binary=binary, evaluator=me, reader=driver)),
+        reader._stamps(plan, binary=binary, evaluator=me, reader=driver),
         stamps,
     )
 
@@ -177,11 +186,11 @@ def _adapted(root, cases, paths, wt, binary, engine, options, source, target):
     )
 
 
-def _original(root, cases, paths, options):
+def _original(root, cases, paths, options, target):
     meta, bits, readings = pj._candidate(root, cases, paths)
     require(
-        meta["binary"] == LP134
-        and meta["sha256"] == NATIVE
+        meta["binary"] == target["git"]
+        and meta["sha256"] == target["sha256"]
         and encode(meta["options"]) == encode(options),
         "wt136_original",
     )
@@ -200,7 +209,7 @@ def _original(root, cases, paths, options):
 
 def _match_key(side):
     # FJ2 uses its binary field only as an equality key. Extend that key
-    # locally to distinguish services sharing LP134. Keep actual pins in both reports.
+    # locally to distinguish services sharing a build. Keep both actual pins.
     return dict(side, binary=(side["binary"], side["sha256"], side["engine"]))
 
 
@@ -234,7 +243,7 @@ def build(
         options = dict(inputs.DEFAULTS, arm=arm, order=order)
         del options["batch"]
         if left == "original":
-            a, bits, first = _original(root, cases, a_paths, options)
+            a, bits, first = _original(root, cases, a_paths, options, target)
         else:
             a, bits, first = _adapted(
                 root, cases, a_paths, wt, binary, left, options, source, target
