@@ -44,6 +44,15 @@ _COUNTS = dict(
     f12=3,
 )
 _STATUS = dict(**prior.STATUS, retrospective=True, audio_read_from_house=False)
+# SHA-256 of the canonical all-zero panel from the sealed WK345 run.
+_EMPTY_PANEL = "72f89fe246419d9c2f533fe20bd0936919dac16a756052c3c3eb1787c4518860"
+_PRIMARY = _COUNTS.keys() | {
+    "new",
+    "f11",
+    "tune_controls",
+    "holdout_controls",
+    "guard_controls",
+}
 
 
 def _unchanged(commit, *paths):
@@ -152,11 +161,16 @@ def _eligible(cases, entries):
 
 def _movement(a, b, n, paired):
     if paired:
-        return (
-            type(b) is dict
-            and b.keys() == a.keys() == {"gained", "lost"}
-            and all(abs(b[k] - v) <= n for k, v in a.items())
-        )
+        if (
+            type(a) is not dict
+            or type(b) is not dict
+            or not (b.keys() == a.keys() == {"gained", "lost"})
+        ):
+            return False
+        # Each changed position moves between gained, lost or tied.
+        # A reversal may increase one and decrease the other in one move.
+        changes = [b[k] - v for k, v in a.items()]
+        return all(abs(d) <= n for d in (*changes, sum(changes)))
     return type(a) is type(b) is int and abs(a - b) <= n
 
 
@@ -175,7 +189,11 @@ def _effects(before, after, version, eligible):
         if current == reference:
             continue
         limit = eligible[label]
-        require(version == 81 and 0 < limit <= reference["closed"], "wk340_policy")
+        require(
+            version == 81
+            and 0 < limit <= min(reference["closed"], _COUNTS["clarifications"]),
+            "wk340_policy",
+        )
         for section, arms in (
             ("arms", prior.lab.ARMS),
             ("vs_base", prior.lab.ARMS[1:]),
@@ -223,15 +241,34 @@ def _shape(value, template):
     )
 
 
+def _orders(left, right, across):
+    """Can the two marginals yield this many same and opposite overlaps?"""
+    lf, lr, lb = (left[k] for k in ("forward_only", "reverse_only", "both"))
+    rf, rr, rb = (right[k] for k in ("forward_only", "reverse_only", "both"))
+    opposite, same = across["opposite_only"], across["same_order"]
+    # x is the number of forward-only (60) paired with reverse-only (81).
+    # The remaining opposite pairs must have the inverse orientation.
+    low = max(0, opposite - min(lr, rf))
+    high = min(opposite, lf, rr)
+    # After removing those pairs, all remaining matches must share a pass.
+    # The two non-trivial cuts cover all possible same-pass edges. Total
+    # demand on either side is already checked by the marginal equations.
+    high = min(high, (lf + lb + rr + rb - same) // 2)
+    low = max(low, opposite - (lr + lb + rf + rb - same) // 2)
+    return low <= high
+
+
 def _replies(groups, effects):
     wanted = {
         k
         for k in effects["60"]
-        if k in cause._GROUPS or k.startswith(("control_", "new_", "cancelled_"))
+        if k in _PRIMARY or k.startswith(("control_", "new_", "cancelled_"))
     }
     pattern = cause._panel([], dict.fromkeys(prior.lab.ARMS, {}))
     require(
         type(groups) is dict
+        and sha(encode(pattern)) == _EMPTY_PANEL
+        and set(cause._GROUPS) == _PRIMARY
         and _COUNTS.keys() <= groups.keys() == wanted
         and all(_shape(row, pattern) for row in groups.values()),
         "wk340_replies",
@@ -275,9 +312,7 @@ def _replies(groups, effects):
                     and d["only81"] + d["both"] == column["v81"][metric]["any"]
                     and d["both"] == d["same_order"] + d["opposite_only"]
                     and d["only60"] + d["both"] + d["only81"] <= n
-                    and d["opposite_only"]
-                    <= min(left["forward_only"], right["reverse_only"])
-                    + min(left["reverse_only"], right["forward_only"]),
+                    and _orders(left, right, d),
                     "wk340_across",
                 )
 

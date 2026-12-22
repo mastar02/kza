@@ -1,6 +1,7 @@
 """Synthetic contract tests for retrospective paired scoring. No models."""
 
 from copy import deepcopy
+from itertools import combinations_with_replacement, product
 import json
 from pathlib import Path
 
@@ -239,6 +240,63 @@ def test_same_order_cannot_be_described_as_disjoint(paired):
     last["across"]["attempt"].update(both=1, opposite_only=1)
     with pytest.raises(Invalid, match="wk340_across"):
         runner.run(root)
+
+
+def test_opposite_passes_alone_cannot_have_a_common_pass(paired):
+    root, signals = paired
+    last = signals["f12"]["arms"]["reference"]
+    last["v60"]["attempt"].update(any=1, forward_only=1)
+    last["v81"]["attempt"].update(any=1, reverse_only=1)
+    last["across"]["attempt"].update(both=1, same_order=1)
+    with pytest.raises(Invalid, match="wk340_across"):
+        runner.run(root)
+    assert not (root / runner.DIRECTORY).exists()
+
+
+def test_all_pairings_of_three_positions_have_exact_pass_bounds():
+    def counts(masks):
+        return {
+            "both": masks.count(3),
+            "forward_only": masks.count(1),
+            "reverse_only": masks.count(2),
+        }
+
+    possible = set()
+    for left, right in product(product(range(4), repeat=3), repeat=2):
+        common = sum(bool(a & b) for a, b in zip(left, right, strict=True))
+        both = sum(bool(a and b) for a, b in zip(left, right, strict=True))
+        possible.add((tuple(sorted(left)), tuple(sorted(right)), both, common))
+    for left, right in product(combinations_with_replacement(range(4), 3), repeat=2):
+        a, b = 3 - left.count(0), 3 - right.count(0)
+        for both in range(max(0, a + b - 3), min(a, b) + 1):
+            for common in range(both + 1):
+                across = dict(opposite_only=both - common, same_order=common)
+                assert runner._orders(counts(left), counts(right), across) == (
+                    (left, right, both, common) in possible
+                )
+
+
+@pytest.mark.parametrize(
+    "old_pair,new_pair,valid",
+    [
+        ((0, 0), (3, 3), False),
+        ((3, 3), (0, 0), False),
+        ((3, 0), (0, 3), True),
+        ((2, 2), (4, 3), True),
+    ],
+)
+def test_three_moves_cannot_create_or_remove_six_outcomes(old_pair, new_pair, valid):
+    def paired(x):
+        return dict(gained=x[0], lost=x[1])
+
+    assert runner._movement(paired(old_pair), paired(new_pair), 3, True) is valid
+
+
+def test_a_dimension_missing_in_producer_and_report_still_fails(monkeypatch):
+    monkeypatch.setattr(runner.cause, "_ACROSS", ["attempt"])
+    panels, signals = _fixture()
+    with pytest.raises(Invalid, match="wk340_replies"):
+        runner._replies(signals, {"60": panels, "81": panels})
 
 
 @pytest.mark.parametrize(
