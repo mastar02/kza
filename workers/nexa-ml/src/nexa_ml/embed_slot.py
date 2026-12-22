@@ -1,4 +1,4 @@
-"""BGE-M3 text embeddings on CPU (1024-d), run through ``asyncio.to_thread``."""
+"""BGE-M3 text embeddings on CPU (1024-d), serialised in the loop's shared pool."""
 
 import logging
 import time

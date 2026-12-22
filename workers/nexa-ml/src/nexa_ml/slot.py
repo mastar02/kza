@@ -2,7 +2,7 @@
 
 A slot owns exactly one model object. Load, inference, unload and reload all run
 on the slot's own standard ``ThreadPoolExecutor(max_workers=1)`` (or, for the CPU
-embedding slot, through ``asyncio.to_thread`` serialised by a lock), so a model is
+embedding slot, a FIFO in the loop's default executor), so a model is
 never touched by two threads. ``reload()`` drains in-flight work, unloads
 (``unload_model()``/``close()`` + ``del`` + ``gc``) and recreates the model on that
 same lane. A failed (re)load leaves the slot ``UNAVAILABLE`` until an explicit
@@ -11,12 +11,14 @@ same lane. A failed (re)load leaves the slot ``UNAVAILABLE`` until an explicit
 
 import asyncio
 import concurrent.futures
+import contextvars
 import gc
 import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
+from functools import partial
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -47,7 +49,7 @@ class ExecutorKind(Enum):
     """How a slot runs blocking model calls."""
 
     DEDICATED = "dedicated"  # ThreadPoolExecutor(max_workers=1) owned by the slot
-    TO_THREAD = "to_thread"  # asyncio.to_thread, serialised by a threading.Lock
+    TO_THREAD = "to_thread"  # Shared pool, one context per call
 
 
 @dataclass(frozen=True)
@@ -124,7 +126,7 @@ class _SlotFuture(asyncio.Future[Any]):
 
 
 class _Lane:
-    """One bounded FIFO per dedicated model, with at most one submitted drain.
+    """One bounded FIFO per model, with at most one submitted drain.
 
     A cancelled Future in ThreadPoolExecutor still leaves its work item and
     arguments queued until an earlier inference finishes. Keep the waiting
@@ -138,7 +140,7 @@ class _Lane:
         self._running = False
 
     def submit(
-        self, executor: concurrent.futures.ThreadPoolExecutor, call: Callable[[], Any]
+        self, schedule: Callable[[Callable[[], None]], object], call: Callable[[], Any]
     ) -> concurrent.futures.Future[Any]:
         job: concurrent.futures.Future[Any] = concurrent.futures.Future()
         job.add_done_callback(self._discard)
@@ -147,7 +149,7 @@ class _Lane:
             if not self._running:
                 self._running = True
                 try:
-                    executor.submit(self._drain)
+                    schedule(self._drain)
                 except BaseException:
                     self._running = False
                     del self._pending[job]
@@ -157,7 +159,10 @@ class _Lane:
     def _discard(self, job: concurrent.futures.Future[Any]) -> None:
         if job.cancelled():
             with self._lock:
-                self._pending.pop(job, None)
+                discarded = self._pending.pop(job, None)
+            # Releasing a payload may run a finalizer that submits or
+            # cancels another job. Do that outside the non-reentrant lock.
+            del discarded
 
     def _drain(self) -> None:
         while True:
@@ -188,7 +193,7 @@ class ModelSlot:
         device: Device string (``cuda:N``/``cpu``).
         loader: Zero-arg factory building the model; runs on the slot's lane.
         max_pending: Maximum queued+running jobs before ``ResourceExhaustedError``.
-        executor_kind: Dedicated single-thread executor or ``asyncio.to_thread``.
+        executor_kind: Dedicated single-thread executor or the loop's shared pool.
         unloader: Releases native resources of a model before it is dropped.
         on_change: Callback (event-loop thread) fired when capacity/state changes.
     """
@@ -218,7 +223,6 @@ class ModelSlot:
                 max_workers=1, thread_name_prefix=f"nexa-ml-{slot_id}"
             )
         self._lane = _Lane()
-        self._thread_lock = threading.Lock()
         self._model: Any = None
         self._state = SlotState.LOADING
         self._closed = False
@@ -275,23 +279,20 @@ class ModelSlot:
             except RuntimeError:  # loop already closed during shutdown
                 pass
 
-        if self._executor is not None:
-            try:
-                cf = self._lane.submit(self._executor, call)
-            except BaseException:
-                self._release()
-                raise
-            cf.add_done_callback(release_threadsafe)
-            return _SlotFuture(cf)
-
-        def serialised() -> Any:
-            with self._thread_lock:
-                return call()
-
-        task = asyncio.ensure_future(asyncio.to_thread(serialised))
-        task.add_done_callback(lambda t: (self._release(), _consume(t)))
-        # Shield: to_thread work cannot be interrupted; accounting follows the thread.
-        return asyncio.ensure_future(asyncio.shield(task))
+        try:
+            if self._executor is not None:
+                cf = self._lane.submit(self._executor.submit, call)
+            else:
+                # Share the loop's pool without occupying extra threads waiting
+                # on a per-model lock. Like to_thread, copy context per call,
+                # even if a running drain picks up another caller's job.
+                schedule = partial(loop.run_in_executor, None)
+                cf = self._lane.submit(schedule, partial(contextvars.copy_context().run, call))
+        except BaseException:
+            self._release()
+            raise
+        cf.add_done_callback(release_threadsafe)
+        return _SlotFuture(cf)
 
     def _release(self) -> None:
         self._inflight -= 1
@@ -349,6 +350,7 @@ class ModelSlot:
     # ------------------------------------------------------------ lifecycle
     def _swap(self) -> None:
         """Unload the current model and build a new one (runs on the slot lane)."""
+        self._require_open()
         old, self._model = self._model, None
         if old is not None:
             try:
@@ -356,10 +358,13 @@ class ModelSlot:
             finally:
                 del old
                 gc.collect()
-        self._model = self._loader()
-        if self._closed and self._executor is None:
-            # The CPU embedding lane has no dedicated worker to finish shutdown.
-            self._model = None
+        # close() may have arrived during a blocking unload or load.
+        self._require_open()
+        model = self._loader()
+        if self._closed:
+            self._dispose(model)
+        else:
+            self._model = model
 
     def _require_open(self) -> None:
         if self._closed:
@@ -417,6 +422,27 @@ class ModelSlot:
         self._require_open()
         await self._run_lifecycle("reload")
 
+    def _dispose(self, model: Any) -> None:
+        try:
+            self._unloader(model)
+        except Exception as exc:  # noqa: BLE001 - shutdown is best effort
+            logger.warning("Slot %s unload failed: %s", self.slot_id, type(exc).__name__)
+
+    def _drop(self) -> None:
+        # Read the final model only after all accepted work, including swaps.
+        model, self._model = self._model, None
+        if model is not None:
+            self._dispose(model)
+
+    @staticmethod
+    def _schedule_close(drain: Callable[[], None]) -> None:
+        # A synchronous owner may close an idle CPU slot after asyncio.run.
+        # Never close the shared pool or block the caller in a model callback.
+        try:
+            asyncio.get_running_loop().run_in_executor(None, drain)
+        except RuntimeError:  # no running loop, or the default pool has shut down
+            threading.Thread(target=drain, name="nexa-ml-unload", daemon=False).start()
+
     def close(self) -> None:
         """Stop accepting work and release the model (best effort, non-blocking)."""
         if self._closed:
@@ -426,22 +452,11 @@ class ModelSlot:
         if self._lifecycle_task is not None and not self._lifecycle_task.done():
             self._lifecycle_task.cancel()
         if self._executor is not None:
-
-            def drop() -> None:
-                # Resolve the live object *after* any queued swap in this lane.
-                # Capturing it on the event loop can leak the replacement or
-                # unload the old instance twice.
-                model, self._model = self._model, None
-                if model is not None:
-                    try:
-                        self._unloader(model)
-                    except Exception as exc:  # noqa: BLE001 - shutdown is best effort
-                        logger.warning("Slot %s unload failed: %s", self.slot_id, type(exc).__name__)
-
-            self._executor.submit(drop)
+            self._executor.submit(self._drop)
             self._executor.shutdown(wait=False, cancel_futures=False)
-        else:
-            self._model = None
+        elif self._inflight or self._model is not None:
+            # Join the same FIFO, never release a still-running job's model.
+            self._lane.submit(self._schedule_close, self._drop)
         if self._inflight:
             self._changed()
 

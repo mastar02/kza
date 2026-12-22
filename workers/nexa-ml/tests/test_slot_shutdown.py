@@ -93,7 +93,7 @@ async def test_close_during_loader_releases_even_the_late_model(number):
         lane.release.set()
     async with asyncio.timeout(GATE_TIMEOUT_S):
         (result,) = await asyncio.gather(task, return_exceptions=True)
-    assert result is None or isinstance(result, asyncio.CancelledError | SlotUnavailableError)
+    assert isinstance(result, asyncio.CancelledError | SlotUnavailableError)
     await lane.check_shutdown(number)
 
 
@@ -114,7 +114,7 @@ async def test_closed_slot_rejects_lifecycle_without_phantom_inflight(operation)
     await slot.load()
     slot.close()
     await lane.check_shutdown(1)
-    # A leaked reservation here would make the next reload wait forever.
+    # An already closed slot must reject both operations without reserving capacity.
     async with asyncio.timeout(GATE_TIMEOUT_S):
         for start in (getattr(slot, operation), slot.reload):
             with pytest.raises(SlotUnavailableError):
@@ -122,3 +122,62 @@ async def test_closed_slot_rejects_lifecycle_without_phantom_inflight(operation)
             assert slot.state is SlotState.UNAVAILABLE
             assert slot.inflight == 0
     await lane.check_shutdown(1)
+
+
+@pytest.mark.parametrize("when", ["after_loop", "pool_stopped"])
+def test_idle_shared_slot_closes_after_executor_shutdown(when):
+    """An owner can close after draining the pool or after leaving its loop."""
+    closed = threading.Event()
+    drops = []
+    model = object()
+
+    def unload(loaded):
+        drops.append((loaded, threading.current_thread()))
+        closed.set()
+
+    slot = ModelSlot(
+        "late",
+        "fake",
+        "cpu",
+        lambda: model,
+        executor_kind=ExecutorKind.TO_THREAD,
+        unloader=unload,
+    )
+
+    async def run():
+        await slot.load()
+        await asyncio.get_running_loop().shutdown_default_executor()
+        if when == "pool_stopped":
+            slot.close()
+
+    with asyncio.Runner(loop_factory=asyncio.new_event_loop) as runner:
+        runner.run(run())
+    slot.close()
+    assert closed.wait(GATE_TIMEOUT_S)
+    assert slot.state is SlotState.UNAVAILABLE
+    assert len(drops) == 1 and drops[0][0] is model
+    assert drops[0][1] is not threading.current_thread()
+
+
+def test_cancel_releases_captured_inputs_outside_the_lane_lock():
+    # A finalizer can release a sibling job. Detect the lock inversion without
+    # ever blocking this test on the second cancellation.
+    from nexa_ml.slot import _Lane as JobLane
+
+    lane = JobLane()
+    drains = []
+    held = []
+
+    class Pending:
+        def __call__(self):
+            raise AssertionError("cancelled work ran")
+
+    payload = Pending()
+    finalized = weakref.finalize(payload, lambda: held.append(lane._lock.locked()))
+    job = lane.submit(drains.append, payload)
+    del payload
+    assert job.cancel()
+    assert not finalized.alive and held == [False]
+    assert len(drains) == 1
+    drains[0]()
+    assert not lane._running
