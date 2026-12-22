@@ -323,7 +323,8 @@ async fn periodic_renewal_alone_releases_all_silent_peers_permits() {
 
 fn timed_attempt(r: &Review, ms: u64) {
     let mut u = turn();
-    u.utterance_id = format!("f6ac0499-e3fb-44c8-9f79-30578185{ms:04x}");
+    let suffix = u16::try_from(ms).unwrap();
+    u.utterance_id = format!("f6ac0499-e3fb-44c8-9f79-30578185{suffix:04x}");
     u.captured_at_unix_ms += ms;
     u.audio_start_bound_unix_ms += ms;
     r.attempt(&u, 12_100 + ms);
@@ -368,6 +369,51 @@ async fn silent_tickets_release_one_room_permit_at_each_deadline_while_waiting()
     }
 }
 
+async fn two_silent_tickets(r: &Review, session: &mut Session) -> [ReviewFetch; 2] {
+    use futures_util::FutureExt;
+
+    timed_attempt(r, 0);
+    let first = session.next().now_or_never().unwrap().unwrap();
+    tokio::time::advance(Duration::from_millis(80)).await;
+    timed_attempt(r, 80);
+    let second = session.next().now_or_never().unwrap().unwrap();
+    [first, second]
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_tickets_can_still_cost_an_offer_between_expiry_and_the_next_poll() {
+    use futures_util::FutureExt;
+    use tokio::time::advance;
+
+    let (_dir, r) = opened(true).await;
+    let clear = AmbientControlStatus::default();
+    let mut session = r.pair_session(0, 10_001, clear).unwrap();
+    session.renew(&clear, 11_600).unwrap();
+    let [expired, live] = two_silent_tickets(&r, &mut session).await;
+    // Keep the grant current. The next renewal is due at 2,500 ms.
+    advance(Duration::from_millis(420)).await;
+    session.renew(&clear, 12_600).unwrap();
+    advance(Duration::from_millis(1_000)).await;
+    session.renew(&clear, 13_600).unwrap();
+    // The transport selects another branch just before the first expiry.
+    advance(Duration::from_millis(499)).await;
+    assert!(session.next().now_or_never().is_none());
+    advance(Duration::from_millis(2)).await;
+    // During that branch neither next() nor renew() runs. The command
+    // is stored but its optional offer is dropped and never retried.
+    timed_attempt(&r, 2_001);
+    assert!(session.next().now_or_never().is_none());
+    assert_eq!(r.status(14_101).await.saved_requests, 3);
+    advance(Duration::from_millis(1)).await;
+    timed_attempt(&r, 2_002);
+    let replacement = session.next().now_or_never().unwrap().unwrap();
+    assert_eq!(replacement.captured_at_unix_ms, 14_002);
+    for ticket in [&live, &replacement] {
+        assert!(session.accept(pair::seal(ticket, payload()).unwrap(), &clear, 14_102));
+    }
+    assert!(!session.accept(pair::seal(&expired, payload()).unwrap(), &clear, 14_102));
+}
+
 #[tokio::test(start_paused = true)]
 async fn silent_tickets_expiring_during_cancellation_are_swept_on_resume() {
     use futures_util::FutureExt;
@@ -376,13 +422,7 @@ async fn silent_tickets_expiring_during_cancellation_are_swept_on_resume() {
     let (_dir, r) = opened(true).await;
     let clear = AmbientControlStatus::default();
     let mut session = r.pair_session(0, 10_001, clear).unwrap();
-    for ms in [0, 80] {
-        if ms > 0 {
-            advance(Duration::from_millis(ms)).await;
-        }
-        timed_attempt(&r, ms);
-        assert!(session.next().now_or_never().unwrap().is_some());
-    }
+    let _tickets = two_silent_tickets(&r, &mut session).await;
     // Drop the pending future as the transport does on another directive.
     assert!(session.next().now_or_never().is_none());
     advance(Duration::from_millis(1_919)).await;
@@ -396,9 +436,12 @@ async fn silent_tickets_expiring_during_cancellation_are_swept_on_resume() {
     let replacement = session.next().now_or_never().unwrap().unwrap();
     assert_eq!(replacement.captured_at_unix_ms, 14_000);
     let reply = pair::seal(&replacement, payload()).unwrap();
+    let before = tokio::time::Instant::now();
     let _pause = r.register_change().unwrap();
     assert!(session.cancelled.is_cancelled());
-    assert!(session.next().await.is_none());
+    // Awaiting next() could auto-advance a paused clock to a ticket timeout.
+    assert!(matches!(session.next().now_or_never(), Some(None)));
+    assert_eq!(tokio::time::Instant::now(), before);
     assert!(!session.accept(reply, &clear, 14_101));
 }
 
