@@ -485,3 +485,6 @@ async fn rejected_primary_allows_a_later_independent_secondary_after_quiet() {
 
 #[path = "continuation_path/ambient.rs"]
 mod ambient;
+
+#[path = "continuation_path/boundary.rs"]
+mod boundary;
