@@ -13,12 +13,12 @@ import raw_pairs_cross as raw
 from raw_pairs_cross import _varint as varint
 
 PINS = {
-    "validator": "d3288ff8d1bc699b2ca6773dd32a1b41f2720a615616feaef2e273aa2aa9fb3f",
-    "schema": "788aeed79e8456276b1715d6041c9002c9cf1d92277208fb41e543c276021019",
-    "reader": "480f63de48e9f160cd31235e3fd427b7944e7a604a04d8bd598e30197aa31dcc",
+    "validator": "2138fb52d2641168f2aaa152966df94fb7348d040965cea1ef720ae833af960a",
+    "schema": "68358b8b7795b54a36508841f0d1519148e167cc3a30dd5810cb5e128b3f8ac6",
+    "reader": "e425d3567d1678b4640c004de40bd3236eaf2829b13362ab25abadd5fa06f6d2",
 }
 # Outer scalar counters, then floor scalars, then fields 8..13 in wire
-# order. No optional fields are omitted except starts, absent in this mode.
+# order. Neither starts nor ambient is part of these projections.
 WIDTHS = (10, 7, 3, 3, 3, 3, 16, 3)
 SIZE = sum(WIDTHS)
 
@@ -33,9 +33,17 @@ fn main() {
         let block = CONSTRUCT;
         assert!(numbers.next().is_none());
         let projected = project_coverage(block,"hf16");
-        // Every row contains exactly the requested fields and no starts.
-        // A positive verdict must preserve the complete block.
+        // A positive verdict must preserve the complete requested block.
         if let Some(returned) = projected { assert!(returned == block); }
+        // The same row must be immune to both a malformed partition and
+        // one with all frames unknown. Neither consumes an input column.
+        let raw = project_coverage(block,"hf12");
+        for unknown in [0, block.measured_frames] {
+            let mut extra = block;
+            extra.ambient = Some(PrivateAmbientCoverage { unknown, ..Default::default() });
+            assert!(project_coverage(extra,"hf16") == projected);
+            assert!(project_coverage(extra,"hf12") == raw);
+        }
         let allowed = projected.is_some();
         out.write_all(if allowed { b"1" } else { b"0" }).unwrap();
     }
@@ -74,6 +82,8 @@ def _sources(*, voice_pairs=False, reset_pairs=False):
         if [int(t) for _, _, t in info] != list(range(1, len(info) + 1)):
             raise ValueError("tags")
         structs[name] = info
+        if name == "PrivateAmbientCoverage":
+            code += "#[derive(Default)]"
         code += "#[derive(Clone,Copy,PartialEq)] pub struct " + name + "{"
         for typ, key, _ in info:
             ty = {"uint64": "u64", "PrivateWakeStarts": "Option<()>"}.get(
@@ -85,17 +95,17 @@ def _sources(*, voice_pairs=False, reset_pairs=False):
     def build(name):
         if name == "uint64":
             return "numbers.next().unwrap()"
-        if name == "PrivateWakeStarts":
-            return "None"
         fields = []
         for typ, key, _ in structs[name]:
-            if (typ == "PrivateVoicePairs" and not (voice_pairs or reset_pairs)) or (
-                typ == "PrivateResetPairs" and not reset_pairs
+            if (
+                typ in ("PrivateWakeStarts", "PrivateAmbientCoverage")
+                or (typ == "PrivateVoicePairs" and not (voice_pairs or reset_pairs))
+                or (typ == "PrivateResetPairs" and not reset_pairs)
             ):
                 fields.append(key + ": None")
                 continue
             value = build(typ)
-            if typ not in ("uint64", "PrivateWakeStarts"):
+            if typ != "uint64":
                 value = "Some(" + value + ")"
             fields.append(key + ": " + value)
         return name + "{" + ",".join(fields) + "}"
