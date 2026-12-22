@@ -1,0 +1,263 @@
+"""WK497. Exercise the native comparison independently of recognition quality."""
+
+import json
+from pathlib import Path
+import pytest
+from experiment import Invalid
+from hybrid_run import sha
+import native_p12_pair as report
+import test_native_p12_series as fixtures
+
+series = fixtures.series
+series_native = fixtures.series_native
+
+
+def _labels(count, prefix="tag"):
+    return [f"{prefix}-{i}=" + sha(f"{prefix}{i}".encode()) for i in range(count)]
+
+
+def _private(tmp_path):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    return root
+
+
+def test_all_pages_follow_plan_and_control_never_reverses(tmp_path):
+    root = _private(tmp_path)
+    cases = dict(variant=_labels(8, "v"), reference=_labels(4, "r"))
+    planned = report._plan(root, cases)
+    assert len(planned) == 12
+    assert list(planned) == [
+        (cohort, policy, order, i)
+        for cohort, n in (("reference", 1), ("variant", 2))
+        for policy, order in fixtures.RUNS
+        for i in range(n)
+    ]
+    controls = report._plan(root, dict(control=_labels(26)))
+    assert len(controls) == 26
+    assert list(controls) == [
+        ("control", policy, "forward", i)
+        for policy in ("ordinary", "probe")
+        for i in range(13)
+    ]
+    assert list(controls.values())[-1][0] == root / "wk475-tag-25"
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "mixed",
+        "reference",
+        "empty",
+        "short",
+        "extra",
+        "alias",
+        "same_pin",
+        "same_folder",
+        "score",
+        "path",
+    ],
+)
+def test_no_selection_or_reuse_in_plan(tmp_path, issue):
+    specs = dict(reference=_labels(4, "r"), variant=_labels(8, "v"))
+    if issue == "mixed":
+        specs["control"] = _labels(26)
+    elif issue == "reference":
+        del specs["variant"]
+    elif issue == "empty":
+        specs = {}
+    elif issue == "short":
+        specs["variant"].pop()
+    elif issue == "extra":
+        specs["variant"].append(_labels(1)[0])
+    elif issue == "alias":
+        specs["variant"][-1] = specs["reference"][0]
+    elif issue == "same_pin":
+        specs["variant"][-1] = "distinct=" + specs["reference"][0].split("=")[1]
+    else:
+        label = {"same_folder": "r-0", "score": "score-r", "path": "../r"}[issue]
+        specs["variant"][-1] = label + "=" + "9" * 64
+    with pytest.raises(Invalid):
+        report._plan(_private(tmp_path), specs)
+
+
+def _panel(hits, desk, *veto):
+    return dict(
+        routes=dict(groups=dict(all=dict(recovered=hits), f02=dict(recovered=desk))),
+        blockers=list(veto),
+    )
+
+
+@pytest.mark.parametrize(
+    "a,b,f02,veto,decision",
+    [
+        (1, 4, 1, (), True),
+        (5, 0, 1, (), True),
+        (3, 1, 1, (), False),
+        (2, 7, 0, (), False),
+        (1, 5, 1, ("repeat_correction",), False),
+        (5, 10, 2, ("clock_invalid", "route_risky"), False),
+    ],
+)
+def test_two_cohorts_and_one_reference_f02_are_indispensable(a, b, f02, veto, decision):
+    result = report._decision(
+        dict(reference=_panel(a, f02), variant=_panel(b, b, *veto))
+    )
+    assert result["may_measure_controls"] is decision
+    assert result["discard"] is not decision
+    assert bool(result["blockers"]) is not decision
+    assert all("variant_" + k in result["blockers"] for k in veto)
+
+
+@pytest.mark.parametrize(
+    "blockers", [[], ["route_control_contact"], ["crop_new_control_command"]]
+)
+def test_no_second_control_campaign_or_promotion(blockers):
+    result = report._decision(dict(control=dict(blockers=blockers)))
+    assert result == dict(
+        discard=bool(blockers),
+        may_measure_controls=False,
+        blockers=["control_" + v for v in blockers],
+    )
+
+
+def _subset(s):
+    # Exercise the reference cohort directly without enabling partial reports.
+    paths = report._plan(s.root, dict(reference=s.specs, variant=_labels(8, "dummy")))
+    return {k: v for k, v in paths.items() if k[0] == "reference"}
+
+
+def test_reference_comparison_is_complete_and_cannot_stand_alone(series_native):
+    s = series_native
+    paths = _subset(s)
+    cases, fixed, _, _ = report._snapshot(s.root, paths, s.wt, s.binary)
+    panel = report._cohort(s.root, cases, fixed, s.wt, s.binary, paths, "reference")
+    assert panel["routes"]["n"] == panel["crops"]["n"] == 80
+    assert panel["routes"]["groups"]["all"]["recovered"] == 0
+    assert panel["crops"]["veto"] == {}
+    for i, (p, o) in enumerate(fixtures.RUNS):
+        summary = panel["runs"][p][o]
+        assert summary["acquisitions"][0]["pin"] == s.specs[i].split("=")[1]
+        assert summary["counts"]["total"]["waves"] == 80
+        assert summary["counts"]["total"]["conditional_asr"]["reads"] == 80
+        assert summary["performance"]["waves"] == 80
+    with pytest.raises(Invalid):
+        report.build(s.root, s.wt, s.binary, dict(reference=s.specs))
+
+
+@pytest.mark.parametrize("part", ["receipt", "call", "matrix", "index", "preflight"])
+def test_replay_rebinds_the_return_to_the_external_seal(
+    series_native, monkeypatch, part
+):
+    s = series_native
+    paths = _subset(s)
+    cases, fixed, _, _ = report._snapshot(s.root, paths, s.wt, s.binary)
+    task = next(iter(paths))
+    original = report.wk.verified
+
+    def tamper(*args):
+        bank, rows, calls, index = original(*args)
+        if part == "receipt":
+            rows[0]["end_ms"] += 1
+        if part == "call":
+            calls["load_ns"] += 1
+        if part == "matrix":
+            bank = dict(reversed(list(bank.items())))
+        if part == "index":
+            index["policy"] = "probe"
+        if part == "preflight":
+            index["preflight"] = "7" * 64
+        return bank, rows, calls, index
+
+    monkeypatch.setattr(report.wk, "verified", tamper)
+    with pytest.raises(Invalid, match="^(wk497_acquisition|wt136_receipts)$"):
+        report._batch(s.root, cases, fixed, s.wt, s.binary, task, paths[task])
+
+
+def test_scorer_source_and_order_of_external_seals_are_bound(series_native):
+    s = series_native
+    paths = _subset(s)
+    cases, fixed, head, _ = report._snapshot(s.root, paths, s.wt, s.binary)
+    assert head["scorer"][Path(report.__file__).name] == sha(
+        Path(report.__file__).read_bytes()
+    )
+    task = next(iter(paths))
+    with pytest.raises(Invalid):
+        report._batch(
+            s.root,
+            cases,
+            fixed,
+            s.wt,
+            s.binary,
+            task,
+            paths["reference", "probe", "forward", 0],
+        )
+
+
+def test_no_scores_after_a_late_evidence_change(series_native, monkeypatch):
+    s = series_native
+    paths = _subset(s)
+    monkeypatch.setattr(report, "_plan", lambda *_: paths)
+
+    def calculate(*args):
+        if args[-1] == "variant":
+            directory = next(iter(paths.values()))[0]
+            data = directory / report.wk.RECEIPTS
+            data.write_bytes(data.read_bytes() + b" ")
+        return _panel(5, 1)
+
+    monkeypatch.setattr(report, "_cohort", calculate)
+    with pytest.raises(Invalid, match="wk497_changed"):
+        report.publish(s.root, "drift", s.wt, s.binary, dict(reference=s.specs))
+    assert not (s.root / "wk475-score-drift").exists()
+
+
+def test_requests_publish_and_verify_all_twelve_acquisitions(
+    series, series_native, capsys
+):
+    s = series_native
+    variants = fixtures.add_variants(series, s)
+    args = [
+        str(s.root),
+        "full",
+        "--wt",
+        str(s.wt),
+        "--binary",
+        str(s.binary),
+        "--reference",
+        *s.specs,
+        "--variant",
+        *variants,
+    ]
+    assert report.main(args) == 0
+    path = s.root / "wk475-score-full" / report.REPORT
+    raw = path.read_bytes()
+    digest = sha(raw)
+    assert capsys.readouterr().out == digest + "\n"
+    content = json.loads(raw)
+    assert content["schema"] == report.SCHEMA
+    assert content["synthetic_only"] and not content["production_authorized_by_report"]
+    assert (
+        not content["independent_validation"]
+        and not content["physical_actions_measured"]
+    )
+    assert content["discard"] and not content["may_measure_controls"]
+    assert "fewer_than_five_recoveries" in content["blockers"]
+    for cohort, n in (("reference", 80), ("variant", 142)):
+        panel = content["cohorts"][cohort]
+        assert panel["routes"]["n"] == panel["crops"]["n"] == n
+        assert all(
+            panel["runs"][p][o]["counts"]["total"]["waves"] == n
+            for p, o in fixtures.RUNS
+        )
+    assert report.main(args + ["--verify", digest]) == 0
+    assert capsys.readouterr().out == digest + "\n"
+    for invalid in (
+        args,
+        args + ["--verify", "private-marker"],
+        args + ["--binary", "private-marker"],
+    ):
+        assert report.main(invalid) == 1
+        result = capsys.readouterr()
+        assert result.out == "" and result.err == "wk497_failure\n"
+        assert path.read_bytes() == raw
