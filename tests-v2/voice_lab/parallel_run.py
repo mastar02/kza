@@ -155,7 +155,29 @@ def _receipt(bound, replica, rows, native, cost):
     )
 
 
+def _offline():
+    from nexa_ml import offline
+
+    require(
+        sys.platform == "linux"
+        and all(
+            os.environ.get(k) == v
+            for k, v in {
+                "CUDA_VISIBLE_DEVICES": "",
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+                "OMP_NUM_THREADS": "2",
+                "OPENBLAS_NUM_THREADS": "1",
+            }.items()
+        ),
+        "rv394_env",
+    )
+    offline.enforce_offline_env()
+    offline.assert_offline_effective()
+
+
 def _measure(root, samples, replica):
+    _offline()
     from faster_whisper import WhisperModel
     import parallel_uds
 
@@ -220,6 +242,17 @@ def _contrast(first, second):
 
 
 def run(root, paths, series, replica, pins):
+    old = os.umask(0o077)
+    try:
+        _offline()
+        result = _run(root, paths, series, replica, pins)
+        _offline()
+        return result
+    finally:
+        os.umask(old)
+
+
+def _run(root, paths, series, replica, pins):
     require(
         type(series) is str
         and re.fullmatch("[a-z][a-z0-9]{0,23}", series)
@@ -249,6 +282,9 @@ def run(root, paths, series, replica, pins):
     def verify(i, pin):
         raw = store.locked(location(i), pin)
         doc = store.record(raw, "rv394_json")
+        require(
+            type(doc) is dict and doc.keys() >= {"rows", "native", "cost"}, "rv394_json"
+        )
         new = _receipt(current, i, doc["rows"], doc["native"], doc["cost"])
         require(encode(new) == raw, "rv394_verify")
         return new
@@ -283,28 +319,9 @@ def main(argv=None):
     group.add_argument("--replica", type=int, choices=(1, 2))
     group.add_argument("--compare", nargs=2)
     parser.add_argument("--verify", action="append")
-    old = os.umask(0o077)
     try:
         args = parser.parse_args(argv)
-        from nexa_ml import offline
-
-        require(
-            not (args.compare and args.verify)
-            and sys.platform == "linux"
-            and all(
-                os.environ.get(k) == v
-                for k, v in {
-                    "CUDA_VISIBLE_DEVICES": "",
-                    "HF_HUB_OFFLINE": "1",
-                    "TRANSFORMERS_OFFLINE": "1",
-                    "OMP_NUM_THREADS": "2",
-                    "OPENBLAS_NUM_THREADS": "1",
-                }.items()
-            ),
-            "rv394_env",
-        )
-        offline.enforce_offline_env()
-        offline.assert_offline_effective()
+        require(not (args.compare and args.verify), "rv394_env")
         result = run(
             args.root,
             args.paths,
@@ -312,14 +329,14 @@ def main(argv=None):
             args.replica,
             args.compare or args.verify or [],
         )
-        offline.assert_offline_effective()
         print(result)
         return 0
+    except exp.Invalid:
+        print("RV394 rejected", file=sys.stderr)
+        return 2
     except Exception:
         print("RV394 unsuccessful", file=sys.stderr)
         return 2
-    finally:
-        os.umask(old)
 
 
 if __name__ == "__main__":

@@ -84,6 +84,7 @@ def test_reject_forged_clock_or_hidden_output(mutate):
 
 
 def test_reopen_requires_exact_pin_and_canonical_body(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "_offline", lambda: None)
     root = tmp_path.resolve()
     folder = root / "rv394-synth"
     folder.mkdir(mode=0o700)
@@ -239,7 +240,8 @@ def test_no_return_after_release_or_deadline(lab, cancel):
             invoke()
     else:
         invoke()
-    assert wrapper.result("failed")["marks"] is None and c == [7]
+    status = "failed" if cancel in ("cancelled", "error") else "ok"
+    assert wrapper.result(status)["marks"] is None and c == [7]
 
 
 def test_late_clock_is_assigned_only_to_its_original_wave(lab):

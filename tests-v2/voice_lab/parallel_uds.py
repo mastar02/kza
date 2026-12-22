@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from experiment import require
+from experiment import Invalid, require
 from hybrid_run import sha
 from nexa_ml import review
 from nexa_ml._spanish_marks import marks
@@ -131,6 +131,7 @@ class _Overlap:
         self.active = None
         self.note = None
         self.windows = []
+        self.broken = False
 
     def arm(self, sample, arm):
         require(
@@ -140,6 +141,9 @@ class _Overlap:
         self.active = (sample.key, arm, sample.slot)
 
     def result(self, status):
+        # A gRPC failure could otherwise hide a mismatched signal, permission
+        # or clock and continue the run as an ordinary service interruption.
+        require(not self.broken, "rv394_contract")
         require(self.active is not None, "rv394_no_arm")
         note = self.note
         self.active = self.note = None
@@ -147,6 +151,13 @@ class _Overlap:
         return note or dict(started=False, marks=None, probe_ns=None)
 
     async def transcribe(self, audio, opts, *, timing, replay):
+        try:
+            return await self._observe(audio, opts, timing=timing, replay=replay)
+        except Invalid:
+            self.broken = True
+            raise
+
+    async def _observe(self, audio, opts, *, timing, replay):
         require(
             self.active is not None
             and self.note is None
@@ -187,7 +198,8 @@ class _Overlap:
                     and done
                     and grant is replay.revoked
                     and not grant.is_set()
-                    and replay.remaining() > 0.1
+                    and (budget := replay.remaining()) is not None
+                    and budget > 0.1
                 ):
                     self.note["marks"] = list(hit)
             require(sha(memoryview(audio).cast("B")) == key, "rv394_drift")
@@ -247,18 +259,19 @@ async def _exercise(stub, agenda, overlap):
 async def worker(root: Path, samples, replica, model):
     agenda = uds._agenda(samples, replica)
     runtime = prior._runtime(root, prior.ReviewLiteralProbe(root / "assets" / "char"))
-    runtime.review._spanish = uds.spanish.SpanishReader(
-        root / "assets" / "asr37" / "rnnte"
-    )
     real = runtime.review.transcribe
     log = sr.server.logger
     propagate = log.propagate
     quiet = logging.NullHandler()
-    log.addHandler(quiet)
-    log.propagate = False
-    meter = _Meter(model)
-    probe = Probe(meter)
+    probe = None
     try:
+        runtime.review._spanish = uds.spanish.SpanishReader(
+            root / "assets" / "asr37" / "rnnte"
+        )
+        log.addHandler(quiet)
+        log.propagate = False
+        meter = _Meter(model)
+        probe = Probe(meter)
         overlap = _Overlap(real, probe)
         runtime.review.transcribe = overlap.transcribe
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="rv394-") as directory:
@@ -283,12 +296,15 @@ async def worker(root: Path, samples, replica, model):
         runtime.review.transcribe = real
         log.removeHandler(quiet)
         log.propagate = propagate
-        probe.close()
+        if probe is not None:
+            probe.close()
         try:
             runtime.close()
         finally:
             try:
                 await runtime.review.wait_closed()
             finally:
-                probe.join()
+                if probe is not None:
+                    probe.join()
+    require(not overlap.broken, "rv394_contract")
     return rows, meter.attach(agenda, rows, overlap.windows)
