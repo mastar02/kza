@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import json
 import os
 import signal
@@ -243,6 +244,7 @@ def test_cli_seals_each_mode_and_keeps_errors_closed(rig, capsys):
     for flag, value in zip(r.cli[2::2], r.cli[3::2], strict=True):
         assert not invoke(flag, value, "--preflight")
     assert not invoke("--policy", r.other, "--preflight")
+    assert not invoke("--binary", "private-marker", "--preflight")
     pin = invoke("--preflight")
     assert pin and not invoke("--acquire", "private-marker") and not r.reads
     assert not invoke("--acquire", pin, "--acquire", pin)
@@ -250,6 +252,7 @@ def test_cli_seals_each_mode_and_keeps_errors_closed(rig, capsys):
     seal = invoke("--acquire", pin)
     assert seal and invoke("--verify", seal) == seal
     assert not invoke("--verify", seal, "--verify", seal)
+    assert not invoke("--verify", "private-marker")
     assert len(r.reads) == 1
 
 
@@ -293,8 +296,12 @@ async def test_binary_must_be_a_path_at_both_entry_points(rig):
     r = rig
     seal = await record(r)
     args = (r.wt, str(r.binary), *r.args[2:])
-    with pytest.raises(Invalid, match="^wk475_files$"):
-        await wk.acquire(r.root, r.root / "wk475-next", *args)
+    folder = r.root / "wk475-next"
+    plan = await wk.acquire(r.root, folder, *r.args)
+    for pin in (None, plan):
+        with pytest.raises(Invalid, match="^wk475_files$"):
+            await wk.acquire(r.root, folder, *args, pin=pin)
+    assert not folder.exists()
     with pytest.raises(Invalid, match="^wk475_files$"):
         wk.verified(r.root, r.folder, seal, *args)
     assert len(r.reads) == 1
@@ -333,22 +340,21 @@ async def test_pins_distinguish_valid_cohorts_and_batches_before_measurement(
 
 
 @pytest.mark.asyncio
-async def test_control_follows_the_same_sealed_forward_route(rig):
+async def test_control_follows_the_same_sealed_forward_route(rig, monkeypatch):
     r = rig
-    cases = wk.src.bank(r.root)
-    # The fixture binary returns the two original ids. Both comparison
-    # schedules are also nonempty so a missing cohort cannot cause rejection.
-    original = list(cases)
-    for case in cases.values():
-        case["cohort"] = "control"
+    # Keep the two fixture ids for controls and provide a real second schedule.
+    # Each read gets its own copy, independent of the fixture bank's lifetime.
+    original = wk.src.bank(r.root)
+    cases = {key: dict(c, cohort="control") for key, c in original.items()}
     cases.update(
-        {f"v-{i}": dict(c, cohort="variant") for i, c in enumerate(cases.values())}
+        {f"v-{i}": dict(c, cohort="variant") for i, c in enumerate(original.values())}
     )
+    monkeypatch.setattr(wk.src, "bank", lambda _: deepcopy(cases))
     r.args = (*r.args[:3], "control", "forward", 0)
     seal = await record(r)
     _, rows, _, index = wk.verified(r.root, r.folder, seal, *r.args)
     assert index["journey"]["options"] == wk._options(*r.args[2:])
-    assert [row["case"]["id"] for row in rows] == original
+    assert [row["case"]["id"] for row in rows] == list(original)
     with pytest.raises(Invalid, match="^wt136_origin$"):
         wk.verified(r.root, r.folder, seal, *r.args[:3], "variant", "forward", 0)
     assert len(r.reads) == 1
@@ -401,10 +407,30 @@ async def test_replay_rejects_corruption_even_after_resealing(
     assert len(r.reads) == 1
 
 
+def _external_pins(r, plan, patch):
+    # Simulate an independent, trusted witness with the preflight identity
+    # and synthetic measurement. It computes the expected index pin before
+    # staging, without reading the published folder or relying on stdout.
+    _, _, fixed, _ = wk._freeze(r.root, *r.args[:3], wk._options(*r.args[2:]))
+    assert sha(encode(fixed)) == plan
+    external = []
+    measure = wk.driver._measure
+
+    async def witnessed(*args, **kwargs):
+        result = await measure(*args, **kwargs)
+        assert not r.folder.exists()
+        external.append(sha(wk.driver._index(fixed, *result)))
+        return result
+
+    patch.setattr(wk.driver, "_measure", witnessed)
+    return external
+
+
 @pytest.mark.parametrize("when", ("measure", "staged", "installed", "printed"))
-def test_cli_stop_unwinds_or_leaves_only_a_recoverable_folder(
+def test_synthetic_stop_cancels_work_or_leaves_an_uncertified_folder(
     rig, when, monkeypatch, capsys
 ):
+    """Call the Python handler directly. No OS signal or service shutdown."""
     r = rig
     plan = asyncio.run(wk.acquire(r.root, r.folder, *r.args))
     previous = signal.getsignal(signal.SIGTERM)
@@ -430,20 +456,21 @@ def test_cli_stop_unwinds_or_leaves_only_a_recoverable_folder(
 
     replay = wk._replay
 
-    def staged(*args):
-        result = replay(*args)
+    def staged(*args, **kwargs):
+        result = replay(*args, **kwargs)
         assert not r.folder.exists()
         stop()
         return result
 
     install = wk.storage.ks._install
 
-    def installed(*args):
-        install(*args)
+    def installed(*args, **kwargs):
+        install(*args, **kwargs)
         assert r.folder.is_dir()
         stop()
 
     def printed(value, **kw):
+        # Simulate a stop after the full write, not a partial write or I/O error.
         print(value, **kw)
         if "file" not in kw:
             stop()
@@ -454,10 +481,12 @@ def test_cli_stop_unwinds_or_leaves_only_a_recoverable_folder(
             patch.setattr(wk.run, entry, interrupt_native)
         elif when == "staged":
             patch.setattr(wk, "_replay", staged)
-        elif when == "installed":
-            patch.setattr(wk.storage.ks, "_install", installed)
         else:
-            patch.setattr(wk, "print", printed, raising=False)
+            external = _external_pins(r, plan, patch)
+            if when == "installed":
+                patch.setattr(wk.storage.ks, "_install", installed)
+            else:
+                patch.setattr(wk, "print", printed, raising=False)
         assert wk.main(r.cli + ["--acquire", plan]) == 1
     io = capsys.readouterr()
     assert signal.getsignal(signal.SIGTERM) is previous
@@ -472,9 +501,21 @@ def test_cli_stop_unwinds_or_leaves_only_a_recoverable_folder(
         assert not io.out and not r.folder.exists()
     else:
         assert seen == [when]
-        seal = sha((r.folder / wk.INDEX).read_bytes())
+        [seal] = external
+        assert seal != plan
         assert io.out == (seal + "\n" if when == "printed" else "")
-        # Recovery is a new operation requiring the real pin and zero exit.
+        before = wk.run._stamp(r.root, r.folder)
+        wrong = ("1" if seal[0] == "0" else "0") + seal[1:]
+        for flag, pin in (("--verify", plan), ("--verify", wrong), ("--acquire", plan)):
+            assert wk.main(r.cli + [flag, pin]) == 1
+            assert capsys.readouterr() == ("", "wk475_failure\n")
+            assert wk.run._stamp(r.root, r.folder) == before
+        for pin in (plan, wrong):
+            with pytest.raises(Invalid, match="^ac7_seal$"):
+                wk.verified(r.root, r.folder, pin, *r.args)
+        with pytest.raises(Invalid, match="^wk475_new$"):
+            asyncio.run(wk.acquire(r.root, r.folder, *r.args, pin=plan))
+        # Only the separate witness supplies a trusted pin for this new operation.
         assert wk.main(r.cli + ["--verify", seal]) == 0
         assert capsys.readouterr() == (seal + "\n", "")
         assert len(r.reads) == 1

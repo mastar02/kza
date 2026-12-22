@@ -145,6 +145,11 @@ def _replay(root, folder, pin, wt, binary, policy, options):
 
 
 def verified(root, folder, pin, wt, binary, policy, arm, order, batch):
+    """Require an index digest authenticated by the caller outside the folder.
+
+    A preflight pin names the plan. Hashing an untrusted index in place cannot
+    establish provenance, and this reader cannot verify where a pin came from.
+    """
     with run._evidence():
         _location(root, folder)
         require(origin.digest(pin), "wk475_pin")
@@ -241,8 +246,8 @@ def main(argv=None):
         else:
             [plan] = a.acquire or [None]
             pin = asyncio.run(stop.run(a.root, folder, *args, pin=plan))
-        # As in WT136/307, a stop after the final rename leaves a complete
-        # folder recoverable via --verify, but cannot certify this acquisition.
+        # As in WT136/307, a stop after rename can leave a complete folder.
+        # Without a separately authenticated index pin it remains unverified.
         require(not stop.requested, "wk475_stopped")
         print(pin, flush=True)
     except (Exception, KeyboardInterrupt, asyncio.CancelledError):
