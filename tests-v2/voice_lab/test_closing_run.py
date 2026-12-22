@@ -17,6 +17,11 @@ SEAL = "d" * 64
 def _opportunity():
     return dict(
         source="5" * 40,
+        seal=SEAL,
+        plan=run.evidence.PLAN,
+        independent_validation=False,
+        synthetic_only=True,
+        physical_actions_measured=False,
         training_permitted=True,
         production_authorized_by_report=False,
         drift=0,
@@ -100,6 +105,28 @@ def test_report_reproduced_before_and_after_fit(fixed):
         with pytest.raises(Invalid):
             run.run(root, "fit", SEAL, ceiling=ceiling, **kwargs)
     assert len(called) == 2 and (root / "wk300-fit.json").read_bytes() == saved
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("drift", False),
+        ("drift", 0.0),
+        ("drift", -1),
+        ("synthetic_only", 1),
+        ("synthetic_only", False),
+        ("physical_actions_measured", True),
+        ("independent_validation", True),
+        ("seal", "3" * 64),
+        ("plan", "0" * 64),
+    ],
+)
+def test_scope_is_authenticated_before_first_output(fixed, key, value, capsys):
+    root, base, called = fixed
+    base[key] = value
+    assert run.main([str(root), "ceiling1", "--acquisition", SEAL]) == 1
+    assert capsys.readouterr() == ("", "wk300_status\n")
+    assert not called and not list(root.iterdir())
 
 
 def test_veto_is_a_report_and_never_a_fit(fixed):
@@ -195,6 +222,7 @@ def test_negatives_and_headroom_needed_in_every_unfitted_split(
     ),
 )
 def test_two_stages_and_separate_read_orders(tmp_path, monkeypatch, issue):
+    monkeypatch.setenv("VECLIB_MAXIMUM_THREADS", "1")
     model = Obj(threshold=0.3)
     sequence = ["1", "2", "3"]
     rows = {k: [_row(v, 12) for v in sequence] for k in run.PASSES}
@@ -239,7 +267,10 @@ def test_two_stages_and_separate_read_orders(tmp_path, monkeypatch, issue):
             and a == rows
         )
         assert t == 0.3
-        return {"advance": issue != "judgment"}
+        return {
+            "advance": issue != "judgment",
+            "veto": {"control_positive": 1} if issue == "judgment" else {},
+        }
 
     monkeypatch.setattr(run.bank, "verified", load)
     monkeypatch.setattr(run.wake, "fixed_inputs", lambda path, _: ({}, fresh(), ()))
@@ -261,6 +292,7 @@ def test_two_stages_and_separate_read_orders(tmp_path, monkeypatch, issue):
     detail = run._compare(tmp_path, rows)
     assert training_order == scoring_order == sequence + sequence[::-1]
     assert detail["next_synthetic_bank"] is (issue == "none")
+    assert "advance" not in detail["assessment"]
     assert detail["fit"]["closed"] == 3
     assert (detail["score_pins"]["forward"] == detail["score_pins"]["reverse"]) is (
         issue != "vectors"

@@ -334,6 +334,9 @@ def verify(root, seal):
     summaries = {order: ceiling.ceiling(items, drift) for order, items in rows.items()}
     report = dict(
         schema="nexa-wk300-ceiling-v1",
+        synthetic_only=True,
+        independent_validation=False,
+        physical_actions_measured=False,
         production_authorized_by_report=False,
         source=source["git"],
         plan=PLAN,

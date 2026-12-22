@@ -89,7 +89,11 @@ def _compare(root, rows):
                 "MKL_NUM_THREADS",
             )
         )
-        and os.environ.get("CUDA_VISIBLE_DEVICES") == "",
+        and os.environ.get("CUDA_VISIBLE_DEVICES") == ""
+        and (
+            sys.platform != "darwin" or os.environ.get("VECLIB_MAXIMUM_THREADS") == "1"
+        )
+        and PASSES == scoring.PASSES == ("forward", "reverse"),
         "wk300_environment",
     )
     reports, vectors, scores, assets = {}, {}, {}, {}
@@ -109,6 +113,9 @@ def _compare(root, rows):
             and exp.digest(root / "assets/models/vad/silero_vad.onnx") == front.hf.VAD,
             "wk300_model_changed",
         )
+        require(
+            bank.verified(root, TRAINING, PRODUCER) == samples, "wk300_training_changed"
+        )
         del samples, stream, vad
 
     require(assets["forward"] == assets["reverse"], "wk300_model_pair")
@@ -119,6 +126,15 @@ def _compare(root, rows):
     veto = _controls(common)
     if vectors["forward"] != vectors["reverse"]:
         veto.append("prefix_vectors")
+    pins = {key: sha(encode(value)) for key, value in scores.items()}
+    if pins["forward"] != pins["reverse"]:
+        veto.append("score_encoding")
+    # BA1, classifier calibration and the held voices have separate vetoes.
+    # Publish one advance decision across all three.
+    passed = performance.pop("advance")
+    require(
+        type(passed) is bool and passed == (not performance["veto"]), "wk300_assessment"
+    )
     return dict(
         bank=TRAINING,
         training_producer=PRODUCER,
@@ -128,10 +144,10 @@ def _compare(root, rows):
         numpy=np.__version__,
         fit=common,
         vectors=vectors,
-        score_pins={key: sha(encode(value)) for key, value in scores.items()},
+        score_pins=pins,
         assessment=performance,
         veto=veto,
-        next_synthetic_bank=not veto and performance["advance"],
+        next_synthetic_bank=not veto and passed,
     )
 
 
@@ -140,7 +156,17 @@ def _report(root, acquisition, ceiling):
     if ceiling is not None:
         _digest(ceiling)
     rows, opportunity = evidence.verify(root, acquisition)
-    require(opportunity["production_authorized_by_report"] is False, "wk300_status")
+    require(
+        opportunity["production_authorized_by_report"] is False
+        and opportunity["synthetic_only"] is True
+        and opportunity["physical_actions_measured"] is False
+        and opportunity["independent_validation"] is False
+        and opportunity["seal"] == acquisition
+        and opportunity["plan"] == evidence.PLAN
+        and type(opportunity["drift"]) is int
+        and opportunity["drift"] >= 0,
+        "wk300_status",
+    )
     if ceiling is None:
         return encode(opportunity)
     require(
@@ -155,8 +181,9 @@ def _report(root, acquisition, ceiling):
         "wk300_preflight",
     )
     result = _compare(root, rows)
+    again, checked = evidence.verify(root, acquisition)
     require(
-        encode(evidence.verify(root, acquisition)[1]) == encode(opportunity),
+        again == rows and encode(checked) == encode(opportunity),
         "wk300_acquisition_changed",
     )
     return encode(
@@ -204,8 +231,21 @@ def main(argv=None):
     try:
         print(run(**vars(args)))
         return 0
+    except exp.Invalid as exc:
+        allowed = {
+            "wk300_status",
+            "wk300_preflight",
+            "wk300_fit_drift",
+            "wk300_model_changed",
+            "wk300_regression",
+            "wk300_environment",
+            "wk300_acquisition_changed",
+            "wk300_training_changed",
+            "wk300_assessment",
+        }
+        print(str(exc) if str(exc) in allowed else "wk300_invalid", file=sys.stderr)
+        return 1
     except (
-        exp.Invalid,
         OSError,
         ValueError,
         TypeError,
