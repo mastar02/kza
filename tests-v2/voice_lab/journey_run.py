@@ -25,6 +25,7 @@ import profile_stage as storage
 
 OUTPUTS = ("receipts.jsonl", "asr.json", "index.json")
 CLOCK = "monotonic"
+SUBORDINATE_TEST = "journey::live_synthetic_p12"
 ROOT = Path(__file__).resolve().parent
 
 
@@ -169,8 +170,21 @@ DONE = re.compile(
 
 
 async def native(binary, runtime, env, count, *, test=src.TEST):
-    require(type(count) is int and 1 <= count <= 80, "fj_batch")
     src.wire_schema(test)
+    return await _launch(binary, runtime, env, count, test)
+
+
+async def subordinate(binary, runtime, env, count):
+    """WK475 has a distinct receipt envelope. Keep FJ1's test registry closed."""
+    return await _launch(binary, runtime, env, count, SUBORDINATE_TEST)
+
+
+async def _launch(binary, runtime, env, count, test):
+    require(type(count) is int and 1 <= count <= 80, "fj_batch")
+    require(
+        type(test) is str and test in (src.TEST, src.MARGIN_TEST, SUBORDINATE_TEST),
+        "fj_binary",
+    )
     t = time.perf_counter_ns()
     start = resource.getrusage(resource.RUSAGE_CHILDREN)
     child = await asyncio.create_subprocess_exec(
