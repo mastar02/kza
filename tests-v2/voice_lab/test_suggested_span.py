@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import json
+import unicodedata
 
 import pytest
 
@@ -75,6 +76,31 @@ def test_off_words_do_not_imply_an_initial_name_or_approval(verb, target):
     assert anonymous["dense"] and not anonymous["named_dense"]
 
 
+@pytest.mark.parametrize("form", ("NFD", "NFC"))
+def test_only_the_acute_is_removed_before_ascii_tokenization(form):
+    text = unicodedata.normalize(form, "CÁLIDA baño pingüino càlida ñluz")
+    assert span._tokens(text) == tuple("calida ban o pingu ino ca lida n luz".split())
+    start = "Nexa luz luces amarilla amarillo "
+    assert span._flags(start + "bano")["named_dense"]  # 5/6
+    assert not span._flags(start + "baño")["dense"]  # 5/7
+
+
+def test_fa1_requires_the_literal_script_but_normalizes_readings_for_hint_flags():
+    cases, data = bank()
+    key = fa._groups(cases)["off_here"][0]
+    alternate = unicodedata.normalize("NFD", OFF)
+    assert cases[key]["text"] == OFF != alternate
+    data[key] = [cube(alternate)]
+    assert "room" not in cases[key]  # FA1 defaults this optional field.
+    report = span.report(cases, data)
+    assert report["off_literal"]["raw"]["first"]["cells"]["000"]["named_off"] == 1
+    cases[key]["room"] = "escritorio"
+    assert span.report(cases, data) == report
+    cases[key]["text"] = alternate
+    with pytest.raises(ValueError, match="^hv344_inputs$"):
+        span.report(cases, data)
+
+
 def test_pairs_only_toggle_vocabulary_and_keep_compensated_changes():
     cases, data = bank()
     a, b = fa._groups(cases)["off_here"][:2]
@@ -133,11 +159,30 @@ def test_first_suppression_cannot_remove_later_exposures_or_promote_a_later_cut(
     assert result["controls"]["raw"]["first"]["cells"] == cells
 
 
-def _integers_only(x):
+def test_filter_removes_exposure_only_on_second_cut_of_one_cell():
+    cases, data = bank("guard")
+    key = fa._groups(cases)["quote"][0]
+    data[key] = [cube(SECRET), cube(HINTS)]
+    data[key][1]["001"]["avg_logprob"] = -1.3
+    out = span.report(cases, data)["quote"]
+    for name, remaining in (("raw", 1), ("filtered", 0)):
+        first = out[name]["first"]
+        cell = first["cells"]["001"]
+        assert cell["exposed"] == 0 and cell["any_exposed"] == remaining
+        assert cell["suppress"]["dense"]["any_exposed_remaining"] == remaining
+        pairs = first["pairs"]["000_001"]
+        assert pairs["exposed"] == dict(gained=0, lost=0)
+        assert pairs["any_exposed"] == dict(gained=0, lost=1 - remaining)
+        clips = out[name]["clips"]["pairs"]["000_001"]
+        assert clips["exposed"] == clips["dense"] == pairs["any_exposed"]
+
+
+def _integers_only(x, forbidden):
     if type(x) is dict:
         assert x and all(type(k) is str for k in x)
+        assert forbidden.isdisjoint(x)
         for value in x.values():
-            _integers_only(value)
+            _integers_only(value, forbidden)
     else:
         assert type(x) is int and x >= 0
 
@@ -173,6 +218,12 @@ def test_fa1_parity_no_cut_and_privacy(split, literal):
                     [pair[field]["gained"], pair[field]["lost"]]
                     for pair in result["first"]["pairs"].values()
                 ] == baseline[field]["edges"][-4:]
+            if group in fa.CONTROLS:
+                for field, effect in baseline["by_cut"].items():
+                    assert [
+                        [pair[field]["gained"], pair[field]["lost"]]
+                        for pair in result["clips"]["pairs"].values()
+                    ] == effect["edges"][-4:]
             for i, code in enumerate(fa.CELLS):
                 first = result["first"]["cells"][code]
                 clips = result["clips"]["cells"][code]
@@ -185,7 +236,22 @@ def test_fa1_parity_no_cut_and_privacy(split, literal):
                     assert (
                         clips["exposed"] == baseline["by_cut"]["exposed"]["counts"][i]
                     )
-    _integers_only(out)
+                elif group == "all":
+                    for scope, cell in (("first", first), ("clips", clips)):
+                        controls = out["controls"][view][scope]["cells"][code]
+                        assert cell["exposed"] == controls["exposed"]
+                    assert (
+                        first["any_exposed"]
+                        == out["controls"][view]["first"]["cells"][code]["any_exposed"]
+                    )
+                else:
+                    assert (
+                        first["exposed"]
+                        == first["any_exposed"]
+                        == clips["exposed"]
+                        == 0
+                    )
+    _integers_only(out, set(cases) | {c["sha256"] for c in cases.values()})
     raw = json.dumps(out, allow_nan=False, sort_keys=True, ensure_ascii=False)
     for marker in (
         HINTS,
@@ -200,7 +266,12 @@ def test_fa1_parity_no_cut_and_privacy(split, literal):
 @pytest.mark.parametrize(
     "fault",
     [
+        "cases_type",
+        "grid_type",
+        "case_key",
         "case_order",
+        "missing_script",
+        "missing_text",
         "id",
         "room",
         "order",
@@ -219,7 +290,21 @@ def test_fail_closed_even_at_last_cut_without_returning_corrupt_content(fault):
     last = cube(SECRET)
     data[key] = [cube(), last]
     row = last["111"]
-    if fault == "case_order":
+    if fault == "cases_type":
+        cases = list(cases)
+    elif fault == "grid_type":
+        data = list(data)
+    elif fault == "case_key":
+
+        class Alias(str):
+            pass
+
+        cases[Alias(key)] = cases.pop(key)
+    elif fault == "missing_script":
+        del cases[key]["text"]
+    elif fault == "missing_text":
+        del row["text"]
+    elif fault == "case_order":
         cases = dict(reversed(cases.items()))
     elif fault == "id":
         cases[key]["id"] = SECRET
@@ -241,5 +326,57 @@ def test_fail_closed_even_at_last_cut_without_returning_corrupt_content(fault):
         row["text"] += "\ud800"
     else:
         data[key] = [last] * 7
-    with pytest.raises(ValueError, match="^hv344_inputs$"):
+    with pytest.raises(ValueError, match="^hv344_inputs$") as exc:
+        span.report(cases, data)
+    assert exc.value.__cause__ is exc.value.__context__ is None
+
+
+@pytest.mark.parametrize("hint", (None, "", HINTS.replace("luz", "sol")))
+def test_changed_hint_even_with_thirteen_distinct_tokens(monkeypatch, hint):
+    monkeypatch.setattr(span.recognize, "HINTS", hint)
+    with pytest.raises(ValueError, match="^hv344_hint$"):
+        span.report(*bank())
+
+
+@pytest.mark.parametrize(
+    "cells", (fa.CELLS[:-1], (*fa.CELLS, "1000"), ("001", "000", *fa.CELLS[2:]))
+)
+def test_reject_cell_drift_before_labeling_a_gain_as_a_loss(monkeypatch, cells):
+    cases, data = bank()
+    cut = cube(HINTS)
+    cut["001"] = reading(OFF)
+    data[next(iter(cases))] = [cut]
+    monkeypatch.setattr(fa, "CELLS", cells)
+    with pytest.raises(ValueError, match="^hv344_cells$"):
+        span.report(cases, data)
+
+
+@pytest.mark.parametrize(
+    "module, name", ((fa, "_coverage"), (span, "_view"), (span, "_counts"))
+)
+def test_aggregation_errors_do_not_retain_the_input(monkeypatch, module, name):
+    def fail(*args, **kwargs):
+        raise KeyError(SECRET)
+
+    monkeypatch.setattr(module, name, fail)
+    with pytest.raises(ValueError, match="^hv344_score$") as exc:
+        span.report(*bank())
+    assert exc.value.__cause__ is exc.value.__context__ is None
+
+
+def test_reject_partial_hint_index(monkeypatch):
+    monkeypatch.delitem(span._INDEX, "luz")
+    with pytest.raises(ValueError, match="^hv344_hint$"):
+        span.report(*bank())
+
+
+def test_extra_literal_group_does_not_replace_an_fa1_group(monkeypatch):
+    cases, data = bank()
+    groups = fa._groups(cases)
+    original = deepcopy(groups)
+    monkeypatch.setattr(fa, "_groups", lambda _: groups)
+    span.report(cases, data)
+    assert groups == original
+    groups["off_literal"] = []
+    with pytest.raises(ValueError, match="^hv344_score$"):
         span.report(cases, data)

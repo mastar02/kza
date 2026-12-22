@@ -15,11 +15,16 @@ import recognize
 
 
 def _tokens(text):
+    # The protocol removes only the acute accent. Other combining marks
+    # remain separators between ASCII runs, including in the density count.
     folded = unicodedata.normalize("NFD", text).casefold().replace("\u0301", "")
     return tuple(re.findall("[a-z0-9]+", folded))
 
 
-_HINT = _tokens(recognize.HINTS)
+# Freeze the normalized order independently of the imported FA1 reader.
+_HINT = tuple(
+    "nexa luz luces amarilla amarillo calida prende apaga pone escritorio living cocina hall".split()
+)
 _INDEX = {word: i for i, word in enumerate(_HINT)}
 FLAGS = (
     "span3",
@@ -129,26 +134,14 @@ def _counts(rows, *, first):
     return dict(cells=cells, pairs=pairs)
 
 
-def report(cases, grid):
-    """Return integer counters only. Cases and cuts follow the verified FA1 order."""
-    try:
-        fa.si._manifest(cases)
-        require(
-            all(
-                type(k) is str and c.get("room", "escritorio") == "escritorio"
-                for k, c in cases.items()
-            ),
-            "fa1_manifest",
-        )
-        require(len(_INDEX) == len(_HINT) == 13, "hv344_hint")
-        readings = fa._readings(cases, grid)
-        groups = fa._groups(cases)
-        # FA1 carries the exact script, not a journey goal or a join by position.
-        groups["off_literal"] = [
-            k for k in groups["off_here"] if cases[k]["text"] == "Nexa, apagá la luz"
-        ]
-    except (Invalid, LookupError, AttributeError, TypeError, ValueError, OverflowError):
-        raise ValueError("hv344_inputs") from None
+def _aggregate(cases, grid, readings):
+    groups = fa._groups(cases)
+    # FA1 checks the exact script. There is no journey goal or join by position.
+    literal = [
+        k for k in groups["off_here"] if cases[k]["text"] == "Nexa, apagá la luz"
+    ]
+    require("off_literal" not in groups, "hv344_groups")
+    groups = dict(groups, off_literal=literal)
     result = {
         group: dict(coverage=fa._coverage(keys, cases, readings))
         for group, keys in groups.items()
@@ -161,3 +154,37 @@ def report(cases, grid):
                 clips=_counts([row for k in keys for row in view[k]], first=False),
             )
     return result
+
+
+def report(cases, grid):
+    """Return integer counters only. Cases and cuts follow the verified FA1 order."""
+    if (
+        type(recognize.HINTS) is not str
+        or _tokens(recognize.HINTS) != _HINT
+        or not len(_INDEX) == len(_HINT) == 13
+    ):
+        raise ValueError("hv344_hint")
+    if fa.CELLS != tuple(f"{n:03b}" for n in range(8)):
+        raise ValueError("hv344_cells")
+    failure = "hv344_inputs"
+    readings = None
+    try:
+        fa.si._manifest(cases)
+        require(
+            all(
+                type(k) is str and c.get("room", "escritorio") == "escritorio"
+                for k, c in cases.items()
+            ),
+            "fa1_manifest",
+        )
+        readings = fa._readings(cases, grid)
+        failure = "hv344_score"
+        return _aggregate(cases, grid, readings)
+    except (Invalid, ValueError, OverflowError):
+        pass
+    except (LookupError, AttributeError, TypeError, RuntimeError):
+        failure = "hv344_score"
+    # A UnicodeEncodeError can retain the entire reading in .object. Raise
+    # outside the handler so even __context__ carries no such exception.
+    del cases, grid, readings
+    raise ValueError(failure) from None
