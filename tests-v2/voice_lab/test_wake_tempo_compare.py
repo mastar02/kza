@@ -154,16 +154,25 @@ def test_enough_pairs_only_authorize_a_simulation_with_complete_controls():
     measured = _report(trial)
     assert measured["eligible_for_simulation"] is True
     assert all(measured["checks"].values())
-    for key, n in w._BASE.items():
+    for key, n in (
+        ("reference", 36),
+        ("variant", 54),
+        ("reference_f02", 2),
+        ("variant_f02", 8),
+    ):
         bucket = measured["groups"][key]
         assert bucket["absent"] == n
         assert bucket["absent_expanded_pair"] == (2 if key.startswith("ref") else 8)
         assert bucket["absent_gain_distinct"] == bucket["absent_expanded_pair"]
         assert bucket["absent_loss_distinct"] == 0
+        for event in ("gain", "loss"):
+            for kind in ("pair", "distinct"):
+                assert bucket[f"published_{event}_{kind}"] == 0
     open_result = _report(trial, missing=True)
     assert not open_result["eligible_for_simulation"]
     assert not open_result["checks"]["no_new_control"]
     assert "observed" not in open_result["groups"]["control"]
+    assert not any(k.startswith("published_") for k in open_result["groups"]["control"])
     assert open_result["groups"]["control"]["waves"] == 982
 
 
@@ -226,3 +235,148 @@ def test_a_changed_pin_order_or_missing_line_rejects_before_comparison():
     del t[-1]["rows"][next(iter(t[-1]["rows"]))]
     with pytest.raises(Invalid, match="wk562_table"):
         _report(t)
+
+
+@pytest.mark.parametrize("samples", [0, 10241, 313 * 1280, 10240.0])
+def test_agreeing_invalid_sample_counts_are_not_a_valid_clock(samples):
+    row = _row(samples)
+    with pytest.raises(Invalid, match="^wa581_identity$"):
+        w._row(_line(row), row)
+
+
+def test_exact_wire_keys_order_and_inclusive_line_limit():
+    case = _row()
+    row = case.copy()
+    del row["linear40"]
+    with pytest.raises(Invalid, match="^wa581_fields$"):
+        w._row(_line(row), case)
+    row["linear40"] = []
+    assert row == case
+    with pytest.raises(Invalid, match="^wa581_fields$"):
+        w._row(_line(row), case)
+    line = _line(case).ljust(8192)
+    assert w._row(line, case) == ((False,) * 4,) * 2
+    with pytest.raises(Invalid, match="^wa581_line$"):
+        w._row(line + b" ", case)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda f, b: (bytearray(f), b),
+        lambda f, b: (f, b.replace(b"\n", b"\r\n", 1)),
+        lambda f, b: (f.partition(b"\n")[2], b),
+        lambda f, b: (f, b.rjust((10 << 20) + 1)),
+    ],
+)
+def test_either_series_must_match_the_envelope_before_repeat(change):
+    with pytest.raises(Invalid, match="^wa581_series$"):
+        _report(_trial(), mutate=change)
+
+
+def test_literal_is_presence_but_the_two_overall_advantages_are_strict():
+    trial = _trial()
+    cases, _, _, waves, _, _ = trial
+    for wave in waves:
+        if cases[wave["id"]]["cohort"] == "reference" and wave["expanded60"]:
+            wave["linear40"] = wave["linear60"] = [0, 1]
+    report = _report(trial)
+    literal = report["groups"]["reference_f02"]
+    assert literal["absent_expanded_distinct"] == 2
+    assert literal["absent_gain_distinct"] == 0
+    assert report["checks"]["literal"] and report["eligible_for_simulation"]
+
+    # Tie both counts across the 90 absences, with no individual loss.
+    for wave in waves:
+        if wave["expanded60"]:
+            wave["linear40"] = wave["linear60"] = [0, 1]
+    tied = next(wave for wave in waves if wave["linear60"])
+    for linear, expanded, failed in (
+        ([0, 1], [0, 1], {"more_pair", "more_distinct"}),
+        ([7, 8], [0, 1], {"more_pair"}),
+        ([], [7, 8], {"more_distinct"}),
+    ):
+        tied["linear40"] = tied["linear60"] = linear
+        tied["expanded40"] = tied["expanded60"] = expanded
+        report = _report(trial)
+        assert {k for k, ok in report["checks"].items() if not ok} == failed
+        assert not report["eligible_for_simulation"]
+
+
+def test_published_waves_are_diagnostic_only_even_with_multiple_publications():
+    trial = _trial()
+    cases, _, _, waves, requests, controls = trial
+    published = {}
+    publication = requests["fields"].index("published")
+    for wave in waves:
+        case = cases[wave["id"]]
+        cohort = case["cohort"]
+        table = controls if cohort == "control" else requests
+        desk = table["rows"][wave["id"]]["sessions"]["base-forward"]["desk"]
+        if desk[publication]:
+            group = cohort + "_f02" if case["goal"] == "f02" else cohort
+            published.setdefault(group, []).append(wave)
+    ref, var = published["reference_f02"], published["variant_f02"]
+    published["reference"][0].update(linear40=[0, 1], linear60=[0, 1])
+    ref[0].update(linear40=[7, 8], linear60=[7, 8])
+    ref[1].update(
+        linear40=[7, 8], linear60=[7, 8], expanded40=[0, 1], expanded60=[0, 1]
+    )
+    var[0].update(
+        linear40=[0, 1], linear60=[0, 1], expanded40=[7, 8], expanded60=[7, 8]
+    )
+    var[1].update(expanded40=[7, 8], expanded60=[7, 8])
+    _set(
+        requests["rows"][var[1]["id"]],
+        extra_high=1,
+        detected=2,
+        selected=2,
+        published=2,
+    )
+    published["control"][0].update(expanded40=[0, 1], expanded60=[0, 1])
+    before = _line([requests, controls])
+    report = _report(trial)
+    assert _line([requests, controls]) == before
+    assert all(report["checks"].values()) and report["eligible_for_simulation"]
+    keys = (
+        "published_gain_pair",
+        "published_loss_pair",
+        "published_gain_distinct",
+        "published_loss_distinct",
+    )
+    for group, counts in (
+        ("reference", (0, 2, 1, 1)),
+        ("reference_f02", (0, 1, 1, 0)),
+        ("variant", (1, 0, 0, 1)),
+        ("variant_f02", (1, 0, 0, 1)),
+        ("control", (1, 0, 1, 0)),
+    ):
+        bucket = report["groups"][group]
+        assert {k: v for k, v in bucket.items() if k.startswith("published_")} == dict(
+            zip(keys, counts, strict=True)
+        )
+
+
+def test_meter_mutations_cannot_move_the_denominator_or_relabel_a_crossing():
+    trial = _trial()
+    requests, controls = trial[-2:]
+    last = next(reversed(controls["rows"].values()))
+    extra = controls["fields"].index("extra_high")
+    last["sessions"]["wla2-forward"]["desk"][extra] += 1
+    with pytest.raises(Invalid, match="^wk562_drift$"):
+        _report(trial)
+    last["sessions"]["wla2-forward"]["desk"][extra] -= 1
+    requests["fields"].reverse()
+    with pytest.raises(Invalid, match="^wk562_table$"):
+        _report(trial)
+    requests["fields"].reverse()
+    # A legal crossing without a detection still changes the fixed census.
+    publication = requests["fields"].index("published")
+    row = next(
+        r
+        for r in requests["rows"].values()
+        if r["sessions"]["base-forward"]["desk"][publication]
+    )
+    _set(row, detected=0, selected=0, published=0)
+    with pytest.raises(Invalid, match="^wa581_baseline$"):
+        _report(trial)

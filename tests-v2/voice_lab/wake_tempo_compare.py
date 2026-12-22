@@ -81,6 +81,11 @@ def _count(bucket, votes, meters):
         bucket["absent_expanded_" + kind] += absent and new
         bucket["absent_gain_" + kind] += absent and new and not old
         bucket["absent_loss_" + kind] += absent and old and not new
+        if kind in ("pair", "distinct"):
+            # Diagnostic only, one vote per already-published WT307 wave.
+            # The original stream stays in place. No publication is replayed.
+            bucket["published_gain_" + kind] += not absent and new and not old
+            bucket["published_loss_" + kind] += not absent and old and not new
         bucket["unseen_linear_" + kind] += unseen and old
         bucket["unseen_expanded_" + kind] += unseen and new
 
