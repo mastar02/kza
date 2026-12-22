@@ -1,6 +1,9 @@
 //! VF142. Only the vocative pause may differ from an ordinary corroborated switch.
 use super::*;
 
+#[path = "ft283.rs"]
+mod ft283;
+
 const CLITIC: (&str, &str) = ("Nexa… prendeme la luz.", "Nexa préndeme la luz");
 const POLITE: (&str, &str) = (
     "Nexa, prendé las luces, por favor.",
