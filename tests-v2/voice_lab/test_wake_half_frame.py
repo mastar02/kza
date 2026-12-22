@@ -69,14 +69,14 @@ def _example(*, publish_all=False):
             if i >= 0:
                 seen[cohort] += 1
             if i == 0 or publish_all:
-                native["primary40"] = [30]
+                native["primary40"] = [c["onset"] // 1280]
                 _set(p, primary_high=1, detected=1, selected=1, published=1)
             elif i == 1:
                 _set(p, extra_high=1)
             elif i == 2:
                 native["shifted60"] = [0, 2]
             elif i == 3:
-                native["primary40"] = [31]
+                native["primary40"] = [c["onset"] // 1280 + 1]
                 _set(p, primary_high=1, detected=1, no_speech=1)
             elif i == 4:
                 _set(p, extra_high=1, detected=1, selected=1, dropped=1)
@@ -135,6 +135,8 @@ def test_phase_is_not_a_publication_and_unknown_controls_are_not_negative_eviden
 def test_all_published_keeps_the_observed_schema_and_zero_absences():
     full = w.report(*_example(publish_all=True))
     names = {
+        "pair_without_crossing",
+        "pair_without_primary",
         "absent",
         "without_crossing",
         "crossing_without_detection",
@@ -145,8 +147,16 @@ def test_all_published_keeps_the_observed_schema_and_zero_absences():
         "absent_pair",
     }
     for bucket in full.values():
-        assert bucket["waves"] == bucket["observed"] == bucket["published"]
-        assert {k: bucket[k] for k in names} == dict.fromkeys(names, 0)
+        n = bucket["waves"]
+        assert bucket == dict.fromkeys(names, 0) | dict(
+            waves=n,
+            observed=n,
+            published=n,
+            primary=n,
+            shifted40=n,
+            shifted60=n,
+            pair=n,
+        )
         assert all(type(x) is int and x >= 0 for x in bucket.values())
 
 
@@ -155,6 +165,7 @@ def test_all_published_keeps_the_observed_schema_and_zero_absences():
     [
         (dict(id="different"), "identity"),
         (dict(trace_sha256="A" * 64), "identity"),
+        (dict(trace_sha256=1), "identity"),
         (dict(sha256="0" * 64), "identity"),
         (dict(samples=5120.0), "identity"),
         (dict(samples=6400), "identity"),
@@ -249,6 +260,20 @@ def test_incomplete_or_disagreeing_native_meters(reason, change):
     change(p)
     with pytest.raises(Invalid, match=f"^wk562_{reason}$"):
         w._meters(p, c, 0)
+
+
+def test_overlapping_primary_and_extra_hits_cannot_spend_one_frame_twice():
+    c = _case()
+    p = _public(c)
+    # Four frames, five high scores. Every individual counter is in range.
+    _set(p, primary_high=4, extra_high=1, guard_blocked_frames=4)
+    assert w._meters(p, c, 4)["guard_blocked_frames"] == 4
+    _set(p, detected=1, unresolved_min=1)
+    with pytest.raises(Invalid, match="^wk562_funnel$"):
+        w._meters(p, c, 4)
+    _set(p, detected=0, unresolved_min=0, extra_high=5)
+    with pytest.raises(Invalid, match="^wk562_counts$"):
+        w._meters(p, c, 4)
 
 
 def test_control_has_one_order_and_primary_count_must_match():
@@ -360,12 +385,25 @@ def test_bank_requires_exact_case_identity_and_order_even_without_control_meters
     reject(dict(reversed(cases.items())), "bank")
     reject(cases | {key: None}, "bank")
     reject(cases | {key: c | dict(cohort=[])}, "bank")
-    for field in ("cohort", "id", "goal", "samples", "sha256"):
+    reject(cases | {key: c | dict(split="unknown")}, "bank")
+    reject(cases | {key: c | {0: 1}}, "bank")
+    for field in (
+        "cohort",
+        "id",
+        "goal",
+        "samples",
+        "sha256",
+        "split",
+        "expected",
+        "named",
+    ):
         reject(cases | {key: {k: v for k, v in c.items() if k != field}}, "bank")
     for field, value in (
         ("id", "different"),
         ("id", 1),
         ("samples", float(c["samples"])),
+        ("samples", True),
+        ("sha256", 0),
     ):
         reject(cases | {key: c | {field: value}}, "identity")
     reject(cases | {key: c | dict(goal="f02")}, "goals")
@@ -381,10 +419,64 @@ def test_in_sync_mislabelled_first_request_is_not_an_f02_or_another_valid_goal(g
         w.report(cases, left, right, q)
 
 
+def test_mapping_subclasses_and_aliased_string_keys_cannot_pass_as_native_dicts():
+    class Table(dict):
+        pass
+
+    class Key(str):
+        pass
+
+    cases, left, right, q, _ = _example()
+    with pytest.raises(Invalid, match="^wk562_bank$"):
+        w.report(Table(cases), left, right, q)
+    with pytest.raises(Invalid, match="^wk562_table$"):
+        w.report(cases, left, right, {Key(k): v for k, v in q.items()})
+    row = next(iter(q["rows"].values()))
+    row["sessions"] = Table(row["sessions"])
+    with pytest.raises(Invalid, match="^wk562_projection$"):
+        w.report(cases, left, right, q)
+
+
+@pytest.mark.parametrize("key", ["tune-0-001-0", "holdout-0-001-0"])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        dict(named=False),
+        dict(expected="on", goal="f01"),
+        dict(expected="on", goal="f01", named=False),
+    ],
+)
+def test_request_address_and_synchronized_f02_removal_disagree_with_the_grid(
+    key, changes
+):
+    cases, left, right, q, _ = _example()
+    c = cases[key]
+    assert (c["goal"], c["expected"], c["named"]) == ("f02", "off", True)
+    c.update(changes)
+    q["rows"][key]["goal"] = c["goal"]
+    with pytest.raises(Invalid, match="^wk562_goals$"):
+        w.report(cases, left, right, q)
+
+
+def test_swapping_reference_and_variant_splits_keeps_totals_but_not_identity():
+    cases, left, right, q, _ = _example()
+    a, b = "tune-0-001-0", "holdout-0-001-0"
+    for field in ("split", "cohort", "goal", "expected", "named"):
+        cases[a][field], cases[b][field] = cases[b][field], cases[a][field]
+    for k in (a, b):
+        q["rows"][k].update(cohort=cases[k]["cohort"], goal=cases[k]["goal"])
+    with pytest.raises(Invalid, match="^wk562_bank$"):
+        w.report(cases, left, right, q)
+
+
 def test_reused_wave_with_matching_ids_and_both_replicas_still_breaks_the_ba1_grid():
     cases, left, right, q, _ = _example()
-    key, other = tuple(cases)[-2:]
+    key, other = "guard-0-000-0", "guard-0-000-1"
     old, new = (cases[k]["sha256"].encode("ascii") for k in (key, other))
     cases[key]["sha256"] = new.decode("ascii")
-    with pytest.raises(Invalid, match="wk562_identity"):
-        w.report(cases, left.replace(old, new), right.replace(old, new), q)
+    left, right = left.replace(old, new), right.replace(old, new)
+    with pytest.raises(Invalid, match="^wk562_identity$"):
+        w.report(cases, left, right, q)
+    cases[key]["split"] = "holdout"
+    with pytest.raises(Invalid, match="^wk562_bank$"):
+        w.report(cases, left, right, q)

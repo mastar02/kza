@@ -36,23 +36,32 @@ def _mapping(obj):
 def _bank(cases):
     # Validate only the join and the strata. The caller authenticates the
     # manifest, WAV bytes and labels with journey_inputs.bank.
+    # Derive the FJ1 address as in sherpa_score._validate_case. FJ1 checks
+    # named for controls, but its request labels depend on the position alone.
+    grid = {
+        key: (split, expected, text.startswith("Nexa, "))
+        for split in fj.SPLITS
+        for key, (_, text, expected, _) in _grid(split)
+    }
     require(
         _mapping(cases)
         and len(cases) == sum(_SIZES.values())
-        and tuple(cases) == tuple(k for split in fj.SPLITS for k, _ in _grid(split)),
+        and tuple(cases) == tuple(grid),
         "wk562_bank",
     )
     # BA1 forbids a reused WAV within a split. Equal score sequences,
     # unlike repeated input waves, are not a source identity.
     seen = set()
     for name, c in cases.items():
+        split, expected, named = grid[name]
         require(
             _mapping(c)
             and _CASE <= c.keys()
             and type(c["cohort"]) is str
             and c["cohort"] in _SIZES
             and type(c["named"]) is bool
-            and type(c["split"]) is type(c["expected"]) is str,
+            and type(c["split"]) is type(c["expected"]) is str
+            and c["split"] == split,
             "wk562_bank",
         )
         require(
@@ -60,13 +69,17 @@ def _bank(cases):
             and c["id"] == name
             and type(c["samples"]) is int
             and type(c["sha256"]) is str
-            and (c["split"], c["sha256"]) not in seen,
+            and (split, c["sha256"]) not in seen,
             "wk562_identity",
         )
-        seen.add((c["split"], c["sha256"]))
-        labels = fj._annotation(c)
+        seen.add((split, c["sha256"]))
+        labels = fj._annotation(
+            dict(id=name, split=split, expected=expected, named=named)
+        )
         require(
-            c["cohort"] == labels["cohort"]
+            c["expected"] == expected
+            and c["named"] is named
+            and c["cohort"] == labels["cohort"]
             and type(c["goal"]) is type(labels["goal"])
             and c["goal"] == labels["goal"],
             "wk562_goals",
