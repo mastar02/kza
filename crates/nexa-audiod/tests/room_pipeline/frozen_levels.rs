@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 mod protocol;
 #[path = "frozen_levels/tests.rs"]
 mod tests;
+#[path = "frozen_levels/weak_prefix.rs"]
+mod weak_prefix;
 use protocol::{Bank, Slot};
 
 struct Feed(Arc<Slot>);
