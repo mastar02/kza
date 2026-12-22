@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import resource
 import sys
@@ -44,6 +45,7 @@ GRAMMAR = (
 WORDS = frozenset(" ".join(GRAMMAR).split())
 BANKS = ("ba1", "hf2", "wn4")
 PLAN = "a70dc52019a90402964c11d2139073bee21967b65de1eaff1dc59f7ac6d3e515"
+JOINT = "6389bd80481894ddd3c542cb6d7a0a9c9b23fc8cae33d88e44396789a71841d2"
 MODEL = "vosk-model-small-es-0.42"
 ARCHIVE = "09b239888f633ef2f0b4e09736e3d9936acfd810bc65d53fad45261762c6511f"
 BINDINGS = {
@@ -81,18 +83,47 @@ def _pack(frame):
     return s16.tobytes()
 
 
-class Observer:
-    """Reset both decoder and streak per wave. No endpoint forcing or second try."""
+class _CrossCheck:
+    """Advance P12 independently, then check it against the original stream."""
 
-    def __init__(self, factory, mode):
+    def __init__(self, root):
+        import p12_frame
+        import wake_contrast as wake
+
+        self.reader = p12_frame.Reader(root)
+        self.start = self.reader.start
+        paths = wake.fixed_inputs(root / "assets", False)[0]
+        self.stream = wake.Stream(paths)
+        self.head = wake.detector(paths[wake.REFERENCE])
+        self.gate = wake.GATE_F32
+        self.scan = wake.scan
+
+    def verify(self, pcm, first):
+        reference = self.scan(self.stream(pcm), self.head)["first"]
+        require(reference == first, "vk664_parity")
+
+
+class Observer:
+    """No endpoint forcing or retries. Fresh decoder and streak per wave."""
+
+    def __init__(self, factory, mode, joint=None):
         require(
             callable(factory) and type(mode) is str and mode in PREFIXES, "vk658_args"
         )
         self.factory = factory
         self.prefixes = PREFIXES[mode]
+        self.joint = joint
         self.build_ns = []
         self.advance_ns = []
+        self.combined_ns = []
         self.cpu_ns = 0
+
+    def _advance(self, decoder, frame):
+        final = decoder.AcceptWaveform(_pack(frame))
+        require(type(final) in (int, bool) and final in (0, 1), "vk658_final")
+        words = _tokens(decoder.Result() if final else decoder.PartialResult(), final)
+        prefix = next((p for p in self.prefixes if words[: len(p)] == p), None)
+        return prefix, bool(final and words)
 
     def __call__(self, pcm):
         require(
@@ -105,47 +136,62 @@ class Observer:
             and not pcm.flags.writeable,
             "vk658_pcm",
         )
+        frames = pcm.reshape(-1, FRAME)
         cpu = process_time_ns()
         start = perf_counter_ns()
         decoder = self.factory()
-        self.build_ns.append(perf_counter_ns() - start)
-        previous = None
-        hit = None
-        for tick, frame in enumerate(pcm.reshape(-1, FRAME), start=1):
-            start = perf_counter_ns()
-            final = decoder.AcceptWaveform(_pack(frame))
-            require(type(final) in (int, bool) and final in (0, 1), "vk658_final")
-            words = _tokens(
-                decoder.Result() if final else decoder.PartialResult(), final
-            )
-            prefix = next((p for p in self.prefixes if words[: len(p)] == p), None)
-            same = prefix is not None and prefix == previous
-            previous = prefix
-            self.advance_ns.append(perf_counter_ns() - start)
-            if same:
-                hit = tick
-                break
-            if final and words:
-                break
-        del decoder
-        # Even on early exit enforce the bank's PCM contract for the entire
-        # wave. No samples from this integrity check reach the recognizer.
-        if tick * FRAME < pcm.size:
-            _pack(pcm[tick * FRAME :])
+        init = perf_counter_ns() - start
+        self.build_ns.append(init)
+        step = None if self.joint is None else self.joint.start()
+        previous = hit = first = None
+        combined = step is not None
+        end = len(frames)
+        for tick, frame in enumerate(frames, start=1):
+            begin = perf_counter_ns()
+            if decoder is not None:
+                prefix, closed = self._advance(decoder, frame)
+                if prefix is not None and prefix == previous:
+                    hit = tick
+                previous = prefix
+                if hit or closed or tick == len(frames):
+                    decoder = None
+                    end = tick
+                self.advance_ns.append(
+                    perf_counter_ns() - begin + (init if tick == 1 else 0)
+                )
+            if step is None:
+                if decoder is None:
+                    break
+                continue
+            value = step(frame)
+            if first is None and value >= self.joint.gate:
+                first = tick
+            if combined:
+                combined = hit is None and first is None
+                self.combined_ns.append(
+                    perf_counter_ns() - (start if tick == 1 else begin)
+                )
         self.cpu_ns += process_time_ns() - cpu
+        # Check unused samples only after Vosk stops. The bank is all S16.
+        if end < len(frames):
+            _pack(pcm[end * FRAME :])
+        if self.joint is not None:
+            self.joint.verify(pcm, first)
         return hit
 
     def timing(self, count):
         require(
             len(self.build_ns) == count
             and len(self.advance_ns) >= count
+            and len(self.combined_ns) >= count
             and self.cpu_ns > 0,
             "vk658_coverage",
         )
         return dict(
             create_ns=_quantiles(self.build_ns),
             advance_ns=_quantiles(self.advance_ns),
-            cpu_ns=self.cpu_ns,
+            union_ns=_quantiles(self.combined_ns),
+            readers_cpu_ns=self.cpu_ns,
         )
 
 
@@ -163,14 +209,16 @@ def _quantiles(samples):
 def _assets(root):
     from importlib.metadata import version
 
-    import vosk
+    from importlib.util import find_spec
     import segmental_transfer as transfer
 
     source = transfer._scope(root)
-    home = Path(vosk.__file__).parent
+    home = Path(find_spec("vosk").origin).parent
     require(
         sys.platform == "linux"
         and sys.byteorder == "little"
+        and len(os.sched_getaffinity(0)) == 1
+        and exp.digest(exp.LAB / "VOSK_JOINT.md") == JOINT
         and version("vosk") == "0.3.45"
         and all(exp.digest(home / k) == v for k, v in BINDINGS.items())
         and exp.digest(exp.LAB / "VOSK_PREFIX.md") == PLAN,
@@ -201,6 +249,9 @@ def _assets(root):
     source.update(
         observer=exp.digest(Path(__file__)),
         plan=PLAN,
+        joint_plan=JOINT,
+        p12=exp.digest(exp.LAB / "p12_frame.py"),
+        cores=1,
         model=MODEL,
         archive=ARCHIVE,
         bindings=BINDINGS,
@@ -227,8 +278,11 @@ def _pass(root, mode, reverse):
     )
     grammar = json.dumps(GRAMMAR, ensure_ascii=False)
     groups = {}
+    joint = _CrossCheck(root)
     for name in reversed(BANKS) if reverse else BANKS:
-        observe = Observer(lambda: vosk.KaldiRecognizer(model, HZ, grammar), mode)
+        observe = Observer(
+            lambda: vosk.KaldiRecognizer(model, HZ, grammar), mode, joint
+        )
         if name == "ba1":
             result = segmental_ba1.evaluate(root, observe, reverse)
         else:
@@ -236,26 +290,33 @@ def _pass(root, mode, reverse):
         transfer._validate(name, result)
         groups[name] = result
         cost[name] = observe.timing(result["cases"])
-    cost["process_peak_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return dict(groups=groups, cost=cost)
 
 
 def _compare(a, b):
     require(set(a["groups"]) == set(b["groups"]) == set(BANKS), "vk658_banks")
     same = encode(a["groups"]) == encode(b["groups"])
-    slow = any(
-        run["cost"][name]["advance_ns"]["p99"] >= 80_000_000
-        for run in (a, b)
-        for name in BANKS
-    )
+    slow = {
+        key: any(
+            run["cost"][name][key]["p99"] >= 80_000_000
+            for run in (a, b)
+            for name in BANKS
+        )
+        for key in ("advance_ns", "union_ns")
+    }
     discard = {
-        arm: not same or slow or any(a["groups"][k]["blockers"][arm] for k in BANKS)
+        arm: not same
+        or slow["advance_ns"]
+        or (arm == "union" and slow["union_ns"])
+        or any(a["groups"][k]["blockers"][arm] for k in BANKS)
         for arm in ("segmental", "union")
     }
     return dict(identical=same, slow=slow, discard=discard, forward=a, reverse=b)
 
 
 def run(root):
+    cpu = process_time_ns()
+    wall = perf_counter_ns()
     source = _assets(root)
     # ABBA. Compare each mode against itself with banks AND waves reversed.
     a = _pass(root, "strict", False)
@@ -264,7 +325,10 @@ def run(root):
     d = _pass(root, "strict", True)
     require(source == _assets(root), "vk658_changed")
     return dict(
-        schema="nexa-synthetic-vosk-prefix-v1",
+        schema="nexa-synthetic-vosk-prefix-v2",
+        cpu_ns=process_time_ns() - cpu,
+        wall_ns=perf_counter_ns() - wall,
+        process_peak_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         source=source,
         synthetic_only=True,
         independent_validation=False,
@@ -282,9 +346,28 @@ def main(argv=None):
     try:
         sys.stdout.buffer.write(encode(run(args.root)))
         return 0
-    except (Exception, KeyboardInterrupt):
-        print("vk658_invalid", file=sys.stderr)
+    except KeyboardInterrupt:
+        return 130
+    except Invalid as error:
+        # Never echo Vosk, JSON, paths or the text of a downstream exception.
+        allowed = {
+            "vk658_setup",
+            "vk658_archive",
+            "vk658_model",
+            "vk658_dictionary",
+            "vk658_changed",
+            "vk658_clock",
+            "vk658_banks",
+            "vk658_coverage",
+            "wk266a_observer",
+            "wk264_observer",
+        }
+        label = error.args[0] if error.args and type(error.args[0]) is str else ""
+        print(label if label in allowed else "vk658_invalid", file=sys.stderr)
         return 2
+    except Exception:
+        print("vk658_unavailable", file=sys.stderr)
+        return 3
 
 
 if __name__ == "__main__":
