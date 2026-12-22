@@ -662,6 +662,15 @@ def _catalog(root):
     return sources, controls, anchors
 
 
+def _require_s16(pcm):
+    require(
+        type(pcm) is np.ndarray
+        and pcm.dtype == np.dtype("<i2")
+        and pcm.shape == (hf.N,),
+        "hf6_s16",
+    )
+
+
 class Pool:
     """Hash-identical S16LE only. A new zero state for every distinct window."""
 
@@ -674,12 +683,13 @@ class Pool:
         self.trace = hashlib.sha256()
 
     def observe(self, wave, delta, pcm, padded=False):
+        _require_s16(pcm)
         # Whole windows can fall outside the source. Match every byte, never
         # infer silence from padding, and keep every position in the trace.
         raw = pcm.tobytes()
         silent = raw == _ZERO_PCM
         pin = _ZERO_PIN if silent else sha(raw)
-        self.trace.update(struct.pack("<Iq", wave, delta) + bytes.fromhex(pin))
+        record = struct.pack("<Iq", wave, delta) + bytes.fromhex(pin)
         if pin not in self.entries:
             if self.prior is None:
                 x = hf.peaks(self.session, pcm)
@@ -697,6 +707,7 @@ class Pool:
             )
             self.entries[pin] = hf._run_length(x) >= 3
             self.scores.extend(x.tobytes())
+        self.trace.update(record)
         return ev.Check(self.entries[pin], padded, silent)
 
     def receipt(self, logical):
@@ -735,6 +746,8 @@ def _voice(pool, index, src, mark, gain):
 
 
 def _control(pool, index, pcm):
+    # Reject partial controls before repetition can produce a full slice.
+    _require_s16(pcm)
     repeated = np.tile(pcm, 2)
 
     @cache
