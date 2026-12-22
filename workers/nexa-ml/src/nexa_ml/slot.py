@@ -183,6 +183,7 @@ class ModelSlot:
         self._thread_lock = threading.Lock()
         self._model: Any = None
         self._state = SlotState.LOADING
+        self._closed = False
         self._failures = 0
         self._inflight = 0
         self._idle: asyncio.Event | None = None
@@ -203,7 +204,7 @@ class ModelSlot:
     def snapshot(self) -> SlotSnapshot:
         """Return a health snapshot without touching the model thread."""
         vram = 0
-        model = self._model
+        model = None if self._closed else self._model
         probe = getattr(model, "vram_mib", None)
         if callable(probe):
             try:
@@ -318,6 +319,13 @@ class ModelSlot:
                 del old
                 gc.collect()
         self._model = self._loader()
+        if self._closed and self._executor is None:
+            # The CPU embedding lane has no dedicated worker to finish shutdown.
+            self._model = None
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise SlotUnavailableError(f"slot {self.slot_id} is closed")
 
     async def _run_lifecycle(self, verb: str) -> None:
         try:
@@ -327,6 +335,8 @@ class ModelSlot:
             self._changed()
             logger.error("Slot %s %s failed: %s", self.slot_id, verb, type(exc).__name__)
             raise SlotUnavailableError(f"slot {self.slot_id} {verb} failed") from exc
+        # close() can race a blocking load that has already started.
+        self._require_open()
         self._state = SlotState.READY
         self._failures = 0
         self._changed()
@@ -338,6 +348,7 @@ class ModelSlot:
         Raises:
             SlotUnavailableError: The loader raised.
         """
+        self._require_open()
         self._state = SlotState.LOADING
         await self._run_lifecycle("load")
 
@@ -353,6 +364,7 @@ class ModelSlot:
             ResourceExhaustedError: A load/reload is already in progress.
             SlotUnavailableError: Recreating the model failed (slot stays unavailable).
         """
+        self._require_open()
         if self._state in (SlotState.LOADING, SlotState.RELOADING):
             raise ResourceExhaustedError(f"slot {self.slot_id} is already {self._state.value}")
         self._state = SlotState.RELOADING
@@ -364,17 +376,24 @@ class ModelSlot:
 
     async def _drain_and_swap(self) -> None:
         await self._idle_event().wait()
+        self._require_open()
         await self._run_lifecycle("reload")
 
     def close(self) -> None:
         """Stop accepting work and release the model (best effort, non-blocking)."""
+        if self._closed:
+            return
+        self._closed = True
         self._state = SlotState.UNAVAILABLE
         if self._lifecycle_task is not None and not self._lifecycle_task.done():
             self._lifecycle_task.cancel()
         if self._executor is not None:
-            model, self._model = self._model, None
 
             def drop() -> None:
+                # Resolve the live object *after* any queued swap in this lane.
+                # Capturing it on the event loop can leak the replacement or
+                # unload the old instance twice.
+                model, self._model = self._model, None
                 if model is not None:
                     try:
                         self._unloader(model)
@@ -385,6 +404,8 @@ class ModelSlot:
             self._executor.shutdown(wait=False, cancel_futures=False)
         else:
             self._model = None
+        if self._inflight:
+            self._changed()
 
 
 def _consume(task: asyncio.Future[Any]) -> None:
