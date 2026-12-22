@@ -1,8 +1,10 @@
 """WT463. Observational breakdown of one sealed WT453 synthetic comparison.
 
-The caller authenticates the BA1 subset, positions and both FT63/PJ87 passes.
-Only the consumed primary and Parakeet in the control determine agreement. An empty or
-unused reading, or a mixed comparison, remains in "other". Groups overlap.
+The caller authenticates BA1 membership, completeness and both FT63/PJ87
+passes. Labels belong to FJ1 positions. The projected scores cannot bind
+a receipt to a goal by themselves. Only the consumed primary and Parakeet
+in the control determine agreement. Empty, unused and mixed comparisons
+remain in "other". Groups overlap and may identify a single synthetic case.
 As in WT453, an affirmative stage needs both passes, an incident only one.
 "neither" means neither arm earned that stage, including unscorable clocks.
 "changed_any" also counts changes in one order hidden by paired totals.
@@ -10,21 +12,26 @@ No tail is substituted, and a time format check cannot earn success.
 """
 
 from corpus import EFFECTS
-from experiment import require
-from function_journey import _LABELS
+from experiment import Invalid, require
+from function_journey import _annotation
 import verifier_effects as effects
 
-_EXPECTED = {f"f{i:02d}": name for i, name in enumerate(_LABELS, start=1)}
 _GROUPS = ("all", "time", "non_time", "action", "f02", "f04")
 _PARTS = ("all", "agree", "disagree", "other")
 
 
 def _groups(case):
-    goal, label = case["goal"], case.get("expected")
+    # FJ1 checks the expected label against the original split and ordinal.
+    try:
+        annotation = _annotation(case)
+    except (Invalid, LookupError, TypeError, ValueError, AttributeError, OverflowError):
+        raise Invalid("wt463_case") from None
+    goal, label = case["goal"], case["expected"]
     require(
         type(goal) is str
         and type(label) is str
-        and _EXPECTED.get(goal) == label
+        and annotation["goal"] == goal
+        and annotation["cohort"] == case["cohort"]
         and case["action"] is (label in EFFECTS),
         "wt463_case",
     )
@@ -54,9 +61,8 @@ def _columns(cases, baseline, arms):
         control = {o: arms["parakeet"][o][key] for o in effects.ORDERS}
         for engine, column in columns.items():
             pair = {o: arms[engine][o][key] for o in effects.ORDERS}
-            position = effects._position(
-                case, bits, engine, pair, control, columns["parakeet"].get(key)
-            )
+            base = None if engine == "parakeet" else columns["parakeet"][key]
+            position = effects._position(case, bits, engine, pair, control, base)
             for cell in position["orders"].values():
                 require(
                     not cell["unknown_tail_checked"]
@@ -101,7 +107,9 @@ def _panel(keys, column, base, parity):
 
 
 def report(cases, baseline, arms):
-    """Retain WT453 parity and vetoes on the full inventory, never on a slice."""
+    """Keep all WT453 vetoes global and also break down parity per group."""
+    # WT453 uses the first column to detect lost primary reads and carry vetoes.
+    require(effects.ENGINES[:1] == ("parakeet",), "wt463_control")
     original = effects.report(cases, baseline, arms)
     columns, groups, parity = _columns(cases, baseline, arms)
     result = {}
@@ -114,12 +122,14 @@ def report(cases, baseline, arms):
             for name, parts in groups.items()
         }
         old = original["arms"][engine]
-        total = panels["all"]["all"]
-        require(
-            total["parity"] == original["parity"]
-            and {k: v for k, v in total.items() if k not in ("cross", "parity")}
-            == old["groups"]["all"],
-            "wt463_totals",
-        )
+        require(panels["all"]["all"]["parity"] == original["parity"], "wt463_totals")
+        for name in ("all", "action", "f02", "f04"):
+            total = panels[name]["all"]
+            prior = old["groups"]["actions" if name == "action" else name]
+            require(
+                {k: v for k, v in total.items() if k not in ("cross", "parity")}
+                == prior,
+                "wt463_totals",
+            )
         result[engine] = dict(groups=panels, veto=old["veto"])
     return dict(n=original["n"], parity=original["parity"], arms=result)
