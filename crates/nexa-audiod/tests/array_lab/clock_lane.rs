@@ -1,11 +1,12 @@
 //! AR413. Four paced synthetic sources. The clocks do not drive arbitration.
 use super::*;
 use futures_util::FutureExt;
+use nexa_audiod::capture_seal::CaptureError;
 use nexa_audiod::runtime::LabClockFrame;
-use nexa_proto::v1::{AudioUtterance, CapturePhase, MicCaptureState};
+use nexa_proto::v1::{AudioUtterance, CapturePhase, MicCaptureState, WakeCounters};
 use std::sync::OnceLock;
 use tokio::sync::Barrier;
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep_until, timeout};
 
 const STALL: usize = 47;
@@ -150,48 +151,85 @@ fn room(id: usize) -> RoomDefinition {
     }
 }
 
-async fn epoch(service: &Service, owners: u32) -> u64 {
+type Evidence<T> = Result<T, &'static str>;
+
+async fn epoch(service: &Service, owners: u32) -> Evidence<u64> {
     let status = service
         .get_capture_control(Request::new(Empty {}))
         .await
-        .unwrap()
+        .map_err(|_| "capture status unavailable")?
         .into_inner();
-    assert_eq!(status.phase(), CapturePhase::Running);
-    assert!(!status.ingress_sealed);
-    assert_eq!(status.live_capture_owners, owners);
-    status.revision
+    if status.phase() != CapturePhase::Running
+        || status.ingress_sealed
+        || status.live_capture_owners != owners
+    {
+        return Err("capture ownership mismatch");
+    }
+    Ok(status.revision)
 }
 
-async fn census(service: &Service, n: usize, stopped: bool) -> (Value, [u64; 4]) {
+// Only after the four fences, with no gaps, secondary or follow-up.
+// Each primary detection ends once. Recovered is a subset of selected,
+// and a drop can precede selection (expired claim) or follow it (queue).
+fn settled(w: &WakeCounters) -> Evidence<bool> {
+    let rejected = u128::from(w.no_speech) + u128::from(w.incomplete) + u128::from(w.yielded);
+    let ended = rejected + u128::from(w.dropped) + u128::from(w.published);
+    let detected = u128::from(w.detected);
+    if w.recovered > w.selected
+        || w.published > w.selected
+        || ended > detected
+        || rejected + u128::from(w.selected) > detected
+    {
+        return Err("inconsistent primary counters");
+    }
+    // A listening endpoint or undecided reserve would need another input
+    // frame. Only the publisher can still finish without extending the wave.
+    if detected - ended > u128::from(w.selected - w.published) {
+        return Err("unresolved primary at end of wave");
+    }
+    Ok(ended == detected)
+}
+
+fn clock_channel(n: usize) -> (mpsc::Sender<LabClockFrame>, mpsc::Receiver<LabClockFrame>) {
+    // A duplicate must survive try_send so the exact length check rejects it.
+    mpsc::channel(n + 1)
+}
+
+async fn census(service: &Service, n: usize, stopped: bool) -> Evidence<(Value, [u64; 4])> {
     loop {
         let rows = service
             .get_microphones(Request::new(Empty {}))
             .await
-            .unwrap()
+            .map_err(|_| "room counters unavailable")?
             .into_inner()
             .microphones;
-        assert_eq!(rows.len(), 4);
+        if rows.len() != 4 {
+            return Err("incomplete room census");
+        }
         let mut counts = BTreeMap::new();
         let mut published = [0; 4];
         let mut ready = true;
         for m in rows {
-            let id = ROOMS.iter().position(|&name| name == m.room_id).unwrap();
-            assert_eq!(m.frames_captured, n as u64);
-            assert_eq!(m.recoveries, 0);
-            let w = m.wake.unwrap();
+            let id = ROOMS
+                .iter()
+                .position(|&name| name == m.room_id)
+                .ok_or("unknown room")?;
+            if m.frames_captured != n as u64 || m.recoveries != 0 {
+                return Err("incomplete room stream");
+            }
+            let w = m.wake.ok_or("missing wake counters")?;
             if stopped {
                 // Closing the room flushes the last observation even on
                 // the uninstrumented arm. No model block may be missing.
-                assert_eq!(
-                    w.guard_normal_frames + w.guard_strict_frames + w.guard_cooldown_frames,
-                    n as u64
-                );
-            } else {
-                assert_eq!(m.state(), MicCaptureState::Receiving);
-                assert!(!m.stale);
+                if w.guard_normal_frames + w.guard_strict_frames + w.guard_cooldown_frames
+                    != n as u64
+                {
+                    return Err("incomplete frame census");
+                }
+            } else if m.state() != MicCaptureState::Receiving || m.stale {
+                return Err("inactive room");
             }
-            // As in AR369, expired claims can drop before selection.
-            ready &= w.selected <= w.published + w.dropped;
+            ready &= settled(&w)?;
             published[id] = w.published;
             counts.insert(
                 m.room_id,
@@ -202,11 +240,15 @@ async fn census(service: &Service, n: usize, stopped: bool) -> (Value, [u64; 4])
                 }),
             );
         }
-        assert_eq!(counts.len(), 4);
-        if ready {
-            return (json!(counts), published);
+        if counts.len() != 4 {
+            return Err("duplicate room");
         }
-        assert!(!stopped);
+        if ready {
+            return Ok((json!(counts), published));
+        }
+        if stopped {
+            return Err("unfinished publication");
+        }
         tokio::task::yield_now().await;
     }
 }
@@ -233,6 +275,63 @@ fn verify(frames: &[LabClockFrame], pcm: &[f32], epoch: u64, start: Instant) {
     }
 }
 
+type RoomExit = Result<(), CaptureError>;
+
+fn failure(exit: Result<RoomExit, JoinError>) -> Option<&'static str> {
+    // A panic payload or a capture error can carry arbitrary details.
+    Some(match exit {
+        Ok(Ok(())) => return None,
+        Err(error) if error.is_cancelled() => "room worker cancelled",
+        Err(_) => "room worker panicked",
+        Ok(Err(error)) => match error {
+            CaptureError::Unsupported => "capture unsupported",
+            CaptureError::RevisionConflict { .. } => "capture revision conflict",
+            CaptureError::Busy => "capture busy",
+            CaptureError::Sealed => "capture sealed",
+            CaptureError::StaleAcknowledgment => "stale capture acknowledgement",
+            CaptureError::ConfirmationRequired => "capture confirmation required",
+            CaptureError::CarriedCountConflict { .. } => "capture count conflict",
+            CaptureError::InvalidState => "invalid capture state",
+            CaptureError::Exhausted => "capture capacity exhausted",
+            CaptureError::Persistence => "capture persistence failure",
+        },
+    })
+}
+
+async fn supervise<T>(
+    mut workers: JoinSet<RoomExit>,
+    stop: watch::Sender<bool>,
+    budget: Duration,
+    drain: impl Future<Output = Evidence<T>>,
+) -> Evidence<T> {
+    // A failed room can also close its fence. Preserve the worker cause,
+    // and reap all peers even on rejected evidence or timeout.
+    let mut cause = None;
+    let outcome = tokio::select! {
+        biased;
+        Some(exit) = workers.join_next() => {
+            cause = failure(exit);
+            Err("room exited before drain")
+        }
+        result = timeout(budget, drain) => result.unwrap_or(Err("room drain timeout")),
+    };
+    stop.send_replace(true);
+    let joined = timeout(Duration::from_secs(5), async {
+        while let Some(exit) = workers.join_next().await {
+            cause = cause.or(failure(exit));
+        }
+    })
+    .await;
+    if joined.is_err() {
+        workers.shutdown().await;
+        return Err(cause.unwrap_or("room shutdown timeout"));
+    }
+    match cause {
+        Some(reason) => Err(reason),
+        None => outcome,
+    }
+}
+
 pub(crate) async fn play<V: VadEngine + 'static, W: WakeEngine + 'static>(
     inputs: [Input; 4],
     models: [(V, W); 4],
@@ -242,7 +341,7 @@ pub(crate) async fn play<V: VadEngine + 'static, W: WakeEngine + 'static>(
     let n = plan(&inputs, delay_ms, observe);
     let delay = Duration::from_millis(delay_ms);
     let service = simulated_service();
-    let revision = epoch(&service, 0).await;
+    let revision = epoch(&service, 0).await.unwrap();
     let mut events = service
         .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
         .await
@@ -278,7 +377,7 @@ pub(crate) async fn play<V: VadEngine + 'static, W: WakeEngine + 'static>(
             .with_quiet_context()
             .with_follow_up_window(Duration::ZERO);
         if observe {
-            let (tx, rx) = mpsc::channel(n);
+            let (tx, rx) = clock_channel(n);
             pipe = pipe.with_lab_clock(tx);
             receivers[id] = Some(rx);
         }
@@ -291,44 +390,53 @@ pub(crate) async fn play<V: VadEngine + 'static, W: WakeEngine + 'static>(
     }
     let drain = async {
         for armed in fences {
-            armed.await.unwrap().0.notified().await;
+            armed
+                .await
+                .map_err(|_| "room fence closed")?
+                .0
+                .notified()
+                .await;
         }
-        assert_eq!(epoch(&service, 4).await, revision);
-        let (counts, mut left) = census(&service, n, false).await;
+        if epoch(&service, 4).await? != revision {
+            return Err("capture epoch changed");
+        }
+        let (counts, mut left) = census(&service, n, false).await?;
         let mut publications = Vec::new();
         for _ in 0..left.iter().sum::<u64>() {
-            let event = events.next().await.unwrap().unwrap();
+            let event = events
+                .next()
+                .await
+                .ok_or("missing publication")?
+                .map_err(|_| "publication stream error")?;
             let id = ROOMS
                 .iter()
                 .position(|&name| name == event.room_id)
-                .unwrap();
-            assert!(matches!(
+                .ok_or("unknown publisher")?;
+            if !matches!(
                 event.kind(),
                 UtteranceKind::Command | UtteranceKind::RecoveredCommand
-            ));
-            assert_eq!(event.capture_epoch, revision);
-            left[id] = left[id].checked_sub(1).unwrap();
+            ) || event.capture_epoch != revision
+            {
+                return Err("unexpected publication");
+            }
+            left[id] = left[id].checked_sub(1).ok_or("extra publication")?;
             publications.push(event);
         }
-        assert_eq!(left, [0; 4]);
-        (counts, publications)
-    };
-    // JoinSet also aborts the drivers if the surrounding test is cancelled.
-    let outcome = tokio::select! {
-        result = timeout(PERIOD * n as u32 + Duration::from_secs(5), drain) => result,
-        _ = workers.join_next() => panic!("room exited before drain"),
-    };
-    stop.send_replace(true);
-    timeout(Duration::from_secs(5), async {
-        while let Some(result) = workers.join_next().await {
-            result.unwrap().unwrap();
+        if left != [0; 4] {
+            return Err("incomplete publication census");
         }
-    })
+        Ok((counts, publications))
+    };
+    let (counts, publications) = supervise(
+        workers,
+        stop,
+        PERIOD * n as u32 + Duration::from_secs(5),
+        drain,
+    )
     .await
     .unwrap();
-    let (counts, publications) = outcome.unwrap();
-    assert_eq!(epoch(&service, 0).await, revision);
-    assert_eq!(census(&service, n, true).await.0, counts);
+    assert_eq!(epoch(&service, 0).await.unwrap(), revision);
+    assert_eq!(census(&service, n, true).await.unwrap().0, counts);
     assert!(events.next().now_or_never().is_none());
     let start = *launch.start.get().unwrap();
     let stall = *launch.stall.get().unwrap();
