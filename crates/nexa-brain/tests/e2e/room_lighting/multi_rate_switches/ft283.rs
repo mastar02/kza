@@ -112,7 +112,12 @@ async fn compact_pairs_keep_the_same_evidence_grants_and_unique_owner() -> Resul
         let on = format!("Nexa{mark}Prendé la luz.");
         let off = format!("Nexa{mark}Apagá la luz.");
         let standard = "Nexa, prendé la luz.";
-        for pair in [(on.as_str(), standard), (standard, on.as_str())] {
+        for pair in [
+            (on.as_str(), standard),
+            (standard, on.as_str()),
+            (on.as_str(), on.as_str()),
+            (on.as_str(), "Nexa prendé la luz."),
+        ] {
             for limit in [
                 Wake, Late, Inverted, Missing, Cut, Contested, Ambiguous, Logprob, Silence,
             ] {
@@ -120,7 +125,12 @@ async fn compact_pairs_keep_the_same_evidence_grants_and_unique_owner() -> Resul
             }
             verify_switch_configurations(pair.0, pair.1, true, &denied).await?;
         }
-        verify_switch_configurations(&off, &off, false, &denied).await?;
+        for plain in [off.as_str(), "Nexa, apagá la luz.", "Nexa apagá la luz."] {
+            verify_switch_configurations(&off, plain, false, &denied).await?;
+            for limit in [Wake, Late, Cut, Ambiguous] {
+                at_boundary((&off, plain), limit).await?;
+            }
+        }
     }
     Ok(())
 }
@@ -132,6 +142,14 @@ async fn an_ellipsis_cannot_supply_an_address_object_or_missing_agreement() -> R
     let primary = "Nexa, prendé la luz.";
     for (i, invalid) in [
         "Nexa..Prendé la luz.",
+        "Nexa …Prendé la luz.",
+        "Nexa ...Prendé la luz.",
+        "Nexa.…Prendé la luz.",
+        "Nexa…Prendé la luz…",
+        "Nexa,…Prendé la luz.",
+        "Nexa,…Apagá la luz.",
+        "Nexa….Apagá la luz.",
+        "Nexa...Apagá la luz?",
         "Nexa....Prendé la luz.",
         "Nexa……Prendé la luz.",
         "Nexa….Prendé la luz.",
@@ -177,6 +195,8 @@ async fn an_ellipsis_cannot_supply_an_address_object_or_missing_agreement() -> R
         ("Nexa…Prendé la luz.", "Nexa...Prendé la luz."),
         ("Nexa…Prendé la luz.", "Nexa… prendé la luz."),
         ("Nexa...Prendé la luz.", "Nexa... prendé la luz."),
+        ("Nexa…Prendé la luz.", "Nexa... prendé la luz."),
+        ("Nexa...Prendé la luz.", "Nexa… prendé la luz."),
     ]
     .into_iter()
     .enumerate()
@@ -192,6 +212,9 @@ async fn an_ellipsis_cannot_supply_an_address_object_or_missing_agreement() -> R
     for (i, other) in [
         "Nexa, apagá la luz.",
         "Nexa...Aprendé la luz.",
+        "Nexa…Aprendé la luz.",
+        "Nexa…pagá la luz.",
+        "Nexa…prendé las luces.",
         "Nexa...pagá la luz.",
         "Nexa…encendé la luz.",
         "Nexa...prendé las luces.",
@@ -252,9 +275,12 @@ async fn compact_ellipsis_on_either_side_preserves_exactly_one_local_switch() ->
         ] {
             let compact = format!("Nexa{mark}{verb} la luz.");
             let compact = compact.as_str();
+            let space = format!("Nexa {verb} la luz.");
             for (side, a, b) in [
                 ("first", compact, standard),
                 ("second", standard, compact),
+                ("first-space", compact, space.as_str()),
+                ("second-space", space.as_str(), compact),
                 ("both", compact, compact),
             ] {
                 if !reaches_tail(a, b, on, Tail::Quiet).await? {
@@ -273,6 +299,11 @@ async fn compact_ellipsis_must_still_obtain_quiet_before_any_action() -> Result 
     for mark in MARKS {
         let compact = format!("Nexa{mark}Apagá la luz.");
         let normal = "Nexa, apagá la luz.";
+        let on = format!("Nexa{mark}Prendé la luz.");
+        for tail in [Tail::Continued, Tail::Unspecified] {
+            assert!(reaches_tail(&on, &on, true, tail).await?);
+            assert!(reaches_tail(&compact, &compact, false, tail).await?);
+        }
         for (tail, a, b) in [
             (Tail::Continued, compact.as_str(), normal),
             (Tail::Unspecified, normal, compact.as_str()),
