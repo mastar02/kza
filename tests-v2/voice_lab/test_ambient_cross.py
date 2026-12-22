@@ -39,7 +39,7 @@ def test_harness_keeps_exact_rust_functions_and_declared_tag_order(monkeypatch):
 def test_entire_python_reader_and_independent_bounds():
     reader, _ = cross._sources()
     rows = list(cross._cases())
-    assert len(rows) == len({r for _, r, _ in rows}) == 21025
+    assert len(rows) == len({r for _, r, _ in rows}) == 21059
     counts = Counter()
     for group, row, want in rows:
         assert len(row) == 25 and all(
@@ -67,6 +67,7 @@ def test_entire_python_reader_and_independent_bounds():
         "unsent",
     ):
         assert counts[group, True] == 16 and counts[group, False] == 8
+    assert counts["aggregate", True] == 12 and counts["aggregate", False] == 24
     assert counts["pc1", True] == 24
     assert counts["pc1_joint", False] == 8
     assert counts["pc1_subset", False] == 24
@@ -99,11 +100,10 @@ def test_coincident_votes_and_a_partial_terminal_do_not_consume_extra_frames():
     assert not accepts(near_minimum=2) and accepts(near_minimum=2, ongoing=28)
     assert not accepts(bridgeable_pairs=2, ongoing=40)
     assert not accepts(excluded=0)
-    # This is a bound on aggregates. Do not demand a matching assignment
-    # of individual votes between all pairs and all near closures.
-    assert accepts(
-        opened=7, too_short=6, near_minimum=4, bridgeable_pairs=3, ongoing=72
-    )
+    for cost in range(72, 78):
+        assert accepts(
+            opened=7, too_short=6, near_minimum=4, bridgeable_pairs=3, ongoing=cost
+        ) is (cost >= 76)
 
 
 def test_no_absent_ambient_or_sibling_can_be_decoded_as_am1():
@@ -170,11 +170,11 @@ def test_aggregate_rejects_native_and_even_shared_mistakes(
     assert report["cases"] == report["unique"] == len(rows)
     assert (
         report["input"]
-        == "d7c19d375b5a48c67cd0236fa56d2abb36c8ec01749803ee6b870e3dc4639a88"
+        == "24aff691ff9864e567e793a542c0a7cf81856f5a6f2c8f0b6d25be6322c30778"
     )
     assert (
         report["oracle"]
-        == "7ce147a677a4c5714326f86734a7e2d089fdbdbf278a9aa3a8ebfa492d832919"
+        == "cb9fb1b368ee70acefc2e6f67b86abe5a2d0efbcb32d0e6bc8f2a1532145fea2"
     )
     assert (report["rust"] == report["python"]) is (corrupt != "rust")
     assert (report["oracle"] == report["rust"]) is (corrupt == "none")

@@ -35,14 +35,14 @@ _HUNKS = {
         (7, 1, b"use crate::runtime::{PrimaryStep, reset::LiveWindow};\n"),
     ),
     "grpc.rs": (
-        (1749, 1, b""),
+        (1754, 1, b""),
         (
-            1665,
+            1670,
             4,
             b"        if !valid_hf16_block(&counts) || !valid_mixed_voice(counts.channel_floor.as_ref()?) {\n",
         ),
-        (1621, 11, b""),
-        (1461, 37, b""),
+        (1626, 11, b""),
+        (1461, 42, b""),
         (1451, 1, b"    (750..270_000).contains(&frames)\n"),
         (
             1438,

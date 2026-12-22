@@ -190,20 +190,22 @@ def _limits():
                     ),
                     delta >= 0,
                 )
-    # The two witnesses give lower bounds. The contract does not require
-    # reconstructing which of the six short closures had which votes.
-    yield (
-        "aggregate",
-        _Ambient(
-            unknown=1,
-            opened=6,
-            ongoing=72,
-            too_short=6,
-            near_minimum=4,
-            bridgeable_pairs=3,
-        ),
-        True,
-    )
+    # Three pairs with four near closures need at least one 7+7 pair
+    # and two 7+3 pairs. The looser independent bounds admit 72 frames.
+    for pairs, near, minimum in ((3, 4, 76), (2, 3, 52), (4, 7, 108)):
+        for cost in range(minimum - 4, minimum + 2):
+            yield (
+                "aggregate",
+                _Ambient(
+                    unknown=1,
+                    opened=2 * pairs,
+                    ongoing=cost,
+                    too_short=2 * pairs,
+                    near_minimum=near,
+                    bridgeable_pairs=pairs,
+                ),
+                cost >= minimum,
+            )
 
 
 def _edges():

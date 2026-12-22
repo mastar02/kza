@@ -182,7 +182,7 @@ HF168 = "d6b40578"
 LP180 = "8831af4c"
 LP203 = "3182fd95"
 HF287 = "f9b8fcf2"
-AM1 = "ddeeebff"
+AM1 = "796074cc"
 # SHA-256 of each scoped Git inventory (63 to 92 entries), independent
 # of the reader's allowlist. These certify provenance, not verifier timing.
 GIT_INVENTORIES = {
@@ -202,7 +202,7 @@ GIT_INVENTORIES = {
     LP180: "5f3d4c3786c91c62a31d9d0b282b872e8f5a6bd34802962ddc912da782d0aaa5",
     LP203: "32eb7da364cb24b086959f9b1ca38b10333ebcb74895de15003dd406319e61e3",
     HF287: "ef5c322dadfc99a6e981f1e264ec96cb35f63d1a2081fd485125f7e0a857d8c4",
-    AM1: "1f5a3b0f16e69561f63cdf135cd96b3774be66e1dab976ed0153d452a7d726d8",
+    AM1: "b696dbaeb15904140030e31cc0408f3d00ef823c2084999f6c19179732d8ee6b",
 }
 HF84_ARBITER = "2d16295d2b0407c67b6d8f061abbad05d08fb71fa0972745cc730e2eea41def6"
 VF107_RUNTIME = "846e46fc3ae6ebaa2c873e19cecde8b1cf00da200c0da4af734951a28399217d"

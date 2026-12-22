@@ -207,12 +207,12 @@ LP203_INVENTORY = "32eb7da364cb24b086959f9b1ca38b10333ebcb74895de15003dd406319e6
 # f9b8fcf2. Bind LP285's soft onset and tests to the exact HF281-C
 # repetition detector. HF6 neither runs these paths nor binds room_pipeline.
 HF287_INVENTORY = "ef5c322dadfc99a6e981f1e264ec96cb35f63d1a2081fd485125f7e0a857d8c4"
-# ddeeebff. AM1 changes the coverage core, runtime, gRPC and audio wire
+# 796074cc. AM1 changes the coverage core, runtime, gRPC and audio wire
 # together. Its meter and tests must also be present. HF6 replays cold
 # peer windows and cannot measure the ambient route or verify a grant.
 AM1_BASE = "b3b2881d450ac7a1aa0336a727f3cb7252681796ac8ec94e327c3ceb6942bad7"
 AM1_RUNTIME = "c6c5f2a2157f89bf9ce91cd20a1480f6433d3c7214b17aadf5f6a658bd086a38"
-AM1_INVENTORY = "1f5a3b0f16e69561f63cdf135cd96b3774be66e1dab976ed0153d452a7d726d8"
+AM1_INVENTORY = "b696dbaeb15904140030e31cc0408f3d00ef823c2084999f6c19179732d8ee6b"
 RETIREMENT_RUNTIMES = (LP180_RUNTIME, AM1_RUNTIME)
 JOINT_RUNTIMES = (HF168_RUNTIME, *RETIREMENT_RUNTIMES)
 AFTER_HF65 = {
