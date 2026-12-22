@@ -170,12 +170,13 @@ DONE = re.compile(
 
 
 async def native(binary, runtime, env, count, *, test=src.TEST):
+    require(type(count) is int and 1 <= count <= 80, "fj_batch")
     src.wire_schema(test)
     return await _launch(binary, runtime, env, count, test)
 
 
 async def subordinate(binary, runtime, env, count):
-    """WK475 has a distinct receipt envelope. Keep FJ1's test registry closed."""
+    """WK475 uses r1 rows inside a separately attested acquisition index."""
     return await _launch(binary, runtime, env, count, SUBORDINATE_TEST)
 
 
