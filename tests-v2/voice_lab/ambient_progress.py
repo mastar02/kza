@@ -86,9 +86,13 @@ def _check(counts, *, pending=0, before=None):
     prior = 0
     if before is not None and before["too_short"] > 2 * before["bridgeable_pairs"]:
         prior = 9 if before["near_minimum"] else 6
-    # An opening missed at warm-up or a gap can still contribute ongoing.
-    # Allow one such segment per unknown, plus one at a delta's left edge.
-    starts = counts["opened"] + counts["unknown"] + int(before is not None)
+    # The mandatory first unknown predates every left edge by at least
+    # 749 measured frames. A 150-frame segment cannot survive that long.
+    # Only a witnessed pending opening or a later unknown can carry one
+    # segment across the edge. Tracker counts ongoing for a hidden start
+    # but never its terminal, so only pending can lower the cost below.
+    carry = pending or (before is not None and before["unknown"] > 1)
+    starts = counts["opened"] + counts["unknown"] + int(carry)
     _need(
         sum(counts[k] for k in _PARTITION) == counts["measured_frames"]
         and counts["cooldown_voice"] <= counts["cooldown"]
