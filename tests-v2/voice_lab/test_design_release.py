@@ -27,8 +27,9 @@ campaign = original.campaign
 source = receipts.source
 trial = receipts.trial
 references = receipts.references
-PJ87_VERSIONS = ("61", "134", "138", "65", "66", "67", "68")
-RECENT_PAIRS = tuple(permutations(("66", "67", "68"), 2))
+RECENT = ("66", "67", "68", "73")
+PJ87_VERSIONS = ("61", "134", "138", "65", *RECENT)
+RECENT_PAIRS = tuple(permutations(RECENT, 2))
 
 
 def _folder(root, i, version):
@@ -205,7 +206,7 @@ def test_sealed_series_cannot_be_relabelled(campaign, version, other):
     assert not _output(root, other).exists()
 
 
-@pytest.mark.parametrize("version", ["66", "67", "68"])
+@pytest.mark.parametrize("version", RECENT)
 def test_copied_control_receipt_cannot_replace_the_reverse_acquisition(
     campaign, version
 ):
@@ -220,6 +221,24 @@ def test_copied_control_receipt_cannot_replace_the_reverse_acquisition(
     assert index["options"]["order"] == "forward"
     with pytest.raises(Invalid, match="^vd54u_arguments$"):
         lab.run(root, version, pins)
+    assert not _output(root, version).exists()
+
+
+@pytest.mark.parametrize("version", RECENT)
+def test_each_order_needs_its_own_index_seals(campaign, version, capsys):
+    root, old = campaign
+    pins = _split(root, old, version)
+    first = original.BATCHES.index(("bf", "start"))
+    reverse = original.BATCHES.index(("br", "start"))
+    for i in (first, reverse):
+        complete.runner.verified(root, _folder(root, i, version), pins[i])
+    with pytest.raises(Invalid, match="^vd54u_arguments$"):
+        lab.run(root, version, [*pins[:first], None, *pins[first + 1 :]])
+    pins[first], pins[reverse] = pins[reverse], pins[first]
+    with pytest.raises(Invalid, match="^ac7_seal$"):
+        lab.run(root, version, pins)
+    assert lab.main(_args(root, version, pins)) == 2
+    assert capsys.readouterr() == ("", "VD60/61-U invalid\n")
     assert not _output(root, version).exists()
 
 
@@ -238,23 +257,11 @@ def test_unassigned_target_has_no_default_reply_policy(monkeypatch, tmp_path):
 def test_cli_is_closed_to_target_and_version_overrides(campaign, capsys):
     root, old = campaign
     for version in (
-        61,
-        65,
-        66,
-        67,
-        68,
-        134,
-        138,
+        *map(int, PJ87_VERSIONS),
         True,
         None,
         "131",
-        "061",
-        "065",
-        "066",
-        "067",
-        "068",
-        "0134",
-        "0138",
+        *("0" + version for version in PJ87_VERSIONS),
         "lp138",
         "58",
         "62",
@@ -262,7 +269,8 @@ def test_cli_is_closed_to_target_and_version_overrides(campaign, capsys):
     ):
         with pytest.raises(Invalid, match="vd_release_version"):
             lab.run(root, version, old)
-    for alias in ("065", "067", "068"):
+    for version in ("65", *RECENT):
+        alias = "0" + version
         with pytest.raises(SystemExit) as err:
             lab.main(_args(root, alias, old))
         assert err.value.code == 2
