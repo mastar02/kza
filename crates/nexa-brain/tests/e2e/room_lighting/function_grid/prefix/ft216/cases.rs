@@ -103,6 +103,24 @@ async fn a_shadow_or_a_fallback_offer_cannot_supply_authority() -> Result {
 }
 
 #[tokio::test]
+async fn a_second_reading_of_an_exclaimed_switch_never_triggers_a_generated_reply() -> Result {
+    for private in [true, false] {
+        for (text, goal, plain) in [
+            ("¡Nexa! ¡Apagá la luz!", LightOff, "Nexa, apagá la luz"),
+            ("¡Nexa! ¡Prendé la luz!", LightOn, "Nexa, prendé la luz"),
+        ] {
+            for shadow in [text, plain] {
+                assert_eq!(
+                    trial("exclaimed", goal, text, Shadow(shadow), private).await?,
+                    Silent
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn vetoed_captures_disclose_no_text_and_never_call_the_model() -> Result {
     for private in [true, false] {
         for (label, goal, text, input) in [
