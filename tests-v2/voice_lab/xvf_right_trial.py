@@ -368,6 +368,10 @@ def _observe(
 
 
 def measure(watch, audio, rooms, room, profile, blocks, guard, *, bracketed=False):
+    return _measure(watch, audio, rooms, room, profile, blocks, guard, bracketed, None)
+
+
+def _measure(watch, audio, rooms, room, profile, blocks, guard, bracketed, samples):
     _need(type(bracketed) is bool and (not bracketed or blocks == 2))
     _need(type(blocks) is int and blocks in (2, 10, 20))
     _need(
@@ -393,7 +397,8 @@ def measure(watch, audio, rooms, room, profile, blocks, guard, *, bracketed=Fals
     with device(rooms, room) as dev:
         with _route(dev, profile, check) as route:
             gaps.update(dict.fromkeys(_ROOMS - {room}, 0))
-            counts = _observe(dev, route, watch, fetch, guard, blocks)
+            poll = fetch if samples is None else _timed(fetch, samples)
+            counts = _observe(dev, route, watch, poll, guard, blocks)
             if bracketed:
                 _need(continuity.last is not None and continuity.pending == 0)
             missing = gaps.copy()
@@ -415,3 +420,136 @@ def measure(watch, audio, rooms, room, profile, blocks, guard, *, bracketed=Fals
     if bracketed:
         result["target_bracketed_polls"] = continuity.total
     return result
+
+
+# HF483 measures the existing HF110 polls, never the preflight, route or
+# restoration checks. The opening and exit stamps include those checks in
+# the drift test. No clock validation is run inside the device context.
+_SECOND = 1_000_000_000
+_MARGIN = 100_000_000
+_MAX_BRACKET = 4 * _SECOND
+
+
+def _stamp():
+    try:
+        return time.monotonic_ns(), time.time_ns(), time.monotonic_ns()
+    except (OSError, OverflowError):
+        # After entry, defer a clock error until HF110 has restored the route.
+        return None
+
+
+def _timed(fetch, samples):
+    def poll():
+        before = _stamp()
+        block = fetch()
+        after = _stamp()
+        n = None if block is _UNAVAILABLE else block["measured_frames"]
+        samples.append((before, after, n))
+        return block
+
+    return poll
+
+
+def _require_clock(ok):
+    if not ok:
+        raise ValueError("hf483_invalid")
+
+
+def _check_stamps(stamps):
+    # Bound the whole range of plausible realtime-minus-monotonic offsets,
+    # including read latency. Checking adjacent steps alone misses slow slew.
+    low, high = 1 << 64, -(1 << 64)
+    prev_mono = prev_wall = 0
+    for stamp in stamps:
+        _require_clock(stamp is not None and all(type(v) is int for v in stamp))
+        a, wall, b = stamp
+        _require_clock(
+            prev_mono <= a <= b < 1 << 64 and prev_wall <= wall < 1 << 64 and wall > 0
+        )
+        low = min(low, wall - b)
+        high = max(high, wall - a)
+        _require_clock(high - low <= _MARGIN)
+        prev_mono, prev_wall = b, wall
+
+
+def _bounds(opened, samples, closed, missing):
+    _check_stamps([opened, *(stamp for a, b, _ in samples for stamp in (a, b)), closed])
+    edges = []
+    last = left = previous_end = None
+    polls = gaps = 0
+    pending = False
+    for before, after, n in samples:
+        if previous_end is not None:
+            _require_clock(before[0] - previous_end >= _SECOND)
+        previous_end = after[2]
+        polls += 1
+        if n is None:
+            gaps += 1
+            pending = True
+            continue
+        if n != last:
+            # A missing poll may only be followed by the previous block.
+            # B0 is the initial observation; its closure is not dated.
+            _require_clock(not pending and (last is None or n - last == monitor.FRAMES))
+            lo = before if last is None else left
+            _require_clock(
+                after[2] - lo[0] <= _MAX_BRACKET and after[1] - lo[1] <= _MAX_BRACKET
+            )
+            edges.append(
+                dict(
+                    index=len(edges),
+                    polls=polls,
+                    unavailable_polls=gaps,
+                    before=dict(monotonic_ns=lo[0], time_ns=lo[1]),
+                    after=dict(monotonic_ns=after[2], time_ns=after[1]),
+                )
+            )
+            polls = gaps = 0
+        last, left, pending = n, before, False
+    _require_clock(
+        len(edges) == 5
+        and polls == 0
+        and sum(e["unavailable_polls"] for e in edges) == missing
+    )
+
+    def inside(a, b):
+        start = {k: v + _MARGIN for k, v in edges[a]["after"].items()}
+        end = {k: v - _MARGIN for k, v in edges[b]["before"].items()}
+        _require_clock(all(start[k] < end[k] for k in start))
+        return dict(start=start, end=end)
+
+    return dict(
+        schema="xvf-hf483-v1",
+        margin_ns=_MARGIN,
+        edges=edges,
+        interior=inside(2, 4),
+        blocks=[inside(2, 3), inside(3, 4)],
+    )
+
+
+def measure_blocks(watch, audio, rooms, room, profile, guard):
+    """HF483. Return an unchanged two-block v5 result and local poll bounds.
+
+    B0 brackets the baseline fetch only. B1..B4 bracket each change from
+    before the last old fetch through after the first new one (at most 4 s).
+    B1 discards transition, B2 settling. The half-open interior starts after
+    B2 and ends before B4. Individual interiors also exclude uncertain B3.
+    Both clocks are inset 100 ms at each end for allowed drift, including
+    NTP slew. A transient jump between reads can still go undetected.
+
+    These are observations of closed counters. Gaps can span unmeasured
+    frames, and signal processing or review can postdate the source audio.
+    A later report timestamp alone never locates a clip. An authorized join
+    needs independent bounds for its entire source interval on the same
+    clock, including any queuing, processing and timestamp rounding error.
+    The 100 ms allowance covers clock drift only. For example, if counter
+    publication can lag the source by up to D, also pull the upper source
+    bound back by D. Without such bounds, source overlap is inconclusive.
+    """
+    opened = _stamp()
+    _check_stamps([opened])  # Do not start a trial on a broken clock.
+    samples = []
+    result = _measure(watch, audio, rooms, room, profile, 2, guard, True, samples)
+    closed = _stamp()
+    clock = _bounds(opened, samples, closed, result["target_bracketed_polls"])
+    return dict(result=result, clock=clock)
