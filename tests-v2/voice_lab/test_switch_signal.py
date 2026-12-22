@@ -112,25 +112,8 @@ def test_complete_first_call_for_each_kind_and_exact_s16_extremes(sample, kind):
 @pytest.mark.parametrize("kind", [None, 2, 3])
 def test_absence_is_neither_a_zero_error_read_nor_an_absent_crop(sample, kind):
     r = _score(sample(kind=kind))
-    assert not any(
-        r[k]
-        for k in (
-            "command",
-            "read",
-            "empty",
-            "exact",
-            "complete",
-            "rpc_paired",
-            "coverage",
-            "unique",
-            "absent",
-            "unaligned",
-            "ambiguous_crop",
-            "calls",
-            "reference_words",
-            "word_errors",
-        )
-    )
+    flags = "command read empty exact complete rpc_paired coverage unique absent unaligned ambiguous_crop"
+    assert not any(r[k] for k in (*flags.split(), *INTS))
 
 
 @pytest.mark.parametrize("lo,hi", [(31, 46), (20, 39), (31, 39)])
@@ -138,13 +121,9 @@ def test_exact_one_or_two_sided_losses_and_no_credit_from_later_audio(sample, lo
     s = sample(lo=lo * F, hi=hi * F)
     c = s.case
     r = _score(s)
-    assert (
-        r["read"]
-        and r["exact"]
-        and r["unique"]
-        and not r["complete"]
-        and not r["coverage"]
-    )
+    assert r["read"] and r["exact"] and r["unique"]
+    assert not r["complete"] and not r["coverage"]
+    assert (r["begin"], r["end"]) == (lo * F, hi * F)
     assert r["leading_lost"] == max(0, lo * F - c["onset"])
     assert r["trailing_lost"] == max(0, c["end"] - hi * F)
     assert r["onset_lost"] is (lo == 31)
@@ -166,6 +145,7 @@ def test_unknown_geometry_is_not_inferred_from_paired_text(sample, fault):
     assert r["absent" if fault == "other_room" else fault]
     assert r["rpc_paired"] and r["exact"] and not r["complete"] and not r["unique"]
     assert not (r["coverage"] or r["onset_lost"] or r["end_lost"])
+    assert r["begin"] == r["end"] == r["leading_lost"] == r["trailing_lost"] == 0
 
 
 def test_full_overlap_and_last_control_are_still_controls(sample):
@@ -267,6 +247,7 @@ def test_transport_alone_cannot_bind_an_answer_to_a_command(sample, mutation):
     r = _score(s)
     assert r["coverage"] and not (r["asr_returned"] or r["read"] or r["complete"])
     assert r["rpc_paired"] is (mutation in ("late", "other_capture"))
+    assert r["shadow_exact"] and not (r["shadow_comparable"] or r["shadow_agree"])
 
 
 def test_telemetry_cut_and_multiple_commands_do_not_change_the_first_interval(sample):
@@ -289,16 +270,7 @@ def test_telemetry_cut_and_multiple_commands_do_not_change_the_first_interval(sa
 
 @pytest.mark.parametrize(
     "fault",
-    [
-        "missing",
-        "reverse",
-        "finish",
-        "type",
-        "flag",
-        "missing_server",
-        "duplicate_server",
-        "order_server",
-    ],
+    "missing reverse finish type flag missing_server duplicate_server order_server".split(),
 )
 def test_join_contract_including_both_orders_of_nonoverlapping_clients(sample, fault):
     s = sample(0)
@@ -328,17 +300,7 @@ def test_join_contract_including_both_orders_of_nonoverlapping_clients(sample, f
 
 @pytest.mark.parametrize(
     "fault",
-    [
-        "manifest",
-        "reordered",
-        "marks",
-        "wav",
-        "folder_link",
-        "wav_link",
-        "id",
-        "schema",
-        "wrong_scene",
-    ],
+    "manifest reordered marks wav folder_link wav_link id schema wrong_scene".split(),
 )
 def test_bind_bank_a_even_if_nothing_was_published(sample, monkeypatch, fault):
     s = sample(383, kind=None)
@@ -388,3 +350,49 @@ def test_empty_tokens_do_not_agree_even_when_both_surfaces_are_present(sample, s
     r = _score(s)
     assert r["read"] and r["empty"] and r["shadow"] is bool(shadow)
     assert not (r["shadow_agree"] or r["shadow_comparable"] or r["shadow_exact"])
+
+
+@pytest.mark.parametrize(
+    "field,bad,effect_error,signal_error",
+    [
+        ("admitted", "false", "fj1_turn", "fj622_decision"),
+        ("turn_kind", True, "fj1_turn", "fj622_decision"),
+        ("path", False, "fj1_turn", "fj622_decision"),
+        ("reason", False, "fj622_decision", "fj622_decision"),
+        ("wake_gate", False, "fj622_decision", "fj622_decision"),
+        ("multi_rate_gate", True, "fj622_decision", "fj622_decision"),
+        ("kind", True, "fj1_publication", "fj628_kind"),
+        ("shadow", None, "fj622_publication", "fj_delivery"),
+        ("shadow_ms", False, "fj622_publication", "fj_delivery"),
+        ("published", True, "fj_counts", "fj_counts"),
+    ],
+)
+def test_malformed_nested_wire_values_are_not_outcomes(
+    sample, field, bad, effect_error, signal_error
+):
+    s = sample()
+    events = s.row["events"]
+    if field == "published":
+        s.row["audio"]["rooms"][0][field] = bad
+    elif field in ("kind", "shadow", "shadow_ms"):
+        events[1]["body"][field] = bad
+    else:
+        events[6]["body"]["value"][field.removeprefix("turn_")] = bad
+    # Real wire framing validates the envelope. Evidence types are checked later.
+    (row,) = runner._rows(encode(s.row), [s.row["case"]])
+    with pytest.raises(Invalid, match=f"^{effect_error}$"):
+        switch_effects.evaluate(s.case, row)
+    with pytest.raises(Invalid, match=f"^{signal_error}$"):
+        assess(s.root, s.case, row, _links(s))
+
+
+def test_denied_command_can_still_have_a_complete_signal(sample):
+    s = sample(0)
+    s.row["events"][1]["body"]["shadow_ms"] = 0
+    del s.row["events"][5:]
+    s.row.update(chunks=[], speech=[])
+    value = s.row["events"][4]["body"]["value"]
+    value.update(admitted=False, reason="unrecognized_code", path=None)
+    assert _score(s)["complete"]
+    effect = switch_effects.evaluate(s.case, s.row)
+    assert effect["denied"] and not (effect["admitted"] or effect["success"])
