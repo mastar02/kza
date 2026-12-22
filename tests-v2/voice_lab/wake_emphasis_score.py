@@ -3,6 +3,9 @@
 Only the sealed synthetic bank is in scope. A new crossing is an opportunity
 to test the complete capture path, never a measured delivery. The contract
 is additive. Native crossings remain available on the unchanged first arm.
+WK554 supplies an independent clock only at 0.40. At 0.55, both arms
+come from the two externally sealed WA587 traversals. An identical
+score trace digest checks repeatability, not model correctness.
 """
 
 from collections import Counter
@@ -135,6 +138,7 @@ def _count(c, row, meters):
         return
     absent = not meters["published"]
     unseen = not (meters["primary_high"] or meters["extra_high"])
+    require(not unseen or absent, "wa592_publication")
     c["observed"] += 1
     c["absent"] += absent
     c["unseen"] += unseen
@@ -151,6 +155,9 @@ def _screen(groups):
             "wa592_baseline",
         )
     controls = groups["control"]
+    # Keep both preregistered denominators visible. The two literal
+    # references are a subset of the 36, so one literal gain satisfies
+    # both checks. No separate nonliteral gain was specified.
     checks = {
         "reference": groups["reference"]["new55"] > 0,
         "variant": groups["variant"]["new55"] > 0,

@@ -125,6 +125,46 @@ def test_recovered_crossings_need_both_strata_and_every_control():
         _run(t)
 
 
+def test_a_literal_gain_also_counts_as_one_reference_gain():
+    t = _fixture()
+    for name, c in t[0].items():
+        if c["cohort"] == "reference" and c["goal"] != "f02":
+            t[5][name]["emphasized55"] = []
+    s = _run(t)
+    assert s["eligible_for_simulation"]
+    assert (
+        s["groups"]["reference_f02"]["new55"] == s["groups"]["reference"]["new55"] == 1
+    )
+
+
+def test_count_retains_all_four_native_055_outcomes():
+    t = _fixture()
+    # The lower threshold and prior delivery remain fixed while the
+    # second threshold flips. Every row here has a native 0.40 vote.
+    rows = [
+        r
+        for k, r in t[5].items()
+        if t[0][k]["cohort"] == "reference" and r["primary40"] == [0]
+    ]
+    assert len(rows) >= 4
+    for r in rows:
+        r["emphasized55"] = []
+    for i, (native, extra) in enumerate(
+        ((True, True), (True, False), (False, True), (False, False))
+    ):
+        rows[i]["primary55"] = [0] if native else []
+        rows[i]["emphasized55"] = [0] if extra else []
+    c = _run(t)["groups"]["reference"]
+    assert c["primary55"] == 2 and c["loss55"] == 1
+    assert c["gain55"] == 3 and c["emphasized55"] == 4
+    assert c["new55"] == 2
+
+
+def test_no_unseen_publication():
+    with pytest.raises(Invalid, match="wa592_publication"):
+        w._count(Counter(), _row(), dict(published=1, primary_high=0, extra_high=0))
+
+
 def test_extra_only_or_primary_control_crossing_is_not_new():
     t = _fixture()
     controls = [t[5][k] for k in t[4]["rows"]]
