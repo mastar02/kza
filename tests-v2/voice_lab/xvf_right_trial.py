@@ -458,6 +458,7 @@ def _require_clock(ok):
 def _check_stamps(stamps):
     # Bound the whole range of plausible realtime-minus-monotonic offsets,
     # including read latency. Checking adjacent steps alone misses slow slew.
+    # This bounds variation in their relative offset, with no absolute reference.
     low, high = 1 << 64, -(1 << 64)
     prev_mono = prev_wall = 0
     for stamp in stamps:
@@ -534,15 +535,16 @@ def measure_blocks(watch, audio, rooms, room, profile, guard):
     before the last old fetch through after the first new one (at most 4 s).
     B1 discards transition, B2 settling. The half-open interior starts after
     B2 and ends before B4. Individual interiors also exclude uncertain B3.
-    Both clocks are inset 100 ms at each end for allowed drift, including
-    NTP slew. A transient jump between reads can still go undetected.
+    Both clocks are inset 100 ms at each end for the allowed change in
+    relative offset. No external clock checks absolute accuracy. NTP slew
+    shared by both clocks or a transient jump between reads can go unseen.
 
     These are observations of closed counters. Gaps can span unmeasured
     frames, and signal processing or review can postdate the source audio.
     A later report timestamp alone never locates a clip. An authorized join
     needs independent bounds for its entire source interval on the same
     clock, including any queuing, processing and timestamp rounding error.
-    The 100 ms allowance covers clock drift only. For example, if counter
+    The 100 ms allowance covers relative drift only. For example, if counter
     publication can lag the source by up to D, also pull the upper source
     bound back by D. Without such bounds, source overlap is inconclusive.
     """

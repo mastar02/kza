@@ -295,3 +295,93 @@ def test_slow_clock_read_is_included_in_drift_budget(monkeypatch):
     with pytest.raises(ValueError, match="^hf483_invalid$"):
         rig.run()
     assert rig.closed and rig.dev.route == (7, 3)
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        (5, 99, 5),  # Only wall time retreats by 1 ns.
+        (4, 100, 5),  # The next read starts before the previous one ended.
+        (6, 100, 5),  # Reversed monotonic bracket within a single read.
+    ],
+)
+def test_stamp_order_violations_below_relative_drift_budget(second):
+    first = (5, 100, 5)
+    trial._check_stamps([first, first])
+    with pytest.raises(ValueError, match="^hf483_invalid$"):
+        trial._check_stamps([first, second])
+
+
+@pytest.mark.parametrize("index", range(3))
+@pytest.mark.parametrize("value", [True, 1.0])
+def test_each_timestamp_requires_a_native_integer(index, value):
+    stamp = [1, 1, 1]
+    trial._check_stamps([stamp])
+    stamp[index] = value
+    with pytest.raises(ValueError, match="^hf483_invalid$"):
+        trial._check_stamps([stamp])
+
+
+@pytest.mark.parametrize(
+    ("valid", "invalid"),
+    [
+        ((0, 1, 0), (-1, 1, 0)),
+        ((0, 1, 0), (0, 0, 0)),
+        ((1, 2**64 - 1, 1), (1, 2**64, 1)),
+        ((2**64 - 1, 1, 2**64 - 1), (2**64 - 1, 1, 2**64)),
+    ],
+)
+def test_stamp_range_bounds(valid, invalid):
+    trial._check_stamps([valid])
+    with pytest.raises(ValueError, match="^hf483_invalid$"):
+        trial._check_stamps([invalid])
+
+
+def test_common_slew_has_no_external_reference(monkeypatch):
+    rig = Rig(monkeypatch)
+
+    def drift_together():
+        rig.cost += 500_000
+
+    # The same 120 ms slew as the wall-only rejection above now affects
+    # both clocks together. Their offset stays fixed across the 240 ticks.
+    rig.disturb = drift_together
+    last = rig.run()["clock"]["edges"][4]
+    assert rig.t == 240
+    assert last["after"] == stamp(240 * S + 120_000_000)
+
+
+def test_poll_spacing_uses_previous_fetch_end_even_inside_a_block():
+    def at(ns):
+        return BASE + ns, EPOCH + ns, BASE + ns
+
+    samples = [(at(t * S), at(t * S), 750 * (1 + t // 60)) for t in range(241)]
+    assert len(trial._bounds(at(0), samples, at(240 * S), 0)["edges"]) == 5
+    # Same poll starts, all edge times unchanged, just 1 ns less between
+    # the end of one fetch and the beginning of the next one.
+    samples[41] = (at(41 * S), at(41 * S + 1), 750)
+    with pytest.raises(ValueError, match="^hf483_invalid$"):
+        trial._bounds(at(0), samples, at(240 * S), 0)
+
+
+@pytest.mark.parametrize("closing", [False, True])
+@pytest.mark.parametrize("fault", [OSError, OverflowError])
+def test_clock_fault_at_open_or_exit_rejects_trial(monkeypatch, closing, fault):
+    rig = Rig(monkeypatch)
+    wall = rig.time_ns
+
+    def read():
+        if rig.closed == closing:
+            raise fault
+        return wall()
+
+    rig.time_ns = read
+    with pytest.raises(ValueError, match="^hf483_invalid$"):
+        rig.run()
+    assert rig.closed is closing
+    if closing:
+        assert rig.t == 240 and rig.guards == 250 and rig.fetches == 247
+        assert rig.dev.writes == [bytes((6, 2)), bytes((7, 3))]
+        assert rig.dev.route == (7, 3)
+    else:
+        assert rig.guards == rig.fetches == 0 and not rig.dev.writes
