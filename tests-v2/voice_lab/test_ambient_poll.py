@@ -158,6 +158,10 @@ def test_reject_partial_reads_stale_frames_and_resets(index, reply):
     "cause,expected",
     [
         (OSError("synthetic"), RuntimeError),
+        (ValueError("synthetic"), ValueError),
+        (KeyError("synthetic"), ValueError),
+        (SystemExit(), SystemExit),
+        (SystemExit(False), SystemExit),
         (AssertionError("synthetic"), RuntimeError),
         (TypeError("synthetic"), RuntimeError),
         (KeyboardInterrupt("synthetic"), KeyboardInterrupt),
@@ -274,3 +278,52 @@ def test_pending_at_both_edges_is_not_a_second_measured_opening():
     m.add(_row(1500, unknown=1, opened=2, ongoing=17, published=1), 5010, 5010)
     assert m.out["open_before"] == m.out["open_after"] == 1
     assert m.out["ongoing"] == m.out["opened"] == m.out["published"] == 1
+
+
+@pytest.mark.parametrize("extra", [1, 149])
+def test_historic_gap_cannot_carry_a_segment_across_an_entire_clean_block(extra):
+    m = lab._Meter()
+    m.add(_row(unknown=2), 5000, 5000)
+    second = _row(1500, unknown=2, ongoing=extra)
+    m.add(second, 5700, 5701)
+    m.add(second, 5750, 5750)
+    assert m.out["ongoing"] == extra
+    with pytest.raises(ValueError):
+        m.add(_row(2250, unknown=2, ongoing=extra + 1), 6400, 6401)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_new_gap_or_missing_baseline_can_start_a_fresh_carry(missing):
+    m = lab._Meter()
+    m.add(_row(unknown=1), 5000, 5000)
+    m.add(_row(1500, unknown=1), 5700, 5701)
+    if missing:
+        m.add(None, 6000, 6000)
+    m.add(_row(2250, unknown=2), 6400, 6401)
+    m.add(_row(2250, unknown=2), 6600, 6600)
+    m.add(_row(3000, unknown=2, ongoing=149), 7180, 7181)
+    assert m.out["ongoing"] == 149 and m.out["baseline"] == 1 + missing
+
+
+@pytest.mark.parametrize("bad", [True, False, 1.0, 750.0, None])
+def test_brackets_are_integer_counters(bad):
+    for pre, post in [(bad, 750), (750, bad)]:
+        with pytest.raises(ValueError):
+            lab._Meter().add(_row(unknown=1), pre, post)
+
+
+@pytest.mark.parametrize(
+    "cause", [PermissionError("synthetic"), ValueError("synthetic")]
+)
+def test_grant_errors_abort_before_next_call(cause):
+    c = _Channel()
+
+    def permission():
+        if c.count == 2:
+            raise cause
+        return c.allow()
+
+    with pytest.raises(RuntimeError, match="^ambient_poll_unavailable$") as caught:
+        lab.observe(watch, c, 2, permission)
+    assert c.count == 2 and not c.bad
+    assert caught.value.__context__ is caught.value.__cause__ is None

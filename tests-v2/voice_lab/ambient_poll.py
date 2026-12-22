@@ -1,7 +1,8 @@
 """AM568. Observe adjacent AM1 closures on an injected local channel.
 
 The caller supplies a local reader and guards consent, review demand, process
-identity and configuration. Only health and microphone counts are requested.
+identity and configuration. Health and public and private microphone counts
+are the only audio-service projections requested.
 One fresh health read and two public microphone reads bracket each private
 sample. Start a new baseline after each missing or overtaken observation.
 Return aggregate deltas only; never infer the contents of gaps.
@@ -22,6 +23,7 @@ def _need(ok):
 class _Meter:
     def __init__(self):
         self.last = None
+        self.hidden = False
         self.out = dict.fromkeys(
             (
                 *am._FIELDS,
@@ -49,12 +51,20 @@ class _Meter:
             return
         if self.last is None:
             self.out["baseline"] += 1
+            self.hidden = block["unknown"] > 1
         else:
             previous, frames = self.last
             delta = am.delta(previous, block, frames, post)
             if delta is None:
                 self.out["repeated"] += 1
             else:
+                # delta() can only see two cumulative totals. After one
+                # entire known block, any unwitnessed opening from an older
+                # gap has expired. A repeated projection is not a new block.
+                carry = self.hidden or bool(delta["open_before"])
+                starts = delta["opened"] + delta["unknown"] + int(carry)
+                _need(delta["ongoing"] <= (am._SEGMENT_CAP - 1) * starts)
+                self.hidden = delta["unknown"] > 0
                 self.out["changed"] += 1
                 for k, v in delta.items():
                     self.out[k] += v
@@ -62,7 +72,13 @@ class _Meter:
 
 
 def _sample(watch, audio, n, allow, now, wait):
-    _need(type(n) is int and 2 <= n <= 1800 and allow() is True)
+    def allowed():
+        try:
+            return allow() is True
+        except Exception:
+            raise RuntimeError from None
+
+    _need(type(n) is int and 2 <= n <= 1800 and allowed())
     health = audio.unary_unary("/nexa.v1.AudioService/GetHealth")
     microphones = audio.unary_unary("/nexa.v1.AudioService/GetMicrophones")
     series = {room: _Meter() for room in poll._ROOMS}
@@ -79,7 +95,7 @@ def _sample(watch, audio, n, allow, now, wait):
     def guard():
         _need(
             stamp() - start < poll._LIMIT
-            and allow() is True
+            and allowed()
             and stamp() - start < poll._LIMIT
         )
 
@@ -133,8 +149,9 @@ def observe(watch, audio, n, allow, *, now=time.monotonic_ns, wait=time.sleep):
     """Count AM1 deltas. Use a monotonic clock in ns and a wait in seconds.
 
     A premature exit cannot certify an observation, even with exit code 0.
-    Convert malformed readings, invalid timing and lost permission to a
-    closed error, distinct from reader or internal failures.
+    A permission provider failure aborts as unavailable. Rejected permission,
+    clock violations and reader ValueError or KeyError abort as invalid.
+    The error class does not identify the cause of a rejected reading.
     """
     try:
         return _sample(watch, audio, n, allow, now, wait)
