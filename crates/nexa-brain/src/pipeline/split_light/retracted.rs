@@ -35,6 +35,9 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
     else {
         return false;
     };
+    // A single spoken repair may introduce the *explicit* veto above.
+    // Preserve the original left boundary for the complete-clause tests.
+    let head = before_repair(head, closed).unwrap_or(head);
     if separated_request(head, closed) {
         return true;
     }
@@ -54,6 +57,29 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
         return beneficiary_question(trimmed, Brain::names_light_location).is_some();
     }
     named_light_request(head) || withdrawn_percentage(head, closed)
+}
+
+// Do not fold or remove punctuation inside the request. In particular a
+// question, a quote, a replacement target, or a joined word is not a repair.
+fn before_repair(head: &str, closed: bool) -> Option<&str> {
+    let head = if closed {
+        head.strip_suffix('¡').unwrap_or(head)
+    } else {
+        head
+    };
+    let trimmed = head.trim_end();
+    let clause = match trimmed
+        .strip_suffix("...")
+        .or_else(|| trimmed.strip_suffix([',', ';', '.', '!', '…']))
+    {
+        Some(prefix) => prefix.trim_end(),
+        None if trimmed.len() < head.len() => trimmed,
+        None => return None,
+    };
+    clause
+        .strip_suffix("perdón")
+        .or_else(|| clause.strip_suffix("perdon"))
+        .or_else(|| clause.strip_suffix("digo"))
 }
 
 // Share the exact spoken form, including its opening and closing marks,
