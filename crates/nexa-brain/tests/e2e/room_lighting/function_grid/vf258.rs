@@ -21,18 +21,35 @@ async fn modal_destination_and_beneficiary_across_wake_paths() -> Result {
                 measure(&label, LightOff, DESK, first, None, 0.80).await?,
                 Answered
             );
-            // Record policy coverage rather than requiring these valid
-            // requests to remain outside the secondary grammar forever.
+            // Record the current secondary grammar. A future extension
+            // needs new agreement and destination checks before promotion.
             for (side, second) in [("marked", marked), ("plain", plain)] {
                 let pair = format!("{label}.{side}");
                 let seen = measure(&pair, LightOff, DESK, first, Some(second), 0.80).await?;
-                assert!(matches!(seen, Answered | Outside), "{pair}");
+                assert_eq!(seen, Outside, "{pair}");
             }
         }
     }
     assert_eq!(
         measure("vf258.point", LightOff, DESK, POINT, None, 0.80).await?,
         Answered
+    );
+    // A named destination may differ from the room of the wake.
+    assert_eq!(
+        measure("vf258.remote", LightOff, "living", NAMED, None, 0.80).await?,
+        Answered
+    );
+    assert_eq!(
+        measure(
+            "vf258.remote_dual",
+            LightOff,
+            "living",
+            NAMED,
+            Some(NAMED),
+            0.80
+        )
+        .await?,
+        Outside
     );
     // Keep the original pair, its reverse and both homogeneous controls.
     for (label, first, second) in [
@@ -43,7 +60,7 @@ async fn modal_destination_and_beneficiary_across_wake_paths() -> Result {
         ("vf258.call", "¡Nexa! ¿Me apagás la luz de acá?", HERE),
     ] {
         let seen = measure(label, LightOff, DESK, first, Some(second), 0.80).await?;
-        assert!(matches!(seen, Answered | Outside), "{label}");
+        assert_eq!(seen, Outside, "{label}");
     }
     for (label, first, second) in [
         ("room", NAMED, "Nexa, ¿podés apagar la luz del living?"),
@@ -51,17 +68,20 @@ async fn modal_destination_and_beneficiary_across_wake_paths() -> Result {
         ("opposite", HERE, "Nexa, ¿me prendés la luz de acá?"),
         ("negated", HERE, "Nexa, ¿no me apagás la luz de acá?"),
     ] {
-        assert_eq!(
-            measure(label, LightOff, DESK, first, Some(second), 0.80).await?,
-            Conflict,
-            "{label}"
-        );
+        for (order, left, right) in [("a", first, second), ("b", second, first)] {
+            let tag = format!("vf258.{order}.{label}");
+            assert_eq!(
+                measure(&tag, LightOff, DESK, left, Some(right), 0.80).await?,
+                Conflict,
+                "{tag}"
+            );
+        }
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn complete_agreement_cannot_replace_the_evidence_for_a_local_modal() -> Result {
+async fn evidence_bounds_for_the_bare_modal_and_excluded_variants() -> Result {
     let pairs = [
         ("bare", BARE, BARE),
         ("room", NAMED, NAMED),
@@ -71,13 +91,14 @@ async fn complete_agreement_cannot_replace_the_evidence_for_a_local_modal() -> R
         wake: 0.60,
         logprob: -0.50,
         silence: 0.03,
-        tie: false,
+        uncontested: true,
+        ambiguous: false,
     };
     let best = Evidence {
         wake: 1.0,
         logprob: 0.0,
         silence: 0.0,
-        tie: false,
+        ..edge
     };
     for (quality, evidence) in [("edge", edge), ("best", best)] {
         for (name, first, second) in pairs {
@@ -86,7 +107,7 @@ async fn complete_agreement_cannot_replace_the_evidence_for_a_local_modal() -> R
             if first == BARE {
                 assert_eq!(seen, Answered, "{label}");
             } else {
-                assert!(matches!(seen, Answered | Outside), "{label}");
+                assert_eq!(seen, Outside, "{label}");
             }
         }
     }
@@ -112,7 +133,28 @@ async fn complete_agreement_cannot_replace_the_evidence_for_a_local_modal() -> R
                 ..edge
             },
         ),
-        ("tie", Evidence { tie: true, ..best }),
+        (
+            "contested",
+            Evidence {
+                uncontested: false,
+                ..best
+            },
+        ),
+        (
+            "ambiguous",
+            Evidence {
+                ambiguous: true,
+                ..best
+            },
+        ),
+        (
+            "tie",
+            Evidence {
+                uncontested: false,
+                ambiguous: true,
+                ..best
+            },
+        ),
     ] {
         for (name, first, second) in pairs {
             let label = format!("vf258.{label}.{name}");

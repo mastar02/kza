@@ -45,7 +45,8 @@ struct Evidence {
     wake: f32,
     logprob: f32,
     silence: f32,
-    tie: bool,
+    uncontested: bool,
+    ambiguous: bool,
 }
 
 async fn measure(
@@ -60,7 +61,8 @@ async fn measure(
         wake,
         logprob: -0.10,
         silence: 0.01,
-        tie: false,
+        uncontested: true,
+        ambiguous: false,
     };
     measure_with(label, goal, room, first, second, evidence).await
 }
@@ -96,8 +98,8 @@ async fn measure_with(
             wake_score: evidence.wake,
             rms: 0.08,
             capture_epoch: 7,
-            uncontested_wake: !evidence.tie,
-            ambiguous_source: evidence.tie,
+            uncontested_wake: evidence.uncontested,
+            ambiguous_source: evidence.ambiguous,
             parakeet_shadow_text: second.unwrap_or_default().into(),
             parakeet_latency_ms: if second.is_some() { 80 } else { 0 },
             ..Default::default()
