@@ -3,6 +3,7 @@
 //! No device, model, permission change, actual utterance or DSP is simulated.
 use super::*;
 use crate::endpoint::EndpointDecision;
+use floor::{Activity, Band};
 use nexa_proto::v1::ChannelComparison;
 use std::ops::Range;
 
@@ -10,9 +11,61 @@ use std::ops::Range;
 struct Evidence {
     coverage: PrivateWakeCoverage,
     clip: ChannelComparison,
-    // Last measured frame and peer energy of each opportunity, BEFORE
-    // scheduling. No opportunity is treated as a negative VAD result.
-    offered: Vec<(u64, u64)>,
+    // Every opportunity before scheduling. No peer assessment is implied.
+    offered: Vec<Offer>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Offer {
+    end: u64,
+    band: Band,
+    activity: Option<Activity>,
+    generation: u64,
+    levels: ChannelComparison,
+}
+
+// Independent calendar. Tile each of the two floor runs from its own
+// start. The eight intervening frames are above .004, so discard both
+// incomplete tails. Exact ordered equality also rules out ANY extra offer.
+fn verify_schedule(offers: &[Offer], live: usize, f: u64, before: Range<u64>) -> Result<(), u64> {
+    let mut actual = offers.iter();
+    for (base, last) in [(0, f), (f + 8, 750)] {
+        for end in (base + 25..=last).step_by(25) {
+            let pulses = (end - 24..=end).filter(|n| before.contains(n)).count();
+            // A single unit sample per live frame. The optional peer pulse
+            // has constant magnitude. Private VAD is a separate bit here:
+            // neither energy bin from the clip classifier is populated.
+            let mut energy = vec![0; 2];
+            let mut zero_frames = vec![0; 2];
+            energy[live] = 25;
+            energy[1 - live] = pulses as u64 * 256_u64.pow(2) * N as u64;
+            zero_frames[1 - live] = 25 - pulses as u32;
+            let expected = Offer {
+                end,
+                band: if end <= base + 50 {
+                    Band::Early
+                } else {
+                    Band::Sustained
+                },
+                activity: Some(Activity::Quiet),
+                generation: 5,
+                levels: ChannelComparison {
+                    live_channel: Some(live as u32),
+                    voice_frames: 0,
+                    background_frames: 0,
+                    energy,
+                    voice_energy: vec![0; 2],
+                    background_energy: vec![0; 2],
+                    clipped_samples: vec![0; 2],
+                    zero_frames,
+                },
+            };
+            if actual.next() != Some(&expected) {
+                return Err(end);
+            }
+        }
+    }
+    actual.next().map_or(Ok(()), |extra| Err(extra.end))
 }
 
 fn bipolar(level: i16) -> [i16; N] {
@@ -35,12 +88,31 @@ fn trace(live: usize, f: u64, before: Range<u64>, lag: u64, vad_lag: u64) -> Evi
     };
     let floor: Vec<_> = (0..13).map(|phase| quiet(phase, 0)).collect();
     let body = [0, 320].map(|peer| stereo_sample(live, bipolar(512), bipolar(peer)));
-    for number in 1..=u64::from(WARM) + BLOCK {
-        pos.number = number;
+    let mut tick = || {
+        pos.number += 1;
         pos.bound.at += Duration::from_millis(80);
         pos.bound.unix_ms += 80;
         pos.bound.source_bound_ms += 80;
-        let i = number.saturating_sub(u64::from(WARM));
+        pos
+    };
+    assert_eq!((WARM, BLOCK), (32, 750));
+    for n in 0..32 {
+        let pair = floor[n % 13];
+        let offer = m.measure(
+            5,
+            tick(),
+            Some((false, false)),
+            PrimaryStep::Idle,
+            true,
+            Some((
+                pair.level,
+                Some(pair.frame.with_private_activity(0., false)),
+            )),
+        );
+        assert!(offer.is_none() && m.closed.is_none());
+        assert_eq!(m.totals.measured_frames, 0);
+    }
+    for i in 1..=BLOCK {
         let high = (f + 1..=f + 8).contains(&i);
         let voiced = high && i > f + vad_lag;
         let pair = if high {
@@ -68,7 +140,7 @@ fn trace(live: usize, f: u64, before: Range<u64>, lag: u64, vad_lag: u64) -> Evi
         };
         let offered_pair = m.measure(
             5,
-            pos,
+            tick(),
             Some((i == w, false)),
             route,
             !high && !(w..=w + 13).contains(&i),
@@ -77,11 +149,19 @@ fn trace(live: usize, f: u64, before: Range<u64>, lag: u64, vad_lag: u64) -> Evi
                 Some(pair.frame.with_private_activity(vad, false)),
             )),
         );
+        assert_eq!(m.totals.measured_frames, i);
+        assert_eq!(m.closed.is_some(), i == BLOCK);
         if let Some((band, window)) = offered_pair {
-            assert_eq!(m.floor.live_in(band), Some(floor::Activity::Quiet));
-            offered.push((i, window.report(25 * N).unwrap().energy[1 - live]));
+            offered.push(Offer {
+                end: i,
+                band,
+                activity: m.floor.live_in(band),
+                generation: window.generation,
+                levels: window.report(25 * N).unwrap(),
+            });
         }
     }
+    assert_eq!(verify_schedule(&offered, live, f, before), Ok(()));
     let coverage = m.closed.unwrap();
     assert_eq!(coverage.measured_frames, BLOCK);
     assert_eq!(coverage.starts.unwrap().completed, 1);
@@ -89,6 +169,10 @@ fn trace(live: usize, f: u64, before: Range<u64>, lag: u64, vad_lag: u64) -> Evi
     assert_eq!((counts.paired_frames, counts.low_frames), (750, 742));
     assert_eq!(counts.peer_strong, 0);
     assert_eq!(counts.raw_pairs.unwrap().peer_strong, 0);
+    // Both floor runs contain at least three full windows.
+    assert_eq!(counts.early_voice, unassessed(4));
+    assert_eq!(counts.peer_voice, unassessed(offered.len() as u64 - 4));
+    assert_eq!(counts.soft_voice, unassessed(0));
     assert_eq!(counts.mixed_voice, unassessed(0));
     Evidence {
         coverage,
@@ -106,7 +190,12 @@ fn the_same_counts_hide_late_attacks_and_detached_early_energy() {
         assert_eq!(counts.raw_pairs.unwrap().during_floor_raised, 0);
         assert_eq!(opportunities(counts), (4, 24));
         assert_eq!(aligned.offered.len(), 28);
-        assert!(aligned.offered.iter().all(|&(_, energy)| energy == 0));
+        assert!(
+            aligned
+                .offered
+                .iter()
+                .all(|o| o.levels.energy[1 - live] == 0)
+        );
         assert_eq!(
             aligned.clip.voice_energy[1 - live],
             4 * 320_u64.pow(2) * N as u64
@@ -134,7 +223,9 @@ fn the_last_two_floor_frames_reach_the_peer_only_at_a_window_boundary() {
     let mut histogram = [0; 3];
     for f in 75..100 {
         let evidence = trace(0, f, f - 1..f + 1, 0, 0);
-        let energy: u64 = evidence.offered.iter().map(|&(_, n)| n).sum();
+        let edge = evidence.offered.iter().find(|o| o.end == 75).unwrap();
+        assert_eq!(edge.band, Band::Sustained);
+        let energy = edge.levels.energy[1];
         let per_frame = 256_u64.pow(2) * N as u64;
         assert_eq!(energy % per_frame, 0);
         let visible = energy / per_frame;
@@ -160,4 +251,46 @@ fn peer_energy_moving_across_a_live_vote_changes_the_clip_bins() {
         assert_eq!(bins(&early.clip), [2 * e, 2 * e]);
         assert_eq!(bins(&late.clip), [0, 4 * e]);
     }
+}
+
+#[test]
+fn a_single_frame_at_the_edge_changes_one_offer_despite_equal_totals() {
+    let mut earlier = trace(0, 76, 75..76, 0, 0);
+    let mut attached = trace(0, 76, 76..77, 0, 0);
+    assert_eq!(earlier.coverage, attached.coverage);
+    assert_eq!(earlier.clip, attached.clip);
+    // Only the window ending at 75 can see the earlier pulse.
+    let a = earlier.offered.remove(2);
+    let b = attached.offered.remove(2);
+    assert_eq!(earlier.offered, attached.offered);
+    assert_eq!((a.end, b.end), (75, 75));
+    assert_eq!(a.levels.energy[1], 256_u64.pow(2) * N as u64);
+    assert_eq!(b.levels.energy[1], 0);
+    assert_eq!((a.levels.zero_frames[1], b.levels.zero_frames[1]), (24, 25));
+}
+
+#[test]
+fn a_zero_peer_window_must_still_arrive_in_full_and_on_time() {
+    let mut offers = trace(1, 99, 0..0, 0, 0).offered;
+    let check = |rows: &[Offer]| verify_schedule(rows, 1, 99, 0..0);
+    assert_eq!(check(&offers), Ok(()));
+    offers[2].end += 1;
+    assert_eq!(check(&offers), Err(75));
+    offers[2].end -= 1;
+    offers[2].band = Band::Early;
+    assert_eq!(check(&offers), Err(75));
+    offers[2].band = Band::Sustained;
+    offers[2].levels.zero_frames[0] -= 1;
+    assert_eq!(check(&offers), Err(75));
+    offers[2].levels.zero_frames[0] += 1;
+    assert_eq!(check(&offers), Ok(()));
+    let missing = offers.remove(2);
+    assert_eq!(check(&offers), Err(75));
+    offers.insert(2, missing);
+    assert_eq!(check(&offers), Ok(()));
+    offers.push(Offer {
+        end: 750,
+        ..offers[2].clone()
+    });
+    assert_eq!(check(&offers), Err(750));
 }
