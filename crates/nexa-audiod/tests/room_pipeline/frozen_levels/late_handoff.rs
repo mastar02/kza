@@ -1,66 +1,115 @@
-//! HF363. Characterize a late primary taking over an open secondary.
-//! Frames are zero-based. The mock verifier only binds a secondary's PCM.
+//! HF363. A late primary preempts an open secondary. Only a publication
+//! exposes PCM. On NoSpeech the observations stop at the endpoint counters.
 use super::*;
 use std::sync::Mutex;
 use tracing::field::{Field, Visit};
+use tracing::instrument::WithSubscriber;
 use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
+#[derive(Debug, PartialEq)]
+enum Mark {
+    Secondary(u64, u64),
+    Superseded,
+    Primary(u64, u64, bool),
+    Complete(u64),
+    NoSpeech(u64),
+}
+use Mark::*;
+
 #[derive(Default)]
-struct Marks {
-    kept: Vec<u64>,
-    votes: Vec<u64>,
-    primary_cut: Vec<bool>,
-    duration: Vec<u64>,
-    post_voice: Vec<u64>,
-    superseded: usize,
+struct Fields {
+    kept: Option<u64>,
+    votes: Option<u64>,
+    cut: Option<bool>,
+    secondary: bool,
+    dropped: bool,
+    provisional: bool,
+    threshold: bool,
+    duration: Option<u64>,
+    voice: Option<u64>,
+    vad_voice: Option<u64>,
+    end: Option<String>,
 }
 
-impl Visit for Marks {
+impl Visit for Fields {
     fn record_u64(&mut self, field: &Field, value: u64) {
         match field.name() {
-            "preroll_frames" => self.kept.push(value),
-            "preroll_voiced_frames" => self.votes.push(value),
-            "duration_ms" => self.duration.push(value),
-            "voice_ms" => self.post_voice.push(value),
+            "preroll_frames" => self.kept = Some(value),
+            "preroll_voiced_frames" => self.votes = Some(value),
+            "duration_ms" => self.duration = Some(value),
+            "voice_ms" => self.voice = Some(value),
+            "vad_voice_ms" => self.vad_voice = Some(value),
             _ => (),
         }
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        if field.name() == "leading_speech_cut" {
-            self.primary_cut.push(value);
+        match field.name() {
+            "leading_speech_cut" => self.cut = Some(value),
+            "multi_rate" => self.secondary = value,
+            "wake_dropped" => self.dropped = value,
+            _ => (),
         }
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "cause" && value == "primary_threshold_met" {
-            self.superseded += 1;
+        match field.name() {
+            "stage" => self.provisional = value == "provisional",
+            "cause" => self.threshold = value == "primary_threshold_met",
+            _ => (),
         }
     }
 
-    fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "decision" {
+            self.end = Some(format!("{value:?}"));
+        }
+    }
 }
 
-struct Witness(Arc<Mutex<Marks>>);
+struct Witness(Arc<Mutex<Vec<Mark>>>);
 
 impl<S: tracing::Subscriber> Layer<S> for Witness {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-        let fields = event.metadata().fields();
-        if ["preroll_voiced_frames", "wake_dropped", "vad_voice_ms"]
-            .iter()
-            .any(|key| fields.field(key).is_some())
-        {
-            event.record(&mut *self.0.lock().unwrap());
-        }
+        let meta = event.metadata();
+        let has = |key: &str| meta.fields().field(key).is_some();
+        let mut f = Fields::default();
+        let mark = match meta.target() {
+            "nexa_audiod::runtime" if has("preroll_voiced_frames") => {
+                event.record(&mut f);
+                let (kept, votes) = (f.kept.unwrap(), f.votes.unwrap());
+                if f.secondary {
+                    assert!(f.cut.is_none());
+                    Secondary(kept, votes)
+                } else {
+                    Primary(kept, votes, f.cut.unwrap())
+                }
+            }
+            "nexa_audiod::wake_drop" if has("wake_dropped") => {
+                event.record(&mut f);
+                assert!(f.dropped && f.provisional && f.threshold);
+                Superseded
+            }
+            "nexa_audiod::runtime" if has("vad_voice_ms") => {
+                event.record(&mut f);
+                assert_eq!((f.voice, f.vad_voice), (Some(0), Some(0)));
+                let ms = f.duration.unwrap();
+                match f.end.as_deref() {
+                    Some("Complete") => Complete(ms),
+                    Some("NoSpeech") => NoSpeech(ms),
+                    _ => panic!("unexpected endpoint"),
+                }
+            }
+            _ => return,
+        };
+        self.0.lock().unwrap().push(mark);
     }
 }
 
 fn scene(primary: Option<i16>, bank: bool, last_vote: f32) -> Arc<Slot> {
-    // The S16 waveform is identical across all trials, with a unique marker
-    // in every loud frame. Only the frozen detector readings vary.
     let frames: Vec<_> = (0..76)
         .map(|i| {
-            // Frame 27 tests an extra VAD vote at the unchanged quiet level.
+            // Frame 27 tests an extra VAD vote at the same quiet magnitude.
             let (level, vad) = match i {
                 20..=26 => (1000 + i, 0.9),
                 27 => (32, last_vote),
@@ -74,24 +123,54 @@ fn scene(primary: Option<i16>, bank: bool, last_vote: f32) -> Arc<Slot> {
     fixture(&frames)
 }
 
-async fn observe(slot: Arc<Slot>, enabled: bool) -> (Value, Marks) {
-    // Keep interest dependent on the current thread when other tests also
-    // encounter these callsites. Never install the OFF dispatch as default.
+fn check_pcm(slot: &Slot, u: &AudioUtterance) {
+    // interval binds the complete payload to a unique input slice. Also
+    // check every raw little-endian sample against the intended stimulus.
+    let (start, end) = interval(slot, u);
+    assert!(start <= 20 * FRAME_SAMPLES && end >= 27 * FRAME_SAMPLES);
+    assert_eq!(end % FRAME_SAMPLES, 0);
+    for (i, frame) in u.pcm_f32le.chunks_exact(4 * FRAME_SAMPLES).enumerate() {
+        let n = start / FRAME_SAMPLES + i;
+        let expected = match n {
+            20..=26 => (1000 + n) as f32,
+            27 => 32.,
+            n if n.is_multiple_of(2) => 32.,
+            _ => -32.,
+        };
+        let bytes = (expected / 32768.).to_le_bytes();
+        assert!(
+            frame.chunks_exact(4).all(|x| x == bytes),
+            "PCM at frame {n}"
+        );
+    }
+}
+
+async fn observe(slot: Arc<Slot>, quiet_context: bool) -> (Value, Vec<Mark>) {
+    // replay owns a current-thread runtime. The processing and publishing
+    // futures are polled together. Attach only during their polls, never to
+    // unrelated tasks or the blocking verifier (bound separately by clip).
+    // As in repetition_tests, keep mixed callsite interest under parallel
+    // tests without installing OFF as the default subscriber.
     let _off = tracing::Dispatch::new(
         tracing_subscriber::registry().with(tracing::level_filters::LevelFilter::OFF),
     );
-    let marks = Arc::new(Mutex::new(Marks::default()));
+    let marks = Arc::new(Mutex::new(Vec::new()));
     let reporter = tracing_subscriber::registry().with(Witness(marks.clone()));
-    let _guard = tracing::subscriber::set_default(reporter);
-    let result = tokio::time::timeout(Duration::from_secs(6), run(slot, enabled))
+    let mut inspected = 0;
+    let run = run_inspected(slot.clone(), quiet_context, |u| {
+        check_pcm(&slot, u);
+        inspected += 1;
+    });
+    let result = tokio::time::timeout(Duration::from_secs(6), run.with_subscriber(reporter))
         .await
         .unwrap();
+    assert_eq!(result["enabled"], quiet_context);
     assert_eq!(result["guard"], 0);
     assert_eq!(result["incomplete"], 0);
     assert_eq!(result["followups"], 0);
     assert_eq!(result["replies"], json!([]));
+    assert_eq!(result["published"], inspected);
     let seen = std::mem::take(&mut *marks.lock().unwrap());
-    assert_eq!(seen.post_voice, [0]);
     (result, seen)
 }
 
@@ -119,13 +198,9 @@ fn an_unopposed_secondary_can_finish_on_the_same_speech() {
         tokio::time::pause();
         // One earlier vote at 21 buys ten frames. At 31 the most recent
         // vote is exactly five frames old. Settle on pre-roll alone at 46.
-        for enabled in [false, true] {
-            let (result, marks) = observe(scene(None, true, 0.01), enabled).await;
-            assert!(marks.primary_cut.is_empty());
-            assert_eq!(marks.kept, [24]);
-            assert_eq!(marks.votes, [7]);
-            assert_eq!(marks.duration, [40 * 80]);
-            assert_eq!(marks.superseded, 0);
+        for quiet_context in [false, true] {
+            let (result, marks) = observe(scene(None, true, 0.01), quiet_context).await;
+            assert_eq!(marks, [Secondary(24, 7), Complete(40 * 80)]);
             assert_eq!(result["detected"], 1);
             assert_eq!(result["dropped"], 0);
             published(&result, UtteranceKind::MultiRateWake, 7, 47, 0.7);
@@ -134,7 +209,27 @@ fn an_unopposed_secondary_can_finish_on_the_same_speech() {
 }
 
 #[test]
-fn identical_voice_survives_in_pcm_but_the_third_vote_expires_at_takeover() {
+fn quiet_context_changes_an_eligible_prefix_on_the_same_input() {
+    replay(async {
+        tokio::time::pause();
+        // At W=35 the first loud frame is W-15. Only this positive control
+        // can add three quiet frames. Neither arm enables a different verifier.
+        let slot = scene(Some(35), false, 0.01);
+        for (enabled, start) in [(false, 20), (true, 17)] {
+            let (result, marks) = observe(slot.clone(), enabled).await;
+            assert_eq!(result["detected"], 1);
+            assert_eq!(result["dropped"], 0);
+            published(&result, UtteranceKind::Command, start, 51, 0.9);
+            assert_eq!(
+                marks,
+                [Primary(15, 7, false), Complete((51 - start as u64) * 80)]
+            );
+        }
+    });
+}
+
+#[test]
+fn the_third_preroll_vote_expires_at_takeover_on_identical_input() {
     replay(async {
         tokio::time::pause();
         let baseline = scene(None, true, 0.01);
@@ -144,26 +239,24 @@ fn identical_voice_survives_in_pcm_but_the_third_vote_expires_at_takeover() {
             (40, 0.35_f32.next_down(), 2),
             (40, 0.35, 3),
         ] {
-            for (bank, enabled) in [(true, true), (false, true), (false, false), (true, false)] {
+            for (bank, quiet_context) in
+                [(true, true), (false, true), (false, false), (true, false)]
+            {
                 let slot = scene(Some(primary), bank, last_vote);
-                assert_eq!(slot.pcm, baseline.pcm);
-                let (result, marks) = observe(slot, enabled).await;
+                assert!(slot.pcm == baseline.pcm, "synthetic inputs differ");
+                let (result, marks) = observe(slot, quiet_context).await;
                 assert_eq!(result["detected"], 1 + usize::from(bank));
                 assert_eq!(result["dropped"], usize::from(bank));
-                assert_eq!(marks.superseded, usize::from(bank));
-                // Both primary recordings start at 16. Only votes in the
-                // last 15 frames count: [24,39) or [25,40), respectively.
+                // The trigger reports a pre-roll beginning at 16. Only votes
+                // in the last 15 frames count: [24,39) or [25,40).
                 let kept = (primary - 16) as u64;
-                assert_eq!(marks.primary_cut, [false]);
+                let mut expected = Vec::new();
                 if bank {
-                    assert_eq!(marks.kept, [24, kept]);
-                    assert_eq!(marks.votes, [7 + u64::from(last_vote >= 0.35), votes]);
-                } else {
-                    assert_eq!(marks.kept, [kept]);
-                    assert_eq!(marks.votes, [votes]);
+                    expected.extend([Secondary(24, 7 + u64::from(last_vote >= 0.35)), Superseded]);
                 }
+                expected.push(Primary(kept, votes, false));
                 if votes == 3 {
-                    assert_eq!(marks.duration, [(kept + 1 + 15) * 80]);
+                    expected.push(Complete((kept + 1 + 15) * 80));
                     published(
                         &result,
                         UtteranceKind::Command,
@@ -172,12 +265,13 @@ fn identical_voice_survives_in_pcm_but_the_third_vote_expires_at_takeover() {
                         0.9,
                     );
                 } else {
-                    assert_eq!(marks.duration, [(kept + 1 + 32) * 80]);
+                    expected.push(NoSpeech((kept + 1 + 32) * 80));
                     assert_eq!(result["no_speech"], 1);
                     assert_eq!(result["selected"], 0);
                     assert_eq!(result["published"], 0);
                     assert_eq!(result["clips"], json!([]));
                 }
+                assert_eq!(marks, expected);
             }
         }
     });
