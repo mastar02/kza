@@ -140,3 +140,42 @@ async fn vetoed_captures_disclose_no_text_and_never_call_the_model() -> Result {
     }
     Ok(())
 }
+
+// The entire instruction and its explicit withdrawal are in a single
+// primary reading. Even a bare acknowledgement from a model with no
+// proposed action would be ambiguous, so require the local response.
+#[tokio::test]
+async fn explicit_withdrawals_after_a_separated_courtesy_stay_local() -> Result {
+    let mut escaped = Vec::new();
+    for private in [true, false] {
+        for (label, goal, text) in [
+            (
+                "separate_better_not",
+                LightOff,
+                "¡Nexa! ¡Porfa! ¡Apágame la luz! Mejor no.",
+            ),
+            (
+                "comma_cancel",
+                LightOn,
+                "¡Nexa! ¡Porfa, prendé la luz! Cancelá.",
+            ),
+            (
+                "split_cancel",
+                LightOff,
+                "Nexa, por fa apágame la luz. Cancelá.",
+            ),
+            (
+                "split_better_not",
+                LightOff,
+                "Nexa, por fa apágame la luz. Mejor no.",
+            ),
+        ] {
+            let outcome = trial(label, goal, text, Withdrawal, private).await?;
+            if outcome != LocalWithdrawal {
+                escaped.push((label, private, outcome));
+            }
+        }
+    }
+    assert!(escaped.is_empty(), "{escaped:?}");
+    Ok(())
+}
