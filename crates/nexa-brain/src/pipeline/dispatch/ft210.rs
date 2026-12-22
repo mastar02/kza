@@ -332,33 +332,40 @@ async fn observe(
     // from a direct effect, a static grant and any window for a proposal.
     if let Some((p, start)) = &prepared {
         assert_eq!(admitted, !matches!(start, VoiceStart::IdleOnly));
-        if p.admitted && p.notice.is_none() {
-            result.model_window = p
-                .model_window
-                .is_some_and(|w| w.allows(brain.now(), generation));
-            if requests_effect(&p.routed.route) || matches!(p.routed.route, Route::Media(_)) {
-                assert!(admitted);
-                let Route::Domotics(cmd) = &p.routed.route else {
-                    panic!("unexpected effect in {label}")
-                };
-                assert!(local_off(cmd), "wrong target or operation in {label}");
-                result.direct = true;
-                let action = brain
-                    .resolve_voice_action(cmd, ROOM)
-                    .ok_or("missing target")?;
-                assert!(brain.local_light_switch(&action, ROOM));
-                assert_eq!(action.entity_id, ENTITY);
-                assert!(matches!(action.operation, nexa_ha::Operation::TurnOff));
-                result.allowed = match brain.allow_home(&action) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        assert_eq!(error.code(), tonic::Code::PermissionDenied);
-                        false
-                    }
-                };
-                assert_eq!(result.tails, 1);
-                assert_eq!(script.tail, Tail::Quiet);
-            }
+        // A recognized prohibition can be eligible for a local notice
+        // while its route remains rejected and has no action window.
+        assert_eq!(
+            admitted,
+            p.admitted && !matches!(p.routed.route, Route::Rejected),
+            "{label}"
+        );
+        result.model_window = p
+            .model_window
+            .is_some_and(|w| w.allows(brain.now(), generation));
+        if !admitted || p.notice.is_some() {
+            assert!(p.model_window.is_none(), "unexpected proposal in {label}");
+        } else if requests_effect(&p.routed.route) || matches!(p.routed.route, Route::Media(_)) {
+            assert!(admitted);
+            let Route::Domotics(cmd) = &p.routed.route else {
+                panic!("unexpected effect in {label}")
+            };
+            assert!(local_off(cmd), "wrong target or operation in {label}");
+            result.direct = true;
+            let action = brain
+                .resolve_voice_action(cmd, ROOM)
+                .ok_or("missing target")?;
+            assert!(brain.local_light_switch(&action, ROOM));
+            assert_eq!(action.entity_id, ENTITY);
+            assert!(matches!(action.operation, nexa_ha::Operation::TurnOff));
+            result.allowed = match brain.allow_home(&action) {
+                Ok(()) => true,
+                Err(error) => {
+                    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+                    false
+                }
+            };
+            assert_eq!(result.tails, 1);
+            assert_eq!(script.tail, Tail::Quiet);
         }
     } else {
         assert!(!admitted);

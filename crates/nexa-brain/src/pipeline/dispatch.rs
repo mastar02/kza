@@ -132,7 +132,8 @@ fn foreign_recipient(text: &str) -> bool {
 // A recognizer can omit a pause or move a name from the end to the
 // middle of a command. Start after the first token: address() checks
 // the opening (including the special, separately verified "next up").
-// Only inspect the body on routes that do not accept literal messages.
+// This can veto typed routes and model proposals. It must never prevent
+// delivery of an otherwise valid title, message or non-actionable chat.
 fn rival_inside(plain: &str) -> bool {
     plain.split_whitespace().skip(1).any(other_assistant)
 }
@@ -258,81 +259,99 @@ enum Address {
     Absent,
 }
 
-// Parsers can consume requests like "podés, por favor" before a wake
-// alias. Inspect the original separators for quoted commands, too.
-// This is veto-only: skipping a prefix here never verifies an address.
-fn conflicting_prefix(text: &str) -> bool {
+// A courtesy can introduce another assistant or a whole quoted request.
+// Distinguish a quote after a modal from a direct quote: a named question
+// about a quotation may still receive an ordinary non-actionable answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prefix {
+    Plain,
+    Other,
+    QuotedRequest,
+}
+
+fn prefix(text: &str) -> Prefix {
     let folded = nexa_nlu::normalize::fold(text);
     let mut rest = folded.as_str();
     let boundary = |c: char| !c.is_alphanumeric() && c != '_';
+    const QUOTES: &[char] = &[
+        '«', '»', '“', '”', '‘', '’', '"', '\'', '`', '＂', '＇', '„', '‹', '›',
+    ];
+    let mut modal = false;
     loop {
         let body = rest.trim_start_matches(boundary);
-        if rest[..rest.len() - body.len()].contains(['«', '»', '“', '”', '‘', '’', '"', '\'', '`'])
-        {
-            return true;
+        if rest[..rest.len() - body.len()].contains(QUOTES) {
+            return if modal {
+                Prefix::QuotedRequest
+            } else {
+                Prefix::Other
+            };
         }
         let (word, tail) = body.split_at(body.find(boundary).unwrap_or(body.len()));
         if word.is_empty() {
-            return false;
+            return Prefix::Plain;
         }
         if other_assistant(word) || word == "casa" {
-            return true;
+            return Prefix::Other;
         }
-        let paused_no = word == "no"
-            && tail
-                .split(|c| !boundary(c))
-                .next()
-                .is_some_and(|sep| sep.contains([',', ';', ':', '.', '!']));
-        if !(paused_no
-            || nexa_nlu::normalize::ADDRESS_FILLERS.contains(&word)
-            || matches!(
-                word,
-                "nexa" | "por" | "favor" | "podes" | "podrias" | "puedes" | "podras" | "ok" | "hey"
-            ))
-        {
-            return false;
+        match word {
+            "por" => {
+                // Skip only the pair, never a free preposition ("por casa").
+                let next = tail.trim_start_matches(boundary);
+                let Some(courtesy @ ("favor" | "fa")) = next.split(boundary).next() else {
+                    return Prefix::Plain;
+                };
+                if tail[..tail.len() - next.len()].contains(QUOTES) {
+                    return Prefix::Other;
+                }
+                rest = &next[courtesy.len()..];
+                continue;
+            }
+            "podes" | "podrias" | "puedes" | "podras" => modal = true,
+            // Even punctuation outside the household parser's short list
+            // can precede a quoted request. This pass can only veto.
+            "no" | "nexa" | "ok" | "hey" => (),
+            filler if nexa_nlu::normalize::ADDRESS_FILLERS.contains(&filler) => (),
+            _ => return Prefix::Plain,
         }
         rest = tail;
     }
 }
 
-// Inspect punctuation before words() erases quotation marks. Aliases
-// useful to a recognizer must not become household permissions.
 fn address(text: &str) -> Address {
+    inspect_address(text).0
+}
+
+// Keep exact verification separate from negative evidence. Neither the
+// folded preamble nor the second reader can supply a missing wake word.
+fn inspect_address(text: &str) -> (Address, bool) {
     const PAUSE: &[char] = &[' ', ',', '.', '!', ':', ';', '-', '—', '–', '…', '?'];
-    let other = |body: &str| {
-        conflicting_prefix(body)
-            || body
-                .rsplit_once(',')
-                .is_some_and(|(_, tail)| other_assistant(&words(tail)))
-    };
-    if let Some(body) = text.strip_prefix("next up, ") {
-        return if other(body) {
-            Address::Other
-        } else {
-            Address::Split
-        };
-    }
-    let text = text.strip_prefix(['¡', '¿']).unwrap_or(text);
-    if let Some(body) = text.strip_prefix("nexa")
-        && body.starts_with(PAUSE)
-    {
-        let body = body
-            .trim_start_matches(PAUSE)
-            .trim_start_matches(['¡', '¿']);
-        return if words(body).split_whitespace().all(|word| word == "nexa") {
-            Address::Absent
-        } else if other(body) {
-            Address::Other
-        } else {
-            Address::Nexa
-        };
-    }
-    if other(text) {
-        Address::Other
+    let (name, body) = if let Some(body) = text.strip_prefix("next up, ") {
+        (Address::Split, body)
     } else {
-        Address::Absent
+        let text = text.strip_prefix(['¡', '¿']).unwrap_or(text);
+        if let Some(body) = text.strip_prefix("nexa")
+            && body.starts_with(PAUSE)
+        {
+            let body = body
+                .trim_start_matches(PAUSE)
+                .trim_start_matches(['¡', '¿']);
+            if words(body).split_whitespace().all(|word| word == "nexa") {
+                return (Address::Absent, false);
+            }
+            (Address::Nexa, body)
+        } else {
+            (Address::Absent, text)
+        }
+    };
+    let cue = prefix(body);
+    if cue == Prefix::Other
+        || body
+            .rsplit_once(',')
+            .is_some_and(|(_, tail)| other_assistant(&words(tail)))
+    {
+        return (Address::Other, false);
     }
+    (name, cue == Prefix::QuotedRequest)
 }
 
 // During an active ring the household parser also recognizes anonymous
@@ -960,7 +979,7 @@ impl Brain {
                         && intent.operation == HouseholdOperation::Stop
                         && intent.reason == Some("ring_stop")
                         && intent.complement.is_empty()));
-        let name = address(&routed.decision.normalized_text);
+        let (name, quoted) = inspect_address(&routed.decision.normalized_text);
         let addressed = if protected {
             name == Address::Nexa
         } else {
@@ -1354,7 +1373,6 @@ impl Brain {
         let checks_recipient = match &routed.route {
             Route::Domotics(_)
             | Route::Compound(_)
-            | Route::Media(_)
             | Route::HomeState(_)
             | Route::HomeClarification(_)
             | Route::Time(_)
@@ -1382,9 +1400,17 @@ impl Brain {
             ),
             _ => false,
         };
-        let conflicting_address = (!utterance.parakeet_shadow_text.trim().is_empty()
-            && address(&normalize_utterance(&utterance.parakeet_shadow_text)) == Address::Other)
-            || (rival && checks_recipient);
+        let (shadow_name, shadow_quoted) =
+            inspect_address(&normalize_utterance(&utterance.parakeet_shadow_text));
+        let quoted_request = quoted || shadow_quoted;
+        let conflicting_address =
+            (protected && shadow_name == Address::Other) || (rival && checks_recipient);
+        // A legacy secondary conflict already has its own diagnostic.
+        // A quotation after a modal cannot be applied or read out, even
+        // when the other reading drops every quote. A general chat about
+        // it is still possible without a model action window.
+        let disputed_request = (!protected && shadow_name == Address::Other)
+            || (quoted_request && (!matches!(routed.route, Route::SlowLlm) || checks_recipient));
         let ordinary_followup_denied = protected
             && follow_up
             && !light_followup
@@ -1459,8 +1485,9 @@ impl Brain {
             Some(drop_reason)
         } else if low_confidence_llm {
             Some("low_confidence_llm")
-        } else if !routed.acceptance.ring_stop
-            && self.conflicting_action_evidence(utterance, &stt.text, &routed.route, context)
+        } else if disputed_request
+            || (!routed.acceptance.ring_stop
+                && self.conflicting_action_evidence(utterance, &stt.text, &routed.route, context))
         {
             Some("conflicting_action_evidence")
         } else if admitted
@@ -1554,6 +1581,7 @@ impl Brain {
             && !private_unnamed
             && !split
             && !rival
+            && !quoted_request
             && !private_turn
             && direct_command
             && trusted
@@ -2499,6 +2527,19 @@ mod tests {
             ("Nexa— prendé la luz", Nexa),
             ("Nexa? prendé la luz", Nexa),
             ("Nexa, ¿qué hora es?", Nexa),
+            ("Nexa, por casa está lloviendo?", Nexa),
+            ("Nexa, ¿por qué se apagó la luz?", Nexa),
+            ("Nexa, ¡por fa! ¡Apagame la luz!", Nexa),
+            ("Nexa, podés, por favor, NEXIA, poné un timer", Other),
+            ("Nexa, por fa, Alexa, llamá a casa", Other),
+            ("Nexa, podri\u{301}as — Siri, apagá la luz", Other),
+            ("Nexa, podrÁs… ¿Ok Google, apagá la luz?", Other),
+            ("Nexa, no — casa, apagá la luz", Other),
+            ("Nexa, no… ＂apagá la luz＂", Other),
+            ("Nexa, «podés» apagar la luz", Other),
+            ("Nexa, che, por, favor… ¡google!", Other),
+            ("Nexa, activá la escena antes de ir a casa", Nexa),
+            ("Next up, por favor, Siri, apagá la luz", Other),
             ("«Nexa, prendé la luz»", Other),
             ("Nexa— «prendé la luz»", Other),
             ("Nexa ... “prendé la luz”", Other),

@@ -26,6 +26,7 @@ use Outcome::*;
 
 fn classify(p: &PreparedVoice, brain: &Brain, generation: u64) -> Outcome {
     if p.notice.is_some() {
+        assert!(p.model_window.is_none());
         return Notice;
     }
     if p.model_window
@@ -126,6 +127,10 @@ async fn check(
         assert!(p.admitted);
         classify(p, &brain, generation)
     } else {
+        if let Some((p, _)) = &prepared {
+            assert!(!p.admitted || matches!(p.routed.route, Route::Rejected));
+            assert!(p.model_window.is_none());
+        }
         Denied
     };
     let tails = script.checks.load(Ordering::Relaxed);
