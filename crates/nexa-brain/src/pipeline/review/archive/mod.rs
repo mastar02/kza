@@ -33,7 +33,7 @@ use super::{Purge, pair::Delivery, speakers::Speakers, vault::MAX_HOURS};
 pub(super) use comparison::{Failure, classify};
 use seal::{Cipher, Part, Sealed};
 pub(super) use signal_dsp::expand_s16;
-pub(super) use signal_trials::Ticket as SignalTicket;
+pub(super) use signal_trials::{Ticket as SignalTicket, TrialPower};
 
 pub(super) const LIMIT_MIB: u32 = 768;
 const MAX_ROWS: usize = 8192;
@@ -1282,6 +1282,20 @@ impl Archive {
     ) -> Option<Value> {
         self.measurements(room, room_id, before, now, |row, kind, item| {
             row.add_acoustic(kind, item, command_origin)
+        })
+    }
+
+    pub(super) fn phase_page(
+        &self,
+        room: usize,
+        room_id: &str,
+        before: u64,
+        now: u64,
+    ) -> Option<Value> {
+        self.measurements(room, room_id, before, now, |row, kind, item| {
+            row.add_acoustic(kind, item, true)?;
+            item["phase_contrast"] = json!(signal_trials::phase_contrast(row));
+            Some(())
         })
     }
 

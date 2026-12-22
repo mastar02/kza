@@ -83,7 +83,13 @@ fn retirement_does_not_hide_a_disputed_tail_from_the_new_edge() {
     let (mut frames, mut guard) = scene(&[21, 20, 19, 16, 14, 13, 12]);
     let delivered = SecondaryDelivery::default();
     delivered.0.store(6, Ordering::Release);
-    let tail = delivered.consume_before(25, &mut frames, &mut guard);
+    let (tail, independent) = delivered.consume_before(
+        25,
+        &mut frames,
+        &mut guard,
+        &mut SecondaryHorizon::default(),
+    );
+    assert!(!independent);
     assert_eq!((frames.len(), kept(&frames)), (18, 15));
     assert!(!tail.clipped_tail(15));
     assert!(tail.clipped_tail(18));

@@ -17,8 +17,9 @@ const CLAUSE_AUDIBLE: u32 = 3;
 const CLAUSE: u64 = (1 << CLAUSE_VOICE) - 1;
 const LOOK_BEHIND: usize = CLAUSE_GAP + CLAUSE_VOICE;
 const MAX_PREFIX: usize = crate::runtime::WAKE_LOOKBACK_FRAMES;
-const _: () = assert!(MAX_PREFIX + LOOK_BEHIND < u64::BITS as usize);
-const MASK: u64 = (1 << (MAX_PREFIX + LOOK_BEHIND)) - 1;
+const HISTORY_FRAMES: usize = MAX_PREFIX + LOOK_BEHIND;
+const _: () = assert!(HISTORY_FRAMES < u64::BITS as usize);
+const MASK: u64 = (1 << HISTORY_FRAMES) - 1;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct PrefixGuard {
@@ -50,10 +51,16 @@ impl InitialPrefix {
 }
 
 impl PrefixGuard {
+    /// The entire PCM lookback and all earlier speech marks must have
+    /// turned over before a prior receipt stops vetoing extra context.
+    pub(super) fn past_secondary(newer: usize) -> bool {
+        newer >= HISTORY_FRAMES
+    }
+
     /// Match a delivered prefix without losing newer look-behind evidence
     /// outside the PCM ring, such as speech leading into a quoted wake.
     pub(super) fn retain_latest(&mut self, count: usize) {
-        let keep = (1u64 << count.min(MAX_PREFIX + LOOK_BEHIND)) - 1;
+        let keep = (1u64 << count.min(HISTORY_FRAMES)) - 1;
         self.speech &= keep;
         self.audible &= keep;
     }
@@ -67,12 +74,12 @@ impl PrefixGuard {
     pub(super) fn retire_secondary(&mut self, newer: usize) -> Self {
         let mut disputed = *self;
         self.retain_latest(newer);
-        if newer >= MAX_PREFIX + LOOK_BEHIND {
+        if Self::past_secondary(newer) {
             return Self::default();
         }
         // Missing old bits are not proof of a pause. Quiet VAD hangover
         // can precede the new burst, so check audibility as well as voice.
-        let known = SECONDARY_TAIL.min(MAX_PREFIX + LOOK_BEHIND - newer);
+        let known = SECONDARY_TAIL.min(HISTORY_FRAMES - newer);
         let tail = disputed.audible >> newer;
         let Some(pause) = (0..known).rev().find(|i| tail & (1 << i) == 0) else {
             return Self::default();

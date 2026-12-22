@@ -15,7 +15,7 @@ impl Check {
     // A valid response whose text was empty or outside the score limits
     // ends that read. Keep malformed replies (RC1 8) and operational failures
     // on the strict schedule. No rejected text is retained or counted as done.
-    fn settled_text(self) -> bool {
+    pub(super) fn settled_text(self) -> bool {
         matches!(
             self,
             Self::Done
@@ -46,10 +46,7 @@ impl Segment {
             && self.kind == super::Source::Published(super::UtteranceKind::Ambient)
             && self.check.settled_text()
             && self.comparison.check.settled_text()
-            && self
-                .signals
-                .as_ref()
-                .is_none_or(|s| s.assigned_checks().all(|check| check == Check::Done))
+            && self.signals.as_ref().is_none_or(|s| s.settled_trials())
     }
 }
 

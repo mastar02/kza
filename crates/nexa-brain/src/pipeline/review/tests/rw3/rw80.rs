@@ -1,8 +1,10 @@
 //! RW80. Can completed, expiring conversations delay a fresh comparison
 //! and its attached channel, even after live traffic has stopped?
 //! Drive both clocks together. No expiry overrides, real speech or services.
+mod ac182;
 mod controls;
 mod rw130;
+mod rw188;
 mod terminal;
 use super::*;
 use terminal::History;
@@ -110,6 +112,13 @@ impl MlClient for Measured {
                 ..Default::default()
             });
         }
+        if mode == SttMode::SignalTrial
+            && OLD.matches(SIGNAL, samples)
+            && let History::Trial(fault) = self.1
+            && let Some(error) = fault.inject(&mut out)
+        {
+            return Err(error);
+        }
         Ok(out)
     }
 
@@ -136,9 +145,29 @@ impl MlClient for Measured {
 // A technical attempt that never reached primary recognition. Keep the same
 // private archive path and authenticated peer reply, without a padding job.
 fn attempt(brain: &Brain, session: &mut Session, index: usize) {
+    attempt_with_levels(brain, session, index, [2048; REQUEST_FRAMES]);
+}
+
+const REQUEST_FRAMES: usize = REQUEST.ms as usize / 80;
+
+// One nonzero S16 level below 32767 in magnitude per live frame.
+// Derive both the authenticated
+// channel totals and the submitted PCM from the same synthetic envelope.
+fn attempt_with_levels(
+    brain: &Brain,
+    session: &mut Session,
+    index: usize,
+    live: [i16; REQUEST_FRAMES],
+) {
     let now = brain.now();
     let n = REQUEST.ms as usize * 16;
-    let energy = [2048u64, 1024].map(|s| s * s * n as u64).to_vec();
+    assert_eq!(n, live.len() * 1280);
+    assert!(live.iter().all(|s| (1..32767).contains(&s.unsigned_abs())));
+    let power = live
+        .iter()
+        .map(|s| u64::from(s.unsigned_abs()).pow(2))
+        .sum::<u64>();
+    let energy = vec![power * 1280, 1024 * 1024 * n as u64];
     let u = AudioUtterance {
         kind: UtteranceKind::Command.into(),
         utterance_id: utterance_id(index),
@@ -146,7 +175,9 @@ fn attempt(brain: &Brain, session: &mut Session, index: usize) {
         sample_rate: 16_000,
         audio_start_bound_unix_ms: now - REQUEST.ms,
         captured_at_unix_ms: now - REQUEST.ms + 80,
-        pcm_f32le: 0.0625f32.to_le_bytes().repeat(n),
+        pcm_f32le: (0..n)
+            .flat_map(|i| (f32::from(live[i / 1280]) / 32768.0).to_le_bytes())
+            .collect(),
         speech_ratio: 1.0,
         channels: Some(v1::ChannelComparison {
             live_channel: Some(0),
@@ -392,6 +423,9 @@ async fn observe_history(
             }
             first.map(|c| (c.start - arrival).as_millis())
         };
+        if fast && matches!(history, History::Trial(_)) {
+            assert_eq!(first_cpu_ms, Some(7000));
+        }
         eprintln!(
             "RW80 gap_ms={gap_ms} pressure={pressure} bytes={budget} at_45s={before:?} first_cpu_ms={first_cpu_ms:?} expired={} pending={} evicted_pending={} history={history:?} views_45s={views:?} pairs_45s={pairs}",
             old.rows,
@@ -401,7 +435,8 @@ async fn observe_history(
         brain.shutdown();
         before
     };
-    let (complete, ()) = tokio::join!(biased; feed, brain.run_command_review());
+    let worker = rw188::TRIAL.scope(brain.review.clone(), brain.run_command_review());
+    let (complete, ()) = tokio::join!(biased; feed, worker);
     Ok(complete)
 }
 

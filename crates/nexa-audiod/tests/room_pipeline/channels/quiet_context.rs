@@ -1,10 +1,14 @@
 //! LP131. Synthetic stereo command with a known onset, trigger and endpoint.
 //! Both the primary shadow and the two streams must see the same mono clip.
 
+#[path = "quiet_context/after_delivery.rs"]
+mod after_delivery;
 #[path = "quiet_context/barriers.rs"]
 mod barriers;
 #[path = "quiet_context/early.rs"]
 mod early;
+#[path = "quiet_context/edge.rs"]
+mod edge;
 #[path = "quiet_context/priority.rs"]
 mod priority;
 #[path = "quiet_context/width.rs"]

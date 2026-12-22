@@ -1,6 +1,9 @@
 //! Same-crop comparisons for verified private captures. An optional
 //! opposite channel remains sealed only until its neutral pass terminates.
 //! Never feed a result into a live turn.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod binding;
 mod paired;
 mod voice;
 
@@ -12,7 +15,10 @@ use super::{
     comparison::Replay,
     fingerprint, readable,
     signal_dsp::{self, Profile},
-    signal_levels::{Levels, PairMeasurement},
+    signal_levels::{
+        Levels, PairMeasurement,
+        phase::{Accumulator, contrast::Contrast},
+    },
 };
 use nexa_proto::v1::{
     AudioUtterance, SttMode, TranscribeRequest, TranscribeResponse, UtteranceKind,
@@ -42,6 +48,7 @@ struct View {
     replay: Option<Replay>,
     levels: Option<Levels>,
     voice: Option<Activity>,
+    contrast: Option<Contrast>,
 }
 
 impl View {
@@ -53,7 +60,13 @@ impl View {
             replay: None,
             levels: None,
             voice: None,
+            contrast: None,
         }
+    }
+
+    fn anchor(&self) -> Option<(u32, u8, u8)> {
+        let (first, last) = self.voice.as_ref()?.anchor()?;
+        Some((self.levels?.samples, first, last))
     }
 }
 
@@ -139,6 +152,36 @@ pub(in crate::pipeline::review) struct Ticket {
     pair: Option<PairMeasurement>,
 }
 
+/// One attempt in the private worker. Neither a copyable ticket nor an
+/// archive row owns the underlying energy sequence.
+pub(in crate::pipeline::review) struct TrialPower {
+    id: u64,
+    slot: usize,
+    attempt: u8,
+    samples: u32,
+    frames: Accumulator,
+}
+
+impl TrialPower {
+    fn reduce(self, t: Ticket, view: &View, neutral: Option<(u32, u8, u8)>) -> Option<Contrast> {
+        if (self.id, self.slot, self.attempt) != (t.id, t.slot, t.attempt) {
+            return None;
+        }
+        // Check each rendering on its own reply, but never move the
+        // reference interval when a filter changes the VAD result.
+        view.voice.as_ref()?;
+        let (samples, first, last) = if t.slot == 0 {
+            view.anchor()?
+        } else {
+            neutral?
+        };
+        if self.samples != samples || view.levels?.samples != samples {
+            return None;
+        }
+        Contrast::from_phases(self.frames.finish(first, last)?)
+    }
+}
+
 fn replay(r: &TranscribeResponse, duration: u32) -> Option<Replay> {
     if r.model_id != MODEL || !super::super::valid_comparison(r) {
         return None;
@@ -146,10 +189,33 @@ fn replay(r: &TranscribeResponse, duration: u32) -> Option<Replay> {
     Replay::checked(r.wake_replay.as_ref()?, duration)
 }
 
+// Trial-specific structural errors are RC1 8 even when a score also fails.
+// Whisper supplies its model even with zero segments. Only an in-bounds
+// blank from that model may reach Check::accept as an empty transcription.
+fn trial_text(r: &TranscribeResponse) -> Result<&TranscribeResponse, Failure> {
+    if r.model_id != MODEL
+        || r.text.len() > MAX_TEXT
+        || (readable(&r.text) && r.text.chars().any(|c| c.is_control() || c == '\u{feff}'))
+    {
+        return Err(Failure::Quality);
+    }
+    Ok(r)
+}
+
 impl Ticket {
+    #[cfg(test)]
+    pub(in crate::pipeline::review) fn prepare(&mut self, input: &mut TranscribeRequest) -> bool {
+        self.prepare_measured(input, &mut None)
+    }
+
     /// Do the DSP passes outside the consent lock. Drop the decrypted
     /// source before transferring ownership of the single result to ML.
-    pub(in crate::pipeline::review) fn prepare(&mut self, input: &mut TranscribeRequest) -> bool {
+    pub(in crate::pipeline::review) fn prepare_measured(
+        &mut self,
+        input: &mut TranscribeRequest,
+        power: &mut Option<TrialPower>,
+    ) -> bool {
+        *power = None;
         self.levels = None;
         self.pair = None;
         let pcm = Zeroizing::new(std::mem::take(&mut input.pcm_f32le));
@@ -161,7 +227,16 @@ impl Ticket {
         };
         // Measure after filtering and before the model sees the signal.
         // A missing observation never changes the submitted samples.
-        self.levels = Levels::for_trial(&rendered);
+        if let Some((levels, frames)) = Levels::measured_trial(&rendered) {
+            self.levels = Some(levels);
+            *power = frames.map(|frames| TrialPower {
+                id: self.id,
+                slot: self.slot,
+                attempt: self.attempt,
+                samples: levels.samples,
+                frames,
+            });
+        }
         input.pcm_f32le = rendered;
         true
     }
@@ -176,6 +251,16 @@ impl Series {
     // opposite channel. An offer alone does not create a review job.
     pub(super) fn assigned_checks(&self) -> impl Iterator<Item = Check> {
         self.views.iter().flatten().map(|v| v.check)
+    }
+
+    // Only for the expiry of an unrelated conversation. A rejected text
+    // needs its own replay, validated against the trial model and duration.
+    // An ordinary success keeps its existing semantics without optional data.
+    pub(super) fn settled_trials(&self) -> bool {
+        self.views
+            .iter()
+            .flatten()
+            .all(|v| v.check == Check::Done || (v.replay.is_some() && v.check.settled_text()))
     }
 
     // A missing view alone could still have an offer in flight. Reject
@@ -453,6 +538,15 @@ pub(super) fn acoustic_coverage(row: &Segment) -> Option<([Coverage; 4], bool)> 
     Some((coverage, series.pair_measurement(row).is_some()))
 }
 
+// Read only the two categories per view. Never open audio, text, paired
+// observations or the full signal card to prepare this page.
+pub(super) fn phase_contrast(row: &Segment) -> [Option<[&'static str; 2]>; 4] {
+    std::array::from_fn(|slot| {
+        let view = row.signals.as_ref()?.views[slot].as_ref()?;
+        Some(view.contrast?.labels())
+    })
+}
+
 /// Valid only during one scheduling decision with the archive locked.
 pub(super) struct SignalSlot {
     row: usize,
@@ -462,6 +556,23 @@ pub(super) struct SignalSlot {
 }
 
 impl Archive {
+    // Fault injection in the serial worker tests follows the actual slot,
+    // never a presumed RPC order. These labels stay inside the test.
+    #[cfg(test)]
+    pub(in crate::pipeline::review) fn running_synthetic_trial(&self) -> (u64, &'static str) {
+        let mut running = self.rows.iter().flat_map(|row| {
+            row.signals
+                .iter()
+                .flat_map(|s| s.views.iter().zip(PROFILES))
+                .filter_map(move |(view, (_, _, label))| {
+                    (view.as_ref()?.check == Check::Running).then_some((row.index, label))
+                })
+        });
+        let trial = running.next().expect("no running signal trial");
+        assert!(running.next().is_none());
+        trial
+    }
+
     /// Only a row that finished its own two earlier passes may enter here.
     /// Let other clips proceed when the ML queue or live audio interrupts us.
     pub(super) fn signal_slot(&self, now: u64, expiry: Instant) -> Option<SignalSlot> {
@@ -629,6 +740,16 @@ impl Archive {
         t: Ticket,
         response: Result<&TranscribeResponse, Failure>,
     ) {
+        self.finish_measured_signal(id, t, response, None);
+    }
+
+    pub(in crate::pipeline::review) fn finish_measured_signal(
+        &mut self,
+        id: u64,
+        t: Ticket,
+        response: Result<&TranscribeResponse, Failure>,
+        power: Option<TrialPower>,
+    ) {
         let Some(row) = self.rows.iter_mut().find(|r| r.index == id) else {
             return;
         };
@@ -636,6 +757,12 @@ impl Archive {
         let Some(views) = row.signals.as_mut() else {
             return;
         };
+        // A later slot cannot substitute its own interval for a missing
+        // neutral contrast, including when the neutral attempt failed.
+        let neutral = views.views[0]
+            .as_ref()
+            .filter(|v| v.contrast.is_some() && matches!(v.check, Check::Done | Check::Failed(_)))
+            .and_then(View::anchor);
         let Some(view) = views.views[t.slot].as_mut() else {
             return;
         };
@@ -660,25 +787,15 @@ impl Archive {
             let voice = response.ok()?.wake_replay.as_ref()?.trial_voice.as_ref()?;
             Activity::checked(voice, levels)
         });
-        if let Some(result) = view.check.accept(response) {
-            view.check = if result.model_id != MODEL
-                || result.text.len() > MAX_TEXT
-                || !readable(&result.text)
-                || result
-                    .text
-                    .chars()
-                    .any(|c| c.is_control() || c == '\u{feff}')
-            {
-                Check::Failed(Failure::Quality)
+        view.contrast = power.and_then(|p| p.reduce(t, view, neutral));
+        if let Some(result) = view.check.accept(response.and_then(trial_text)) {
+            view.text = self
+                .cipher
+                .seal(id, row.room, PROFILES[t.slot].1, result.text.as_bytes());
+            view.check = if view.text.is_some() {
+                Check::Done
             } else {
-                view.text =
-                    self.cipher
-                        .seal(id, row.room, PROFILES[t.slot].1, result.text.as_bytes());
-                if view.text.is_some() {
-                    Check::Done
-                } else {
-                    Check::Failed(Failure::Storage)
-                }
+                Check::Failed(Failure::Storage)
             };
         }
         if t.slot == OTHER {
@@ -695,5 +812,45 @@ impl Archive {
                 views.other = Attachment::Measured(measurement);
             }
         }
+    }
+}
+
+#[test]
+fn rw188_a_settled_sibling_cannot_vouch_for_another_trial() {
+    let mut series = Series::new(Attachment::Disabled);
+    for view in series.views.iter_mut().flatten() {
+        view.check = Check::Done;
+    }
+    // Ordinary success has never required an optional replay.
+    assert!(series.settled_trials());
+    let valid = TranscribeResponse {
+        model_id: MODEL.into(),
+        wake_replay: Some(nexa_proto::v1::WakeReplay {
+            recipe: "oww-p12-v1".into(),
+            primary_peak: Some(0.0),
+            primary_frame: 1,
+            probe_peak: Some(0.0),
+            probe_frame: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let neutral = series.views[0].as_mut().expect("neutral");
+    neutral.check = Check::Failed(Failure::Empty);
+    neutral.replay = replay(&valid, 1600);
+    assert!(series.settled_trials());
+    for check in [
+        Check::Ready,
+        Check::Running,
+        Check::Failed(Failure::AllFilters),
+    ] {
+        series.views[3].as_mut().expect("hp100").check = check;
+        assert!(!series.settled_trials());
+    }
+    series.views[3].as_mut().expect("hp100").replay = replay(&valid, 1600);
+    assert!(series.settled_trials());
+    for cause in [Failure::Storage, Failure::Quality] {
+        series.views[3].as_mut().expect("hp100").check = Check::Failed(cause);
+        assert!(!series.settled_trials());
     }
 }

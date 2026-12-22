@@ -195,6 +195,16 @@ HF160_INVENTORY = "d774c48b29d1d520e3423e1defd51e3343ec075c453c52e632359532804d9
 # Pin their test branches as provenance. HF6 itself exercises neither path.
 HF168_RUNTIME = "27734ed873e0678eb1f6bed1d5734127da3c0423a2d926d1a6ae804fb56dfa8b"
 HF168_INVENTORY = "7999b79bba43230297b5b60e90b3d11b8d7d9e074b05d3e606db41c6501e72a7"
+# 8831af4c. Bind the secondary receipt horizon to its guard and handoff
+# test as one inventory. HF6 does not exercise the room_pipeline fixtures.
+LP180_RUNTIME = "44a386249ce3fc29932d476a67948acb855ea2b68d6bd43873f2a0aac39bead0"
+LP180_GUARD = "914c901197dbcca6dc3c4e077a05d224f69e6f32c6bf3ffa4569117ed3fc77d6"
+LP180_HANDOFF = "aca3b3824f2e0257929503d3e833bbf25327d74a0aabffe7682a85c0104d5ad3"
+LP180_INVENTORY = "5f3d4c3786c91c62a31d9d0b282b872e8f5a6bd34802962ddc912da782d0aaa5"
+# 3182fd95 retains runtime.rs. Only the full onset module and its exact
+# tests, including both parent files, distinguish this tree from LP180.
+LP203_INVENTORY = "32eb7da364cb24b086959f9b1ca38b10333ebcb74895de15003dd406319e61e3"
+JOINT_RUNTIMES = (HF168_RUNTIME, LP180_RUNTIME)
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
     HF81_RUNTIME: (HF81_INVENTORY, HF84_INVENTORY),
@@ -204,6 +214,7 @@ AFTER_HF65 = {
     LP150_RUNTIME: (LP150_INVENTORY,),
     HF160_RUNTIME: (HF160_INVENTORY,),
     HF168_RUNTIME: (HF168_INVENTORY,),
+    LP180_RUNTIME: (LP180_INVENTORY, LP203_INVENTORY),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -268,21 +279,25 @@ def _bind_handoff(base, baseline):
     if not folder.exists():
         return
     module = folder / "hf128.rs"
+    runtime = baseline.get("crates/nexa-audiod/src/runtime.rs")
     require(
-        baseline.get("crates/nexa-audiod/src/runtime.rs")
+        runtime
         in (
             VF107_RUNTIME,
             LP131_RUNTIME,
             HF144_RUNTIME,
             LP150_RUNTIME,
             HF160_RUNTIME,
-            HF168_RUNTIME,
+            *JOINT_RUNTIMES,
         )
         and folder.is_dir()
         and set(folder.iterdir()) == {module},
         "hf6_raw",
     )
-    baseline[module.relative_to(exp.ROOT).as_posix()] = _raw_pin(module)
+    pin = _raw_pin(module)
+    if runtime == LP180_RUNTIME:
+        require(pin == LP180_HANDOFF, "hf6_raw")
+    baseline[module.relative_to(exp.ROOT).as_posix()] = pin
 
 
 def _bind_quiet(base, baseline):
@@ -293,7 +308,7 @@ def _bind_quiet(base, baseline):
         HF144_RUNTIME,
         LP150_RUNTIME,
         HF160_RUNTIME,
-        HF168_RUNTIME,
+        *JOINT_RUNTIMES,
     ):
         require(
             all(not p.exists() and not p.is_symlink() for p in (module, folder)),
@@ -306,29 +321,33 @@ def _bind_quiet(base, baseline):
     require(not module.parent.is_symlink(), "hf6_raw")
     tests = folder / "tests"
     parent = folder / "tests.rs"
+    require(not folder.is_symlink() and folder.is_dir(), "hf6_raw")
+    runtime = baseline["crates/nexa-audiod/src/runtime.rs"]
+    members = set(folder.iterdir())
+    edge = folder / "edge.rs"
+    with_edge = runtime == LP180_RUNTIME and edge in members
+    modules = (parent, edge) if with_edge else (parent,)
     require(
-        not folder.is_symlink()
-        and folder.is_dir()
-        and set(folder.iterdir()) == {parent, tests}
-        and not tests.is_symlink()
-        and tests.is_dir(),
+        members == {*modules, tests} and not tests.is_symlink() and tests.is_dir(),
         "hf6_raw",
     )
     tickets = tests / "tickets.rs"
     children = set(tests.iterdir())
-    if baseline["crates/nexa-audiod/src/runtime.rs"] == HF168_RUNTIME:
-        require(
-            children == {tickets, tests / "rise.rs", tests / "late_window.rs"},
-            "hf6_raw",
-        )
+    if runtime in JOINT_RUNTIMES:
+        expected = {tickets, tests / "rise.rs", tests / "late_window.rs"}
+        if with_edge:
+            expected.add(tests / "edge.rs")
+        require(children == expected, "hf6_raw")
     else:
         require(children in ({tickets}, {tickets, tests / "rise.rs"}), "hf6_raw")
-    # _bind_capped requires a complete matching inventory for either layout.
-    for path in (module, parent, *sorted(children)):
+    # _bind_capped requires a complete matching inventory for each layout.
+    for path in (module, *modules, *sorted(children)):
         baseline[path.relative_to(exp.ROOT).as_posix()] = _raw_pin(path)
 
 
 def _bind_joint(base, baseline):
+    # Bind three arbiter test parents and the two branches below them.
+    # Other siblings under arbiter/tests are outside this inventory.
     tests = base / "arbiter/tests"
     closing, trigger = tests / "closing_frame", tests / "trigger_phase"
     origin = trigger / "origin"
@@ -336,7 +355,7 @@ def _bind_joint(base, baseline):
     # An old runtime cannot mask an orphan branch, including a dangling link.
     for folder in (tests.parent, tests, closing, trigger):
         require(not folder.is_symlink(), "hf6_raw")
-    if baseline.get("crates/nexa-audiod/src/runtime.rs") != HF168_RUNTIME:
+    if baseline.get("crates/nexa-audiod/src/runtime.rs") not in JOINT_RUNTIMES:
         for path in (continuity, closing / "ar163.rs", trigger / "origin.rs", origin):
             require(not path.is_symlink() and not path.exists(), "hf6_raw")
         return
@@ -409,12 +428,16 @@ def _bind_capped(base, baseline, after_cut, *, hf65):
 
 
 def _source():
+    base = exp.ROOT / "crates/nexa-audiod/src"
+    # HF5 already reads files under crates, and the raw pins below read
+    # runtime children before the handoff check. Reject redirects first.
+    for folder in (base.parent.parent, base.parent, base, base / "runtime"):
+        require(not folder.is_symlink(), "hf6_raw")
     source = hf._source()
     require(
         exp.digest(exp.LAB / "PEER_PHASE.md") == PROTOCOL and ev.TAIL == 256,
         "hf6_protocol",
     )
-    base = exp.ROOT / "crates/nexa-audiod/src"
     paths = [
         base / n
         for n in (
@@ -452,6 +475,8 @@ def _source():
             expected[runtime] = AFTER_CUT_RUNTIME
         if signature == HF65_BASE and (revision := _raw_pin(runtime)) in AFTER_HF65:
             expected[runtime] = revision
+            if revision == LP180_RUNTIME:
+                expected[base / "prefix_guard.rs"] = LP180_GUARD
         for path, pin in expected.items():
             require(_raw_pin(path) == pin, "hf6_raw")
             baseline[path.relative_to(exp.ROOT).as_posix()] = pin

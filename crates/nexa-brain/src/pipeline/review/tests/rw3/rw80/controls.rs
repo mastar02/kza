@@ -92,6 +92,10 @@ async fn check(event: Event) -> Result<(), BrainError> {
 }
 
 async fn check_at(event: Event, due_ms: u64) -> Result<(), BrainError> {
+    check_history(event, due_ms, History::Clean).await
+}
+
+async fn check_history(event: Event, due_ms: u64, history: History) -> Result<(), BrainError> {
     use Event::*;
     let interrupt_ms = due_ms - 1900;
     let dir = tempfile::tempdir()?;
@@ -100,7 +104,7 @@ async fn check_at(event: Event, due_ms: u64) -> Result<(), BrainError> {
     } else {
         rw19::CPU_MS
     });
-    let mut brain = open(dir.path(), Arc::new(Measured(old, History::Clean))).await?;
+    let mut brain = open(dir.path(), Arc::new(Measured(old, history))).await?;
     let review = brain.review.clone();
     let mut session = review
         .pair_session(0, brain.now(), AmbientControlStatus::default())
@@ -126,10 +130,15 @@ async fn check_at(event: Event, due_ms: u64) -> Result<(), BrainError> {
     assert_eq!(prior.rows, 1 + u32::from(event == Timeout));
     assert_eq!(prior.trials_pending, u32::from(event == PendingSignal));
     assert_eq!(prior.comparison_failed, u32::from(event == Failed));
-    assert_eq!(
-        prior.completed_with_trials,
-        prior.rows - u32::from(matches!(event, Failed | PendingSignal))
-    );
+    if matches!(history, History::Trial(_)) {
+        assert_eq!(prior.any_pending, 0);
+        history.check(&prior, 1, 0);
+    } else {
+        assert_eq!(
+            prior.completed_with_trials,
+            prior.rows - u32::from(matches!(event, Failed | PendingSignal))
+        );
+    }
     if event == Padding {
         // Even an already scored padding clip retains the full reservation.
         let mut state = review.lock();
@@ -276,6 +285,9 @@ async fn check_at(event: Event, due_ms: u64) -> Result<(), BrainError> {
             prior.completed_with_trials.min(1)
         );
         assert_eq!(after.retained, 0);
+        if matches!(history, History::Trial(_)) {
+            assert_eq!(expired, prior);
+        }
         if event == Timeout {
             sleep_until(at(18_001)).await;
             assert_eq!(
@@ -431,6 +443,23 @@ async fn rw130_short_boundary_keeps_retirement_preemption_and_timeout() -> Resul
         // The 1 s wall-clock advance must still leave the transcript a
         // full 2 s reservation. Its following CPU slot then sees 1.5 s.
         check_at(event, if event == Event::Civil { 8500 } else { 8000 }).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rw188_trial_failure_preserves_both_expiries_and_privacy_fences() -> Result<(), BrainError>
+{
+    for event in [
+        Event::Civil,
+        Event::Monotonic,
+        Event::ExternalExpiry,
+        Event::Guests,
+        Event::Pause,
+        Event::RacePause,
+        Event::Erase,
+    ] {
+        check_history(event, 10_000, History::Trial(rw188::Fault::Quality(1))).await?;
     }
     Ok(())
 }

@@ -2223,24 +2223,50 @@ async fn reset_room_models(
 #[derive(Default)]
 struct SecondaryDelivery(AtomicU64);
 
+// Owned by the capture loop, not the verifier. Spending a receipt retires
+// the PCM once but must not make a second, closely spaced claim eligible
+// for extra context (including after a lost arbitration or a capture gap).
+#[derive(Default)]
+struct SecondaryHorizon(u64);
+
+fn frames_between(through: u64, frame: u64) -> usize {
+    usize::try_from(frame.saturating_sub(through).saturating_sub(1)).unwrap_or(usize::MAX)
+}
+
+impl SecondaryHorizon {
+    fn independent(&mut self, through: u64, frame: u64) -> bool {
+        self.0 = self.0.max(through);
+        self.0 == 0 || PrefixGuard::past_secondary(frames_between(self.0, frame))
+    }
+}
+
 impl SecondaryDelivery {
+    // A pending receipt permits new level observations, never use of the
+    // history by itself. The primary must also clear the entire horizon.
+    // A receipt observed during a recording still cancels its extension.
+    fn can_observe(&self, frame: u64, recording: bool) -> bool {
+        let through = self.0.load(Ordering::Acquire);
+        through == 0 || (!recording && through < frame)
+    }
+
     fn consume_before(
         &self,
         frame: u64,
         preroll: &mut VecDeque<PrerollFrame>,
         guard: &mut PrefixGuard,
-    ) -> PrefixGuard {
+        horizon: &mut SecondaryHorizon,
+    ) -> (PrefixGuard, bool) {
         let through = self.0.swap(0, Ordering::Acquire);
+        let independent = horizon.independent(through, frame);
         if through == 0 {
-            return PrefixGuard::default();
+            return (PrefixGuard::default(), independent);
         }
         // The verifier may finish many frames after the endpoint. Preserve
         // everything since then, even if a clock change removed its stamp.
         // History is contiguous and excludes the frame under inference.
-        let newer =
-            usize::try_from(frame.saturating_sub(through).saturating_sub(1)).unwrap_or(usize::MAX);
+        let newer = frames_between(through, frame);
         preroll.drain(..preroll.len().saturating_sub(newer));
-        guard.retire_secondary(newer)
+        (guard.retire_secondary(newer), independent)
     }
 }
 
@@ -2317,6 +2343,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut incomplete = incomplete::Boundary::default();
     let mut onset = onset_debt::Tracker::default();
     let mut evidence = quiet_context.then(quiet_context::History::default);
+    let mut secondary_horizon = SecondaryHorizon::default();
     #[cfg(feature = "voice-lab")]
     let mut margin = lab_late_prefix.then(late_prefix::History::default);
     let mut standby: Option<(PendingWake, Recording)> = None;
@@ -2719,7 +2746,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 && interrupted.frames.is_empty()
                 && provisional.is_none()
                 && standby.is_none()
-                && delivered.0.load(Ordering::Acquire) == 0
+                && delivered.can_observe(ambient_clock.frame, current.is_some())
                 && !onset.active();
             if !history.observe(
                 ambient_clock.frame,
@@ -3113,8 +3140,14 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             // Only crop when taking the primary. Until then, retain the
             // original quiet evidence for another independent onset.
             // This runs after the last await before the primary claim.
-            let disputed =
-                delivered.consume_before(ambient_clock.frame, &mut preroll, &mut prefix_guard);
+            // Re-check against the receipt actually consumed. A verifier
+            // can finish between the level observation and this claim.
+            let (disputed, independent_history) = delivered.consume_before(
+                ambient_clock.frame,
+                &mut preroll,
+                &mut prefix_guard,
+                &mut secondary_horizon,
+            );
             service.record_wake(&room.room_id, WakeEvent::Detected);
             let (floor, source_scale) = noise.floor_and_source_scale();
             // Endpoint evidence always comes from the original 15-frame window.
@@ -3172,6 +3205,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 recording.leading_speech_cut = prefix_guard.clipped_speech(kept);
                 recording.disputed_tail_cut = disputed.clipped_tail(kept);
                 if let Some(history) = evidence.as_ref()
+                    && independent_history
                     && matches!(kept, WAKE_PREROLL_FRAMES | WAKE_HISTORY_FRAMES)
                     && !recording.clipped_prefix()
                     && secondary.submitted_through.is_none_or(|end| {
@@ -5111,6 +5145,42 @@ mod onset_tests {
     }
 
     #[test]
+    fn only_a_fully_retired_secondary_lets_a_primary_reuse_fresh_evidence() {
+        let delivered = SecondaryDelivery::default();
+        let mut guard = PrefixGuard::default();
+        let mut frames = VecDeque::new();
+        const W: u64 = 200;
+        // Freeze the 24-frame PCM ring plus all 36 earlier guard marks.
+        // Acknowledgements are inclusive and W itself is not in the ring.
+        for through in (0..=W + 1).chain([u64::MAX]) {
+            delivered.0.store(through, Ordering::Release);
+            assert_eq!(delivered.can_observe(W, false), through < W);
+            assert_eq!(delivered.can_observe(W, true), through == 0);
+            assert_eq!(delivered.0.load(Ordering::Acquire), through);
+            let (_, independent) = delivered.consume_before(
+                W,
+                &mut frames,
+                &mut guard,
+                &mut SecondaryHorizon::default(),
+            );
+            assert_eq!(independent, through < W - 60, "through={through}");
+            assert!(delivered.can_observe(W, true));
+        }
+        // Verification of a more recent submission completes after W was
+        // observed. Its receipt must still veto the extension at claim time.
+        delivered.0.store(W - 100, Ordering::Release);
+        assert!(delivered.can_observe(W, false));
+        let mut horizon = SecondaryHorizon::default();
+        delivered.0.store(W - 24, Ordering::Release);
+        for frame in W..=W + 44 {
+            let (_, independent) =
+                delivered.consume_before(frame, &mut frames, &mut guard, &mut horizon);
+            assert_eq!(independent, frame > W + 36);
+            assert_eq!(delivered.0.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
     fn delivery_cut_keeps_every_new_frame_even_without_review_stamps() {
         let delivered = SecondaryDelivery::default();
         // Frame 100 is under inference. The history ends at 99, so an
@@ -5126,7 +5196,12 @@ mod onset_tests {
             }
             let markers: Vec<_> = history.iter().map(|(pcm, _, _)| pcm[0]).collect();
             delivered.0.store(99 - newer as u64, Ordering::Release);
-            delivered.consume_before(100, &mut history, &mut guard);
+            delivered.consume_before(
+                100,
+                &mut history,
+                &mut guard,
+                &mut SecondaryHorizon::default(),
+            );
             let start = markers.len().saturating_sub(newer);
             assert_eq!(history.len(), markers.len() - start);
             assert!(
@@ -5155,7 +5230,12 @@ mod onset_tests {
             }
             let delivered = SecondaryDelivery::default();
             delivered.0.store(receipt, Ordering::Release);
-            let tail = delivered.consume_before(25, &mut history, &mut guard);
+            let (tail, _) = delivered.consume_before(
+                25,
+                &mut history,
+                &mut guard,
+                &mut SecondaryHorizon::default(),
+            );
             assert_eq!(history.len(), if receipt == 0 { 24 } else { 15 });
             assert_eq!(guard.clipped_speech(15), receipt == 0);
             assert_eq!(tail.clipped_tail(15), receipt == 9 && !gap);

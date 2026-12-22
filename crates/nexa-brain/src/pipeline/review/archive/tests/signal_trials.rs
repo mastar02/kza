@@ -375,3 +375,98 @@ fn reject_ineligible_sources_missing_pairs_malformed_views_and_unexpected_models
         assert!(views["hp100"]["guess"]["target"].is_null());
     }
 }
+
+#[test]
+fn rw191_model_identity_applies_even_to_blank_signal_trials() {
+    for text in ["", " \u{feff} "] {
+        let mut archive = Archive::new().unwrap();
+        insert(&mut archive, &paired(1, K::Command));
+        for model in ["whisper-v3-turbo", "", "different"] {
+            let (id, ticket, _) = take(&mut archive);
+            let reply = TranscribeResponse {
+                model_id: model.into(),
+                text: text.into(),
+                no_speech_prob: 1.0,
+                ..Default::default()
+            };
+            archive.finish_signal(id, ticket, Ok(&reply));
+        }
+        let page = archive
+            .private_page(0, "living", 0, 14_000, Detail::Quality)
+            .unwrap();
+        let views = &page["rows"][0]["signal_trials"];
+        assert_eq!(views["neutral"], unavailable("empty"));
+        let mut invalid = unavailable("quality");
+        invalid["quality"] = json!(8);
+        for name in ["peak", "hp100"] {
+            assert_eq!(views[name], invalid);
+        }
+    }
+}
+
+#[test]
+fn rw191_trial_size_scores_and_replay_bounds_are_independent() {
+    let full = "á".repeat(256);
+    let too_long = format!("{full}x");
+    assert_eq!((full.len(), too_long.len()), (512, 513));
+    let excess_spaces = " ".repeat(513);
+    for (text, score, code) in [
+        (full.as_str(), -0.3, None),
+        (full.as_str(), -1.2, Some(2)),
+        (too_long.as_str(), -0.3, Some(8)),
+        (excess_spaces.as_str(), -0.3, Some(8)),
+        (too_long.as_str(), -1.2, Some(8)),
+        ("a\0b", -0.3, Some(8)),
+        ("a\0b", -1.2, Some(8)),
+    ] {
+        // The 2 s fixture has 25 frames and the detector has a 10-frame tail.
+        for (edge, outside) in [(1, 0), (35, 36)] {
+            let mut archive = Archive::new().unwrap();
+            insert(&mut archive, &paired(1, K::Command));
+            for (primary_frame, probe_frame) in [(edge, edge), (outside, edge), (edge, outside)] {
+                let (id, mut ticket, mut input) = take(&mut archive);
+                assert!(ticket.prepare(&mut input));
+                let reply = TranscribeResponse {
+                    avg_logprob: score,
+                    wake_replay: Some(nexa_proto::v1::WakeReplay {
+                        recipe: "oww-p12-v1".into(),
+                        primary_frame,
+                        probe_frame,
+                        primary_peak: Some(0.0),
+                        probe_peak: Some(0.0),
+                        ..Default::default()
+                    }),
+                    ..result(text)
+                };
+                archive.finish_signal(id, ticket, Ok(&reply));
+            }
+            let page = archive
+                .private_page(0, "living", 0, 14_000, Detail::Quality)
+                .unwrap();
+            for name in ["neutral", "peak", "hp100"] {
+                let view = &page["rows"][0]["signal_trials"][name];
+                if name == "neutral" {
+                    assert_eq!(
+                        view["replay"],
+                        serde_json::json!({
+                            "primary_peak": 0.0, "probe_peak": 0.0,
+                            "primary_ms": edge * 80, "probe_ms": edge * 80
+                        })
+                    );
+                } else {
+                    assert!(view.get("replay").is_none());
+                }
+                if let Some(mask) = code {
+                    assert_eq!(view["status"], "unavailable");
+                    assert_eq!(view["failure"], "quality");
+                    assert_eq!(view["quality"], mask);
+                    assert_eq!(view.get("text"), Some(&Value::Null));
+                } else {
+                    assert_eq!(view["status"], "done");
+                    assert_eq!(view["text"].as_str(), Some(text));
+                    assert!(view.get("failure").is_none() && view.get("quality").is_none());
+                }
+            }
+        }
+    }
+}
