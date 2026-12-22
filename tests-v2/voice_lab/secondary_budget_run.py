@@ -162,7 +162,14 @@ def _common(d, base):
             and 0 <= base[k] - prior[k] <= removed,
             "wk414_common",
         )
-    require(prior["complete"] <= prior["hit"], "wk414_common")
+    # A complete reply requires a hit on that same side of the partition,
+    # including positions where only one of the witnesses was available.
+    require(
+        prior["complete"] <= prior["hit"]
+        and d["complete"] - d["common_complete"] <= d["hit"] - d["common_hit"]
+        and base["complete"] - prior["complete"] <= base["hit"] - prior["hit"],
+        "wk414_common",
+    )
 
 
 def _waits(row, base, same):
@@ -265,6 +272,7 @@ def _cancelled(entries, evidence, original):
     cancelled = [e for e in entries if e["outcome"] == "cancelled"]
     count = len(cancelled)
     keys = {e["key"] for e in cancelled}
+    closed = [e["key"] for e in entries if e["clip"] is not None]
     require(
         count == len(keys) == 14
         and all(
@@ -274,8 +282,8 @@ def _cancelled(entries, evidence, original):
             for e in cancelled
         )
         and keys.isdisjoint(evidence)
-        and keys
-        == {e["key"] for e in entries if e["clip"] is not None} - evidence.keys()
+        and len(closed) == count + len(evidence)
+        and set(closed) == keys | evidence.keys()
         and type(original.get("cancelled_without_witness")) is int
         and original["cancelled_without_witness"] == count,
         "wk414_cancelled",
@@ -284,7 +292,10 @@ def _cancelled(entries, evidence, original):
         g = cell["groups"]
         c = g["cancelled"]
         require(
-            c["n"]
+            _counts(c, ("n", "closed", "cancelled", "measured"))
+            and _counts(g["all"], ("cancelled",))
+            and _counts(g["controls"], ("cancelled",))
+            and c["n"]
             == c["closed"]
             == c["cancelled"]
             == g["all"]["cancelled"]

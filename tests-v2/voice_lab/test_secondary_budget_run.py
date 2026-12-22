@@ -128,8 +128,12 @@ def test_self_comparison_cannot_gain_and_lose_one(reports, bad):
     old, report = reports
     values = deepcopy(report)
     row = values["arms"]["wla1-parakeet"]["groups"]["all"]
-    panel = row if bad == "stages" else row["wait_ms"]["0"]
-    assert 0 < row["stages"]["admitted"] < row["measured"]
+    if bad == "stages":
+        panel = row
+        assert 0 < row["stages"]["admitted"] < row["measured"]
+    else:
+        panel = row["wait_ms"]["0"]
+        assert 0 < panel["admitted"] < panel["available"]
     panel["vs_parakeet"]["admitted"].update(gained=1, lost=1)
     with pytest.raises(Invalid, match="^wk414_reconcile$"):
         r._checks(old, values)
@@ -177,8 +181,38 @@ def test_common_counts_are_paired_not_the_entire_parakeet_column(data):
     assert waits["100"]["common_available"] == 1
     assert waits["300"]["common_hit"] == waits["300"]["common_available"] == 0
     assert waits["300"]["vs_parakeet"]["available"] == dict(gained=1, lost=1)
+    assert waits["300"]["complete"] == waits["300"]["hit"] == 1
+    assert waits["300"]["vs_parakeet"]["complete"] == dict(gained=1, lost=1)
     r._checks(old, values)
     waits["300"]["common_available"] = 1
+    with pytest.raises(Invalid, match="^wk414_common$"):
+        r._checks(old, values)
+
+
+@pytest.mark.parametrize(
+    "exclusive,other", [("nano", "parakeet"), ("parakeet", "nano")]
+)
+def test_completion_cannot_move_outside_the_only_hit(data, exclusive, other):
+    common, single = rig._group(data, "f02")
+    # The shared hit has playback only on the side with an extra available
+    # position. That extra position is denied, so it cannot own the playback.
+    rig._set(data, common, "wla1-" + other, silent=True)
+    rig._set(data, single, "wla1-" + exclusive, deny=True)
+    data[3][single["key"]]["witnesses"][other]["latency_ms"] = 300
+    old, values = r.old.census.report(*data), r.budget.report(*data)
+    r._checks(old, values)
+    pair = {
+        name: values["arms"]["wla1-" + name]["groups"]["f02"]["wait_ms"]["1500"]
+        for name in (exclusive, other)
+    }
+    assert pair[exclusive]["available"] == 2 and pair[other]["available"] == 1
+    assert pair[exclusive]["hit"] == pair[other]["hit"] == 1
+    assert pair[exclusive]["complete"] == 1 and pair[other]["complete"] == 0
+    d = pair["nano"]
+    assert d["common_available"] == d["common_hit"] == 1
+    field = "gained" if exclusive == "nano" else "lost"
+    assert d["vs_parakeet"]["common_complete"][field] == 1
+    d["common_complete"] = d["vs_parakeet"]["common_complete"][field] = 0
     with pytest.raises(Invalid, match="^wk414_common$"):
         r._checks(old, values)
 
@@ -225,10 +259,16 @@ def test_rebuild_keeps_the_original_schema_and_checks_the_count(
         "thirteen",
         "no_clip",
         "duplicate",
+        "reuse",
+        "reuse_and_remove",
         "request",
+        "origin",
         "witness",
         "swapped",
+        "missing",
         "prior_bool",
+        "false_zero",
+        "float_count",
         "group",
     ),
 )
@@ -245,18 +285,40 @@ def test_cancelled_requires_fourteen_distinct_unwitnessed_control_closures(
         a["clip"] = None
     elif bad == "duplicate":
         a["key"] = b["key"]
+    elif bad in ("reuse", "reuse_and_remove"):
+        measured = next(e for e in entries if e["key"] in evidence)
+        if bad == "reuse_and_remove":
+            # The distinct keys still reconcile. Only the multiplicity differs.
+            evidence.pop(measured["key"])
+        measured["key"] = a["key"]
     elif bad == "request":
         a["cohort"] = "action"
+    elif bad == "origin":
+        a["origin"] = "ordinary"
     elif bad == "witness":
         evidence[a["key"]] = {}
     elif bad == "swapped":
         evidence[a["key"]] = evidence.pop(next(iter(evidence)))
+    elif bad == "missing":
+        evidence.pop(next(iter(evidence)))
     elif bad == "prior_bool":
         original["cancelled_without_witness"] = True
+    elif bad == "false_zero":
+        original["arms"]["wla2-nano"]["groups"]["cancelled"]["measured"] = False
+    elif bad == "float_count":
+        original["arms"]["wla2-nano"]["groups"]["controls"]["cancelled"] = 14.0
     else:
         original["arms"]["wla2-nano"]["groups"]["cancelled"]["measured"] = 1
     with pytest.raises(Invalid, match="^wk414_cancelled$"):
         r._cancelled(entries, evidence, original)
+
+
+def test_cancelled_may_share_clip_but_not_position_with_measured(campaign, reports):
+    entries = deepcopy(campaign[1])
+    cancelled = next(e for e in entries if e["outcome"] == "cancelled")
+    cancelled["clip"] = next(e["clip"] for e in entries if e["key"] in campaign[3])
+    old = dict(reports[0], cancelled_without_witness=14)
+    assert r._cancelled(entries, campaign[3], old) == 14
 
 
 @pytest.mark.parametrize("bad", ("common_hit", "common_complete", "common_available"))
