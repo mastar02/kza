@@ -46,9 +46,10 @@ def _alternates(alternates):
                     and type(item["text"]) is str
                     and type(item["latency_ms"]) is float
                     and math.isfinite(item["latency_ms"])
-                    and item["latency_ms"] > 0,
+                    and 0 < item["latency_ms"] < 2**64 / 1_000_000,
                     "wt455w_alternate",
                 )
+                require(echo.receipts._text(item["text"], 8192), "ft63j_input")
     return set(keys)
 
 
@@ -62,10 +63,21 @@ def _binding(case, pos, keys):
         and all(effects._keys(block, ORDERS) for block in pos["readings"].values()),
         "wt455w_position",
     )
+    for block in pos["readings"].values():
+        for r in block.values():
+            require(
+                effects._keys(r, ("bits", "condition", "clip"))
+                and effects._keys(r["clip"], ("entry", "item", "shadow_ms")),
+                "wt455w_reading",
+            )
     first = pos["readings"]["base"]["forward"]
     entry = first["clip"]["entry"]
     require(
-        entry["key"] in keys
+        effects._keys(
+            entry,
+            ("key", "kind", "begin", "end", "complete", "leading_cut", "ambiguous"),
+        )
+        and entry["key"] in keys
         and digest(entry["key"])
         and type(entry["kind"]) is int
         and entry["kind"] == 5
@@ -87,9 +99,7 @@ def _binding(case, pos, keys):
             clip = r["clip"]
             item = clip["item"]
             require(
-                effects._keys(r, ("bits", "condition", "clip"))
-                and effects._keys(clip, ("entry", "item", "shadow_ms"))
-                and encode(r["condition"]) == encode(first["condition"])
+                encode(r["condition"]) == encode(first["condition"])
                 and encode(clip["entry"]) == encode(entry)
                 and type(clip["shadow_ms"]) is int
                 and 0 <= clip["shadow_ms"] < 2**32
@@ -176,6 +186,8 @@ def evaluate(cases, positions, alternates, execute, stored=None):
     for name, (column, payloads, body) in batches.items():
         raw = execute(body) if saved is None else saved[name]
         try:
+            if saved is None:
+                require(stamp == _stamp(cases, positions, alternates), "wt455w_changed")
             prior = echo.evaluate(raw, cases, payloads)
             for k, line in zip(payloads, raw[:-1].split(b"\n"), strict=True):
                 row = echo.stage.record(line, "ft63_record")

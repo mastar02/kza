@@ -359,3 +359,37 @@ def test_cannot_commit_changed_evidence_after_final_execution(data, archive):
 
     with pytest.raises(Invalid, match="^wt455w_changed$"):
         wire.evaluate(*data, change)
+
+
+@pytest.mark.parametrize("fault", ["extra", "unused", "huge", "missing_item"])
+def test_invalid_extra_inputs_are_refused_even_before_launch(data, fault):
+    _, slots, alts = data
+    if fault == "unused":
+        alts["nano"]["reverse"][EXTRA]["text"] = "a\0b"
+    elif fault == "huge":
+        alts["nano"]["forward"][SHARED]["latency_ms"] = 1e308
+    elif fault == "missing_item":
+        del next(iter(slots.values()))["readings"]["base"]["forward"]["clip"]["item"]
+    else:
+        for column in next(iter(slots.values()))["readings"].values():
+            for row in column.values():
+                row["clip"]["entry"]["permission"] = True
+    with pytest.raises(
+        Invalid, match="ft63j_input|wt455w_alternate|wt455w_reading|wt455w_interval"
+    ):
+        wire.evaluate(*data, _never)
+
+
+def test_mutating_during_one_execution_cannot_bias_an_intermediate_score(data, archive):
+    state = next(iter(data[0].values()))
+    calls = []
+
+    def switch(body):
+        name = RUN[len(calls)]
+        calls.append(name)
+        state["action"] = not state["action"]
+        return archive[0][name]
+
+    with pytest.raises(Invalid, match="wt455w_changed"):
+        wire.evaluate(*data, switch)
+    assert len(calls) == 1
