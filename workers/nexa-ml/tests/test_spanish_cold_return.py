@@ -2,9 +2,11 @@
 
 import asyncio
 import gc
+import logging
 import weakref
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import test_review_spanish as bundle
 import test_review_spanish_lane as replay
@@ -18,7 +20,8 @@ ORDER = ("decoder", "joiner", "encoder")
 
 
 @pytest.fixture
-def cold(lane, clock, export, monkeypatch):
+def cold(lane, clock, export, monkeypatch, capfd, caplog):
+    caplog.set_level(logging.DEBUG, logger="nexa_ml")
     worker, events = lane
     worker._spanish = reader = spanish.SpanishReader(export.folder)
     state = SimpleNamespace(
@@ -27,6 +30,8 @@ def cold(lane, clock, export, monkeypatch):
         reader=reader,
         clock=clock,
         ort=export,
+        output=capfd,
+        log=caplog,
         sessions=[],
         comparisons=[],
         views=[],
@@ -47,8 +52,10 @@ def cold(lane, clock, export, monkeypatch):
         return compare(self, pcm, stop=stop)
 
     def decode(self, pcm, lead, stop):
-        state.views.append((lead, pcm, stop(), pcm.flags.writeable))
-        return ""
+        # Successful grants use a different signal from the expired/revoked one.
+        matches = bool(pcm.any()) and np.array_equal(pcm, replay.signal()[::-1])
+        state.views.append((lead, pcm, matches, stop(), pcm.flags.writeable))
+        return "Nexa, no apagues la luz" if lead else ""
 
     monkeypatch.setattr(export, "InferenceSession", session)
     monkeypatch.setattr(spanish.SpanishReader, "compare", compare_spy)
@@ -56,20 +63,34 @@ def cold(lane, clock, export, monkeypatch):
     return state
 
 
-async def _read(cold, request):
-    audio = replay.signal()
+def _check_output(cold, reason=None):
+    assert cold.output.readouterr() == ("", "")
+    expected = []
+    if reason is not None:
+        message = f"Private review auxiliary model preparation failed reason={reason}"
+        expected.append(("nexa_ml.review", logging.WARNING, message))
+    assert cold.log.record_tuples == expected
+    assert not any(r.exc_info or r.stack_info for r in cold.log.records)
+    cold.log.clear()
+
+
+async def _read(cold, request, *, paired=False, reason=None):
+    audio = replay.signal()[::-1].copy() if paired else replay.signal()
     ref, before = weakref.ref(audio), audio.tobytes()
-    await replay.native.transcribe(cold.worker, audio, request)
+    result = await replay.native.transcribe(cold.worker, audio, request)
+    # The optional reader must not contribute text to the ordinary transcription.
+    assert result.text == "review hola mundo" or (request.revoked.is_set() and not result.text)
     assert audio.tobytes() == before
     del audio
     # A completed Future can wake the loop before the thread drops its work item.
     await asyncio.wrap_future(cold.worker._executor.submit(lambda: None))
-    assert ref() is None
+    assert ref() is None and not cold.worker._permit.locked()
+    _check_output(cold, reason)
 
 
-async def _ordinary_only(cold):
+async def _ordinary_only(cold, reason=None):
     request = replay.grant()
-    await _read(cold, request)
+    await _read(cold, request, reason=reason)
     assert request.status == "ok" and request.result == replay.native.BASE
     assert request.rates == replay.native.RATES and request.literal == replay.LITERAL
     assert request.spanish_pair is None and not cold.comparisons and not cold.views
@@ -78,18 +99,40 @@ async def _ordinary_only(cold):
 
 async def _paired(cold, left):
     request = replay.grant(left)
-    await _read(cold, request)
-    assert request.spanish_pair == spanish.Pair(replay.N, replay.PLAIN, replay.PLAIN)
+    await _read(cold, request, paired=True)
+    assert request.status == "ok" and request.spanish_pair == replay.PAIR
+    assert request.result == replay.native.BASE and request.rates == replay.native.RATES
+    assert request.literal == replay.LITERAL
     assert cold.comparisons == [False]
     assert [lead for lead, *_ in cold.views] == [0, 2560]
-    assert all(not stop and not writable and not pcm.any() for _, pcm, stop, writable in cold.views)
+    copies = []
+    for _, pcm, matches, stopped, writable in cold.views:
+        assert matches and not stopped and not writable
+        assert not pcm.any()
+        copies.append(weakref.ref(pcm))
+    del pcm
+    cold.views.clear()
+    assert all(ref() is None for ref in copies)
     assert tuple(getattr(cold.reader._net, name).name for name in ORDER) == ORDER
+    return request
+
+
+def _discarded(cold):
+    gc.collect()
+    assert cold.reader._net is None and all(ref() is None for ref in cold.sessions)
+
+
+async def _reuse(cold):
+    net = cold.reader._net
+    assert net is not None
+    await _denied(cold)
+    await _paired(cold, 3)
+    assert cold.reader._net is net and tuple(cold.ort.loaded) == ORDER
 
 
 async def _retry(cold):
     loaded = tuple(cold.ort.loaded)
-    gc.collect()
-    assert cold.reader._net is None and all(ref() is None for ref in cold.sessions)
+    _discarded(cold)
     cold.interrupt = cold.ort.change = None
     returned = cold.clock.now
     cold.clock.now = returned + 59.999
@@ -97,8 +140,7 @@ async def _retry(cold):
     assert tuple(cold.ort.loaded) == loaded
     cold.clock.now = returned + 60
     await _paired(cold, 18)
-    reopened = cold.ort.loaded[len(loaded) :]
-    assert sorted(reopened) == sorted(ORDER) and tuple(reopened[: len(loaded)]) == loaded
+    assert tuple(cold.ort.loaded) == loaded + ORDER
 
 
 def _delay(cold, stage, seconds):
@@ -109,18 +151,24 @@ def _delay(cold, stage, seconds):
     cold.interrupt = expire
 
 
-@pytest.mark.parametrize("stage,seconds", [(s, 1.001) for s in ORDER] + [("encoder", 1.0)])
+@pytest.mark.parametrize("stage", ORDER)
+async def test_just_inside_budget_can_compare_on_the_first_grant(cold, stage):
+    _delay(cold, stage, 0.999)
+    current = await _paired(cold, 18)
+    assert current.elapsed_ms in (998, 999)
+    assert tuple(cold.ort.loaded) == ORDER
+
+
+@pytest.mark.parametrize("stage", ORDER)
+@pytest.mark.parametrize("seconds", [1.0, 1.001])
 async def test_deadline_in_constructor_never_uses_late_result(cold, stage, seconds):
     _delay(cold, stage, seconds)
-    late = await _ordinary_only(cold)
+    late = await _ordinary_only(cold, "late")
     assert late.elapsed_ms in (1000, 1001)
     assert cold.reader.ready is (stage == "encoder")
     assert tuple(cold.ort.loaded) == ORDER[: ORDER.index(stage) + 1]
     if stage == "encoder":
-        net = cold.reader._net
-        await _denied(cold)
-        await _paired(cold, 3)
-        assert cold.reader._net is net and tuple(cold.ort.loaded) == ORDER
+        await _reuse(cold)
     else:
         await _retry(cold)
     assert late.spanish_pair is None
@@ -130,23 +178,41 @@ async def test_deadline_in_constructor_never_uses_late_result(cold, stage, secon
 async def test_bad_output_signature_never_warms_even_on_last_return(cold, stage, seconds):
     cold.ort.change = stage, 1, "shape"
     _delay(cold, stage, seconds)
-    failed = await _ordinary_only(cold)
+    failed = await _ordinary_only(cold, "late" if seconds else "unavailable")
     assert failed.elapsed_ms in ((1000, 1001) if seconds else (0,))
-    assert cold.ort.loaded[-1] == stage
+    assert tuple(cold.ort.loaded) == ORDER[: ORDER.index(stage) + 1]
+    await _retry(cold)
+
+
+async def test_native_constructor_exception_only_emits_the_closed_reason(cold):
+    cold.ort.fail = True  # The fake ORT exception carries a diagnostic canary.
+    await _ordinary_only(cold, "unavailable")
+    assert cold.ort.loaded == ["decoder"]
+    cold.ort.fail = False
     await _retry(cold)
 
 
 @pytest.mark.parametrize("stage", ORDER)
 async def test_revocation_in_constructor_stops_loading_and_clears_results(cold, stage):
     request = replay.grant()
-    cold.interrupt = lambda name: request.revoked.set() if name == stage else None
+    revoked = request.revoked
+    cold.interrupt = lambda name: revoked.set() if name == stage else None
     await _read(cold, request)
-    assert request.status == "cancelled"
-    assert request.result is request.rates is request.literal is request.spanish_pair is None
-    assert cold.ort.loaded[-1] == stage
+    cold.interrupt = None
+    assert request.status == "cancelled" and revoked.is_set()
+    assert request.result is request.rates is request.literal is request.spanish_pair is request.voice is None
+    loaded = ORDER[: ORDER.index(stage) + 1]
+    assert tuple(cold.ort.loaded) == loaded
     assert not cold.comparisons and not cold.views
-    if len(cold.ort.loaded) < 3:
-        assert not cold.reader.ready
+    if stage == "encoder":
+        await _reuse(cold)
+    else:
+        _discarded(cold)
+        await _denied(cold)
+        # Revocation alone does not impose the 60 s failed-load backoff.
+        await _paired(cold, 18)
+        assert tuple(cold.ort.loaded) == loaded + ORDER
+    assert revoked.is_set() and request.status == "cancelled" and request.spanish_pair is None
 
 
 async def _denied(cold):
@@ -157,6 +223,9 @@ async def _denied(cold):
         await replay.native.transcribe(cold.worker, replay.signal(), request)
     assert request.status == "cancelled" and not cold.comparisons and not cold.views
     assert cold.events.order == events and cold.ort.loaded == loaded
+    assert request.result is request.rates is request.literal is request.spanish_pair is None
+    assert not cold.worker._permit.locked()
+    _check_output(cold)
 
 
 async def test_already_revoked_cannot_start_the_lane_or_build_a_session(cold):
