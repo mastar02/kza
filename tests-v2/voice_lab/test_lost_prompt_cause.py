@@ -1,6 +1,8 @@
 """WK340-S. Invented FJ1 windows, per-pass FT63 rows, PJ87 projection."""
 
+from collections import defaultdict
 from copy import deepcopy
+from functools import partial
 from typing import get_args
 
 import pytest
@@ -264,6 +266,10 @@ def test_literal_swap_is_not_credit_and_effect_evidence_takes_priority(
         reads_requested=2,
         reads_used=2,
     )
+    for branch, n in ((4, 1), (5, 2)):
+        score = campaign[branch]["reverse"][arm][c["key"]]
+        assert score["reads_provided"] == 2
+        assert score["reads_requested"] == score["reads_used"] == n
     panel = lab.report(*campaign)["groups"]["new_controls"]["arms"][arm]
     assert panel["differences"]["prompt_literal_only"] == REVERSE
     assert not panel["differences"]["expected_prompt_only"]["any"]
@@ -422,7 +428,9 @@ def test_negative_on_both_sides_and_opposite_call_are_separate(campaign, monkeyp
             ),
         )
         _replace(campaign, monkeypatch, e, 1, "reverse", **SPOKEN)
-    d = lab.report(*campaign)["groups"]["new_controls"]["arms"]["base"]["differences"]
+    result = lab.report(*campaign)
+    assert rig.CANARY.encode() not in encode(result)
+    d = result["groups"]["new_controls"]["arms"]["base"]["differences"]
     assert d["abstention_without_model"] == dict(
         any=3, both=0, forward_only=1, reverse_only=2
     )
@@ -435,7 +443,14 @@ def test_negative_on_both_sides_and_opposite_call_are_separate(campaign, monkeyp
 
 
 @pytest.mark.parametrize(
-    ("branch", "arm", "count"), [(4, "base", 2), (5, "wla2_base", 1)]
+    ("branch", "arm", "count"),
+    [
+        (4, "base", 2),
+        (5, "wla2_base", 1),
+        (4, "base", True),
+        (5, "base", False),
+        (5, "base", None),
+    ],
 )
 def test_provision_is_bound_on_both_sides_even_if_only_one_read_was_used(
     campaign, monkeypatch, branch, arm, count
@@ -467,7 +482,9 @@ def test_pass_axes_cannot_be_reversed(campaign, monkeypatch, axis):
         lab.report(*data)
 
 
-@pytest.mark.parametrize("change", ("unclosed", "cross", "legacy", "negative", "empty"))
+@pytest.mark.parametrize(
+    "change", ("unclosed", "cross", "legacy", "room", "negative", "empty")
+)
 def test_every_prompt_family_has_a_unique_pair(campaign, monkeypatch, change):
     cases, entries = campaign[:2]
     absent = next(r["key"] for r in entries if r["goal"] == "f12" and not r["clip"])
@@ -477,6 +494,7 @@ def test_every_prompt_family_has_a_unique_pair(campaign, monkeypatch, change):
         unclosed=rig.CANARY,
         cross=oracle(climate)["reply"],
         legacy=fj.oracle(climate)["reply"],
+        room="Repetí mi nombre y el pedido con la habitación.",
         negative=SPOKEN["reply"],
         empty=" ",
     )[change]
@@ -489,4 +507,94 @@ def test_every_prompt_family_has_a_unique_pair(campaign, monkeypatch, change):
 
     monkeypatch.setattr(pj, "oracle", fault)
     with pytest.raises(Invalid, match="^wk340s_prompts$"):
-        lab._prompts(cases)
+        lab.report(*campaign)
+
+
+def test_calls_count_on_either_path_and_prevent_same_side_abstention(
+    campaign, monkeypatch
+):
+    replace = partial(_replace, campaign, monkeypatch, _controls(campaign)[0])
+    # A padded phrase is not an exact negative. A slow route is not a call.
+    padded = dict(SPOKEN, path="PATH_TYPE_SLOW_LLM", reply=" No entendí. ")
+    for version, order in enumerate(wk.ORDERS):
+        for arm in ("base", "wla1"):
+            replace(version, order, arm=arm, **SPOKEN, llm_calls=1)
+        for arm in ("base", "wla2"):
+            replace(1 - version, order, arm=arm, **SPOKEN)
+        replace(version, order, arm="wla2", **padded)
+    arms = lab.report(*campaign)["groups"]["new_controls"]["arms"]
+    for version, direction in (("v60", FORWARD), ("v81", REVERSE)):
+        metrics = arms["wla1"][version]
+        for label in ("played_fast", "played_model", "played_other"):
+            assert metrics[label] == direction
+        assert not metrics["abstention"]["any"]
+    for name, counts in arms["wla1"]["differences"].items():
+        if name.startswith("abstention"):
+            assert not counts["any"]
+    fast, slow = (arms[arm]["differences"] for arm in ("base", "wla2"))
+    for side, other, order in (("60", "81", REVERSE), ("81", "60", FORWARD)):
+        only, called = "abstention_only" + side, f"abstention{side}_model{other}"
+        assert fast[called] == fast[only] == slow[only] == order
+        assert not slow[called]["any"]
+
+
+@pytest.mark.parametrize("bad", ("missing", "sequence", "derived"))
+def test_bad_score_raises_opaque_error_without_inserting_a_field(
+    campaign, monkeypatch, bad
+):
+    table = campaign[4]["forward"]["base"]
+    key = next(iter(table))
+    missing = dict(table[key])
+    del missing["reads_provided"]
+    value = {
+        "missing": missing,
+        "sequence": [rig.CANARY],
+        "derived": defaultdict(int, missing),
+    }[bad]
+    monkeypatch.setitem(table, key, value)
+    before = value.copy()
+    with pytest.raises(Invalid, match="^wk340s_reads$") as err:
+        lab.report(*campaign)
+    assert value == before
+    assert err.value.__context__ is err.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    ("source", "field", "value"),
+    [
+        (fj, "kind", ...),
+        (fj, "reply", None),
+        (fj, "reply", rig.CANARY),
+        (pj, "reply", ...),
+        (pj, "reply", 1),
+        (pj, "tail_checked", 1),
+        (pj, "posts", ()),
+    ],
+)
+def test_substitution_preserves_structure_and_exact_json(
+    campaign, monkeypatch, source, field, value
+):
+    oracle = source.oracle
+
+    def fault(case, initial=None):
+        r = oracle(case, initial)
+        if case["goal"] == "f11":
+            if value is ...:
+                del r[field]
+            else:
+                r[field] = value
+        return r
+
+    monkeypatch.setattr(source, "oracle", fault)
+    with pytest.raises(Invalid, match="^wk340s_prompts$") as err:
+        lab.report(*campaign)
+    assert err.value.__context__ is err.value.__cause__ is None
+
+
+@pytest.mark.parametrize("goal", ("f11", "f12"))
+def test_missing_family_fails_before_scoring_and_during_prompt_check(campaign, goal):
+    subset = {k: c for k, c in campaign[0].items() if c["goal"] != goal}
+    with pytest.raises(Invalid, match="^wk334s_cases$"):
+        lab.report(subset, *campaign[1:])
+    with pytest.raises(Invalid, match="^wk340s_prompts$"):
+        lab._prompts(subset)

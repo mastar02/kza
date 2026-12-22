@@ -66,11 +66,15 @@ def _prompts(cases):
         if name is None:
             continue
         old, new = fj.oracle(case), pj.oracle(case)
-        a, b = old["reply"], new["reply"]
+        require(type(old) is type(new) is dict, "wk340s_prompts")
+        a, b = old.get("reply"), new.get("reply")
+        replacement = dict(old, reply=b)
         require(
-            old["kind"] == "clarification"
+            old.get("kind") == "clarification"
             and type(a) is type(b) is str
-            and encode(dict(old, reply=b)) == encode(new)
+            # JSON equates tuples with lists, Python equates bools with ints.
+            and replacement == new
+            and encode(replacement) == encode(new)
             and a.strip()
             and b.strip()
             and reasons._CLARIFY.get(a) == name
@@ -296,10 +300,10 @@ def _one(k, arm, cases, rows, scores, expected, prompts, pairs, seen):
         a, b = (r[order][arm][k] for r in rows)
         x, y = (s[order][arm][k] for s in scores)
         # The scripts must agree on provision. Demand and use may differ.
-        provided = x["reads_provided"]
+        require(type(x) is type(y) is dict, "wk340s_reads")
+        provided, other = x.get("reads_provided"), y.get("reads_provided")
         require(
-            type(provided) is type(y["reads_provided"]) is int
-            and provided == y["reads_provided"],
+            type(provided) is type(other) is int and provided == other,
             "wk340s_reads",
         )
         for r, s, oracle in zip((a, b), (x, y), expected, strict=True):
