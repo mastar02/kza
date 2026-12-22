@@ -481,7 +481,7 @@ fn requested_switch<'a>(
 /// A separated "porfa" can occupy its own exclamation or share the
 /// request's pair of marks. Keep both boundaries and the full imperative.
 /// The two-word spelling is local to this grammar, never an address filler.
-fn separated_courtesy(text: &str, room: &str) -> Option<HomeCommand> {
+fn separated_clause(text: &str) -> Option<(&str, Operation)> {
     let core = if let Some(body) = text.strip_prefix("¡nexa! ¡porfa") {
         body.strip_prefix("! ¡")
             .or_else(|| body.strip_prefix(", "))?
@@ -495,6 +495,11 @@ fn separated_courtesy(text: &str, room: &str) -> Option<HomeCommand> {
         "prendé" | "préndeme" | "encendé" | "encéndeme" => Operation::On,
         verb => direct_switch(verb)?,
     };
+    Some((core, op))
+}
+
+fn separated_courtesy(text: &str, room: &str) -> Option<HomeCommand> {
+    let (core, op) = separated_clause(text)?;
     let GrammarMatch::Command(command) = CommandGrammar::default().parse(core, Some(room)) else {
         return None;
     };

@@ -26,7 +26,6 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
     // An opening before the name does not invalidate a clear withdrawal.
     // Save the actual final sign before removing e.g. ", por favor!".
     let closed = text.ends_with('!');
-    let text = text.strip_prefix('¡').unwrap_or(text);
     let body = without_terminal_courtesy(text);
     let body = body.strip_suffix(['.', '!']).unwrap_or(body);
     let Some(head) = body
@@ -36,6 +35,10 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
     else {
         return false;
     };
+    if separated_request(head) {
+        return true;
+    }
+    let head = head.strip_prefix('¡').unwrap_or(head);
     // Require a real boundary. Keep any punctuation inside the instruction.
     let trimmed = head.trim_end();
     if trimmed.ends_with('?') {
@@ -51,6 +54,19 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
         return beneficiary_question(trimmed, Brain::names_light_location).is_some();
     }
     named_light_request(head) || withdrawn_percentage(head, closed)
+}
+
+// Share the exact spoken form, including its opening and closing marks,
+// without resolving a destination or creating an operation. A joined
+// suffix is not a second clause.
+fn separated_request(head: &str) -> bool {
+    let trimmed = head.trim_end();
+    let request = match trimmed.strip_suffix([',', ';', '…']) {
+        Some(clause) => clause.trim_end(),
+        None if head.len() != trimmed.len() || trimmed.ends_with(['.', '!']) => trimmed,
+        None => return false,
+    };
+    super::separated_clause(request).is_some()
 }
 
 // This check sees only the complete clause before the withdrawal. It can
@@ -99,7 +115,6 @@ fn withdrawn_percentage(head: &str, closed: bool) -> bool {
 /// withdrawal this neither acknowledges cancellation nor affects a pending
 /// switch. Keep the entire instruction, including any quotation marks.
 pub(in crate::pipeline) fn incomplete_light_correction(text: &str) -> bool {
-    let text = text.strip_prefix('¡').unwrap_or(text);
     let body = text
         .strip_suffix("...")
         .or_else(|| text.strip_suffix(['.', '!', '…', ',']))
@@ -107,7 +122,9 @@ pub(in crate::pipeline) fn incomplete_light_correction(text: &str) -> bool {
     body.strip_suffix("perdón")
         .or_else(|| body.strip_suffix("perdon"))
         .or_else(|| body.strip_suffix("digo"))
-        .is_some_and(named_light_request)
+        .is_some_and(|head| {
+            separated_request(head) || named_light_request(head.strip_prefix('¡').unwrap_or(head))
+        })
 }
 
 fn after_name(named: &str) -> Option<&str> {
