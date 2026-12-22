@@ -37,6 +37,7 @@ async fn turn(
     let msg = event(watch, Event::Turn, &u.utterance_id).await?;
     assert_eq!(msg.room_id, u.room_id);
     let data: Value = serde_json::from_str(&msg.payload_json)?;
+    assert_eq!(data["kind"], u.kind().as_str_name());
     assert_eq!(data["admitted"], admitted);
     assert_eq!(data["reason"], reason);
     if !admitted {
@@ -81,11 +82,14 @@ async fn an_unrelated_denial_spends_only_the_preexisting_same_room_opportunity()
         (OTHER, "", false, false),
         (OTHER, ORIGIN, false, false), // crossed acoustic reference
         (OTHER, "", false, true),
+        (DESK, ORIGIN, true, false),
+        (OTHER, "", true, false),
+        (OTHER, ORIGIN, true, false),
     ] {
         let mut lab = Lab::open([true; 4]).await?;
         let start = packet(&lab.h, ORIGIN, Kind::Command, "");
-        // Identical words on every arm: a desk light permission must
-        // never authorize switching the living-room lamp.
+        // The intervening primary uses identical words on every arm.
+        // Only a later, valid desk follow-up may restore the desk lamp.
         let linked_here = room == DESK && parent == ORIGIN;
         let reads = vec![read(OFF), read("Apagá la luz del living"), read(ON)];
         lab.h.capture_synthetic_wire(start.clone(), reads).await?;
@@ -123,6 +127,29 @@ async fn an_unrelated_denial_spends_only_the_preexisting_same_room_opportunity()
         close(lab, (!strong && parent.is_empty()).then_some(&middle)).await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn the_surviving_local_permission_cannot_switch_a_different_room() -> Result {
+    let mut lab = Lab::open([true; 4]).await?;
+    let start = packet(&lab.h, ORIGIN, Kind::Command, "");
+    lab.h
+        .capture_synthetic_wire(
+            start.clone(),
+            vec![read(OFF), read(BARE), read("Apagá la luz del living")],
+        )
+        .await?;
+    let off = lab.observe(&start, false, [true; 4]).await?;
+    assert!(off.switch(DESK, false) && off.completed);
+    let denied = interrupt(&mut lab, OTHER, "", false, "unverified_wake").await?;
+    let child = packet(&lab.h, CHILD, Kind::FollowUp, ORIGIN);
+    let mut watch = room_events(&mut lab.h).await?;
+    let step = deliver(&mut lab, child.clone(), false).await?;
+    silent(&lab, &step, "voice_rejected", 1);
+    turn(&mut watch, &child, "unverified_light_followup", false).await?;
+    drop(watch);
+    assert_eq!((lab.posts, lab.receipts), (1, 1));
+    close(lab, Some(&denied)).await
 }
 
 #[tokio::test]
@@ -205,6 +232,7 @@ async fn ringing_excludes_the_notice_until_the_timer_is_actually_stopped() -> Re
     let step = deliver(&mut lab, denied, false).await?;
     silent(&lab, &step, "voice_rejected", 1);
     missing_name(&mut watch, MIDDLE).await?;
+    assert!(lab.h.tail.releases.lock().await.is_empty());
 
     lab.h
         .capture
@@ -216,6 +244,10 @@ async fn ringing_excludes_the_notice_until_the_timer_is_actually_stopped() -> Re
     lab.h.capture.send(Ok(current.clone())).await?;
     missing_name(&mut watch, &current.utterance_id).await?;
     tokio::time::timeout(Duration::from_secs(3), entered).await??;
+    health(&mut lab.h, &["voice_rejected=2", "voice_failed=0"]).await?;
+    assert_eq!((lab.posts, lab.receipts), (0, 0));
+    assert!(lab.h.queries.is_empty() && lab.h.observations.is_empty());
+    assert!(lab.h.spoken.is_empty() && lab.h.played.is_empty());
     drop(watch);
     close(lab, Some(&current)).await
 }
@@ -356,6 +388,7 @@ async fn evaluation_of_the_same_weak_capture_never_sends_a_release() -> Result {
     h.capture_synthetic_wire(u.clone(), vec![read(BARE)])
         .await?;
     let msg = event(&mut watch, Event::Turn, MIDDLE).await?;
+    assert_eq!(msg.room_id, u.room_id);
     assert_eq!(
         serde_json::from_str::<Value>(&msg.payload_json)?,
         json!({"admitted":false,"reason":"voice_evaluation_only"})

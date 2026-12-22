@@ -65,6 +65,7 @@ async fn missing_name(watch: &mut tonic::Streaming<v1::LiveRuntimeEvent>, id: &s
     assert_eq!(msg.room_id, wake.room_id);
     let turn: Value = serde_json::from_str(&msg.payload_json)?;
     assert_eq!(turn["kind"], Kind::Command.as_str_name());
+    assert_eq!(turn["admitted"], false);
     assert_eq!(turn["reason"], "unverified_wake");
     assert_eq!(turn["wake_gate"], "missing_initial_name");
     assert!(turn.get("transcript").is_some_and(Value::is_null));
