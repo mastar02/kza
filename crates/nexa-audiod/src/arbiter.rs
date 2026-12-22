@@ -1867,6 +1867,7 @@ fn prune(claims: &mut Vec<Claim>, now: Instant) {
 mod tests {
     use super::*;
 
+    mod ar426;
     mod arrival;
     mod closing_frame;
     mod floor_history;
