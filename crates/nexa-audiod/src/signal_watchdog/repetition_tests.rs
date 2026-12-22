@@ -9,6 +9,8 @@ use tracing::{
 };
 use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
+mod boundary;
+
 type Block = [f32; FRAME_SAMPLES];
 
 #[derive(Clone, Default)]

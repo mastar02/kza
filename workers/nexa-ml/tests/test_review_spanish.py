@@ -113,7 +113,12 @@ def test_explicit_prepare_never_load_on_replay_and_no_cached_audio(export):
     assert reader.prepare(stop=live) and reader.ready
     assert reader.prepare(stop=live)
     assert reader._net.words[1] == "▁pedazo1" and len(reader._net.words) == 1024
-    assert export.loaded == ["encoder", "decoder", "joiner"]
+    assert export.loaded == ["decoder", "joiner", "encoder"]
+    assert (reader._net.encoder.name, reader._net.decoder.name, reader._net.joiner.name) == (
+        "encoder",
+        "decoder",
+        "joiner",
+    )
     assert "pedazo" not in repr(reader._net)
     assert not hasattr(reader, "__dict__")
     assert not reader.prepare(stop=lambda: True)
@@ -194,6 +199,43 @@ def test_failures_are_private_and_optional(export, what, capsys, caplog, monkeyp
     assert capsys.readouterr() == ("", "") and not caplog.records
 
 
+@pytest.mark.parametrize("bad", ["digest", "signature"])
+def test_invalid_last_component_discards_the_entire_network(export, monkeypatch, bad, capsys, caplog):
+    caplog.set_level("DEBUG")
+    reader = r.SpanishReader(export.folder)
+    encoder = export.folder / "encoder.int8.onnx"
+    if bad == "digest":
+        encoder.write_bytes(b"Encoder")  # Right size, wrong bytes.
+    else:
+        export.change = ("encoder", 1, "type")
+    assert not reader.prepare(stop=live)
+    assert not reader.ready and reader._net is None
+    expected = ["decoder", "joiner"] + (["encoder"] if bad == "signature" else [])
+    assert export.loaded == expected
+
+    def unexpected_decode(*args):
+        pytest.fail("incomplete or stopped reader reached decode")
+
+    monkeypatch.setattr(r.Network, "decode", unexpected_decode)
+    pcm = (np.arange(5120, dtype=np.float32) % 200 - 100) / np.float32(32768)
+    assert reader.compare(pcm, stop=live) is None
+    assert export.loaded == expected
+
+    # Repairing the last component cannot bypass a fresh check of the first.
+    encoder.write_bytes(b"encoder")
+    export.change = None
+    decoder = export.folder / "decoder.int8.onnx"
+    decoder.write_bytes(b"Decoder")
+    assert not reader.prepare(stop=live) and not reader.ready
+    assert export.loaded == expected
+    decoder.write_bytes(b"decoder")
+    assert reader.prepare(stop=live) and reader.ready
+    assert export.loaded == expected + ["decoder", "joiner", "encoder"]
+    # Even the repaired network must refuse a stopped request before decode.
+    assert reader.compare(pcm, stop=lambda: True) is None
+    assert capsys.readouterr() == ("", "") and not caplog.records
+
+
 def test_revoke_all_load_gates_and_reuse_only_whole_verified_sessions(export):
     total = 0
 
@@ -216,8 +258,10 @@ def test_revoke_all_load_gates_and_reuse_only_whole_verified_sessions(export):
         export.loaded.clear()
         assert not reader.prepare(stop=revoke)
         assert reader.ready == (limit == total)
+        before = len(export.loaded)
         assert reader.prepare(stop=live)
-        assert export.loaded[-3:] == ["encoder", "decoder", "joiner"]
+        assert export.loaded[-3:] == ["decoder", "joiner", "encoder"]
+        assert len(export.loaded) == before + (0 if limit == total else 3)
 
 
 @pytest.mark.parametrize("wrong", [0, None, True, np.bool_(False)])

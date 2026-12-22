@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 mod protocol;
 #[path = "frozen_levels/tests.rs"]
 mod tests;
+#[path = "frozen_levels/weak_prefix.rs"]
+mod weak_prefix;
 use protocol::{Bank, Slot};
 
 struct Feed(Arc<Slot>);
@@ -167,6 +169,14 @@ fn replay(f: impl std::future::Future<Output = ()>) {
 }
 
 async fn run(slot: Arc<Slot>, enabled: bool) -> Value {
+    run_inspected(slot, enabled, |_| {}).await
+}
+
+async fn run_inspected(
+    slot: Arc<Slot>,
+    enabled: bool,
+    mut inspect: impl FnMut(&AudioUtterance),
+) -> Value {
     let (_, service) = services();
     let mut events = service
         .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
@@ -250,6 +260,7 @@ async fn run(slot: Arc<Slot>, enabled: bool) -> Value {
             _=&mut worker=>panic!("early shutdown"),
             event=events.next()=>{
                 let u=event.unwrap().unwrap();
+                inspect(&u);
                 let parent=lineage.observe(&u,clips.len());
                 if u.kind()==UtteranceKind::FollowUp{
                     replies.push(clip(&slot,u,parent));

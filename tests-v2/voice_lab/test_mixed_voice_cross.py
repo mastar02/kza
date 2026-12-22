@@ -58,3 +58,80 @@ def test_cross_changes_are_visible(monkeypatch):
     assert r["pins"] == cross.PINS
     assert r["python"] != r["rust"] and not r["ok"]
     assert r["groups"]["budget"]["differences"] == 1
+
+
+@pytest.mark.parametrize(
+    ("path", "before", "after"),
+    [
+        ("GRPC", b"counts.ambient = None;", b""),
+        ("GRPC", b"a.censored < a.unknown", b"a.censored <= a.unknown"),
+        (
+            "PROTO",
+            b"PrivateAmbientCoverage ambient = 13;",
+            b"PrivateAmbientCoverage ambient = 14;",
+        ),
+        ("PROTO", b"uint64 cooldown_voice = 4;", b"uint64 cooldown_voice = 3;"),
+    ],
+)
+def test_extension_substitution_cannot_change_the_native_contract(
+    monkeypatch, tmp_path, path, before, after
+):
+    original = getattr(cross.raw, path).read_bytes()
+    assert original.count(before) == 1
+    changed = tmp_path / path
+    changed.write_bytes(original.replace(before, after))
+    monkeypatch.setattr(cross.raw, path, changed)
+    # HF12 extracts just its own unchanged validator and message.
+    cross.raw._sources()
+    for flags in ({}, {"voice_pairs": True}, {"reset_pairs": True}):
+        with pytest.raises(ValueError, match="^pin$"):
+            cross._sources(**flags)
+
+
+@pytest.mark.parametrize(
+    ("mode", "flag", "width"),
+    [
+        ("hf12", "raw_pairs", 18),
+        ("hf16", "mixed_voice", 48),
+        ("hf18", "voice_pairs", 72),
+        ("hf20", "reset_pairs", 108),
+    ],
+)
+def test_ambient_has_no_column_and_cannot_ride_a_floor_projection(mode, flag, width):
+    if mode == "hf12":
+        reader, source = cross.raw._sources()
+        assert b"[u64; 18]" in source and b"PrivateAmbientCoverage" not in source
+    else:
+        cfg = {} if mode == "hf16" else {flag: True}
+        reader, source = cross._sources(**cfg)
+        assert source.count(b"numbers.next().unwrap()") == width
+        assert source.count(b"ambient: None") == 1
+        assert b"pub ambient: Option<PrivateAmbientCoverage>" in source
+        assert b'assert!(project_coverage(extra,"hf12") == raw)' in source
+        assert (
+            f'assert!(project_coverage(extra,"{mode}") == projected)'.encode() in source
+        )
+
+    # The nested HF16 field 13 is required there. Outer field 13 belongs
+    # only to AM1, even when its seven-way partition is independently valid.
+    message = cross._message
+    top = cross._scalars((750,))
+    floor = cross._scalars((1,))
+    floor += b"".join(message(i, b"") for i in range(8, 13 if mode == "hf12" else 14))
+    if mode in ("hf18", "hf20"):
+        floor += message(14, b"".join(message(i, b"") for i in range(1, 5)))
+    if mode == "hf20":
+        cells = b"".join(message(i, b"") for i in range(1, 4))
+        floor += message(15, b"".join(message(i, cells) for i in range(1, 4)))
+    decode = reader["coverage_block"]
+    body = top + message(12, floor)
+    result = decode(body, **{flag: True})
+    good = cross._scalars((1, 749))
+    ambient = decode(top + message(13, good), ambient=True)
+    assert ambient["excluded"] == 749
+    assert not (result.keys() & ambient.keys()) - {"measured_frames"}
+    for extra in (good, b""):
+        with pytest.raises(ValueError):
+            decode(body + message(13, extra), **{flag: True})
+    with pytest.raises(ValueError):
+        decode(body + message(13, good), ambient=True)

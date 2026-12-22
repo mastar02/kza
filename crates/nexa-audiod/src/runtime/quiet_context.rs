@@ -200,7 +200,7 @@ impl History {
             LeadKind::Rise {
                 voiced: first < START,
             }
-        } else if ordinary {
+        } else if ordinary || self.soft_onset(first, frames) {
             LeadKind::Ordinary
         } else {
             return None;

@@ -9,9 +9,10 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import Any
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any, Literal
 
 import numpy as np
 
@@ -47,6 +48,16 @@ _REPLY_MARGIN_S = 0.1
 _OPTIONS = TranscribeOptions(language="es", beam_size=1, vad_filter=False, initial_prompt=None, hotwords=None)
 
 
+class ProbeStage(StrEnum):
+    """Ephemeral execution status. FINISHED still requires separate output validation."""
+
+    NONE = "none"
+    SKIPPED = "skipped"
+    LATE = "late"
+    UNAVAILABLE = "unavailable"
+    FINISHED = "finished"
+
+
 @dataclass
 class ReplayRequest:
     """Only the event-loop thread may consult the gRPC deadline and cancellation state.
@@ -68,6 +79,8 @@ class ReplayRequest:
     literal: LiteralReading | None = None
     spanish_pair_recipe: int = 0
     spanish_pair: Pair | None = None
+    literal_stage: ProbeStage = field(default=ProbeStage.NONE, init=False, repr=False, compare=False)
+    spanish_stage: ProbeStage = field(default=ProbeStage.NONE, init=False, repr=False, compare=False)
 
     def _private_probes(self, samples: int) -> bool:
         return (
@@ -92,6 +105,7 @@ class ReplayRequest:
         self.voice = None
         self.literal = None
         self.spanish_pair = None
+        self.literal_stage = self.spanish_stage = ProbeStage.NONE
         self.status = "not_run"
 
 
@@ -103,6 +117,9 @@ class _Operation:
     native: Future[Any] | None = None
     literal_ready: bool = False
     spanish_eligible: bool = False
+    # Provisional causes for an unstarted read. Never use them for admission.
+    literal_block: ProbeStage = ProbeStage.UNAVAILABLE
+    spanish_block: ProbeStage = ProbeStage.UNAVAILABLE
 
     def remaining(self, replay: ReplayRequest) -> float | None:
         # Event-loop only. A replacement generation cannot resume this clip.
@@ -113,6 +130,7 @@ class _Operation:
 class _Preparation:
     """Independent load limits and retry windows for the two optional bundles."""
 
+    reader: Literal["literal", "spanish"]
     limit: float
     retry_at: float = 0.0
 
@@ -171,8 +189,8 @@ class ReviewWhisper:
         self._voice = voice
         self._literal = literal
         self._spanish = spanish
-        self._literal_load = _Preparation(_PREPARE_MAX_S)
-        self._spanish_load = _Preparation(_SPANISH_PREPARE_MAX_S)
+        self._literal_load = _Preparation("literal", _PREPARE_MAX_S)
+        self._spanish_load = _Preparation("spanish", _SPANISH_PREPARE_MAX_S)
         self._executor: ThreadPoolExecutor | None = None
         self._model: Any = None
         self._permit = threading.Lock()
@@ -233,7 +251,8 @@ class ReviewWhisper:
         budget: _Preparation,
         *,
         replay_deadline: float | None = None,
-    ) -> bool:
+    ) -> tuple[bool, ProbeStage]:
+        """Readiness and the reason if blocked. A ready model still needs time to read."""
         revoked = work.revoked
         if (
             self._closed
@@ -243,19 +262,19 @@ class ReviewWhisper:
             or replay.revoked is not revoked
             or revoked.is_set()
         ):
-            return False
+            return False, ProbeStage.NONE
         if probe.ready:
-            return True
+            return True, ProbeStage.NONE
         if time.monotonic() < budget.retry_at:
-            return False
+            return False, ProbeStage.UNAVAILABLE
         remaining = work.remaining(replay)
         reserve = budget.limit + _REPLY_MARGIN_S
         if replay_deadline is None:
             reserve += _DECODE_RESERVE_S + _REPLAY_MAX_S
         elif time.monotonic() + budget.limit > replay_deadline:
-            return False
+            return False, ProbeStage.SKIPPED
         if remaining is None or not reserve <= remaining <= 18.0:
-            return False
+            return False, ProbeStage.SKIPPED
 
         # Only model bytes on the serial, low-priority lane. This is part
         # of the RPC deadline. Never pass the request or its PCM to the loader.
@@ -267,6 +286,7 @@ class ReviewWhisper:
         def stop() -> bool:
             return self._closed or stopped.is_set() or revoked.is_set() or time.monotonic() >= deadline
 
+        timer = None
         try:
             work.native = self._executor.submit(probe.prepare, stop=stop)
             if replay_deadline is None:
@@ -274,10 +294,10 @@ class ReviewWhisper:
             else:
                 # Never enqueue another job behind an indivisible ONNX load.
                 # The permit stays held after timeout until the native call exits.
-                async with asyncio.timeout(deadline - time.monotonic()):
+                async with asyncio.timeout(deadline - time.monotonic()) as timer:
                     ready = await asyncio.wrap_future(work.native)
             if ready is True and probe.ready and not stop():
-                return True
+                return True, ProbeStage.NONE
         except Exception:  # Preserve the ordinary read after optional setup failure.
             pass
         finally:
@@ -287,9 +307,16 @@ class ReviewWhisper:
             # valid session returned after the loader deadline stays warm.
             if not probe.ready:
                 budget.retry_at = time.monotonic() + _ASSET_RETRY_S
-            reason = "late" if time.monotonic() >= deadline else "unavailable"
-            logger.warning("Private review auxiliary model preparation failed reason=%s", reason)
-        return False
+            late = time.monotonic() >= deadline or (timer is not None and timer.expired())
+            reason = "late" if late else "unavailable"
+            with suppress(Exception):
+                logger.warning(
+                    "Private review auxiliary model preparation failed reason=%s reader=%s",
+                    reason,
+                    budget.reader,
+                )
+            return False, ProbeStage.LATE if late else ProbeStage.UNAVAILABLE
+        return False, ProbeStage.NONE
 
     def _check_active(self, work: _Operation, replay: ReplayRequest | None) -> None:
         # Only the RPC's event loop can check that a deadline still holds.
@@ -330,9 +357,12 @@ class ReviewWhisper:
                 try:
                     literal = self._literal
                     if literal is not None and replay._private_probes(len(audio)):
-                        work.literal_ready = not isinstance(
-                            literal, ReviewLiteralProbe
-                        ) or await self._prepare(work, replay, literal, self._literal_load)
+                        if isinstance(literal, ReviewLiteralProbe):
+                            work.literal_ready, work.literal_block = await self._prepare(
+                                work, replay, literal, self._literal_load
+                            )
+                        else:
+                            work.literal_ready = True
                     if self._spanish is not None and replay._spanish_requested(len(audio)):
                         # Preserve the original cold-load admission check, but
                         # do not spend any of the preceding readers' budget.
@@ -344,6 +374,8 @@ class ReviewWhisper:
                                 self._spanish_load.limit + _DECODE_RESERVE_S + _REPLAY_MAX_S + _REPLY_MARGIN_S
                             )
                             work.spanish_eligible = remaining is not None and reserve <= remaining <= 18.0
+                            if not work.spanish_eligible:
+                                work.spanish_block = ProbeStage.SKIPPED
                 except asyncio.CancelledError:
                     replay.status = "cancelled"
                     raise
@@ -473,9 +505,9 @@ class ReviewWhisper:
                     views.append(view)
                 if len(views) == 2 and (remaining is None or remaining > _REPLY_MARGIN_S):
                     rates = RatePeaks(*views[0], *views[1])
+                    # Classify blocked preparation too. Only ready readers can submit work.
                     if (
-                        (work.literal_ready or work.spanish_eligible)
-                        and replay._private_probes(len(audio))
+                        replay._private_probes(len(audio))
                         and valid_base(peaks, len(audio))
                         and valid_rates(rates, len(audio))
                     ):
@@ -511,7 +543,7 @@ class ReviewWhisper:
         """Keep both optional results local until the final RPC and consent checks."""
         executor = self._executor
 
-        async def attempt(read: Callable[..., Any], limit: float) -> Any:
+        async def attempt(read: Callable[..., Any], limit: float) -> tuple[Any, ProbeStage]:
             nonlocal deadline, remaining
             now = time.monotonic()
             if remaining is not None:
@@ -525,18 +557,26 @@ class ReviewWhisper:
 
             # An asyncio timeout need not have stopped the native worker.
             # Do not replace its future or queue another operation behind it.
-            if executor is None or expired() or (work.native is not None and not work.native.done()):
-                return None
+            if executor is None:
+                return None, ProbeStage.UNAVAILABLE
+            if expired():
+                return None, ProbeStage.SKIPPED
+            if work.native is not None and not work.native.done():
+                return None, ProbeStage.UNAVAILABLE
+            timer = None
             try:
                 work.native = executor.submit(read, audio, stop=expired)
-                async with asyncio.timeout(expires - time.monotonic()):
+                async with asyncio.timeout(expires - time.monotonic()) as timer:
                     value = await asyncio.wrap_future(work.native)
             except Exception:  # Native errors are private. Preserve earlier completed reads.
                 value = None
             remaining = work.remaining(replay)
             if expired() or (remaining is not None and not remaining > _REPLY_MARGIN_S):
-                return None
-            return value
+                return None, ProbeStage.LATE
+            if value is None:
+                late = timer is not None and timer.expired()
+                return None, ProbeStage.LATE if late else ProbeStage.UNAVAILABLE
+            return value, ProbeStage.FINISHED
 
         def spanish_allowed() -> bool:
             return (
@@ -547,25 +587,35 @@ class ReviewWhisper:
             )
 
         reading = pair = None
+        literal_stage = work.literal_block
         if work.literal_ready and self._literal is not None:
-            reading = await attempt(self._literal.evaluate, _LITERAL_MAX_S)
+            reading, literal_stage = await attempt(self._literal.evaluate, _LITERAL_MAX_S)
         reader = self._spanish
         if reader is not None and spanish_allowed() and not reader.ready:
             # Cold model bytes come last. If the remaining replay horizon
             # cannot accommodate setup, return the earlier reads immediately.
             work.spanish_eligible = False
-            if not stop() and (work.native is None or work.native.done()):
+            if stop():
+                work.spanish_block = ProbeStage.SKIPPED
+            elif work.native is not None and not work.native.done():
+                work.spanish_block = ProbeStage.UNAVAILABLE
+            else:
                 deadline = min(deadline, time.monotonic() + remaining - _REPLY_MARGIN_S)
-                work.spanish_eligible = await self._prepare(
+                work.spanish_eligible, work.spanish_block = await self._prepare(
                     work, replay, reader, self._spanish_load, replay_deadline=deadline
                 )
                 remaining = work.remaining(replay)
+        # Readiness never certifies that the remaining RPC margin allows a read.
+        spanish_stage = ProbeStage.SKIPPED if work.spanish_eligible else work.spanish_block
         if reader is not None and spanish_allowed():
-            value = await attempt(reader.compare, _SPANISH_MAX_S)
+            value, spanish_stage = await attempt(reader.compare, _SPANISH_MAX_S)
             if spanish_allowed() and type(value) is Pair and value.valid() and value.samples == len(audio):
                 pair = value
         if remaining is not None and not remaining > 0:
             return False
+        replay.literal_stage = literal_stage
+        if replay._spanish_requested(len(audio)):
+            replay.spanish_stage = spanish_stage
         replay.literal = reading
         replay.spanish_pair = pair
         return True

@@ -1083,6 +1083,21 @@ pub(crate) enum PrimaryStep {
     Capture(EndpointDecision),
 }
 
+/// A closed classification only, held until the next frame of this grant.
+/// It has no effect on VAD, capture, wake arbitration or publication.
+#[derive(Clone, Copy)]
+pub(crate) enum AmbientStep {
+    Excluded,
+    Cooldown { voiced: bool },
+    VadRejected,
+    LevelRejected,
+    Opened,
+    Ongoing,
+    TooShort { votes: usize },
+    Published,
+    Unsent,
+}
+
 /// Passive SP1 observation only. Invalid inputs break the quiet run.
 fn quiet_level(occupied: bool, speech: f32, rms: f32) -> bool {
     !occupied && (0.0..0.20).contains(&speech) && (0.0..=0.004).contains(&rms)
@@ -2348,6 +2363,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut margin = lab_late_prefix.then(late_prefix::History::default);
     let mut standby: Option<(PendingWake, Recording)> = None;
     let mut non_wake = None::<NonWakeSegment>;
+    let mut ambient_step = None::<AmbientStep>;
     let mut ambient_cooldown: Option<AmbientCooldown> = None;
     let mut ambient_history = AmbientHistory::default();
     let mut continuation: Option<(Instant, uuid::Uuid)> = None;
@@ -2406,6 +2422,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         clip.channels = None;
                     }
                     non_wake.take_if(|segment| segment.recording.kind == UtteranceKind::Ambient);
+                    ambient_step = None;
                     if let Some(segment) = &mut non_wake {
                         segment.channels_at_last_voice = None;
                         segment.recording.channels = None;
@@ -2474,6 +2491,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             secondary = SecondaryWake::default();
             continuation = None;
             non_wake = None;
+            ambient_step = None;
             preroll.clear();
             strong_run = 0;
             voice_times = prefix_time::VoiceTimes::default();
@@ -2684,9 +2702,15 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             channels: channels.and_then(|frame| frame.classify(speech, echo)),
         });
         let live_window = reset::LiveWindow::at(&preroll, frame, origin);
+        // Report one route only between two measured observations. The
+        // meter also verifies the grant, clock, generation and continuity.
+        let previous_ambient = ambient_step.take();
+        if measured.as_ref().is_some_and(|(_, bit)| bit.is_some()) {
+            ambient_step = Some(AmbientStep::Excluded);
+        }
         let observe_primary = move |step| {
             if let Some((permit, bit)) = measured {
-                permit.finish_observation(
+                permit.after_ambient(previous_ambient).finish_observation(
                     frame_stamp,
                     score,
                     bit,
@@ -3522,9 +3546,29 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         if non_wake.as_ref().map(|segment| segment.recording.kind) != kind {
             non_wake = None;
         }
-        let Some(kind) = kind else { continue };
-        let voiced = (0.5..=1.0).contains(&speech) && rms >= noise.floor() * 1.8;
+        let vad = (0.5..=1.0).contains(&speech);
+        let Some(kind) = kind else {
+            if ambient_prefix.is_some()
+                && let Some(step) = &mut ambient_step
+            {
+                *step = AmbientStep::Cooldown {
+                    voiced: vad && rms >= noise.floor() * 1.8,
+                };
+            }
+            continue;
+        };
+        let voiced = vad && rms >= noise.floor() * 1.8;
+        let diagnostic = ambient_step
+            .as_mut()
+            .filter(|_| kind == UtteranceKind::Ambient);
         if non_wake.is_none() && !voiced {
+            if let Some(step) = diagnostic {
+                *step = if vad {
+                    AmbientStep::LevelRejected
+                } else {
+                    AmbientStep::VadRejected
+                };
+            }
             continue;
         }
         let mut segment = non_wake.take().unwrap_or_else(|| {
@@ -3552,13 +3596,24 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         });
         let auto_beam = beam.and_then(|b| b.for_frame(ambient_clock.generation, frame_stamp, now));
         if !segment.observe(frame, voiced, auto_beam, origin) {
+            if let Some(step) = diagnostic {
+                *step = if segment.total_frames == 1 {
+                    AmbientStep::Opened
+                } else {
+                    AmbientStep::Ongoing
+                };
+            }
             non_wake = Some(segment);
             continue;
         }
         let latency_ms = segment.started.elapsed().as_millis();
         // finish() removes trailing quiet even at the cap. Only emitted samples overlap.
         let last_voiced = ambient_clock.frame.saturating_sub(segment.quiet as u64);
+        let votes = segment.voiced;
         let Some((recording, capped)) = segment.finish() else {
+            if let Some(step) = diagnostic {
+                *step = AmbientStep::TooShort { votes };
+            }
             continue;
         };
         onset.clear();
@@ -3585,7 +3640,15 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             if *room_closed || *gate.shutdown.borrow() {
                 return Ok(ProcessExit::Stopped);
             }
-            match service.publish_for_demand(Some(generation), utterance, None, None) {
+            let publication = service.publish_for_demand(Some(generation), utterance, None, None);
+            if let Some(step) = diagnostic {
+                *step = if matches!(&publication, Ok(true)) {
+                    AmbientStep::Published
+                } else {
+                    AmbientStep::Unsent
+                };
+            }
+            match publication {
                 Ok(true) => {
                     if capped {
                         ambient_cooldown = None;

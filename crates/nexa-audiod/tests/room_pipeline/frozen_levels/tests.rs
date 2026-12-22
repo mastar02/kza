@@ -311,3 +311,6 @@ fn no_wake_does_not_become_a_publication() {
         }
     });
 }
+
+#[path = "late_handoff.rs"]
+mod late_handoff;

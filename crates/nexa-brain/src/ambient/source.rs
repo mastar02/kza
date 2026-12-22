@@ -16,7 +16,31 @@ const MEDIA_STREAK_MIN_SEGMENTS: u32 = 4;
 pub(crate) enum SourceKind {
     Live,
     MediaTv { confirmed_by_ha: bool },
-    Noise,
+    Noise(NoiseReason),
+}
+
+/// First matching rejection only. Never include transcript or score values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoiseReason {
+    InvalidCapture,
+    InvalidScores,
+    Empty,
+    NoSpeech,
+    LowLogprob,
+    Compression,
+}
+
+impl NoiseReason {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::InvalidCapture => "invalid_capture",
+            Self::InvalidScores => "invalid_scores",
+            Self::Empty => "empty",
+            Self::NoSpeech => "no_speech",
+            Self::LowLogprob => "low_logprob",
+            Self::Compression => "compression",
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -72,20 +96,31 @@ impl SourceClassifier {
         room_media_playing: bool,
         tv_tracker: &mut TvTracker,
     ) -> SourceKind {
-        if stt.text.trim().is_empty()
-            || !(0.0..=1.0).contains(&utterance.speech_ratio)
+        let noise = if !(0.0..=1.0).contains(&utterance.speech_ratio)
             || (utterance.has_doa
                 && (!(0.0..=1.0).contains(&utterance.doa_stability)
                     || !utterance.doa_azimuth_rad.is_finite()))
-            || !stt.no_speech_prob.is_finite()
+        {
+            Some(NoiseReason::InvalidCapture)
+        } else if !stt.no_speech_prob.is_finite()
             || !stt.avg_logprob.is_finite()
             || !stt.compression_ratio.is_finite()
-            || stt.no_speech_prob > MIN_NO_SPEECH_PROB
-            || stt.avg_logprob < MIN_AVG_LOGPROB
-            || stt.compression_ratio > MAX_COMPRESSION_RATIO
         {
+            Some(NoiseReason::InvalidScores)
+        } else if stt.text.trim().is_empty() {
+            Some(NoiseReason::Empty)
+        } else if stt.no_speech_prob > MIN_NO_SPEECH_PROB {
+            Some(NoiseReason::NoSpeech)
+        } else if stt.avg_logprob < MIN_AVG_LOGPROB {
+            Some(NoiseReason::LowLogprob)
+        } else if stt.compression_ratio > MAX_COMPRESSION_RATIO {
+            Some(NoiseReason::Compression)
+        } else {
+            None
+        };
+        if let Some(reason) = noise {
             tv_tracker.reset(&utterance.room_id);
-            return SourceKind::Noise;
+            return SourceKind::Noise(reason);
         }
 
         if room_media_playing
@@ -168,10 +203,136 @@ mod tests {
                 tracker.observe_static_monologue(&utterance);
                 assert_eq!(
                     SourceClassifier::classify(&utterance, &response, false, &mut tracker),
-                    SourceKind::Noise
+                    SourceKind::Noise(NoiseReason::InvalidScores)
                 );
                 assert!(tracker.streaks.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn noise_membership_matches_the_original_finite_boundaries() {
+        // Use the old acceptance region independently of the label priority.
+        let around = |v: f32| {
+            [
+                v.next_down(),
+                v,
+                v.next_up(),
+                f32::MIN,
+                f32::MAX,
+                f32::NAN,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+            ]
+        };
+        let mut tracker = TvTracker::default();
+        for (speech_ratio, has_doa, doa_stability, doa_azimuth_rad, valid) in [
+            (0., false, f32::NAN, f32::INFINITY, true),
+            (1., true, 0., f32::MAX, true),
+            (1., true, 1., 0., true),
+            (0_f32.next_down(), false, 0., 0., false),
+            (1_f32.next_up(), false, 0., 0., false),
+            (0., true, 0_f32.next_down(), 0., false),
+            (0., true, 1_f32.next_up(), 0., false),
+            (0., true, 1., f32::NAN, false),
+            (0., true, 1., f32::INFINITY, false),
+            (0., true, 1., f32::NEG_INFINITY, false),
+            (0., true, f32::NAN, 0., false),
+            (0., true, f32::INFINITY, 0., false),
+            (0., true, f32::NEG_INFINITY, 0., false),
+            (f32::NAN, false, 0., 0., false),
+            (f32::INFINITY, false, 0., 0., false),
+            (f32::NEG_INFINITY, false, 0., 0., false),
+        ] {
+            let u = AudioUtterance {
+                speech_ratio,
+                has_doa,
+                doa_stability,
+                doa_azimuth_rad,
+                ..Default::default()
+            };
+            let mut result = stt("prueba");
+            for silence in around(0.70) {
+                for logprob in around(-1.10) {
+                    for ratio in around(2.40) {
+                        result.no_speech_prob = silence;
+                        result.avg_logprob = logprob;
+                        result.compression_ratio = ratio;
+                        let accepted = valid
+                            && silence.is_finite()
+                            && silence <= 0.70
+                            && logprob.is_finite()
+                            && logprob >= -1.10
+                            && ratio.is_finite()
+                            && ratio <= 2.40;
+                        let kind = SourceClassifier::classify(&u, &result, false, &mut tracker);
+                        assert_eq!(!matches!(kind, SourceKind::Noise(_)), accepted);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_rejections_report_one_label_and_reset_only_the_affected_room() {
+        let sample = AudioUtterance {
+            room_id: "a".into(),
+            speech_ratio: 0.95,
+            has_doa: true,
+            doa_stability: 1.,
+            captured_at_unix_ms: 1_000,
+            ..Default::default()
+        };
+        let peer = AudioUtterance {
+            room_id: "b".into(),
+            ..sample.clone()
+        };
+        let ok = stt("prueba");
+        // Resolve one fault at a time. A later fault must never mask an earlier one.
+        for (direction, text, silence, logprob, expected) in [
+            (f32::NAN, "", f32::NAN, -2., "invalid_capture"),
+            (0., "", f32::NAN, -2., "invalid_scores"),
+            (0., "\u{2003}\t", 0.8, -2., "empty"),
+            (0., "x", 0.8, -2., "no_speech"),
+            (0., "x", 0.7, -2., "low_logprob"),
+            (0., "x", 0.7, -1.1, "compression"),
+        ] {
+            let mut tracker = TvTracker::default();
+            for _ in 0..3 {
+                for room in [&sample, &peer] {
+                    assert_eq!(
+                        SourceClassifier::classify(room, &ok, false, &mut tracker),
+                        SourceKind::Live
+                    );
+                }
+            }
+            let rejected = AudioUtterance {
+                doa_azimuth_rad: direction,
+                ..sample.clone()
+            };
+            let result = TranscribeResponse {
+                no_speech_prob: silence,
+                avg_logprob: logprob,
+                compression_ratio: 3.,
+                ..stt(text)
+            };
+            let SourceKind::Noise(reason) =
+                SourceClassifier::classify(&rejected, &result, true, &mut tracker)
+            else {
+                panic!("expected a rejection before media detection");
+            };
+            assert_eq!(reason.label(), expected);
+            assert!(!tracker.streaks.contains_key(&sample.room_id));
+            assert_eq!(
+                SourceClassifier::classify(&sample, &ok, false, &mut tracker),
+                SourceKind::Live
+            );
+            assert_eq!(
+                SourceClassifier::classify(&peer, &ok, false, &mut tracker),
+                SourceKind::MediaTv {
+                    confirmed_by_ha: false
+                }
+            );
         }
     }
 
@@ -242,7 +403,7 @@ mod tests {
                     false,
                     &mut TvTracker::default()
                 ),
-                SourceKind::Noise
+                SourceKind::Noise(NoiseReason::InvalidCapture)
             );
         }
     }
@@ -261,7 +422,7 @@ mod tests {
         );
         assert_eq!(
             SourceClassifier::classify(&live_utt, &stt("   "), false, &mut tracker),
-            SourceKind::Noise
+            SourceKind::Noise(NoiseReason::Empty)
         );
         let tv_utt = AudioUtterance {
             room_id: "living".into(),

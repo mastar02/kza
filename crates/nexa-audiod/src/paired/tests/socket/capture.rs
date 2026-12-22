@@ -13,6 +13,8 @@ use nexa_proto::v1::{
 };
 use tokio_stream::StreamExt;
 
+mod ambient;
+mod ambient_reset;
 mod coverage;
 mod floor;
 mod peer;
@@ -76,6 +78,7 @@ fn service() -> Arc<AudioService<Ma1260, Simulation>> {
 }
 
 enum Trial {
+    Reset,
     Rejected,
     Mono,
     Stereo(u8),
@@ -141,6 +144,12 @@ async fn run(trial: Trial) {
         )
     };
     until(|| hub.sources.lock().unwrap().contains_key(ROOM)).await;
+    if matches!(trial, Trial::Reset) {
+        ambient_reset::rotate(&service, &feed, &meter, public, &witness).await;
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        return;
+    }
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let path = dir.path().join("brain.sock");
     let listener = UnixListener::bind(&path).unwrap();
@@ -457,6 +466,20 @@ async fn run(trial: Trial) {
             timeout(Duration::from_millis(40), public.next())
                 .await
                 .is_err()
+        );
+        ambient::second_block(&service, &witness, &feed, &mut public, renew()).await;
+        assert!(
+            timeout(Duration::from_millis(40), stream.message())
+                .await
+                .is_err()
+        );
+        // Expiry during the negative stream check must not explain revocation.
+        assert_eq!(
+            coverage::view(&service, Some(witness.connect_info()), &["am1"])
+                .await
+                .unwrap()
+                .measured_frames,
+            1500
         );
         // Replace only the exact peer. Another live subscription keeps
         // ambient demand high, but cannot extend the previous grant.

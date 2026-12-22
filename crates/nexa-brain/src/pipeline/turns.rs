@@ -22,12 +22,13 @@ use super::dispatch::VoiceStart;
 use super::pending_light::{Arrival, Handoff, PendingLight};
 use crate::{
     Brain,
-    ambient::{AmbientTurn, ClosedSession, SourceKind},
+    ambient::{AmbientTurn, ClosedSession, SourceKind, source::NoiseReason},
     events::AdmissionSkip,
 };
 
 const AMBIENT_CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 const AMBIENT_ROOM_QUEUE_CAPACITY: usize = 32;
+const FILTERED_NOISE: &str = "filtered_noise";
 const AMBIENT_OBSERVATION_BUDGET: Duration = Duration::from_secs(15);
 const DISTILL_QUEUE_CAPACITY: usize = 32;
 const AMBIENT_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
@@ -530,11 +531,12 @@ impl Brain {
                         let Some(mut item) = maybe else { break };
                         let started = Instant::now();
                         let queue_ms = started.saturating_duration_since(item.received).as_millis();
+                        let mut rejection = None;
                         let result = tokio::select! {
                             biased;
                             _ = brain.shutdown.cancelled() => Ok("cancelled"),
                             result = item.process(&mut previous_epoch, async |item| {
-                                brain.ambient(item, &distill_tx).await
+                                brain.ambient(item, &distill_tx, &mut rejection).await
                             }) => result,
                         };
                         let utterance_id = &item.utterance.utterance_id;
@@ -543,7 +545,10 @@ impl Brain {
                             Ok(status @ ("expired_in_queue" | "timed_out")) => tracing::warn!(
                                 %room_id, %utterance_id, queue_ms, latency_ms, status,
                                 code = ?tonic::Code::DeadlineExceeded, "Ambient observation"),
-                            Ok(status) => tracing::info!(%room_id, %utterance_id, queue_ms, latency_ms, status, "Ambient observation"),
+                            Ok(status) => tracing::info!(
+                                %room_id, %utterance_id, queue_ms, latency_ms, status,
+                                noise_reason = rejection.filter(|_| status == FILTERED_NOISE).map(NoiseReason::label),
+                                "Ambient observation"),
                             Err(error) => tracing::warn!(%room_id, %utterance_id, queue_ms, latency_ms,
                                 status = "failed_closed", code = ?error.code(), "Ambient observation"),
                         }
@@ -782,6 +787,7 @@ impl Brain {
         &self,
         item: &QueuedAmbient,
         distill_tx: &mpsc::Sender<ClosedSession>,
+        rejection: &mut Option<NoiseReason>,
     ) -> Result<&'static str, Status> {
         use super::review::{AmbientPath, Speech};
         let utterance = &item.utterance;
@@ -869,7 +875,12 @@ impl Brain {
             // Do not identify a person, create a fingerprint, send ambient
             // text to distillation or let a media stream pass via identity.
             match source {
-                SourceKind::Noise => return Ok("filtered_noise"),
+                SourceKind::Noise(reason) => {
+                    // Only the closed cause reaches the existing observation.
+                    // No fallback transcription, extra retention or session.
+                    *rejection = Some(reason);
+                    return Ok(FILTERED_NOISE);
+                }
                 SourceKind::MediaTv { .. } => return Ok("filtered_media_tv"),
                 SourceKind::Live => {}
             }
@@ -896,7 +907,9 @@ impl Brain {
             return Ok("control_changed");
         };
         match source {
-            SourceKind::Noise => return Ok("filtered_noise"),
+            // The diagnostic cause requires the private review consent above.
+            // Keep the legacy event at its original granularity.
+            SourceKind::Noise(_) => return Ok(FILTERED_NOISE),
             SourceKind::MediaTv {
                 confirmed_by_ha: true,
             } => return Ok("filtered_media_tv"),

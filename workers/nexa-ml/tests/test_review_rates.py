@@ -2,6 +2,7 @@
 
 import asyncio
 import gc
+import logging
 import threading
 import weakref
 from types import SimpleNamespace
@@ -19,6 +20,19 @@ from nexa_ml.wake_replay import Peaks, RatePeaks, WakeReplay
 ort = wake.ort
 BASE = Peaks(0.75, 0.75, 2, 11)
 RATES = RatePeaks(0.75, 1, 0.25, 1)
+
+
+def check_drain_log(caplog, *expected):
+    """The only additional message after closing a healthy worker is its drain timing."""
+    assert len(caplog.records) == len(expected) + 1
+    assert caplog.record_tuples[:-1] == list(expected)
+    assert not any(r.exc_info or r.stack_info for r in caplog.records)
+    last = caplog.records[-1]
+    assert last.name == "nexa_ml.review" and last.levelno == logging.INFO
+    assert last.msg == "Private review drain finished elapsed_ms=%d"
+    (ms,) = last.args
+    assert type(ms) in (int, float) and 0 <= ms < review._DRAIN_WARN_S * 1000
+    assert last.getMessage() == f"Private review drain finished elapsed_ms={int(ms)}"
 
 
 def transcribe(lane, pcm, request):

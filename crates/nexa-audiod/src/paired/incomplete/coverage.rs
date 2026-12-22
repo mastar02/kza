@@ -4,9 +4,10 @@ use super::super::{Hub, Witness};
 use super::{AmbientStamp, Arc, Duration, Mutex, Permit, Registration, Weak, watch};
 use crate::channel_comparison::{Floor, Frame, Totals};
 use crate::grpc::AmbientDemand;
-use crate::runtime::{PrimaryStep, reset::LiveWindow};
+use crate::runtime::{AmbientStep, PrimaryStep, reset::LiveWindow};
 use nexa_proto::v1::{CaptureControlStatus, PrivateWakeCoverage};
 
+mod ambient;
 mod floor;
 mod peer;
 mod starts;
@@ -123,6 +124,7 @@ pub(super) struct Meter {
     left_missing: bool,
     quiet: u8,
     starts: starts::Meter,
+    ambient: ambient::Tracker,
     floor: floor::Meter,
     reset: Option<Arc<std::sync::OnceLock<peer::CompletedReset>>>,
 }
@@ -194,6 +196,7 @@ impl Meter {
         self.measure(generation, p, pair, step, low, None);
     }
 
+    #[cfg(test)]
     fn measure(
         &mut self,
         generation: u64,
@@ -201,6 +204,17 @@ impl Meter {
         pair: Option<(bool, bool)>,
         step: PrimaryStep,
         low: bool,
+        floor: Option<(Floor, Option<Frame>)>,
+    ) -> Option<(floor::Band, Totals)> {
+        self.measure_route(generation, p, pair, (step, low, None), floor)
+    }
+
+    fn measure_route(
+        &mut self,
+        generation: u64,
+        p: Position,
+        pair: Option<(bool, bool)>,
+        (step, low, previous): (PrimaryStep, bool, Option<AmbientStep>),
         floor: Option<(Floor, Option<Frame>)>,
     ) -> Option<(floor::Band, Totals)> {
         if !self.current(generation, p.bound) {
@@ -214,6 +228,7 @@ impl Meter {
         self.collect_reset();
         if !self.contiguous(p) {
             self.floor.gap();
+            self.ambient.gap();
             self.warm = 0;
             self.quiet = 0;
             self.close(true);
@@ -226,6 +241,7 @@ impl Meter {
         }
         let Some((primary, probe)) = pair else {
             self.floor.gap();
+            self.ambient.gap();
             self.close(true);
             self.starts.interrupt();
             self.quiet = 0;
@@ -239,6 +255,7 @@ impl Meter {
         add(&mut t.probe_frames, probe);
         add(&mut t.both_frames, primary && probe);
         self.starts.observe(primary, step, low);
+        self.ambient.observe(previous);
         let interval = self.floor.interval(floor);
         let bits = u8::from(primary) | (u8::from(probe) << 1);
         if bits != 0 {
@@ -256,6 +273,7 @@ impl Meter {
         if self.totals.measured_frames.is_multiple_of(BLOCK) {
             self.closed = Some(PrivateWakeCoverage {
                 starts: Some(self.starts.totals),
+                ambient: Some(self.ambient.totals),
                 channel_floor: Some(self.floor.totals),
                 ..self.totals
             });
@@ -272,6 +290,7 @@ pub struct PrivateProbe {
     generation: u64,
     position: Position,
     ready: bool,
+    previous_ambient: Option<AmbientStep>,
 }
 
 impl std::fmt::Debug for PrivateProbe {
@@ -281,6 +300,11 @@ impl std::fmt::Debug for PrivateProbe {
 }
 
 impl PrivateProbe {
+    pub(crate) fn after_ambient(mut self, previous: Option<AmbientStep>) -> Self {
+        self.previous_ambient = previous;
+        self
+    }
+
     fn permit(&self) -> Option<Arc<Permit>> {
         let p = self.grant.upgrade()?;
         (p.requested(&mut self.demand.clone(), self.generation)
@@ -341,7 +365,13 @@ impl PrivateProbe {
         let pair = probe.filter(|_| self.ready).map(|p| (primary >= 0.40, p));
         let observation = floor
             .map(|(level, frame, source, _)| (level, source.hub.peer.is_some().then_some(frame)));
-        let interval = meter.measure(self.generation, self.position, pair, step, low, observation);
+        let interval = meter.measure_route(
+            self.generation,
+            self.position,
+            pair,
+            (step, low, self.previous_ambient),
+            observation,
+        );
         // Resolve before releasing the meter. A later capture or the end
         // of this block must not shift the evidence used for a slow peer.
         let live = interval.and_then(|(band, _)| meter.floor.live_in(band));
@@ -375,6 +405,7 @@ impl Registration {
         let ready = permit.coverage.try_lock().ok()?.ready(generation, p);
         Some(PrivateProbe {
             grant,
+            previous_ambient: None,
             position: p,
             ready,
             demand,

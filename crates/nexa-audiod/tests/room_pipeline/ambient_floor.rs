@@ -306,3 +306,6 @@ async fn eligible_ambient_probe_stays_out_of_a_commands_only_subscription() {
     .await
     .unwrap();
 }
+
+#[path = "ambient_floor/short.rs"]
+mod short;

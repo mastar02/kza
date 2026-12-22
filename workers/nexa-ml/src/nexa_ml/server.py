@@ -34,7 +34,7 @@ from nexa_ml.literal_probe import LiteralReading
 from nexa_ml.notify import SdNotifier
 from nexa_ml.observability import InferenceTiming
 from nexa_ml.pb import common_pb2, ml_pb2, ml_pb2_grpc
-from nexa_ml.review import REVIEW_MAX_SECONDS, REVIEW_SLOT_ID, ReplayRequest
+from nexa_ml.review import REVIEW_MAX_SECONDS, REVIEW_SLOT_ID, ProbeStage, ReplayRequest
 from nexa_ml.runtime import HealthLevel, MlRuntime
 from nexa_ml.slot import (
     InvalidInputError,
@@ -297,6 +297,68 @@ class RpcObservation:
         logger.log(level, "ml_rpc %s", message, extra=fields)
 
 
+class _ProbeTally:
+    """Service-local counts on the asyncio thread. Never retain requests or partial logs."""
+
+    def __init__(self) -> None:
+        self._literal: Counter[str] = Counter()
+        self._spanish: Counter[str] = Counter()
+
+    @staticmethod
+    def _add(counts: Counter[str], reader: str, stage: ProbeStage, present: bool) -> None:
+        if type(stage) is not ProbeStage or stage is ProbeStage.NONE:
+            return
+        if stage is ProbeStage.FINISHED:
+            key = "measured" if present else "rejected"
+        elif stage in (ProbeStage.SKIPPED, ProbeStage.LATE, ProbeStage.UNAVAILABLE):
+            key = stage.value
+        else:
+            return
+        counts[key] += 1
+        if counts.total() == 32:
+            values = tuple(counts[k] for k in ("skipped", "late", "unavailable", "rejected", "measured"))
+            counts.clear()
+            # A failed flush must not skip the sibling's observation.
+            with contextlib.suppress(Exception):
+                logger.info(
+                    "ml_review_probes reader=%s n=32 skipped=%d late=%d "
+                    "unavailable=%d rejected=%d measured=%d",
+                    reader,
+                    *values,
+                )
+
+    def record(
+        self,
+        replay: ReplayRequest,
+        wake: ml_pb2.WakeReplay,
+        grant: threading.Event,
+        *,
+        samples: int,
+        spanish: bool,
+    ) -> None:
+        # Count opportunities with valid rates, not requests or delivered results.
+        # Do not trust a stage to opt a client into an additional reader.
+        if not wake.HasField("rates") or replay.revoked is not grant or grant.is_set():
+            return
+        remaining = replay.remaining()
+        if (
+            type(remaining) not in (float, int)
+            or not 0 < remaining <= 18.0
+            or replay.revoked is not grant
+            or grant.is_set()
+            or not replay._private_probes(samples)
+        ):
+            return
+        self._add(self._literal, "literal", replay.literal_stage, wake.HasField("literal_probe"))
+        if (
+            spanish is True
+            and replay.revoked is grant
+            and not grant.is_set()
+            and replay._spanish_requested(samples)
+        ):
+            self._add(self._spanish, "spanish", replay.spanish_stage, wake.HasField("spanish_pair"))
+
+
 class MlServicer(ml_pb2_grpc.MlServiceServicer):
     """gRPC adapter over the model runtime with process-local RPC counters.
 
@@ -307,6 +369,7 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
     def __init__(self, runtime: MlRuntime) -> None:
         self._rt = runtime
         self._rpc_totals: Counter[str] = Counter()
+        self._probes = _ProbeTally()
 
     @contextlib.asynccontextmanager
     async def _observe(
@@ -503,6 +566,23 @@ class MlServicer(ml_pb2_grpc.MlServiceServicer):
                 except _REPLAY_ERRORS:
                     # Keep the text even during a mixed-version rollout.
                     obs.replay_status = "invalid_output"
+                if (
+                    request.mode == ml_pb2.STT_MODE_REVIEW
+                    and request.include_literal_probe
+                    and obs.replay_status == "ok"
+                    and revoked is not None
+                    and replay.revoked is revoked
+                    and not revoked.is_set()
+                ):
+                    # A failed metric must never change the result of an RPC.
+                    with contextlib.suppress(Exception):
+                        self._probes.record(
+                            replay,
+                            response.wake_replay,
+                            revoked,
+                            samples=samples,
+                            spanish=recipe == _SPANISH_RECIPE,
+                        )
                 # A cancelled or replaced grant also revokes fields already
                 # written while the two independent probes were serialized.
                 if revoked is not None and (replay.revoked is not revoked or revoked.is_set()):

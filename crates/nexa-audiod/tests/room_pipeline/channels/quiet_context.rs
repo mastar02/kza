@@ -11,6 +11,8 @@ mod early;
 mod edge;
 #[path = "quiet_context/priority.rs"]
 mod priority;
+#[path = "quiet_context/soft.rs"]
+mod soft;
 #[path = "quiet_context/width.rs"]
 mod width;
 

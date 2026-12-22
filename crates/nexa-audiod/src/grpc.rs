@@ -1026,8 +1026,8 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         let mut modes = choices.iter();
         let mode = modes.next().and_then(|v| v.to_str().ok());
         if let Some(
-            mode @ ("pc1" | "pc2" | "hf4" | "hf5" | "hf6" | "hf9" | "hf10" | "hf12" | "hf16"
-            | "hf18" | "hf20"),
+            mode @ ("pc1" | "pc2" | "am1" | "hf4" | "hf5" | "hf6" | "hf9" | "hf10" | "hf12"
+            | "hf16" | "hf18" | "hf20"),
         ) = mode
             && modes.next().is_none()
             && request
@@ -1435,9 +1435,9 @@ fn valid_raw_pairs(floor: &nexa_proto::v1::PrivateChannelFloor) -> bool {
     inside[1] <= capacity
 }
 
-// HF16 must also pass the reader's closed-block and crossing checks.
-// Widen all arithmetic before combining counters, even on malformed input.
-fn valid_hf16_block(c: &PrivateWakeCoverage) -> bool {
+// Shared PC1 reader checks for AM1 and HF16+. Widen all arithmetic before
+// combining counters, even on malformed input.
+fn valid_wake_block(c: &PrivateWakeCoverage) -> bool {
     let [frames, primary, probe, both] = [
         c.measured_frames,
         c.primary_frames,
@@ -1448,7 +1448,7 @@ fn valid_hf16_block(c: &PrivateWakeCoverage) -> bool {
     let left = u128::from(c.primary_alone) + u128::from(c.censored_primary);
     let right = u128::from(c.probe_alone) + u128::from(c.censored_probe);
     let joint = u128::from(c.together) + u128::from(c.censored_both);
-    (750..270_000).contains(&frames)
+    frames != 0
         && frames.is_multiple_of(750)
         && both <= primary.min(probe)
         && primary + probe <= frames + both
@@ -1456,6 +1456,48 @@ fn valid_hf16_block(c: &PrivateWakeCoverage) -> bool {
         && right + both <= probe
         && left + joint <= primary
         && right + joint <= probe
+}
+
+fn valid_ambient_block(c: &PrivateWakeCoverage) -> bool {
+    let Some(a) = c.ambient.as_ref() else {
+        return false;
+    };
+    let frames: u128 = [
+        a.unknown,
+        a.excluded,
+        a.cooldown,
+        a.vad_rejected,
+        a.level_rejected,
+        a.opened,
+        a.ongoing,
+    ]
+    .into_iter()
+    .map(u128::from)
+    .sum();
+    // A short closure costs at least eight quiet frames after its opening.
+    // Extra voice votes certified by near counts and pairs can overlap.
+    // A complete one needs nine more votes plus eight quiet frames, or
+    // the much longer 150-frame cap. An interruption uses an excluded step.
+    let short = u128::from(a.too_short);
+    let complete = u128::from(a.published) + u128::from(a.unsent);
+    let near = u128::from(a.near_minimum);
+    let pairs = u128::from(a.bridgeable_pairs);
+    // Paired closures need at least eight extra votes per pair. Each
+    // near closure beyond one per pair costs at least four more votes
+    // (7+7 instead of 7+3). Unpaired near closures require six more.
+    let extra = (6 * near).max(8 * pairs).max(4 * (near + pairs));
+    let closed = short + complete;
+    let terminals = closed + u128::from(a.interrupted) + u128::from(a.censored);
+    valid_wake_block(c)
+        && frames == u128::from(c.measured_frames)
+        && a.unknown > 0
+        && a.cooldown_voice <= a.cooldown
+        && a.near_minimum <= a.too_short
+        && a.bridgeable_pairs <= a.too_short / 2
+        && a.interrupted <= a.excluded
+        && (terminals..=terminals + 1).contains(&u128::from(a.opened))
+        && 8 * short + extra + 17 * complete <= u128::from(a.ongoing)
+        && a.censored < a.unknown
 }
 
 fn valid_mixed_voice(floor: &nexa_proto::v1::PrivateChannelFloor) -> bool {
@@ -1581,6 +1623,17 @@ fn valid_reset_match(
 // Only project the requested extension of the shared private block.
 // An explicit empty peer message witnesses a measurement with zero opportunities.
 fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<PrivateWakeCoverage> {
+    // AM1 adds only the ambient partition to PC1. Other projections never
+    // depend on it, even when it is malformed or absent.
+    let mode = if mode == "am1" {
+        if !valid_ambient_block(&counts) {
+            return None;
+        }
+        "pc1"
+    } else {
+        counts.ambient = None;
+        mode
+    };
     // Each opt-in requires its full predecessor. Strip newer fields without
     // validating them when an older view was requested.
     let mode = if mode == "hf20" {
@@ -1614,7 +1667,10 @@ fn project_coverage(mut counts: PrivateWakeCoverage, mode: &str) -> Option<Priva
         floor.voice_pairs = None;
     }
     let mode = if matches!(mode, "hf16" | "hf18") {
-        if !valid_hf16_block(&counts) || !valid_mixed_voice(counts.channel_floor.as_ref()?) {
+        if counts.measured_frames >= 270_000
+            || !valid_wake_block(&counts)
+            || !valid_mixed_voice(counts.channel_floor.as_ref()?)
+        {
             return None;
         }
         "hf12"
@@ -1695,6 +1751,7 @@ mod tests {
     use crate::hw::{amp::Ma1260, simulation::Simulation};
     use nexa_config::Ma1260Connection;
 
+    mod am1;
     mod hf16;
     mod hf18;
     mod hf20;

@@ -2,6 +2,8 @@
 //! For a package-only run, build nexa-memoryd in the same target directory
 //! first, or set NEXA_MEMORYD_BIN to the binary under test.
 
+#[path = "ambient_e2e/noise.rs"]
+mod noise;
 #[allow(dead_code)]
 mod support;
 
@@ -70,7 +72,10 @@ enum Call {
 }
 
 #[derive(Debug)]
-struct Ml(mpsc::UnboundedSender<Call>);
+struct Ml(
+    mpsc::UnboundedSender<Call>,
+    Option<Arc<Mutex<v1::TranscribeResponse>>>,
+);
 
 #[tonic::async_trait]
 impl MlClient for Ml {
@@ -81,6 +86,9 @@ impl MlClient for Ml {
         self.0
             .send(Call::Transcribe(request))
             .map_err(|_| Status::cancelled("test ended"))?;
+        if let Some(reply) = &self.1 {
+            return Ok(reply.lock().await.clone());
+        }
         Ok(v1::TranscribeResponse {
             text: "synthetic ambient speech".into(),
             ..Default::default()
@@ -286,7 +294,7 @@ async fn live_memoryd_pause_prevents_inference_and_persistence() -> Result {
         config,
         Dependencies {
             audio: Arc::new(Audio(Mutex::new(Some(frames)))),
-            ml: Arc::new(Ml(calls.clone())),
+            ml: Arc::new(Ml(calls.clone(), None)),
             memory: Some(Arc::new(ObservedMemory(UdsMemory(memory.clone()), calls))),
             home: None,
             clock: Arc::new(SystemClock::default()),

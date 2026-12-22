@@ -108,6 +108,10 @@ fn partial_blocks_are_hidden_and_groups_may_straddle_the_boundary() {
             censored_both: 1,
             starts: Some(Default::default()),
             channel_floor: Some(Default::default()),
+            ambient: Some(nexa_proto::v1::PrivateAmbientCoverage {
+                unknown: BLOCK,
+                ..Default::default()
+            }),
         }
     );
     for i in BLOCK + 1..2 * BLOCK {
