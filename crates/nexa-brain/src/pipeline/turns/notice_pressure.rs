@@ -83,8 +83,8 @@ impl AudioClient for Script {
     async fn release_rejected_wake(&self, r: v1::ReleaseRejectedWakeRequest) -> Result<(), Status> {
         let (done, wait) = oneshot::channel();
         self.notices.send((r, done)).unwrap();
-        wait.await.unwrap();
-        Ok(())
+        wait.await
+            .map_err(|_| Status::unavailable("synthetic rejection receiver"))
     }
 
     async fn subscribe(&self, _: bool) -> Result<StreamOf<Result<AudioUtterance, Status>>, Status> {
@@ -137,13 +137,16 @@ enum Outcome {
     QueueFull,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backlog {
     AnsweredReceipt,
     HeldReceipt,
     RealWork,
     AllReceiptsHeld,
     NoisyRoom,
+    TransportError,
+    TimedOut,
+    Shutdown,
 }
 
 async fn trial(free: usize, backlog: Backlog) -> Result<Outcome, BrainError> {
@@ -277,14 +280,60 @@ async fn trial(free: usize, backlog: Backlog) -> Result<Outcome, BrainError> {
     let reads = script.reads.load(Ordering::Relaxed);
     let played = script.played.load(Ordering::Relaxed);
     assert_eq!(start.elapsed(), Duration::ZERO);
-    eprintln!(
-        "AF644 capacity={capacity} free={free} held={hold} rejected={} queue_full={} reads={reads} admitted={} played={played} filled={fill_last}",
-        counts.rejected, counts.queue_full, counts.admitted,
-    );
     for (_, reply) in waiting {
-        reply.send(()).unwrap();
+        match backlog {
+            Backlog::TransportError => drop(reply),
+            Backlog::TimedOut => {
+                tokio::time::advance(crate::clients::REJECTED_WAKE_RPC - Duration::from_millis(1))
+                    .await;
+                assert!(!reply.is_closed());
+                assert_eq!(brain.events.counts(), counts);
+                tokio::time::advance(Duration::from_millis(1)).await;
+                assert!(jobs.tasks.join_next().await.unwrap()?.is_some());
+                assert!(reply.is_closed());
+                continue;
+            }
+            Backlog::Shutdown => {
+                brain.shutdown();
+                assert!(jobs.tasks.join_next().await.unwrap()?.is_some());
+                assert!(reply.is_closed());
+                assert_eq!(start.elapsed(), Duration::ZERO);
+                continue;
+            }
+            _ => reply.send(()).unwrap(),
+        }
         assert!(jobs.tasks.join_next().await.unwrap()?.is_some());
     }
+    let done = brain.events.counts();
+    let outcomes = (
+        done.wake_receipt_replied,
+        done.wake_receipt_unconfirmed,
+        done.wake_receipt_busy,
+    );
+    // Stopping the listener cancels a pending RPC without a verdict.
+    assert_eq!(
+        outcomes,
+        match backlog {
+            Backlog::NoisyRoom => (2, 0, (rejected_inputs - 2) as u64),
+            Backlog::AllReceiptsHeld => ((rejected_inputs - 1) as u64, 0, 1),
+            Backlog::TransportError | Backlog::TimedOut => (0, 1, 0),
+            Backlog::Shutdown => (0, 0, 0),
+            _ => (1, 0, 0),
+        }
+    );
+    assert_eq!(
+        crate::events::VoiceCounts {
+            wake_receipt_replied: done.wake_receipt_replied,
+            wake_receipt_unconfirmed: done.wake_receipt_unconfirmed,
+            wake_receipt_busy: done.wake_receipt_busy,
+            ..counts
+        },
+        done
+    );
+    eprintln!(
+        "AF644 capacity={capacity} free={free} held={hold} rejected={} queue_full={} reads={reads} admitted={} played={played} filled={fill_last} mode={backlog:?} receipts={outcomes:?}",
+        counts.rejected, counts.queue_full, counts.admitted,
+    );
     assert_eq!(jobs.available_receipts(), jobs.receipts.len());
     assert!(entered.is_empty());
     assert_eq!(
@@ -313,6 +362,13 @@ async fn af644_notice_pressure() -> Result<(), BrainError> {
         assert_eq!(trial(1, Backlog::HeldReceipt).await?, Outcome::Answered);
         assert_eq!(trial(1, Backlog::NoisyRoom).await?, Outcome::Answered);
         assert_eq!(trial(1, Backlog::AllReceiptsHeld).await?, Outcome::Answered);
+        for mode in [
+            Backlog::TransportError,
+            Backlog::TimedOut,
+            Backlog::Shutdown,
+        ] {
+            assert_eq!(trial(1, mode).await?, Outcome::Answered);
+        }
         // An extra foreground task, unlike a held notice, really fills the set.
         assert_eq!(trial(1, Backlog::RealWork).await?, Outcome::QueueFull);
         Ok(())

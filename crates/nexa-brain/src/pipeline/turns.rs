@@ -24,7 +24,7 @@ use super::pending_light::{Arrival, Handoff, PendingLight};
 use crate::{
     Brain,
     ambient::{AmbientTurn, ClosedSession, SourceKind, source::NoiseReason},
-    events::AdmissionSkip,
+    events::{AdmissionSkip, WakeReceipt},
 };
 
 const AMBIENT_CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1112,7 +1112,7 @@ impl Brain {
                 let Ok(permit) = receipt.try_acquire_owned() else {
                     // The optional notice may be lost. Never wait for capacity
                     // or retry an acknowledgement from an older subscription.
-                    tracing::warn!("negative wake receipt budget exhausted");
+                    self.events.wake_receipt(WakeReceipt::Busy);
                     return None;
                 };
                 tokio::select! {
@@ -1122,10 +1122,13 @@ impl Brain {
                         crate::clients::REJECTED_WAKE_RPC,
                         self.audio.release_rejected_wake(request),
                     ) => {
-                        if !matches!(sent, Ok(Ok(()))) {
-                            // No peer error body, identity, text or retry.
-                            tracing::warn!("negative wake receipt unconfirmed");
-                        }
+                        // A reply also covers intentional no-ops. Count
+                        // transport outcomes only, never identity or text.
+                        self.events.wake_receipt(if matches!(sent, Ok(Ok(()))) {
+                            WakeReceipt::Replied
+                        } else {
+                            WakeReceipt::Unconfirmed
+                        });
                     },
                 }
                 return Some(permit);
