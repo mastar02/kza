@@ -54,6 +54,20 @@ def test_window_does_not_borrow_a_missing_frame(start):
     assert ar.objection(*_inputs(scene)) == (BOTH if start in (13, 29) else NO)
 
 
+def test_silent_history_is_not_required_for_the_cold_floor():
+    scene = _scene()
+    for role in range(4):
+        _voice(scene, role, 0, 0.02 if not role else 0.04, length=36)
+    assert ar.objection(*_inputs(scene)) == BOTH
+
+
+def test_rival_cannot_use_the_frame_before_the_left_edge():
+    scene = _scene()
+    _voice(scene, 0, 13, 0.02)
+    _voice(scene, 1, 12, 0.04)
+    assert ar.objection(*_inputs(scene)) == CLEAR
+
+
 @pytest.mark.parametrize(
     ("at", "expected"), [(0, NO), (14, NO), (15, BOTH), (16, NO), (18, NO)]
 )

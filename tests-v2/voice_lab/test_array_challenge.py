@@ -106,6 +106,14 @@ def test_non_candidates_never_use_a_new_publication(change):
         assert label == ("protected" if change in ("clipped", "recovered") else change)
 
 
+@pytest.mark.parametrize("bad", [-4, 4, True, "0", None])
+def test_no_python_index_aliases_on_a_winner(bad):
+    slot, signals, hits, vads = scene(0)
+    slot["events"][0]["winner"] = bad
+    with pytest.raises(Invalid, match="ar228_winner"):
+        study._observe(slot, signals, hits, vads)
+
+
 def test_partition_preserves_every_profile_and_direction(monkeypatch):
     f = _Fixture()
     mocked = scene()

@@ -14,6 +14,7 @@ import array_listen as lab
 import array_objection as rule
 import experiment as exp
 from experiment import require
+import hybrid_run
 from hybrid_run import encode, sha
 import name_cover
 import wake_onset_gate
@@ -78,7 +79,10 @@ def _observe(slot, mixes, hits, vads):
     if e["recovered"] or e["clipped"]:
         return "protected", None
     winner = e["winner"]
-    require(active[winner], "ar228_winner")
+    require(
+        type(winner) is int and 0 <= winner < 4 and len(active) == 4 and active[winner],
+        "ar228_winner",
+    )
     at = hits[winner][0]
     # Never derive the analysis time from the scripted onset or window.
     require(e["start"] <= at * a.FRAME < e["start"] + e["samples"], "ar228_time")
@@ -180,11 +184,22 @@ def build(root):
     body = {k: lab.STORE.locked(folder / k, pins[k]) for k in a.ARTIFACTS}
     paths = [
         Path(m.__file__)
-        for m in (sys.modules[__name__], rule, wake_onset_gate, name_cover, exp, lab)
+        for m in (
+            sys.modules[__name__],
+            rule,
+            wake_onset_gate,
+            name_cover,
+            exp,
+            lab,
+            hybrid_run,
+            a,
+            a.array_rebuild,
+            a.engine,
+        )
     ]
     protocol = exp.LAB / "ARRAY_OBJECTION.md"
     require(
-        exp.digest(protocol) == PLAN
+        protocol.resolve(strict=True) == protocol
         and all(p.parent == exp.LAB and p.resolve(strict=True) == p for p in paths)
         and rule._floor is wake_onset_gate._floor
         and rule.f32 is name_cover.native_score,
@@ -192,6 +207,8 @@ def build(root):
     )
     files = {p.name: p for p in [*paths, protocol]}
     snap = exp.stamps(files)
+    method = {k: exp.digest(p) for k, p in files.items()}
+    require(method[protocol.name] == PLAN, "ar228_plan")
     stats = _summarize(root, data, body)
     report = encode(
         dict(
@@ -200,13 +217,14 @@ def build(root):
             clock="first_primary_crossing",
             destination_changed=False,
             source=info,
-            method={k: exp.digest(p) for k, p in files.items()},
+            method=method,
             groups=stats,
         )
     )
     require(
         lab._source(root) == full[:3]
         and a.bank._snapshot(folder) == stamp
+        and method == {k: exp.digest(p) for k, p in files.items()}
         and exp.stamps(files) == snap,
         "ar228_drift",
     )
@@ -248,6 +266,7 @@ def main(argv=None):
         TypeError,
         OSError,
         KeyError,
+        IndexError,
         OverflowError,
         subprocess.SubprocessError,
     ):
