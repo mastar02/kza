@@ -257,14 +257,16 @@ def test_exact_binding_and_length_for_each_role(tmp_path, attack):
         ("sample", True),
         ("sample", -1),
         ("seed", True),
+        ("seed", -1),
+        ("seed", 2**32),
         ("extra", 0),
     ],
 )
 def test_trial_shape_before_replay(tmp_path, key, bad):
     s, t, h, streams = _trial(tmp_path)
     t[key] = bad
-    with pytest.raises(Invalid, match="^ar(226|420)_trial$"):
-        signal.expected(tmp_path, s, t, h, streams)
+    with pytest.raises(Invalid, match="^ar420_trial$"):
+        signal.expected(tmp_path / "absent", s, t, h, streams)
 
 
 @pytest.mark.parametrize(

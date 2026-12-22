@@ -219,3 +219,28 @@ def test_plain_trial_still_checks_the_pcm_and_forbids_telemetry(data):
     data.event["sha256"] = "0" * 64
     with pytest.raises(Invalid, match="ar413_pcm"):
         lab.parse(*data.args)
+
+
+@pytest.mark.parametrize("amount,flag", [(0, True), (1, False)])
+def test_published_recovery_must_be_covered_by_a_selected_recovery(data, amount, flag):
+    c = data.o["counts"]["cocina"]
+    c["recovered"] = amount
+    data.event.update(recovered=flag, ambiguous=flag, solo=False)
+    with pytest.raises(Invalid, match="ar413_conservation"):
+        lab.parse(*data.args)
+    if not flag:
+        # A recovered selection could also have been dropped after selection.
+        c.update(detected=2, selected=2, dropped=1)
+        assert not lab.parse(*data.args)[0]["publications"][0]["recovered"]
+
+
+def test_even_without_publication_the_whole_waveform_must_match(data):
+    row, planned, old, proof, tracks = data.args
+    for o in (data.o, old["observed"]):
+        o["publications"].clear()
+        o["counts"]["cocina"].update(detected=0, published=0, selected=0)
+    row["index"] = planned["index"] = old["index"] = 200
+    assert not lab.parse(*data.args)[0]["publications"]
+    proof["mixes"][0][-1] = 0.75
+    with pytest.raises(Invalid, match="ar413_mix"):
+        lab.parse(*data.args)

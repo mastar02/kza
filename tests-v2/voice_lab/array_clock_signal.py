@@ -94,6 +94,8 @@ def expected(
         and trial.keys() == {"sample", "rotation", "profile", "order", "seed"}
         and type(trial["sample"]) is int
         and trial["sample"] >= 0
+        and type(trial["seed"]) is int
+        and 0 <= trial["seed"] <= 0xFFFFFFFF
         and type(trial["rotation"]) is int
         and trial["rotation"] == 0
         and type(trial["profile"]) is str

@@ -98,6 +98,7 @@ def _publications(observed, mixes, historical=False):
     result = [_event(e, mixes, historical) for e in pubs]
     for r, room in enumerate(ROOMS):
         c = counts[room]
+        recovered = sum(e["role"] == r and e["recovered"] for e in result)
         require(
             type(c) is dict
             and c.keys() == _COUNTS
@@ -105,6 +106,7 @@ def _publications(observed, mixes, historical=False):
             and c["published"] == sum(e["role"] == r for e in result)
             and c["published"] <= c["selected"] <= c["published"] + c["dropped"]
             and c["recovered"] <= c["selected"]
+            and 0 <= c["recovered"] - recovered <= c["selected"] - c["published"]
             and c["detected"]
             == sum(
                 c[k]
@@ -228,6 +230,13 @@ def parse(row, planned, old, proof, tracks):
         "ar413_pair",
     )
     observed = row["observed"]
+    # Bind the whole waveform, including non-publishing controls. Historical
+    # receipt data is sealed by the caller and never copied into our output.
+    require(
+        len(proof["mixes"]) == 4
+        and row["hashes"] == [sha(pcm.tobytes()) for pcm in proof["mixes"]],
+        "ar413_mix",
+    )
     historical = _publications(old["observed"], proof["mixes"], True)
     if row["index"] in score.CRITICAL:
         require([e["role"] for e in historical] == [2], "ar413_history")
