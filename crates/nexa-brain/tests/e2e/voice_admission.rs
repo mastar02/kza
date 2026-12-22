@@ -13,6 +13,8 @@ mod compound_evidence;
 mod light_repair;
 #[path = "voice_admission/modal_pair.rs"]
 mod modal_pair;
+#[path = "voice_admission/recipient.rs"]
+mod recipient;
 
 const LIVING: &str = "light.grupo_living";
 const HALL: &str = "light.pasillo";
