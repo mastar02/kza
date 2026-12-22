@@ -17,6 +17,8 @@ is sequential: absence can reflect a busy reader or an ineligible view, and
 does not prove that a projection failed. Never infer a command from a VAD bit.
 """
 
+from asyncio import CancelledError
+from builtins import BaseExceptionGroup
 import time
 
 import room_energy as meter
@@ -107,6 +109,7 @@ class _Room:
         self.anchor, self.absent = n, False
 
     def private(self, watch, block, mode, center):
+        study._require(len(self.window) < 5)
         n = None
         if block is not None:
             # watch.coverage_snapshot already checked the exact negotiated
@@ -136,6 +139,47 @@ class _Room:
             batches=self.batches,
             brackets=self.brackets,
         )
+
+
+def _closed_failure(error, *, nested=False):
+    """Keep control flow, never the origin's messages, chains or nested traces."""
+    if isinstance(error, ValueError):
+        return ValueError("room_energy_invalid")
+    if isinstance(error, OSError):
+        return OSError("room_energy_transport")
+    if isinstance(error, Exception):
+        return RuntimeError("room_energy_unavailable")
+    if isinstance(error, BaseExceptionGroup):
+        return BaseExceptionGroup(
+            "room_energy_interrupted",
+            [_closed_failure(child, nested=True) for child in error.exceptions],
+        )
+
+    if isinstance(error, SystemExit):
+        if error.code is not None and type(error.code) is not int:
+            return SystemExit(1)
+        clean = SystemExit() if error.code is None else SystemExit(error.code)
+    elif isinstance(error, CancelledError):
+        clean = CancelledError()
+    elif isinstance(error, KeyboardInterrupt):
+        clean = KeyboardInterrupt()
+    elif isinstance(error, GeneratorExit):
+        clean = GeneratorExit()
+    else:
+        return BaseException("room_energy_interrupted")
+
+    # Preserve a plain top-level interrupt by identity, as before. Never
+    # rewrite shared group members or walk into a caller's exception chain.
+    if (
+        not nested
+        and type(error) is type(clean)
+        and error.__cause__ is error.__context__ is None
+        and not vars(error)
+        and all(type(arg) is int for arg in error.args)
+        and error.args == clean.args
+    ):
+        return error.with_traceback(None)
+    return clean
 
 
 def measure(watch, channel, allowed, *, now=time.monotonic_ns, wait=time.sleep):
@@ -186,17 +230,16 @@ def measure(watch, channel, allowed, *, now=time.monotonic_ns, wait=time.sleep):
         result = {r: state.report() for r, state in rooms.items()}
         study._require(allowed() is True)
         return result
-    except ValueError:
-        failure = ValueError("room_energy_invalid")
-    except OSError:
-        failure = OSError("room_energy_transport")
-    except Exception:
-        failure = RuntimeError("room_energy_unavailable")
     except BaseException as stop:
-        # Propagate cancellation/exit unchanged, without retaining decoded
-        # rows and levels via the interrupted callbacks' traceback.
-        failure = stop.with_traceback(None)
+        failure = _closed_failure(stop)
     finally:
-        del result, accept
+        del result, accept, now, wait
+        watch = channel = allowed = None
         rooms.clear()
-    raise failure
+    try:
+        raise failure from None
+    finally:
+        # Even outside our handler Python may link the caller's active
+        # exception at raise time. "from None" only hides it when displayed.
+        failure.__context__ = None
+        del failure

@@ -1,7 +1,10 @@
 """HF216. In-memory wires and independent scripted clocks, never a service."""
 
 from asyncio import CancelledError
+from builtins import BaseExceptionGroup
+from itertools import permutations
 import json
+import sys
 
 import pytest
 
@@ -315,11 +318,9 @@ def test_delay_between_brackets_only_counts_towards_the_public_total():
         assert room["brackets"] == dict(n=96, with_gap=0)
 
 
-@pytest.mark.parametrize("mode", ("pc2", *_MODES))
-def test_wrong_projection_on_actual_wire_is_invalid_for_every_version(mode):
+@pytest.mark.parametrize("mode,other", tuple(permutations(("pc2", *_MODES), 2)))
+def test_wrong_projection_on_actual_wire_is_invalid_for_every_version(mode, other):
     wire = Matrix()
-    versions = ("pc2", *_MODES)
-    other = versions[(versions.index(mode) + 1) % len(versions)]
     wire.project = lambda m, n: _projection(other if mode == m else m, n)
     _opaque(wire, ValueError, "room_energy_invalid")
 
@@ -329,6 +330,32 @@ def test_invalid_block_multiple_for_every_version(mode):
     wire = Matrix()
     wire.route = lambda room, _i, m: 751 if room == "hall" and m == mode else 750
     _opaque(wire, ValueError, "room_energy_invalid")
+
+
+def test_last_complete_pc2_position_below_six_hours_on_the_actual_wire():
+    wire = Matrix()
+    last = 270_000 - 750
+    # Dense adds 1280 frames to the synthetic source clock.
+    wire.elapsed = lambda: (last - 1280) * 80 + (wire.sent - 1) * 55
+    wire.route = lambda *_: last
+    for room in wire.run().values():
+        assert room["probes"]["pc2"] == dict(present=192, missing=0)
+        assert room["pc2_progress"]["successive"] == dict(
+            same=191, advanced=0, decreased=0
+        )
+    assert (wire.sent, len(wire.probes), wire.checked) == (2400, 480, 5763)
+
+
+def test_sixth_probe_without_public_close_cannot_change_counts():
+    room = lab._Room()
+    for mode in ("hf12", "pc2", "hf4", "pc2", "hf12"):
+        room.private(watch, None, mode, "hf4")
+    assert room.batches["hf4"]["missing_anchor"] == 1
+    with pytest.raises(ValueError, match="^room_energy_invalid$"):
+        room.private(watch, dict(measured_frames=750), "pc2", "hf4")
+    assert room.window == [None] * 5
+    assert room.probes["pc2"] == dict(present=0, missing=2)
+    assert room.anchor is None
 
 
 @pytest.mark.parametrize("bad", [0, -750, 270000, True, None, "750", 750.0])
@@ -397,6 +424,147 @@ def test_cancellation_survives_without_retaining_decoded_private_rows(exc):
             )
             assert not tb.tb_frame.f_locals.get("rooms")
         tb = tb.tb_next
+
+
+def _assert_detached(exc):
+    assert exc.__cause__ is exc.__context__ is None
+    assert not vars(exc)
+    assert "synthetic-sentinel" not in str(exc)
+    trace = exc.__traceback__
+    while trace:
+        frame = trace.tb_frame
+        if frame.f_globals is vars(lab):
+            assert frame.f_code is lab.measure.__code__
+            assert not frame.f_locals.get("rooms")
+            assert {
+                "result",
+                "accept",
+                "stop",
+                "now",
+                "wait",
+                "failure",
+                "state",
+            }.isdisjoint(frame.f_locals)
+            assert all(
+                frame.f_locals[k] is None for k in ("channel", "watch", "allowed")
+            )
+        assert {"block", "rows", "levels", "raw", "payload"}.isdisjoint(frame.f_locals)
+        trace = trace.tb_next
+
+
+@pytest.mark.parametrize("link", ["cause", "context", "suppressed"])
+def test_cancellation_during_error_handling_detaches_the_private_failure(
+    monkeypatch, link
+):
+    def interrupt(self, reader, block, mode, center):
+        assert mode == "hf12" and block["raw_live_varying"] == 2997
+        try:
+            raise ValueError("synthetic-sentinel")
+        except ValueError as original:
+            if link == "cause":
+                raise KeyboardInterrupt() from original
+            if link == "suppressed":
+                raise KeyboardInterrupt() from None
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(lab._Room, "private", interrupt)
+    wire = Matrix()
+    with pytest.raises(KeyboardInterrupt) as exc:
+        wire.run()
+    assert (wire.sent, len(wire.probes), wire.checked) == (1, 1, 5)
+    _assert_detached(exc.value)
+
+
+def test_nested_interruption_preserves_cancellation_without_reusing_group_children(
+    monkeypatch,
+):
+    source = []
+
+    def interrupt(self, reader, block, mode, center):
+        assert block["raw_live_varying"] == 2997
+        for stop in (CancelledError(), OSError("synthetic-sentinel")):
+            try:
+                raise stop
+            except BaseException as error:
+                source.append((error, error.__traceback__))
+        child = BaseExceptionGroup("synthetic-sentinel", [e for e, _ in source])
+        raise BaseExceptionGroup("synthetic-sentinel", [SystemExit(4), child])
+
+    monkeypatch.setattr(lab._Room, "private", interrupt)
+    wire = Matrix()
+    with pytest.raises(BaseExceptionGroup) as exc:
+        wire.run()
+    assert len(wire.probes) == 1
+    exit_, nested = exc.value.exceptions
+    cancel, transport = nested.exceptions
+    assert type(exit_) is SystemExit and exit_.code == 4
+    assert type(cancel) is CancelledError
+    assert type(transport) is OSError and transport.args == ("room_energy_transport",)
+    for child in (exit_, nested, cancel, transport):
+        assert child.__traceback__ is None
+        _assert_detached(child)
+    _assert_detached(exc.value)
+    # A plain cancellation can itself be a shared group member. Cleaning
+    # either origin in place would destroy its independent traceback.
+    for original, trace in source:
+        assert original.__traceback__ is trace and trace is not None
+        assert trace.tb_frame.f_code is interrupt.__code__
+    assert source[1][0].args == ("synthetic-sentinel",)
+
+
+@pytest.mark.parametrize(
+    "kind,args,expected",
+    [
+        (CancelledError, ("synthetic-sentinel",), ()),
+        (KeyboardInterrupt, (), ()),
+        (GeneratorExit, ("synthetic-sentinel",), ()),
+        (SystemExit, ("synthetic-sentinel",), (1,)),
+        (SystemExit, (4,), (4,)),
+        (BaseException, ("synthetic-sentinel",), ("room_energy_interrupted",)),
+    ],
+)
+def test_interruption_does_not_publish_messages_notes_or_attributes(
+    kind, args, expected
+):
+    wire = Matrix()
+    error = kind(*args)
+    if args == expected:  # A safe exit code or no args can still carry data.
+        error.add_note("synthetic-sentinel")
+        error.detail = "synthetic-sentinel"
+
+    def guard():
+        if wire.checked == 4:
+            raise error
+        return Pair.guard(wire)
+
+    wire.guard = guard
+    with pytest.raises(type(error)) as exc:
+        wire.run()
+    assert type(exc.value) is kind and exc.value.args == expected
+    assert exc.value is not error and error.args == args
+    if args == expected:
+        assert error.detail == "synthetic-sentinel"
+    _assert_detached(exc.value)
+
+
+@pytest.mark.parametrize("error", [CancelledError, OSError])
+def test_caller_handling_an_unrelated_failure_keeps_its_own_exception(error):
+    wire = Matrix()
+
+    def guard():
+        if wire.checked == 4:
+            raise error()
+        return Pair.guard(wire)
+
+    wire.guard = guard
+    try:
+        raise LookupError("synthetic-sentinel")
+    except LookupError as caller:
+        before = caller.__traceback__
+        with pytest.raises(error) as exc:
+            wire.run()
+        assert sys.exception() is caller and caller.__traceback__ is before
+        _assert_detached(exc.value)
 
 
 @pytest.mark.parametrize(
