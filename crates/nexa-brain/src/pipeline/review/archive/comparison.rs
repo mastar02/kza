@@ -257,6 +257,8 @@ pub(super) struct Comparison {
     matched_attempt: bool,
     interruptions: u8,
     busy: u8,
+    #[cfg(test)]
+    rv443_after: Option<Instant>,
 }
 
 impl Comparison {
@@ -290,6 +292,8 @@ impl Comparison {
             matched_attempt: false,
             interruptions: 0,
             busy: 0,
+            #[cfg(test)]
+            rv443_after: None,
         }
     }
 
@@ -433,6 +437,11 @@ impl Archive {
             .iter()
             .enumerate()
             .filter(|(_, r)| {
+                #[cfg(test)]
+                if r.comparison.rv443_after.is_some() && super::super::tests::rw3::rv443::enabled()
+                {
+                    return false;
+                }
                 r.comparison_fits(finish_by, deadline)
                     && r.comparison.check == Check::Ready
                     && matches!(r.check, Check::Failed(_) | Check::Done)
@@ -509,10 +518,40 @@ impl Archive {
             } else if charged >= 4 {
                 Check::Failed(Failure::Interrupted)
             } else {
+                #[cfg(test)]
+                if !busy && c.busy > 0 && c.interruptions == 3 {
+                    c.rv443_after = super::super::tests::rw3::rv443::release();
+                }
                 r.resume_after = self.count.saturating_add(1);
                 Check::Ready
             };
         }
+    }
+
+    // RV443: withhold only the affected candidate before selecting or
+    // opening any audio. Both expiry clocks already constrain expiry.
+    #[cfg(test)]
+    pub(in crate::pipeline::review) fn rv443_wait(
+        &mut self,
+        ready: Instant,
+        expiry: Instant,
+        mut idle: std::time::Duration,
+    ) -> std::time::Duration {
+        let clock = Instant::now();
+        for row in &mut self.rows {
+            let Some(at) = row.comparison.rv443_after else {
+                continue;
+            };
+            // Neither an early notice nor a later wake may renew the delay.
+            let release = at.min(ready + super::super::MIN_GAP);
+            if release <= clock || expiry <= release + COMPARISON_RPC {
+                row.comparison.rv443_after = None;
+            } else {
+                row.comparison.rv443_after = Some(release);
+                idle = idle.min(release - clock);
+            }
+        }
+        idle
     }
 
     #[cfg(test)]

@@ -3,6 +3,7 @@ mod metrics;
 mod overlap;
 mod rv440;
 pub(in crate::pipeline::review) mod rv442;
+pub(in crate::pipeline::review) mod rv443;
 mod rw14;
 mod rw15;
 mod rw16;
