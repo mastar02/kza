@@ -1,4 +1,4 @@
-//! WK554 and WA575. Compare independent OWW clocks on sealed BA1 only.
+//! WK554, WA575 and WA587. Compare independent OWW views on sealed BA1 only.
 //! No continuation at EOF, VAD, recognition, publication or actuation.
 //! Assumes a stable private tree. We verify the four named assets before
 //! and after inference, not concurrent changes between those observations.
@@ -16,6 +16,8 @@ use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+#[path = "wake_half_frame/emphasis.rs"]
+mod emphasis;
 #[path = "wake_half_frame/expand.rs"]
 mod expand;
 #[path = "wake_half_frame/tempo.rs"]
@@ -375,6 +377,38 @@ fn synthetic_wake_tempo() {
             std::array::from_fn(|_| OpenWakeWord::open(file).unwrap())
         },
         tempo::write_row,
+    );
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[test]
+#[ignore = "WA587 requires sealed BA1 and CPU ONNX assets"]
+fn synthetic_wake_emphasis() {
+    use nexa_audiod::hw::onnx::{OpenWakeWord, init_cpu};
+    let path = |name: &str| PathBuf::from(std::env::var_os(name).unwrap());
+    let reverse = std::env::var_os("NEXA_WA587_REVERSE").is_some_and(|v| {
+        assert_eq!(v, "1");
+        true
+    });
+    let out = path("NEXA_WA587_OUT");
+    assert!(
+        out.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("wk554-wa587-")
+    );
+    acquire_rows(
+        &path("NEXA_WA587_ROOT"),
+        &out,
+        &path("ORT_DYLIB_PATH"),
+        reverse,
+        &BA1,
+        |file| {
+            init_cpu().unwrap();
+            std::array::from_fn(|_| OpenWakeWord::open(file).unwrap())
+        },
+        emphasis::write_row,
     );
 }
 
@@ -809,6 +843,59 @@ mod tests {
             let pin = row["pcm_sha256"].as_str().unwrap();
             assert!(pin.len() == 64 && hashes.insert(pin.to_owned()));
         }
+    }
+
+    #[test]
+    fn synthetic_emphasis_brackets_both_orders_and_rejects_a_failed_last_wave() {
+        let bank = Mini::new();
+        let mut forward = String::new();
+        for reverse in [false, true] {
+            let file = bank.root.join(format!("wk554-wa587-{reverse}.jsonl"));
+            acquire_rows(
+                &bank.root,
+                &file,
+                &bank.ort(),
+                reverse,
+                &bank.pins(),
+                |_| <[Marker; 2]>::default(),
+                emphasis::write_row,
+            );
+            let body = fs::read_to_string(&file).unwrap();
+            assert!(body.ends_with('\n'));
+            assert_eq!(file.metadata().unwrap().mode() & 0o7777, 0o600);
+            if reverse {
+                assert!(body.lines().rev().eq(forward.lines()));
+            } else {
+                forward = body;
+            }
+        }
+        assert_eq!(forward.lines().count(), bank.rows.len());
+        for (line, source) in forward.lines().zip(&bank.rows) {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            for key in ["id", "sha256", "samples", "primary40"] {
+                assert_eq!(row[key], source[key]);
+            }
+        }
+        let file = bank.root.join("wk554-wa587-reject.jsonl");
+        let calls = AtomicUsize::default();
+        let error = rejection(|| {
+            acquire_rows(
+                &bank.root,
+                &file,
+                &bank.ort(),
+                false,
+                &bank.pins(),
+                |_| <[Marker; 2]>::default(),
+                |case, pcm, models, out| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    models[1].fail = case.id == "guard-0-000-1";
+                    emphasis::write_row(case, pcm, models, out);
+                },
+            )
+        });
+        assert!(error.contains("Unavailable"));
+        assert_eq!(calls.load(Ordering::Relaxed), bank.rows.len());
+        assert!(!file.exists());
     }
 
     #[test]
