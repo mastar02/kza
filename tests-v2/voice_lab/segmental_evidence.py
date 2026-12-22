@@ -96,6 +96,7 @@ class Observer:
     """One fresh scan per input. Probe prefixes separately, outside its clock."""
 
     def __init__(self, model, *, reserve=False):
+        require(type(reserve) is bool, "wk265_cohort")
         self._model = model
         self._reserve = reserve
         self._by_pcm = {}

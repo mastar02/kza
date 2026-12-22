@@ -70,10 +70,10 @@ def _fresh(root, observe, reverse):
     )
     bank = root / "rc36hf2bank1/bank"
     inputs = root / "assets", root / "rc35lma/mel.weights", bank, sc2.BANK
-    state = hf2.inventory(*inputs)
-    waves = state[2]
     sequence = tuple(hf2.fw.grid())
     require(len(sequence) == len({c.key for c in sequence}) == 512, "wk264_hf_keys")
+    state = hf2.inventory(*inputs)
+    waves = state[2]
     meta = {c.key: waves[c.key]["metadata"] for c in sequence}
     rows = baseline["rows"]
     require(fresh_score._fields(rows, meta), "wk264_hf_rows")

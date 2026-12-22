@@ -75,12 +75,15 @@ def _scope(root):
 def _fit(root):
     import segmental_name
 
+    for hold in (alignment.fit.model.HOLD, segmental_name.HOLD, ev.HOLD):
+        require(
+            type(hold) is tuple
+            and all(type(group) is int for group in hold)
+            and hold == (0, 7, 14, 21, 28, 35),
+            "wk265_origin",
+        )
     bank, spans, info = alignment.load(root, TIMING, ORIGIN)
-    require(
-        info["aligned"] == 3240
-        and alignment.fit.model.HOLD == segmental_name.HOLD == ev.HOLD,
-        "wk265_origin",
-    )
+    require(info["aligned"] == 3240, "wk265_origin")
     train, reserve = ev.partition(bank, spans)
     then = time.perf_counter_ns()
     model, report = segmental_name.fit(bank, spans)

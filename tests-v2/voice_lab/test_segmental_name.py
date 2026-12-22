@@ -202,6 +202,30 @@ def test_entire_catalog_and_all_nested_folds_exclude_both_axes(catalog):
     check(np.arange(2916), True)
 
 
+class _Groups(tuple):
+    pass
+
+
+class _Group(int):
+    pass
+
+
+MISTYPED_HOLDS = (
+    (False, 7, 14, 21, 28, 35),
+    (0.0, 7, 14, 21, 28, 35),
+    (0, 7, 14, 21, 28, _Group(35)),
+    _Groups((0, 7, 14, 21, 28, 35)),
+)
+
+
+@pytest.mark.parametrize("bad", MISTYPED_HOLDS)
+def test_held_groups_require_exact_types(monkeypatch, bad):
+    assert bad == s.HOLD
+    monkeypatch.setattr(s, "HOLD", bad)
+    with pytest.raises(Invalid, match="^wk262_hold$"):
+        s._checked((), [])
+
+
 def test_authenticated_shape_and_held_rows_are_checked_before_fitting(
     catalog, monkeypatch
 ):

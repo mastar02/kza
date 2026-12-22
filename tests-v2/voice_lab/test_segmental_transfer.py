@@ -6,7 +6,9 @@ import pytest
 
 from experiment import Invalid
 from hybrid_run import encode, sha
+import segmental_name as model
 import segmental_transfer as t
+from test_segmental_name import MISTYPED_HOLDS
 
 
 def evidence():
@@ -55,6 +57,38 @@ def costs():
         )
         for o in t.ORDERS
     }
+
+
+@pytest.mark.parametrize("source", [t.alignment.fit.model, model, t.ev])
+@pytest.mark.parametrize("bad", MISTYPED_HOLDS)
+def test_fit_refuses_equal_but_mistyped_reserve_before_loading(
+    monkeypatch, source, bad
+):
+    assert bad == source.HOLD
+    monkeypatch.setattr(source, "HOLD", bad)
+    loads = []
+
+    def load(*args):
+        loads.append(args)
+        return (), [], dict(aligned=3240)
+
+    monkeypatch.setattr(t.alignment, "load", load)
+    monkeypatch.setattr(t.ev, "partition", lambda *_: pytest.fail("partitioned"))
+    monkeypatch.setattr(model, "fit", lambda *_: pytest.fail("trained"))
+    with pytest.raises(Invalid, match="^wk265_origin$"):
+        t._fit(None)
+    assert not loads
+
+
+def test_only_the_original_groups_reach_partition(monkeypatch):
+    monkeypatch.setattr(t.alignment, "load", lambda *_: ((), [], dict(aligned=3240)))
+    # The correct split reaches the real partition guard on the empty fixture.
+    with pytest.raises(Invalid, match="^wk265_alignment$"):
+        t._fit(None)
+    for source in (t.alignment.fit.model, model, t.ev):
+        monkeypatch.setattr(source, "HOLD", (1, 7, 14, 21, 28, 35))
+    with pytest.raises(Invalid, match="^wk265_origin$"):
+        t._fit(None)
 
 
 def test_force_all_reserves_and_only_first_pass_controls():

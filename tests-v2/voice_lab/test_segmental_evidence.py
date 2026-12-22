@@ -35,6 +35,26 @@ def test_earliest_and_cost(monkeypatch):
         reader.finish("reserve")
 
 
+@pytest.mark.parametrize("reserve", [0, 1, None, np.bool_(True), "reserve"])
+def test_observer_requires_boolean_at_construction(reserve):
+    with pytest.raises(Invalid, match="^wk265_cohort$"):
+        e.Observer(Probe(), reserve=reserve)
+
+
+@pytest.mark.parametrize("reserve", [True, False])
+def test_finish_binds_reserve_even_when_bank_sizes_match(monkeypatch, reserve):
+    for name in ("hf2", "reserve"):
+        monkeypatch.setitem(e.SIZES, name, 2)
+    reader = e.Observer(Probe(), reserve=reserve)
+    for frames in (1, 5):
+        value = pcm(frames)
+        reader(value, unpadded=2 * len(value) if reserve else None)
+    with pytest.raises(Invalid, match="^wk265_count$"):
+        reader.finish("hf2" if reserve else "reserve")
+    digest, _ = reader.finish("reserve" if reserve else "hf2")
+    assert len(digest) == 64
+
+
 @pytest.mark.parametrize("mark", [None, True, 1, 2, 4, np.int64(3)])
 def test_rejects_a_later_or_typed_as_boolean_first(mark):
     with pytest.raises(Invalid, match="wk265_first"):

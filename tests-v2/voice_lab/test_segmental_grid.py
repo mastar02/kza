@@ -112,12 +112,14 @@ def test_hf2_all_rows_pinned_reference_order_and_rival_pairs(fresh):
     assert changed["results_sha256"] != report["results_sha256"]
 
 
-def test_hf2_rejects_repeated_keys_before_reading_pcm(fresh, monkeypatch):
-    root, *_ = fresh
+def test_hf2_rejects_repeated_keys_before_inventory_or_pcm(fresh, monkeypatch):
+    root, _, _, visits, _ = fresh
     cases = tuple(study.hf2.fw.grid())
     monkeypatch.setattr(study.hf2.fw, "grid", lambda: cases[:-1] + cases[:1])
+    monkeypatch.setattr(study.hf2, "signal", lambda *_: pytest.fail("read PCM"))
     with pytest.raises(Invalid, match="wk264_hf_keys"):
-        study.evaluate(root, "hf2", lambda _: pytest.fail("duplicate"), False)
+        study.evaluate(root, "hf2", lambda _: pytest.fail("observed PCM"), False)
+    assert not visits
 
 
 def test_hf2_rejects_repeat_rival_member_even_with_all_pairs():
