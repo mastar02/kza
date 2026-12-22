@@ -1,0 +1,142 @@
+use super::*;
+
+#[tokio::test]
+async fn each_separated_courtesy_sends_once_only_to_the_local_lamp() -> Result {
+    for private in [true, false] {
+        for (label, goal, text) in [
+            ("separate", LightOff, SEPARATE),
+            ("comma", LightOff, COMMA),
+            ("split", LightOff, SPLIT),
+            ("separate_on", LightOn, ON),
+            ("comma_on", LightOn, "¡Nexa! ¡Porfa, prendé la luz!"),
+            ("split_on", LightOn, ENCENDER),
+            ("unobserved", Unobserved, ENCENDER),
+        ] {
+            assert_eq!(trial(label, goal, text, Direct, private).await?, Sent);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_unique_and_authorized_group_qualifies_even_without_a_room_plan() -> Result {
+    for private in [true, false] {
+        for (label, goal, text, input) in [
+            ("no_plan", LightOff, SEPARATE, NoPlan),
+            ("no_plan_on", LightOn, ENCENDER, NoPlan),
+            ("no_grant", LightOff, SEPARATE, NoGrant),
+            ("no_grant_on", LightOn, ENCENDER, NoGrant),
+            ("shared", LightOff, SEPARATE, Shared),
+        ] {
+            let result = trial(label, goal, text, input, private).await?;
+            assert_eq!(result == Sent, input == NoPlan);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shadow_or_a_fallback_offer_cannot_supply_authority() -> Result {
+    for private in [true, false] {
+        for (label, goal, text, input) in [
+            ("agree", LightOff, SEPARATE, Shadow(SEPARATE)),
+            ("agree_on", LightOn, ENCENDER, Shadow(ENCENDER)),
+            ("opposite", LightOff, COMMA, Shadow("Nexa, prendé la luz")),
+            (
+                "other_room",
+                LightOff,
+                SEPARATE,
+                Shadow("Nexa, apagá la luz del living"),
+            ),
+            (
+                "shadow_no",
+                LightOn,
+                ON,
+                Shadow("Nexa, por fa no prendas la luz"),
+            ),
+            (
+                "shadow_cancel",
+                LightOff,
+                SPLIT,
+                Shadow("Nexa, por fa apágame la luz. Cancelá."),
+            ),
+            ("missing", LightOn, ON, Missing),
+            ("weak", LightOff, SEPARATE, Below),
+            ("tie", LightOff, SPLIT, Tie),
+            (
+                "explicit",
+                LightOff,
+                "Nexa, por fa apágame la luz del living",
+                OtherText,
+            ),
+        ] {
+            assert!(matches!(
+                trial(label, goal, text, input, private).await?,
+                Silent | Model | LocalWithdrawal
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn vetoed_captures_disclose_no_text_and_never_call_the_model() -> Result {
+    for private in [true, false] {
+        for (label, goal, text, input) in [
+            ("cut", LightOff, COMMA, Cut),
+            ("continued", LightOff, SEPARATE, Continued),
+            ("unknown", LightOn, ENCENDER, Unknown),
+            ("secondary", LightOff, COMMA, Secondary),
+            (
+                "shadow_rival",
+                LightOff,
+                SPLIT,
+                Shadow("Nexa, por fa Alexa, apágame la luz"),
+            ),
+            (
+                "shadow_quote",
+                LightOff,
+                SPLIT,
+                Shadow("Nexa, por fa «apágame la luz»"),
+            ),
+            (
+                "rival",
+                LightOff,
+                "Nexa, por fa, Alexa, apágame la luz",
+                OtherText,
+            ),
+            (
+                "quote",
+                LightOff,
+                "¡Nexa! ¡Porfa! «¡Apágame la luz!»",
+                OtherText,
+            ),
+            (
+                "negated",
+                LightOff,
+                "¡Nexa! ¡Porfa, no me apagues la luz!",
+                OtherText,
+            ),
+            (
+                "refused",
+                LightOff,
+                "¡Nexa! ¡Porfa, apágame la luz! No lo hagas.",
+                OtherText,
+            ),
+        ] {
+            assert_eq!(trial(label, goal, text, input, private).await?, Silent);
+        }
+        assert_eq!(
+            trial(
+                "ordinary_cancel",
+                LightOff,
+                "Nexa, apagá la luz. Cancelá.",
+                Withdrawal,
+                private
+            )
+            .await?,
+            LocalWithdrawal
+        );
+    }
+    Ok(())
+}
