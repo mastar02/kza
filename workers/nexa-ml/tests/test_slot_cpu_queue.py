@@ -70,6 +70,9 @@ async def test_waiters_release_inputs_and_capacity_while_cancelled_native_call_s
             slot.submit(_Input(calls))
         for job in waiting:
             assert job.cancel()
+        # Capacity is available now, even if gather never yields for a
+        # collection of futures already cancelled in this event-loop turn.
+        assert slot.inflight == 1
         # Keep the cancelled handles alive. They must not own the native inputs.
         results = await asyncio.gather(*waiting, return_exceptions=True)
         assert all(isinstance(result, asyncio.CancelledError) for result in results)

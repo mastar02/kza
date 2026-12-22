@@ -100,13 +100,20 @@ class _SlotFuture(asyncio.Future[Any]):
         job.add_done_callback(self._completed)
 
     def cancel(self, msg: object = None) -> bool:
-        if self._job is not None:
-            # A job which won the race and started running still owns its
-            # reservation until the native completion callback.
-            self._job.cancel()
-        return super().cancel(msg)
+        if not super().cancel(msg):
+            return False
+        # Detach first. Cancelling a waiting job executes its callbacks
+        # synchronously; enqueuing a second delivery would retain each
+        # cancelled handle until the caller yields.
+        job, self._job = self._job, None
+        if job is not None:
+            # A job which won the race still owns its native reservation.
+            job.cancel()
+        return True
 
     def _completed(self, job: concurrent.futures.Future[Any]) -> None:
+        if self._job is None:
+            return
         try:
             self.get_loop().call_soon_threadsafe(self._deliver, job)
         except RuntimeError:
@@ -273,7 +280,16 @@ class ModelSlot:
         self._inflight += 1
         self._idle_event().clear()
 
-        def release_threadsafe(_f: object) -> None:
+        owner = threading.get_ident()
+
+        def release_threadsafe(job: concurrent.futures.Future[Any]) -> None:
+            # A pre-start cancellation is final when cancel() returns. A
+            # gather of already cancelled futures need not yield to the loop.
+            # Return this capacity now, but keep every running reservation
+            # until native completion has reached the event loop.
+            if job.cancelled() and threading.get_ident() == owner:
+                self._release()
+                return
             try:
                 loop.call_soon_threadsafe(self._release)
             except RuntimeError:  # loop already closed during shutdown
