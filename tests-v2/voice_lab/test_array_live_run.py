@@ -207,6 +207,22 @@ def _root(path, monkeypatch):
     return root, sha(raw)
 
 
+@pytest.mark.parametrize("pin", [None, True, "0" * 63, "A" * 64, "0" * 64 + "\n"])
+def test_wrong_acquisition_type_or_encoding_cannot_open_an_input(
+    tmp_path, monkeypatch, pin
+):
+    root, _ = _root(tmp_path, monkeypatch)
+    monkeypatch.setattr(lab, "_source", lambda: {})
+
+    def unexpected(*args):
+        pytest.fail("no comparison before pin validation")
+
+    monkeypatch.setattr(lab, "_compare", unexpected)
+    with pytest.raises(Invalid, match="^vd54d_pin$"):
+        lab.run(root, pin)
+    assert not (root / lab.OUT).exists()
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -238,6 +254,7 @@ def test_same_checkout_and_identical_inputs_required_to_reopen(
     assert lab.run(root, pin, verify=seal) == seal
     raw = lab.store.locked(report, seal)
     doc = lab.store.record(raw, "example")
+    assert doc["acquisition"] == pin
     assert doc["synthetic_only"] and not doc["production_authorized_by_report"]
     assert not doc["independent_validation"] and not doc["physical_actions_measured"]
     assert doc["veto"] == ["publication_lost"]

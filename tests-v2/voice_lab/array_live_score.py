@@ -190,13 +190,9 @@ def _variation(block, axis):
             if new > old:
                 added.add(k)
             elif old > new:
-                # A truncated pair may no longer exhibit the old difference.
-                # Do not award greater stability for missing evidence.
-                if k == "count":
-                    missing = any(len(r["after"]) < len(r["before"]) for r in (x, y))
-                else:
-                    missing = any(i >= len(r["after"]) for r in (x, y))
-                if missing:
+                # A deletion anywhere can shift later ordinals. Without stable
+                # event IDs no gap in a shortened pair earns stability credit.
+                if any(len(r["after"]) < len(r["before"]) for r in (x, y)):
                     disappeared = True
                 else:
                     removed.add(k)

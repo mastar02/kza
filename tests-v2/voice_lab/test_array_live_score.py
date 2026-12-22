@@ -321,6 +321,34 @@ def test_removing_only_the_longer_suffix_does_not_resolve_count_gap():
     assert panel["order_disappeared"] == 1
 
 
+@pytest.mark.parametrize("axis", ["order", "rotation"])
+@pytest.mark.parametrize("shrink", ["first", "both"])
+def test_a_lost_leading_event_cannot_make_a_displaced_role_look_stable(axis, shrink):
+    rows = _grid(True)
+    second = 1 if axis == "order" else 2
+    _set(rows, 0, [_event(1), _event(2)], [_event(2)])
+    _set(
+        rows,
+        second,
+        [_event(2), _event(2)],
+        [_event(2)] * (2 if shrink == "first" else 1),
+    )
+    panel = score._variation([rows[0], rows[second]], axis)
+    assert panel[axis + "_role_before"]
+    assert not panel[axis + "_role_after"]
+    assert not panel[axis + "_role_reduced"]
+    assert not panel[axis + "_reduced"]
+    assert panel[axis + "_disappeared"]
+
+
+def test_filling_a_missing_delivery_can_resolve_a_count_gap(tune):
+    _set(tune, 0, [], [_event(1)])
+    _set(tune, 1, [_event(1)], [_event(1)])
+    panel = score._variation(tune[:2], "order")
+    assert panel["order_before"] and not panel["order_after"]
+    assert panel["order_reduced"] and not panel["order_disappeared"]
+
+
 def test_role_substitution_and_inversion_do_not_magnify_order_gaps(tune):
     # Controls isolate categorical variation from the request source veto.
     for i, (old, new) in enumerate(
