@@ -933,6 +933,14 @@ impl Review {
         } else {
             expiry
         };
+        #[cfg(test)]
+        let idle = if let Some(archive) = &mut window.archive
+            && tests::rw3::rv443::enabled()
+        {
+            archive.rv443_wait(ready, comparison_expiry, idle)
+        } else {
+            idle
+        };
         let job = window.dispatch(language, now, expiry, comparison_expiry);
         (idle, job.map(|job| (generation, job)))
     }
