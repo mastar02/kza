@@ -73,10 +73,11 @@ impl Clause<'_> {
 }
 
 // Only the extra parser is this narrow. Two ordinary name boundaries
-// stay on body/marked. If either reader omitted the space after the
-// comma, both must supply bare local switches here.
-fn plain_switch(text: &str) -> Option<Clause<'_>> {
-    let body = ["nexa, ", "nexa,", "nexa "]
+// stay on body/marked. A missing space after a comma or ellipsis
+// requires bare local switches on both sides. Keep the boundary literal:
+// neither a run of arbitrary dots nor a generic punctuation split.
+fn plain_switch<'a>(text: &'a str, compact: &str) -> Option<Clause<'a>> {
+    let body = ["nexa, ", "nexa ", compact]
         .into_iter()
         .find_map(|prefix| text.strip_prefix(prefix))?;
     let clause = Clause {
@@ -185,7 +186,13 @@ impl Brain {
         }
         let primary = &turn.decision.normalized_text;
         let Some((first, second)) = marked(primary).zip(marked(shadow)).or_else(|| {
-            let pair = plain_switch(primary).zip(plain_switch(shadow))?;
+            // Pair a compact boundary only with itself or a standard
+            // separator. Never combine two independent pause exceptions.
+            let pair = ["nexa,", "nexa…", "nexa..."]
+                .into_iter()
+                .find_map(|compact| {
+                    plain_switch(primary, compact).zip(plain_switch(shadow, compact))
+                })?;
             // Require the operation grant before admitting this new boundary.
             // The ordinary typed agreement and execution gates still apply.
             let Route::Domotics(command) = &turn.route else {
