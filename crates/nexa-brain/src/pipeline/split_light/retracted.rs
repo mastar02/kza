@@ -37,7 +37,7 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
     };
     // A single spoken repair may introduce the *explicit* veto above.
     // Preserve the original left boundary for the complete-clause tests.
-    let head = before_repair(head, closed).unwrap_or(head);
+    let (head, closed) = before_repair(head, closed).unwrap_or((head, closed));
     if separated_request(head, closed) {
         return true;
     }
@@ -59,13 +59,26 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
     named_light_request(head) || withdrawn_percentage(head, closed)
 }
 
-// Do not fold or remove punctuation inside the request. In particular a
-// question, a quote, a replacement target, or a joined word is not a repair.
-fn before_repair(head: &str, closed: bool) -> Option<&str> {
-    let head = if closed {
-        head.strip_suffix('¡').unwrap_or(head)
-    } else {
-        head
+// Preserve the separator before the whole interjection, including its
+// optional opening mark. Never strip "digo" from e.g. "código".
+fn repair_prefix(clause: &str) -> Option<&str> {
+    let head = clause
+        .strip_suffix("perdón")
+        .or_else(|| clause.strip_suffix("perdon"))
+        .or_else(|| clause.strip_suffix("digo"))?;
+    head.strip_suffix('¡')
+        .unwrap_or(head)
+        .ends_with([' ', ',', ';', '.', '!', '?', '…'])
+        .then_some(head)
+}
+
+// Return the intact request and whether its inner exclamation may still
+// use the final '!'. Each inverted opening needs its own closing mark.
+fn before_repair(head: &str, closed: bool) -> Option<(&str, bool)> {
+    let (head, closed) = match head.strip_suffix('¡') {
+        Some(prefix) if closed => (prefix, false),
+        Some(_) => return None,
+        None => (head, closed),
     };
     let trimmed = head.trim_end();
     let clause = match trimmed
@@ -76,10 +89,12 @@ fn before_repair(head: &str, closed: bool) -> Option<&str> {
         None if trimmed.len() < head.len() => trimmed,
         None => return None,
     };
-    clause
-        .strip_suffix("perdón")
-        .or_else(|| clause.strip_suffix("perdon"))
-        .or_else(|| clause.strip_suffix("digo"))
+    let head = repair_prefix(clause)?;
+    match head.strip_suffix('¡') {
+        None => Some((head, closed)),
+        Some(prefix) if trimmed.ends_with('!') => Some((prefix, closed)),
+        Some(prefix) => closed.then_some((prefix, false)),
+    }
 }
 
 // Share the exact spoken form, including its opening and closing marks,
@@ -153,13 +168,10 @@ pub(in crate::pipeline) fn incomplete_light_correction(text: &str) -> bool {
         .strip_suffix("...")
         .or_else(|| text.strip_suffix(['.', '!', '…', ',']))
         .unwrap_or(text);
-    body.strip_suffix("perdón")
-        .or_else(|| body.strip_suffix("perdon"))
-        .or_else(|| body.strip_suffix("digo"))
-        .is_some_and(|head| {
-            separated_request(head, text.ends_with('!'))
-                || named_light_request(head.strip_prefix('¡').unwrap_or(head))
-        })
+    repair_prefix(body).is_some_and(|head| {
+        separated_request(head, text.ends_with('!'))
+            || named_light_request(head.strip_prefix('¡').unwrap_or(head))
+    })
 }
 
 fn after_name(named: &str) -> Option<&str> {

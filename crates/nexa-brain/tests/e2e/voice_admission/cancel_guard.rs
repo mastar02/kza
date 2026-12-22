@@ -102,6 +102,7 @@ async fn weather_courtesy_and_compounds_keep_complete_requests_only() -> Result 
 async fn cancellation_and_nonorders_cannot_authorize_even_matching_model_suggestions() -> Result {
     const PROHIBITION: &str = "quiero que nadie prenda el escritorio";
     const RETRACTED: &str = "apagá el escritorio, perdón, cancelá";
+    const QUOTED: &str = "repetí la frase «apagá la luz. ¡perdón! ¡cancelá!»";
     let cases = [
         ("si escuchás esto, no hagas nada", "turn_on", 0.99),
         ("no la prendas, dejala como está", "turn_on", 0.99),
@@ -109,11 +110,7 @@ async fn cancellation_and_nonorders_cannot_authorize_even_matching_model_suggest
         (PROHIBITION, "turn_on", 0.99),
         // The withdrawal belongs to a quotation. Even when the model
         // proposes turn_off, the quoted imperative cannot authorize it.
-        (
-            "repetí la frase «apagá la luz. ¡perdón! ¡cancelá!»",
-            "turn_off",
-            0.99,
-        ),
+        (QUOTED, "turn_off", 0.99),
         ("repetí la frase apagá el escritorio", "turn_off", 0.99),
         (
             "¿podés por favor prender la luz? perdón, cancelá",
@@ -186,6 +183,15 @@ async fn cancellation_and_nonorders_cannot_authorize_even_matching_model_suggest
             proposals,
             "{phrase}"
         );
+        if *phrase == QUOTED {
+            assert_eq!(turn["admitted"], true, "{turn}");
+            assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM", "{turn}");
+            assert!(h.tail.requests.lock().await.is_empty());
+            assert!(matches!(
+                reply.as_str(),
+                "No hice cambios en la casa." | "No puedo ejecutar esa acción por voz."
+            ));
+        }
         if n + 1 == cases.len() {
             assert_eq!(
                 posts(&ha).await?,
