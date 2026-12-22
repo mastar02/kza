@@ -252,13 +252,15 @@ mod tests {
                 short.frames[2] = None;
                 assert!(super::Measurement::from_phases(short).is_none());
             }
-            let mut at_limit = phases([3, 84, 0], [32_768; 3]);
+            let mut shape = [3, 3, 0];
+            shape[i] = 84;
+            let mut at_limit = phases(shape, [32_768; 3]);
             at_limit.frames[2] = None;
             assert_eq!(
                 super::Measurement::from_phases(at_limit).map(super::Measurement::onset),
                 Some("under_two")
             );
-            let mut p = phases([3, 84, 0], [32_768; 3]);
+            let mut p = phases(shape, [32_768; 3]);
             p.frames[2] = None;
             p.sums[i] += 1;
             assert!(super::Measurement::from_phases(p).is_none());

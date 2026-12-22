@@ -116,7 +116,8 @@ impl Row<'_> {
     }
 
     fn contrasts_valid(&self, raw: &Value, panel: Panel) -> bool {
-        // Even an explicit null on a sibling panel is invalid.
+        // Only the active field may appear. Its array cannot be null,
+        // though a cell can be absent when a measurement is unavailable.
         if raw.get("phase_contrast").is_some() != (panel == Panel::PhaseContrast)
             || raw.get("onset_contrast").is_some() != (panel == Panel::OnsetContrast)
             || self.phase_contrast.is_some() != (panel == Panel::PhaseContrast)
