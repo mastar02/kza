@@ -18,10 +18,13 @@ clock = replay.clock
 lane = replay.lane
 export = bundle.export
 ORDER = ("decoder", "joiner", "encoder")
+# Use this interpreter's standard fields. A formatter may add message and asctime.
+_LOG_FIELDS = vars(logging.LogRecord("", 0, "", 0, "", (), None)).keys() | {"message", "asctime"}
 
 
 @pytest.fixture
 def cold(lane, clock, export, monkeypatch, capfd, caplog):
+    caplog.set_level(logging.DEBUG)
     caplog.set_level(logging.DEBUG, logger="nexa_ml")
     worker, events = lane
     worker._spanish = reader = spanish.SpanishReader(export.folder)
@@ -71,7 +74,12 @@ def _check_output(cold, reason=None):
         message = f"Private review auxiliary model preparation failed reason={reason} reader=spanish"
         expected.append(("nexa_ml.review", logging.WARNING, message))
     assert cold.log.record_tuples == expected
-    assert not any(r.exc_info or r.stack_info for r in cold.log.records)
+    # A clean rendered message alone cannot rule out hidden arguments or extra fields.
+    for record in cold.log.records:
+        assert record.msg == "Private review auxiliary model preparation failed reason=%s reader=%s"
+        assert record.args == (reason, "spanish")
+        assert record.exc_info is record.exc_text is record.stack_info is None
+        assert vars(record).keys() <= _LOG_FIELDS
     cold.log.clear()
 
 
@@ -79,10 +87,11 @@ async def _read(cold, request, *, paired=False, reason=None):
     audio = replay.signal()[::-1].copy() if paired else replay.signal()
     ref, before = weakref.ref(audio), audio.tobytes()
     result = await replay.native.transcribe(cold.worker, audio, request)
-    # The optional reader must not contribute text to the ordinary transcription.
+    # The ordinary decode has finished before Spanish setup starts. This tests
+    # the internal return only, even if the replay is revoked in a constructor.
     assert result.text == "review hola mundo"
     assert request.voice is None
-    assert audio.tobytes() == before
+    assert audio.flags.writeable and audio.tobytes() == before
     del audio
     # A completed Future can wake the loop before the thread drops its work item.
     await asyncio.wrap_future(cold.worker._executor.submit(lambda: None))
@@ -219,20 +228,26 @@ async def test_revocation_in_constructor_stops_loading_and_clears_results(cold, 
 
 async def _denied(cold):
     events, loaded = list(cold.events.order), list(cold.ort.loaded)
+    executor, net = cold.worker._executor, cold.reader._net
     request = replay.grant()
-    request.voice = Activity(4, 1, 1, 1)  # A previous observation must be cleared even on denial.
+    # Seed stale outputs so an early exit before reset cannot pass by default.
+    request.result, request.rates = replay.native.BASE, replay.native.RATES
+    request.literal, request.spanish_pair = replay.LITERAL, replay.PAIR
+    request.voice, request.elapsed_ms = Activity(4, 1, 1, 1), 1
     request.revoked.set()
     audio = replay.signal()
-    ref = weakref.ref(audio)
-    with pytest.raises(replay.SlotUnavailableError):
+    ref, before = weakref.ref(audio), audio.tobytes()
+    with pytest.raises(replay.SlotUnavailableError, match="^review revoked$"):
         await replay.native.transcribe(cold.worker, audio, request)
+    assert audio.flags.writeable and audio.tobytes() == before
     del audio
     gc.collect()
     assert ref() is None
     assert request.status == "cancelled" and not cold.comparisons and not cold.views
     assert cold.events.order == events and cold.ort.loaded == loaded
+    assert cold.worker._executor is executor and cold.reader._net is net
     assert request.result is request.rates is request.literal is request.spanish_pair is request.voice is None
-    assert not cold.worker._permit.locked()
+    assert request.elapsed_ms is None and not cold.worker._permit.locked()
     _check_output(cold)
 
 
