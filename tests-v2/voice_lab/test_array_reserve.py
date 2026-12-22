@@ -14,6 +14,18 @@ from hybrid_run import encode, sha
 F = 1280
 
 
+def test_threshold_is_the_first_native_f32_at_point_four():
+    crossing = np.float32(0.4)
+    below = np.nextafter(crossing, np.float32(0))
+    assert (
+        a.engine.binder.THRESHOLD == a.name_cover.native_score(0.4) == float(crossing)
+    )
+    bits = np.array([below, crossing], dtype="<f4").view("<u4").tolist()
+    key = "8" * 64
+    stream = encode(dict(pcm_sha256=key, primary=bits, vad=[0, 0]))
+    assert a._traces(stream)[key] == ([1], [0.0, 0.0])
+
+
 def cases():
     c = {}
     for v, i, p in product(range(2), range(35), range(4)):

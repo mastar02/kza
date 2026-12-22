@@ -146,7 +146,7 @@ def _source(root):
     require(
         exp.digest(exp.LAB / "ARRAY_RESERVE.md") == PLAN
         and exp.digest(exp.LAB / "ARRAY_OBJECTION.md") == challenge.PLAN
-        and engine.binder.THRESHOLD == 0.4
+        and engine.binder.THRESHOLD == name_cover.native_score(0.4)
         and lab.ROOMS == ("escritorio", "living", "cocina", "hall")
         and challenge.rule.f32 is name_cover.native_score
         and challenge.rule._floor is wake_onset_gate._floor,
@@ -211,7 +211,7 @@ def _traces(body):
             [
                 i
                 for i, x in enumerate(r["primary"])
-                if engine.probability(x) >= name_cover.native_score(0.40)
+                if engine.probability(x) >= engine.binder.THRESHOLD
             ],
             [engine.probability(x) for x in r["vad"]],
         )
