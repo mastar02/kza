@@ -166,7 +166,28 @@ pub(crate) async fn run(
     vad: impl VadEngine,
     wake: impl WakeEngine,
     traces: impl Write,
+    results: impl Write,
+) {
+    run_with(
+        plan,
+        sources,
+        vad,
+        wake,
+        traces,
+        results,
+        WakeArbiter::default,
+    )
+    .await;
+}
+
+pub(crate) async fn run_with(
+    plan: &Plan,
+    sources: &[Vec<f32>],
+    vad: impl VadEngine,
+    wake: impl WakeEngine,
+    traces: impl Write,
     mut results: impl Write,
+    new_arbiter: impl Fn() -> WakeArbiter,
 ) {
     let mut cache = Cache::new(vad, wake, None, traces);
     assert_eq!(sources.len(), plan.samples.len());
@@ -207,6 +228,7 @@ pub(crate) async fn run(
                 trial,
                 p,
                 inputs.clone(),
+                &new_arbiter,
                 &observer,
                 &mut results,
             )
