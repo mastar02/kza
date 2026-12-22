@@ -15,6 +15,8 @@ use nexa_proto::v1::{self, CommandTailState as Tail};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_stream::wrappers::ReceiverStream;
 
+mod recipient;
+
 const NOW: u64 = 1_800_000_000_000;
 const ROOM: &str = "escritorio";
 const ENTITY: &str = "light.escritorio";
@@ -244,6 +246,39 @@ async fn fresh_brain(
     Ok(brain)
 }
 
+struct Preparation {
+    prepared: Option<(PreparedVoice, VoiceStart)>,
+    payload: serde_json::Value,
+    admitted: bool,
+}
+
+async fn prepare(
+    brain: &Brain,
+    script: &Script,
+    u: &AudioUtterance,
+    generation: u64,
+) -> Result<Preparation, BrainError> {
+    let mut events = brain.events.subscribe();
+    let prepared = brain.prepare_voice(u, generation).await?;
+    assert_eq!(script.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(events.try_recv()?.kind(), LiveEventKind::Wake);
+    let turn = events.try_recv()?;
+    assert_eq!(turn.kind(), LiveEventKind::Turn);
+    assert_eq!(
+        (turn.conversation_id.as_str(), turn.room_id.as_str()),
+        (ID, ROOM)
+    );
+    assert!(events.is_empty());
+    let payload: serde_json::Value = serde_json::from_str(&turn.payload_json)?;
+    let admitted = payload["admitted"].as_bool().ok_or("missing admission")?;
+    assert!(brain.home.deps.is_none());
+    Ok(Preparation {
+        prepared,
+        payload,
+        admitted,
+    })
+}
+
 async fn observe(
     label: &str,
     text: &'static str,
@@ -279,19 +314,11 @@ async fn observe(
     );
     let parsed = matches!(&raw.route, Route::Domotics(cmd) if local_off(cmd));
     let generation = brain.active.followups.generation();
-    let mut events = brain.events.subscribe();
-    let prepared = brain.prepare_voice(&u, generation).await?;
-    assert_eq!(script.reads.load(Ordering::Relaxed), 1);
-    assert_eq!(events.try_recv()?.kind(), LiveEventKind::Wake);
-    let turn = events.try_recv()?;
-    assert_eq!(turn.kind(), LiveEventKind::Turn);
-    assert_eq!(
-        (turn.conversation_id.as_str(), turn.room_id.as_str()),
-        (ID, ROOM)
-    );
-    assert!(events.is_empty());
-    let payload: serde_json::Value = serde_json::from_str(&turn.payload_json)?;
-    let admitted = payload["admitted"].as_bool().ok_or("missing admission")?;
+    let Preparation {
+        prepared,
+        payload,
+        admitted,
+    } = prepare(&brain, &script, &u, generation).await?;
     let mut result = Observation {
         reason: payload["reason"].as_str().map(str::to_owned),
         parsed,
@@ -336,7 +363,6 @@ async fn observe(
     } else {
         assert!(!admitted);
     }
-    assert!(brain.home.deps.is_none());
     eprintln!(
         "FT210 {label}/{context:?} private={private} raw={}/{} voice={} gate={} {result:?}",
         raw.decision.path.as_str_name(),
