@@ -36,6 +36,8 @@ use crate::wake_drop::{ProvisionalVeto, QueueFailure, ShadowFailure, WakeDrop};
 
 mod incomplete;
 #[cfg(feature = "voice-lab")]
+mod lab_clock;
+#[cfg(feature = "voice-lab")]
 mod lab_probe;
 #[cfg(feature = "voice-lab")]
 mod lab_screen;
@@ -52,6 +54,8 @@ mod primary_handoff_tests;
 mod probe_queue;
 mod quiet_context;
 pub(crate) mod reset;
+#[cfg(feature = "voice-lab")]
+pub use lab_clock::LabClockFrame;
 #[cfg(feature = "voice-lab")]
 pub use lab_probe::LabProbeRearm;
 #[cfg(feature = "voice-lab")]
@@ -576,6 +580,8 @@ struct RoomProcessor<V, W> {
     wake_threshold: f32,
     quiet_context: bool,
     #[cfg(feature = "voice-lab")]
+    lab_clock: Option<mpsc::Sender<LabClockFrame>>,
+    #[cfg(feature = "voice-lab")]
     lab_settle_ms: u64,
     #[cfg(feature = "voice-lab")]
     lab_late_prefix: bool,
@@ -613,6 +619,8 @@ where
                 wake_threshold,
                 quiet_context: false,
                 #[cfg(feature = "voice-lab")]
+                lab_clock: None,
+                #[cfg(feature = "voice-lab")]
                 lab_settle_ms: 0,
                 #[cfg(feature = "voice-lab")]
                 lab_late_prefix: false,
@@ -626,6 +634,15 @@ where
                 arbiter: WakeArbiter::default(),
             },
         }
+    }
+
+    /// Observe the primary lane of one synthetic room. Use a separate bounded
+    /// channel per room. Missing frames invalidate the comparison.
+    #[cfg(feature = "voice-lab")]
+    #[must_use]
+    pub fn with_lab_clock(mut self, tx: mpsc::Sender<LabClockFrame>) -> Self {
+        self.processor.lab_clock = Some(tx);
+        self
     }
 
     /// LP5: opt into extra transcription context on a guest-free synthetic stream only.
@@ -2309,6 +2326,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         wake_threshold,
         quiet_context,
         #[cfg(feature = "voice-lab")]
+        lab_clock,
+        #[cfg(feature = "voice-lab")]
         lab_settle_ms,
         #[cfg(feature = "voice-lab")]
         lab_late_prefix,
@@ -2722,7 +2741,24 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         if measured.as_ref().is_some_and(|(_, bit)| bit.is_some()) {
             ambient_step = Some(AmbientStep::Excluded);
         }
+        #[cfg(feature = "voice-lab")]
+        let clock = lab_clock.as_ref().map(|tx| (tx, room.frames_captured));
         let observe_primary = move |step| {
+            #[cfg(feature = "voice-lab")]
+            if let Some((tx, sequence)) = clock {
+                LabClockFrame {
+                    epoch,
+                    sequence,
+                    queued_at,
+                    observed_at: now,
+                    rms,
+                    vad: speech,
+                    score,
+                    speaking,
+                    dispatch_at: None,
+                }
+                .observe(tx, step);
+            }
             if let Some((permit, bit)) = measured {
                 permit.after_ambient(previous_ambient).finish_observation(
                     frame_stamp,

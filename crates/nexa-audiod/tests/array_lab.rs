@@ -33,6 +33,14 @@ use tonic::Request;
 #[path = "array_lab/controls.rs"]
 mod controls;
 
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[path = "array_lab/clock.rs"]
+mod clock;
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[path = "array_lab/objection.rs"]
+mod objection;
+
 #[path = "array_lab/measured.rs"]
 mod measured;
 
@@ -331,17 +339,25 @@ struct Driver {
 type Service = AudioService<Ma1260, Simulation>;
 
 impl Driver {
-    fn spawn(id: usize, input: Input, service: Arc<Service>, arbiter: WakeArbiter) -> Self {
-        Self::spawn_with(
+    fn spawn(
+        id: usize,
+        input: Input,
+        service: Arc<Service>,
+        arbiter: WakeArbiter,
+        quiet_context: bool,
+    ) -> Self {
+        Self::spawn_configured(
             id,
             input,
             service,
             arbiter,
             std::convert::identity,
             Arc::new(SharedShadow::new(DisabledShadow)),
+            quiet_context,
         )
     }
 
+    #[cfg(feature = "voice-lab")]
     fn spawn_with<W: WakeEngine + 'static, S: nexa_audiod::traits::ShadowStt + 'static>(
         id: usize,
         input: Input,
@@ -349,6 +365,18 @@ impl Driver {
         arbiter: WakeArbiter,
         wake: impl FnOnce(TimedWake) -> W,
         shadow: Arc<SharedShadow<S>>,
+    ) -> Self {
+        Self::spawn_configured(id, input, service, arbiter, wake, shadow, false)
+    }
+
+    fn spawn_configured<W: WakeEngine + 'static, S: nexa_audiod::traits::ShadowStt + 'static>(
+        id: usize,
+        input: Input,
+        service: Arc<Service>,
+        arbiter: WakeArbiter,
+        wake: impl FnOnce(TimedWake) -> W,
+        shadow: Arc<SharedShadow<S>>,
+        quiet_context: bool,
     ) -> Self {
         let room = RoomDefinition {
             room_id: ROOMS[id].into(),
@@ -404,6 +432,11 @@ impl Driver {
         )
         .with_arbiter(arbiter)
         .with_follow_up_window(Duration::ZERO);
+        let pipe = if quiet_context {
+            pipe.with_quiet_context()
+        } else {
+            pipe
+        };
         let worker = tokio::spawn(async move {
             pipe.run(service, shadow, stop).await.unwrap();
         });
@@ -480,7 +513,18 @@ async fn replay_with(
     profile: &Profile,
     inputs: [Input; 4],
     arbiter: WakeArbiter,
+    before_frame: impl FnMut(usize),
+) -> Value {
+    replay_observed(t, profile, inputs, arbiter, before_frame, None).await
+}
+
+async fn replay_observed(
+    t: &Trial,
+    profile: &Profile,
+    inputs: [Input; 4],
+    arbiter: WakeArbiter,
     mut before_frame: impl FnMut(usize),
+    alternate: Option<&dyn measured::alternate::Observer>,
 ) -> Value {
     let mut order = t.order;
     order.sort_unstable();
@@ -493,14 +537,23 @@ async fn replay_with(
         .into_inner();
     let mut signals = BTreeMap::new();
     let measured = inputs[0].feed.is_some();
-    let witnesses = measured::witness::Streams::optional(&inputs, t.rotation);
+    let witnesses = match alternate {
+        Some(_) => None,
+        None => measured::witness::Streams::optional(&inputs, t.rotation),
+    };
     let frames = inputs.iter().map(|v| v.voiced.len()).max().unwrap();
     let mut iter = inputs.into_iter().enumerate();
     let mut drivers: [Driver; 4] = std::array::from_fn(|_| {
         let (role, input) = iter.next().unwrap();
         let id = (t.rotation + role) % 4;
         signals.insert(ROOMS[id], input.levels());
-        Driver::spawn(id, input, service.clone(), arbiter.clone())
+        Driver::spawn(
+            id,
+            input,
+            service.clone(),
+            arbiter.clone(),
+            alternate.is_some(),
+        )
     });
     for d in &mut drivers {
         assert_eq!(d.ready.recv().await, Some(0));
@@ -552,6 +605,8 @@ async fn replay_with(
         );
     }
     let mut published = Vec::new();
+    #[cfg(feature = "voice-lab")]
+    let mut pending = alternate.filter(|o| o.admission()).map(|_| Vec::new());
     for _ in 0..publications {
         let u = events.next().await.unwrap().unwrap();
         assert!(matches!(
@@ -565,7 +620,24 @@ async fn replay_with(
         if let Some(streams) = &witnesses {
             event["witness"] = streams.observe(&u.room_id, &u.pcm_f32le);
         }
+        if let Some(streams) = alternate {
+            streams.publication(
+                &u,
+                &mut event,
+                counts[&u.room_id]["detected"].as_u64().unwrap(),
+            );
+        }
+        #[cfg(feature = "voice-lab")]
+        if let Some(requests) = &mut pending {
+            requests.push(measured::alternate::admission::Pending::new(&u));
+        }
         published.push(event);
+    }
+    #[cfg(feature = "voice-lab")]
+    if let Some(requests) = pending {
+        use futures_util::FutureExt;
+        measured::alternate::admission::finish(&service, requests, &mut published).await;
+        assert!(events.next().now_or_never().is_none(), "late publication");
     }
     for d in &drivers {
         d.shutdown.send_replace(true);
@@ -631,6 +703,97 @@ async fn synthetic_array_onnx() {
     measured::run(&plan, &pcm, vad, wake, probe, traces, observed).await;
 }
 
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[tokio::test]
+#[ignore = "AR226-N. Synthetic primary only. Offline, no alternate publication."]
+async fn synthetic_array_alternate() {
+    tune_replay(Primary::Alternate).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[tokio::test]
+#[ignore = "AR369-N. Synthetic AR226 publications with post-election tail evidence."]
+async fn synthetic_array_admission() {
+    tune_replay(Primary::Admission(WakeArbiter::default)).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[tokio::test]
+#[ignore = "AR429. Synthetic AR369 admission with live-peak arbitration."]
+async fn synthetic_array_live_admission() {
+    tune_replay(Primary::Admission(WakeArbiter::synthetic_live_peak)).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+enum Primary {
+    Alternate,
+    Admission(fn() -> WakeArbiter),
+    Reserve(fn() -> WakeArbiter),
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+async fn tune_replay(mode: Primary) {
+    let plan: Plan = serde_json::from_reader(File::open(path("NEXA_ARRAY_PLAN")).unwrap()).unwrap();
+    measured::alternate::validate(&plan);
+    let bank = path("NEXA_ARRAY_BANK");
+    let pcm: Vec<_> = plan.samples.iter().map(|s| s.load(&bank)).collect();
+    primary_replay(&plan, &pcm, mode).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[tokio::test]
+#[ignore = "AR231-N. Synthetic holdout only. Offline, no alternate publication."]
+async fn synthetic_array_reserve() {
+    reserve_replay(WakeArbiter::default).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[tokio::test]
+#[ignore = "AR429. Synthetic AR231 holdout with live-peak arbitration."]
+async fn synthetic_array_live_reserve() {
+    reserve_replay(WakeArbiter::synthetic_live_peak).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+async fn reserve_replay(new_arbiter: fn() -> WakeArbiter) {
+    let plan =
+        measured::alternate::reserve::read_plan(File::open(path("NEXA_ARRAY_PLAN")).unwrap());
+    let bank = path("NEXA_ARRAY_BANK");
+    let pcm: Vec<_> = plan.samples.iter().map(|s| s.load_wave(&bank)).collect();
+    primary_replay(&plan, &pcm, Primary::Reserve(new_arbiter)).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+async fn primary_replay(plan: &Plan, pcm: &[Vec<f32>], mode: Primary) {
+    use measured::alternate;
+    use nexa_audiod::hw::onnx::{OpenWakeWord, Silero, init_cpu};
+
+    let models = path("NEXA_ARRAY_MODELS");
+    init_cpu().unwrap();
+    let vad = Silero::open(&models.join("vad/silero_vad.onnx")).unwrap();
+    let wake = OpenWakeWord::open(&models.join("wakeword/nexa.onnx")).unwrap();
+    let traces = BufWriter::new(File::create_new(path("NEXA_ARRAY_TRACES")).unwrap());
+    let results = BufWriter::new(File::create_new(path("NEXA_ARRAY_RESULTS")).unwrap());
+    match mode {
+        Primary::Reserve(new_arbiter) => {
+            alternate::reserve::run_with(plan, pcm, vad, wake, traces, results, new_arbiter).await
+        }
+        Primary::Alternate => alternate::run(plan, pcm, vad, wake, traces, results).await,
+        Primary::Admission(new_arbiter) => {
+            alternate::run_with(
+                plan,
+                pcm,
+                (vad, wake),
+                traces,
+                results,
+                alternate::admission::WithReceipt,
+                new_arbiter,
+            )
+            .await
+        }
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "hardware"))]
 #[tokio::test]
 #[ignore = "Synthetic two-source controls. Run tests-v2/voice_lab/array_controls.py"]
@@ -648,3 +811,7 @@ async fn synthetic_array_controls() {
     let observed = BufWriter::new(File::create_new(path("NEXA_ARRAY_RESULTS")).unwrap());
     controls::run(&plan, &pcm, (vad, wake, probe), traces, observed).await;
 }
+
+#[cfg(feature = "voice-lab")]
+#[path = "array_lab/clock_lane.rs"]
+mod clock_lane;

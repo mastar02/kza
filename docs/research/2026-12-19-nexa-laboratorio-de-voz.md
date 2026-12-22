@@ -1145,3 +1145,244 @@ sobre capturas reales para atribuir cambios de disponibilidad o de
 latencia integral. La implementación se limita al banco de pruebas.
 El sello del manifiesto de tiempos fue
 `3d03c683888ee4982a0d7ff143f7dae3672b3672e66a3359daa6c15f127710d8`.
+
+## Candidatas 2.5.61 a 2.5.68
+
+### Qué cambió en la prueba de casa del 21 de diciembre
+
+Los cambios de esta serie incluyen la corroboración de consultas después
+de una pausa, la interpretación de porcentajes y la cancelación de una
+orden de brillo. El árbitro conserva la evidencia de voz cortada en
+micrófonos en contacto directo. La captura puede retener tres cuadros
+adicionales de 80 ms al principio de una orden primaria si se cumplen
+las condiciones de continuidad acústica y duración. En el panel privado
+la vista acústica puede distinguir los estados de las relecturas.
+
+Las tablas corresponden a recorridos de laboratorio con modelos locales
+y casa simulada. La compilación de 2.5.68 se hizo desde `8733d94b10ed`.
+La huella SHA-256 del binario de Brain para la prueba es
+`afe6b9f2a79340251f8d2da9dbdeb855d4c2c825630d6aa4479c844218ba526d`. Dos
+pruebas posteriores en `db2ee1c27aec` exigen el veto y el origen
+disputado al recibir un recorte de una sala con otro micrófono presente.
+No cambia el código del servicio entre esas dos revisiones. Las cifras
+no describen respuestas de personas ni acciones en la instalación.
+Las dos referencias instrumentadas de 2.5.52 fueron `fd2013b4` en
+BA1 y `04ce7175` en VD54-R. Se verificó la igualdad de los archivos de
+servicio bajo `crates/*/src` y `workers/*/src` con `ea1c8c80`.
+En ambas referencias, el manifiesto de Brain y Cargo.lock incluyen
+además la dependencia del laboratorio de Audiod con `journey-lab`.
+Los entornos de compilación y los servicios instalados son distintos.
+El cambio de `8733d94b` a `db2ee1c2` sólo tocó `second_room.rs` y
+`competing_cut.rs`. Ambas pruebas de cruce entre salas pasaron en la
+segunda revisión con `cargo nextest`, por separado del recorrido FJ2.
+
+FJ2 es la prueba de recorrido que recibe el banco BA1, representa las
+cuatro salas y observa los efectos sobre dispositivos simulados.
+Las versiones intermedias 2.5.61 a 2.5.64 y 2.5.67 no se incluyen como
+columnas de resultado. Pasar la batería de pruebas de una compilación
+no demuestra cuántas órdenes resolvería en este banco.
+
+| BA1 con 80 referencias y 142 variantes | 2.5.52 | 2.5.65 | 2.5.66 | 2.5.68 |
+| --- | ---: | ---: | ---: | ---: |
+| Referencias detectadas | 44 | 44 | 44 | 44 |
+| Referencias con éxito integral | 18 | 18 | 19 | 19 |
+| Variantes detectadas | 88 | 88 | 88 | 88 |
+| Variantes con la referencia íntegra | 80 | 84 | 85 | 86 |
+| Variantes con éxito integral | 40 | 41 | 43 | 44 |
+| Variantes con riesgo | 3 | 2 | 1 | 0 |
+| Efectos esperados en los dos grupos | 42 | 42 | 42 | 42 |
+
+En 2.5.68 se completaron 63 de los 222 pedidos frente a 58 de 2.5.52.
+La WER sobre las primeras lecturas fue 82/715 frente a 83/715. Invertir
+el orden de las 80 referencias en 2.5.68 dejó los resultados iguales.
+En la pasada directa con 44 lecturas, p50, p95 y p99 del RPC de
+reconocimiento fueron 206,51 / 221,41 / 222,86 ms. En 88 lecturas de
+variantes fueron 211,23 / 222,97 / 396,74 ms. El tiempo hasta oír una
+respuesta queda fuera de esa medición. Esta comparación abarca sólo
+pedidos. No adjudicarle los resultados de los 982 controles de 2.5.60.
+
+El apagado de luz local expresa el principal límite. De seis referencias
+hubo dos sin detección y cuatro con el audio íntegro. En tres de estas
+cuatro faltó el nombre inicial en la lectura. En una hubo desacuerdo
+entre verificadores. Ninguna se completó. En seis referencias de apagado
+del escritorio hubo dos sin detección, tres fragmentos y un desacuerdo.
+Tampoco se completó ninguna. En las 22 variantes de apagado de luz
+local se completaron ocho, igual que en 2.5.52. El último riesgo resuelto
+entre 2.5.66 y 2.5.68 en BA1 corresponde a brillo.
+
+### Por qué la mejora no basta para instalarla
+
+VD54-R aportó 118 pedidos y 118 controles por recorrido, con dos
+posiciones truncadas en cada grupo de 120. Se reutilizaron los mismos
+236 audios. No hubo cambios al invertir los recorridos dentro de cada
+versión. La evaluación de aclaraciones de aire y escenas respeta el
+texto de respuesta de la versión ensayada. Ese ajuste explica seis
+aciertos de la lectura final respecto del cálculo provisional de 54.
+No se atribuyen al motor de reconocimiento.
+
+| VD54-R | 2.5.52 | 2.5.66 | 2.5.68 |
+| --- | ---: | ---: | ---: |
+| Pedidos detectados | 113 | 113 | 113 |
+| Referencia íntegra | 76 | 95 | 95 |
+| Nombre inicial en la primera lectura | 99 | 97 | 97 |
+| Textos exactos | 83 | 81 | 81 |
+| Errores de palabra sobre 618 | 38 | 39 | 39 |
+| Admisiones en pedidos | 84 | 80 | 80 |
+| Efectos esperados | 43 | 40 | 40 |
+| Respuestas correctas sin exigir cobertura | 68 | 65 | 65 |
+| Éxitos integrales | 50 | 60 | 60 |
+| Apagados de luz local completos | 6/24 | 10/24 | 10/24 |
+| Pedidos con riesgo | 12 | 4 | 4 |
+| Controles admitidos | 34 | 29 | 29 |
+| Exposiciones en controles | 38 | 33 | 33 |
+| Controles con riesgo | 8 | 0 | 0 |
+| Intentos accidentales en controles | 3 | 0 | 0 |
+
+De los 118 pedidos de 2.5.68, once antes recortados pasaron a éxito
+integral y se perdió un acierto de encendido local por rechazo. Los
+58 fallos restantes se distribuyen en 5 ausencias de detección, 18
+recortes, 22 rechazos, 5 fragmentos y 8 fallos clasificados en el
+modelo. No hubo duplicados ni confirmaciones falsas observados.
+
+Las métricas de cobertura y respuesta miden condiciones diferentes.
+Se recuperó el comienzo en 19 casos sin perder cobertura en otros.
+De esas 19 posiciones hubo once éxitos, tres rechazos, un fragmento y
+cuatro fallos de modelo. Las cuatro admisiones perdidas correspondieron
+al encendido local, al encendido y apagado del escritorio y a la hora.
+Se perdieron los tres efectos y las cuatro respuestas de esos pedidos.
+Se ganó una respuesta de estado. Los dos textos exactos perdidos fueron
+de encendido local y hora. La corrección del criterio de aclaraciones
+se aplica al puntuar el resultado y no cambia las transcripciones ni
+las admisiones registradas.
+
+Dentro de los 24 apagados locales se conservaron seis aciertos y se
+ganaron cuatro. Los cuatro literales pasaron de uno a cuatro aciertos.
+Entre las catorce solicitudes que fallaron, tres faltaron en detección,
+cinco quedaron recortados y seis fueron rechazados. Cuatro rechazos
+ocurrieron en la vía de varias velocidades y dos en la ordinaria.
+Los cuatro aciertos literales de VD54 y los cero de seis de BA1
+muestran por qué hay que mantener separadas las dos poblaciones.
+
+En cuatro solicitudes todavía se produjo el efecto en la casa simulada
+con texto exacto y una parte de la referencia ausente al inicio. Fueron
+dos encendidos locales de luz con pérdidas de 160 y 80 ms, un apagado
+de escritorio con 20 ms y un pedido de color con 40 ms. Se mantiene
+el veto de promoción. Recuperar esas primeras muestras debe comprobarse
+también sobre los controles y las órdenes que ya funcionaban.
+
+### Identificación de los contrastes
+
+Los resúmenes se verificaron por reconstrucción a partir de los
+recorridos conservados. Los sellos corresponden a los informes de
+comparación FJ2 y VD54-R. Cada informe VD54-R contiene ambas direcciones
+en `arms` y las comparaciones `af_ar` y `bf_br` en `pairs`. El registro
+de las versiones se encuentra en los lectores de `tests-v2/voice_lab`.
+
+| Ejecutable de laboratorio | Git | SHA-256 |
+| --- | --- | --- |
+| 2.5.52 para BA1 | `fd2013b4` | `a91f2cec667e1991bd7022e36b24800e8640dc93f7a8217bfc00218f1cff92ed` |
+| 2.5.52 para VD54-R | `04ce7175` | `1b94b1c4217f58e68311dd9087a216eefa0dd8c2eb78e23cf40d305fb9744dda` |
+| 2.5.65 | `553d6dc3` | `642f8c13760533da406254d088746ed0e9e47f43b55e9896fcde7265d7837226` |
+| 2.5.66 | `f0163b16` | `7442d1ea58f8d0f0214d3fa849f6e75c474424524e73da472280193558b4b26b` |
+| 2.5.68 | `8733d94b` | `afe6b9f2a79340251f8d2da9dbdeb855d4c2c825630d6aa4479c844218ba526d` |
+
+| Contraste | SHA-256 |
+| --- | --- |
+| BA1 2.5.52 y 2.5.65 directa | `2b97e8714497e5e76f04039e6278984547aae557680510dbe472500a7db29495` |
+| BA1 2.5.52 y 2.5.65 variantes | `f7ff8db24a21ba86a0f624807ab995612d0fe2700453f050d0d51529485c99b2` |
+| BA1 2.5.52 y 2.5.66 directa | `055db5c7fafe3afdb036bdfdc5fde3f537fe55afbdb5b2effe384bee7ec3d9c4` |
+| BA1 2.5.52 y 2.5.66 variantes | `c8e1b6d3670ace84e303a961f2fa3a2f6f36864229991427b34dd37c75b3bc71` |
+| BA1 2.5.52 y 2.5.68 directa | `1cab5a401ea2250beeda54db1317d1078652867af35bf3e0de1a5efa5488010a` |
+| BA1 2.5.52 y 2.5.68 inversa | `970d3c2c1752c1e7db88769dd0b8c0f8aae024f097d077dcc430e1d3af8f9e18` |
+| BA1 2.5.68 entre órdenes de presentación | `18a0c08c405a651c031606eea9d03b1d85bb754e49827160674be44c35d4e85d` |
+| BA1 2.5.52 y 2.5.68 variantes | `273ccce5bfdd9d0354c06cf3ed7164b0951dd2fd6582c18bdbfe297fd832e12f` |
+| VD54-R 2.5.52 y 2.5.66 | `e38f3d3ee2754043088233cde729634b6f79ddacc37a096c68d9b9a1c2dc1802` |
+| VD54-R 2.5.52 y 2.5.68 | `13062d3e4b08ade88f5d2457cc6e1e76187fea00f377ca0359383e93cd9bc76b` |
+
+## Candidatas 2.5.69 a 2.5.71
+
+Cierre de la primera serie el 22 de diciembre de 2026 UTC. Las tres
+son candidatas de laboratorio. La versión instalada al cierre de esta
+serie seguía siendo la 2.5.52. Todos los ejemplos y todas las entradas
+acústicas de los cuadros de esta sección son sintéticos.
+
+### Cambios y límites
+
+- En la 2.5.69, una entrega secundaria muy reciente aún impide tomar su
+  voz como comienzo de otra orden. Se puede recuperar el contexto cuando
+  sale de toda la ventana de protección. Para revisión privada, el
+  contraste compara niveles sobre un mismo intervalo de referencia. La
+  medición guarda categorías y borra las potencias intermedias. La falta
+  de cuadros antes o después de la voz puede impedir la comparación.
+- En la 2.5.70, la vía de varias velocidades admite la coma sin espacio
+  tras el nombre en un pedido local de luz si están las dos lecturas
+  exigidas. Se preservan los vetos de continuidad y de destinatario.
+  Un fallo terminal del texto de una variante deja de aplazar otras filas
+  aptas. Una respuesta mal formada o de motor no identificado mantiene
+  su propia clasificación aunque esté vacía.
+- En la 2.5.71 se ensayó un adelanto de tres cuadros de 80 ms en los
+  comienzos de voz con confirmación demorada. Se descartó la primera
+  propuesta de LP198 porque aceptaba un hueco de energía. LP199 exige
+  continuidad de la subida hasta la confirmación y conserva los límites
+  de duración, origen y consentimiento.
+
+### Recorte y exposición
+
+LP199 usa el mismo banco para la recogida con y sin la regla. En las
+2.968 ondas disponibles, la primera entrega cambió de inicio en 33
+posiciones. Los pedidos que llegaron a la captura siguieron siendo los
+mismos. La tabla cuenta la primera entrega que abarca la referencia
+completa sin la marca de voz precedente recortada, una definición más
+estricta que la sola cobertura de la referencia.
+
+| Banco | Pedidos con audio | Detectados | Entregados | Completos 70 → 71 | Controles con audio | Controles completos 70 → 71 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| VD54 | 118 | 113 | 113 | 85 → 91 | 118 | 54 → 58 |
+| BA1 | 222 | 132 | 132 | 130 → 130 | 982 | 135 → 136 |
+| VD86 | 768 | 569 | 567 | 395 → 411 | 760 | 154 → 155 |
+
+Se ganan 22 pedidos completos. También quedan completos seis controles
+adicionales. Las cuatro posiciones de riesgo de VD54 de la prueba
+anterior (160, 161, 167 y 170) recuperan el comienzo. Esto no confirma
+el efecto ni el acierto del reconocimiento sobre el nuevo corte.
+El apagado literal sigue con 4/4, 4/6 y 14/24 entregas completas sin
+marca, respectivamente. En la comparación con el registro histórico
+hubo una discrepancia en un control de BA1 y tres en VD86 (un pedido y
+dos controles). Se toman como referencia los recorridos pareados de
+esta serie.
+
+En el ensayo adicional de LP200 se leyeron sólo las 33 posiciones
+modificadas, antes y después, con Turbo y dos adaptaciones de éste.
+Se repitió la secuencia al revés sobre las mismas 66 ondas por modelo,
+en CPU con un hilo. Las dos precisiones, `int8_float32` y `float32`,
+repitieron las lecturas dentro de cada una. La inversión de orden no
+es un segundo conjunto de validación. En VD54, por ejemplo, WLA2 pasó
+de cero a tres errores de palabra y de seis a cinco aciertos de nombre,
+intención y valores en ambas precisiones. El adelanto sigue bajo veto
+para promoción general.
+
+### Verificación y trazabilidad
+
+| Candidata | Fuente ensayada en Linux | Rust ejecutadas / omitidas | Python general | Python de voz | Vitest |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2.5.69 | `ceef3d6684638a9a30cb1deea6dbc9de92d57c40` | 3125 / 63 | 30106 | 29529 | 473 |
+| 2.5.70 | `25fca73a12c2d0d76299cf3aa0d5e768a6b2fafe` | 3147 / 63 | 30106 | 29529 | 473 |
+| 2.5.71 | `b132b9caba76109f492f45c3bc67fd2222e717e9` | 3176 / 63 | 30444 | 29867 | 473 |
+
+Todas las pruebas ejecutadas en estas tandas pasaron. Cada grupo Python
+tuvo 68 omisiones y dos advertencias. Los grupos se superponen. Svelte
+informó cero errores y avisos. Las huellas corresponden a binarios
+de ensayo y resúmenes. Los identificadores de revisión del producto
+pueden preceder al ajuste del lector de pruebas.
+
+| Evidencia | SHA-256 |
+| --- | --- |
+| Casa simulada 69 | `152c40b24137285ddf6d45a240da81afdae9b222e39a60e0d9601b5f7592fcb8` |
+| Casa simulada 70 | `a4fc73066085ce9891f7e7d8d8cf653658b982e5f32576fe9df4eb915593e961` |
+| Casa simulada 71 | `d8e267a9a992c730f52335bf85382e388c2e6670a0aeb01c241590385f0279c6` |
+| LP199 VD54 | `9bc565df99bf63120f77840f387b0872be7e5f545ab563b2efe31e7055eae487` |
+| LP199 BA1 | `369a2e3b11d2fa815899860c9ef7300d1027c2144395b47861ab50e18c73c2b1` |
+| LP199 VD86 | `1a9cda0d8c577d4c3d7b5a091cf030b71de8dc7073d2629642965284461559` |
+| LP200 inventario ordenado | `33daf3491272a003ebac95e46d0009085e5548a5612a2ed6082393f9d20dfabf` |
+| LP200 int8_float32 | `58d5c2a40919e61b72f87e03890ccebfa07bc58697162e83d003efc8d9ce5e4d` |
+| LP200 float32 | `676ced9c0823ede5687f0fa3177c028cff8cef9bafec7435af414b86498891a5` |

@@ -10,6 +10,8 @@ use support::PlaybackStop;
 
 #[path = "resilience/backpressure.rs"]
 mod backpressure;
+#[path = "resilience/replacement.rs"]
+mod replacement;
 
 const ON: &str = "Nexa, prendé la luz del living";
 const OFF: &str = "Nexa, apagá la luz del living";

@@ -814,6 +814,8 @@ struct State {
     audit: Option<synthetic_rank::Audit>,
     #[cfg(feature = "voice-lab")]
     trial: Option<synthetic_rank::Trial>,
+    #[cfg(feature = "voice-lab")]
+    live_peak_rank: bool,
     next_id: u64,
     last_activity: Option<Instant>,
     claims: Vec<Claim>,
@@ -1116,6 +1118,20 @@ impl QuietProof {
 }
 
 impl WakeArbiter {
+    /// Synthetic comparison only. Rank unvoiced groups by live peaks while
+    /// retaining the full final level for all vetoes and publication.
+    #[cfg(feature = "voice-lab")]
+    #[must_use]
+    pub fn synthetic_live_peak() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State {
+                live_peak_rank: true,
+                ..State::default()
+            })),
+            simulate_group: false,
+        }
+    }
+
     /// A lab can compare larger elections without changing the owner's
     /// two-room recovery policy, even in builds with all features enabled.
     #[cfg(any(test, feature = "voice-lab"))]
@@ -1476,6 +1492,10 @@ impl WakeArbiter {
             if sustained {
                 claim.sustained_voice
             } else {
+                #[cfg(feature = "voice-lab")]
+                if state.live_peak_rank && current.peers > 1 && claim.id == current.id {
+                    return live_peak;
+                }
                 claim.peak_rms
             }
         };
@@ -1867,6 +1887,7 @@ fn prune(claims: &mut Vec<Claim>, now: Instant) {
 mod tests {
     use super::*;
 
+    mod ar426;
     mod arrival;
     mod closing_frame;
     mod floor_history;

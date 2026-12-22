@@ -1,4 +1,4 @@
-"""WT136-P. Real WT136 replay and PJ87 scoring with synthetic assets."""
+"""WT136-P / WT190. Real replay and PJ87 scoring with synthetic assets."""
 
 import json
 from pathlib import Path
@@ -14,25 +14,35 @@ import journey_crops
 import test_prompt_pair as demo
 
 series = demo.series
+PJ68_GIT, PJ68_PIN = demo.REFERENCES["pj68"]
 
 
 @pytest.fixture
-def trial(series, monkeypatch, tmp_path):
+def trial(series, monkeypatch, tmp_path, request):
     root, cases, specs = series
     wt = tmp_path.resolve()
     relative = "target/release/deps/voice_lab-" + "0" * 16
     binary = wt / relative
     binary.parent.mkdir(parents=True)
     binary.write_bytes(b"inert")
-    target = dict(
-        git=demo.QUIET_GIT, sha256=demo.QUIET_PIN, test=lab.inputs.TEST, path=relative
-    )
+    native = getattr(request, "param", "lp134")
+    revision, digest = {
+        "lp134": (demo.QUIET_GIT, demo.QUIET_PIN),
+        "pj68": (PJ68_GIT, PJ68_PIN),
+        "pj81": (reader.PJ81, reader.PJ81_BINARY),
+    }[native]
+    target = dict(git=revision, sha256=digest, test=lab.inputs.TEST, path=relative)
     trace = []
 
+    def head(tree, *args):
+        assert (tree, args) == (wt, ("rev-parse", "HEAD"))
+        return revision
+
     def check_target(tree, path, git, pin):
-        assert (tree, path, git, pin) == (wt, binary, demo.QUIET_GIT, demo.QUIET_PIN)
+        assert (tree, path, git, pin) == (wt, binary, revision, digest)
         return dict(target)
 
+    monkeypatch.setattr(lab.inputs, "git", head)
     monkeypatch.setattr(lab.inputs, "target", check_target)
 
     def attest(folder_root, engine):
@@ -73,7 +83,7 @@ def trial(series, monkeypatch, tmp_path):
             ]
             yield rows, demo.server(), opts, template["native"]
 
-    def acquire(engine="base", source="lp134", mutate=None):
+    def acquire(engine="base", source=native, mutate=None):
         nonlocal sequence
         result = []
         for rows, calls, options, native in batches(source):
@@ -104,7 +114,7 @@ def trial(series, monkeypatch, tmp_path):
                 left="original",
                 right="base",
                 order="forward",
-                before=specs["lp134"],
+                before=specs["pj68" if native == "pj81" else native],
             ),
             **changes,
         )
@@ -126,6 +136,177 @@ def _cli(options):
         argv.append("--" + key.replace("_", "-"))
         argv.extend(value if type(value) is list else [str(value)])
     return argv
+
+
+def _bracket(rows, calls, index):
+    for row in rows:
+        end = (row["end_ms"] - row["origin_ms"]) * 1000
+        row["events"].append(
+            dict(
+                event="feed_end", us=end, body=dict(end_before_us=end, end_after_us=end)
+            )
+        )
+
+
+@pytest.mark.parametrize("trial", ["pj81"], indirect=True)
+@pytest.mark.parametrize("order", ("forward", "reverse"))
+def test_wt307_projects_two_authenticated_clocks(trial, order):
+    src = "pj68" if order == "forward" else "pj68-reverse"
+    config = trial.options(
+        left="base",
+        right="wla2",
+        order=order,
+        before=trial.acquire("base", src, mutate=_bracket),
+        after=trial.acquire("wla2", src, mutate=_bracket),
+    )
+    data = json.loads(lab.build(trial.root, **config))
+    assert data["plan"] == reader.PJ81_PLAN != reader.PJ68_PLAN
+    for entry in (data["before"], data["after"]):
+        assert (entry["binary"], entry["sha256"]) == (reader.PJ81, reader.PJ81_BINARY)
+        (page,) = entry["acquisitions"]
+        clock = page["clock"]
+        assert clock["subscribe"] == clock["has_uncertain"] > 0
+        assert entry["observation"]["uncertified"] == clock["subscribe"]
+        assert entry["counts"]["total"]["bits"]["success"] == 0
+        assert clock["timed"] == clock["before"] + clock["uncertain"] + clock["after"]
+    assert (
+        not data["physical_actions_measured"]
+        and not data["production_authorized_by_report"]
+    )
+
+
+@pytest.mark.parametrize("trial", ["pj81"], indirect=True)
+def test_wt307_tie_withholds_credit_within_the_historical_last_ms(trial):
+    def before(rows, calls, index):
+        _bracket(rows, calls, index)
+        for row in rows:
+            marker = row["events"][-1]
+            edge = marker["us"] + 1
+            marker["body"] = dict(end_before_us=edge, end_after_us=edge)
+
+    result = json.loads(
+        lab.build(
+            trial.root,
+            **trial.options(
+                left="base",
+                right="wla1",
+                before=trial.acquire("base", "pj68", mutate=before),
+                after=trial.acquire("wla1", "pj68", mutate=_bracket),
+            ),
+        )
+    )
+    a, b = result["before"], result["after"]
+    prior = a["counts"]["total"]["bits"]
+    later = b["counts"]["total"]["bits"]
+    assert a["observation"] == dict(uncertified=0, withheld=0, added_risk=0)
+    assert b["observation"]["withheld"] == prior["success"] > 0 == later["success"]
+    assert prior["effect"] == later["effect"] and later["risky"] >= prior["risky"]
+    assert result["discard"]
+
+
+@pytest.mark.parametrize("trial", ["pj81"], indirect=True)
+@pytest.mark.parametrize(
+    "issue", ("old", "missing", "duplicate", "inverted", "plan", "pin", "driver")
+)
+def test_wt307_never_treats_an_unverified_clock_as_historical(
+    trial, issue, monkeypatch
+):
+    def damage(rows, calls, index):
+        _bracket(rows, calls, index)
+        events = rows[-1]["events"]
+        if issue == "missing":
+            events.pop()
+        if issue == "duplicate":
+            events.append(events[-1])
+        if issue == "inverted":
+            events[-1]["body"]["end_before_us"] += 1
+        if issue == "plan":
+            index["plan"] = reader.PJ68_PLAN
+
+    args = trial.options(
+        left="base",
+        right="wla1",
+        before=trial.acquire("base", "pj68", mutate=_bracket),
+        after=trial.acquire("wla1", "pj68", mutate=damage),
+    )
+    if issue == "old":
+        args.update(left="original", before=trial.specs["pj68"])
+    if issue == "pin":
+        monkeypatch.setattr(lab, "PJ81_BINARY", reader.PJ68_BINARY)
+    if issue == "driver":
+        monkeypatch.setattr(reader, "PJ81_PLAN", reader.PJ68_PLAN)
+    with pytest.raises(Invalid):
+        lab.build(trial.root, **args)
+
+
+@pytest.mark.parametrize("trial", ["pj68"], indirect=True)
+@pytest.mark.parametrize("order", ("forward", "reverse"))
+def test_wt190_only_pairs_same_native_and_order(trial, order):
+    label = "" if order == "forward" else "-reverse"
+    args = trial.options(
+        order=order,
+        before=trial.specs["pj68" + label],
+        after=trial.acquire("base", "pj68" + label),
+    )
+    data = json.loads(lab.build(trial.root, **args))
+    assert data["plan"] == reader.PJ68_PLAN != reader.PLAN
+    for entry in (data["before"], data["after"]):
+        assert entry["binary"] == PJ68_GIT and entry["sha256"] == PJ68_PIN
+    assert data["before"]["engine"] == "original" and data["after"]["engine"] == "base"
+    assert (
+        not data["physical_actions_measured"]
+        and not data["production_authorized_by_report"]
+    )
+    for other in ("lp134" + label, "pj67" + label, "pj68" if label else "pj68-reverse"):
+        with pytest.raises(Invalid, match="^wt136_original$"):
+            lab.build(trial.root, **dict(args, before=trial.specs[other]))
+    other = trial.acquire("base", "pj68" if label else "pj68-reverse")
+    with pytest.raises(Invalid, match="^wt136_origin$"):
+        lab.build(trial.root, **dict(args, after=other))
+
+
+@pytest.mark.parametrize("trial", ["pj68"], indirect=True)
+def test_wt190_rechecks_producer_and_pair_protocol_separately(trial, monkeypatch):
+    config = trial.options(
+        left="base", right="wla1", before=trial.acquire(), after=trial.acquire("wla1")
+    )
+    data = json.loads(lab.build(trial.root, **config))
+    assert data["before"]["engine"] == "base" and data["after"]["engine"] == "wla1"
+
+    def mismatched(rows, calls, index):
+        index["journey"]["binary"].update(git=demo.QUIET_GIT, sha256=demo.QUIET_PIN)
+        index["preflight"] = sha(
+            encode({k: v for k, v in index.items() if k not in ("native", "preflight")})
+        )
+
+    for side, engine in (("before", "base"), ("after", "wla1")):
+        swapped = trial.acquire(engine, mutate=mismatched)
+        with pytest.raises(Invalid, match="^wt136_origin$"):
+            lab.build(trial.root, **{**config, side: swapped})
+    with monkeypatch.context() as patch:
+        patch.setattr(lab, "PJ68_BINARY", reader.BINARY)
+        with pytest.raises(Invalid, match="^wt190_source$"):
+            lab.build(trial.root, **config)
+    with monkeypatch.context() as patch:
+        patch.setitem(lab.pj.CANDIDATES, PJ68_GIT, "e" * 64)
+        with pytest.raises(Invalid, match="^wt190_source$"):
+            lab.build(trial.root, **config)
+    with monkeypatch.context() as patch:
+        patch.setattr(lab, "PJ68_PLAN", reader.PLAN)
+        with pytest.raises(Invalid, match="^wt190_source$"):
+            lab.build(trial.root, **config)
+    with monkeypatch.context() as patch:
+        patch.setattr(reader, "PJ68_PLAN", reader.PLAN)
+        with pytest.raises(Invalid, match="^wt190_plan$"):
+            lab.build(trial.root, **config)
+    with monkeypatch.context() as patch:
+        patch.setattr(reader.src, "git", lambda *a: demo.REFERENCES["pj67"][0])
+        with pytest.raises(Invalid, match="^wt190_checkout$"):
+            lab.build(trial.root, **config)
+    with monkeypatch.context() as patch:
+        patch.delitem(lab.pj.CANDIDATES, PJ68_GIT)
+        with pytest.raises(Invalid, match="^wt190_source$"):
+            lab.build(trial.root, **config)
 
 
 @pytest.mark.parametrize(

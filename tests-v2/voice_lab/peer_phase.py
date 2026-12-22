@@ -213,7 +213,11 @@ HF287_INVENTORY = "ef5c322dadfc99a6e981f1e264ec96cb35f63d1a2081fd485125f7e0a857d
 AM1_BASE = "b3b2881d450ac7a1aa0336a727f3cb7252681796ac8ec94e327c3ceb6942bad7"
 AM1_RUNTIME = "c6c5f2a2157f89bf9ce91cd20a1480f6433d3c7214b17aadf5f6a658bd086a38"
 AM1_INVENTORY = "b696dbaeb15904140030e31cc0408f3d00ef823c2084999f6c19179732d8ee6b"
-RETIREMENT_RUNTIMES = (LP180_RUNTIME, AM1_RUNTIME)
+# 49891340. Bind the lab clock, arbiter experiment and soft-pair tests
+# together. HF6 does not execute these optional paths.
+HF466_RUNTIME = "4f5d97a4d925724cad6953eb633a404c11da6d47aa4653f5daf54fef7eea83fb"
+HF466_INVENTORY = "fe335160d5ba9588ed071ef70aa829908c312574dfb5c9db8bebbc1d9d08ed4b"
+RETIREMENT_RUNTIMES = (LP180_RUNTIME, AM1_RUNTIME, HF466_RUNTIME)
 JOINT_RUNTIMES = (HF168_RUNTIME, *RETIREMENT_RUNTIMES)
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
@@ -226,6 +230,7 @@ AFTER_HF65 = {
     HF168_RUNTIME: (HF168_INVENTORY,),
     LP180_RUNTIME: (LP180_INVENTORY, LP203_INVENTORY, HF287_INVENTORY),
     AM1_RUNTIME: (AM1_INVENTORY,),
+    HF466_RUNTIME: (HF466_INVENTORY,),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -358,6 +363,15 @@ def _bind_quiet(base, baseline):
         baseline[path.relative_to(exp.ROOT).as_posix()] = _raw_pin(path)
 
 
+def _check_test_ancestor(folder):
+    # Older inventories can omit these branches. A regular file here would
+    # make every child look absent, even when its parent is malformed.
+    require(
+        not folder.is_symlink() and (folder.is_dir() or not folder.exists()),
+        "hf6_raw",
+    )
+
+
 def _bind_joint(base, baseline):
     # Bind three arbiter test parents and the two branches below them.
     # Other siblings under arbiter/tests are outside this inventory.
@@ -367,7 +381,7 @@ def _bind_joint(base, baseline):
     continuity = base / "runtime/primary_continuity"
     # An old runtime cannot mask an orphan branch, including a dangling link.
     for folder in (tests.parent, tests, closing, trigger):
-        require(not folder.is_symlink(), "hf6_raw")
+        _check_test_ancestor(folder)
     if baseline.get("crates/nexa-audiod/src/runtime.rs") not in JOINT_RUNTIMES:
         for path in (continuity, closing / "ar163.rs", trigger / "origin.rs", origin):
             require(not path.is_symlink() and not path.exists(), "hf6_raw")
@@ -423,6 +437,57 @@ def _bind_ambient(base, baseline, enabled):
         baseline[path.relative_to(exp.ROOT).as_posix()] = _raw_pin(path)
 
 
+def _bind_lab(base, baseline, signature):
+    # The runtime and arbiter ancestors were checked by _source and _bind_joint.
+    clock = base / "runtime/lab_clock.rs"
+    arbiter = base / "arbiter/tests/ar426.rs"
+    tests = base / "paired/incomplete/coverage/tests"
+    module, folder = tests / "soft_pairs.rs", tests / "soft_pairs"
+    _check_test_ancestor(tests)
+    require(not module.is_symlink() and not folder.is_symlink(), "hf6_raw")
+    enabled = baseline.get("crates/nexa-audiod/src/runtime.rs") == HF466_RUNTIME
+    children = [folder / "mixed.rs", folder / "timing.rs"]
+    if enabled:
+        children.append(folder / "attack.rs")
+    else:
+        require(
+            all(not p.is_symlink() and not p.exists() for p in (clock, arbiter)),
+            "hf6_raw",
+        )
+        # Older scoped copies omit the entire test branch. If present in
+        # a checkout, it must match the corresponding historical revision.
+        if not module.exists() and not folder.exists():
+            return
+        require(signature not in BASES, "hf6_raw")
+        previous = {
+            SOFT_BASE: "fb1f74ec53d77597fc7237a0829c0eb01084876ffca88415f68394a4bd4a2f71",
+            SOFT_VOICE_BASE: "0c4fbc6de8280cfba0aa0b2f9cf8f2cc3541b7b87f4a75f374ba4939c49d36f2",
+            RAW_BASE: "70a747c3669d7757ac743cc32981ffb83ec3a890bacf95ef9673751781122ebb",
+        }
+        if signature in previous:
+            require(
+                not folder.exists() and _raw_pin(module) == previous[signature],
+                "hf6_raw",
+            )
+            return
+    require(folder.is_dir() and set(folder.iterdir()) == set(children), "hf6_raw")
+    pins = {
+        path.relative_to(exp.ROOT).as_posix(): _raw_pin(path)
+        for path in (module, *children)
+    }
+    if enabled:
+        for path in (clock, arbiter):
+            pins[path.relative_to(exp.ROOT).as_posix()] = _raw_pin(path)
+        baseline.update(pins)
+    else:
+        # 7a7a93a8 through AM1. Preserve the historical report keys.
+        require(
+            sha(encode(pins))
+            == "36d7f198bea9b6bc4e89f1d2584312cf7cd04a77e900900337b181d137a40a9b",
+            "hf6_raw",
+        )
+
+
 def _bind_capped(base, baseline, after_cut, *, hf65):
     require(not (base / "signal_watchdog").is_symlink(), "hf6_raw")
     paths = [base / name for name in TURN_INPUTS]
@@ -463,7 +528,6 @@ def _source():
         base.parent.parent,
         base.parent,
         base,
-        base / "runtime",
         base / "paired",
         base / "paired/incomplete",
         base / "paired/incomplete/coverage",
@@ -473,6 +537,7 @@ def _source():
         proto / "proto/nexa/v1",
     ):
         require(not folder.is_symlink(), "hf6_raw")
+    _check_test_ancestor(base / "runtime")
     source = hf._source()
     require(
         exp.digest(exp.LAB / "PEER_PHASE.md") == PROTOCOL and ev.TAIL == 256,
@@ -533,6 +598,7 @@ def _source():
     _bind_quiet(base, baseline)
     _bind_joint(base, baseline)
     _bind_ambient(base, baseline, signature == AM1_BASE)
+    _bind_lab(base, baseline, signature)
     if signature == CAPPED_BASE or hf65:
         revision = baseline["crates/nexa-audiod/src/runtime.rs"]
         _bind_capped(

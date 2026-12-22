@@ -24,6 +24,9 @@ mod rank;
 #[path = "measured/tempo.rs"]
 mod tempo;
 
+#[path = "measured/alternate.rs"]
+pub(super) mod alternate;
+
 #[path = "measured/witness.rs"]
 pub(super) mod witness;
 

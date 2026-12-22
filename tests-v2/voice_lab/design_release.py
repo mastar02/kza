@@ -1,4 +1,4 @@
-"""Compare VD54-R .52 to a pinned synthetic target, including .65 through .67.
+"""Compare VD54-R .52 to a pinned synthetic target.
 
 Supply twenty authenticated index digests in af, bf, br, ar order, with
 start, other, stop, control_a and control_b in each arm. The two acquisitions
@@ -39,6 +39,34 @@ TARGETS = {
         git="e621f686a1ba7efd2f876273fa87f845d45a4835",
         sha256="95f11c5a5231aa78f5003fe350aa2be4b48df0c93e91ad87e3e9c35122086a6c",
     ),
+    "68": dict(
+        git="8733d94b10ed843a4ac43f19be375b5f7f79bd44",
+        sha256="afe6b9f2a79340251f8d2da9dbdeb855d4c2c825630d6aa4479c844218ba526d",
+    ),
+    "73": dict(
+        git="5da8a1b5139d91937e4d435c592c60d366fdb571",
+        sha256="4a5d9ea155a3c9017df9c9b96ec168bda9667dc9c844e54ece07527dcfd258b7",
+    ),
+    "75": dict(
+        git="5c2f16c732f93ed156f76dbb2cb02e5cfd03e6c8",
+        sha256="06aabbd0616a067154f5f4ca8ab978f20852bd75ebeff671df1e00153af3be13",
+    ),
+    "77": dict(
+        git="178b4039359595b73c42275abc68bb6630c25291",
+        sha256="e8cdc6ac1298570e8895fb75615602ee079e77ef5f6c9bdac3ef92d9a8081794",
+    ),
+    "78": dict(
+        git="15ac51117d34eb5ba141ed41ae85bf9b7e41bc44",
+        sha256="400da54fd29d7467e5906724685751e020b90307011f8a840e5a6b55fb9935fa",
+    ),
+    "79": dict(
+        git="1b0e07506c9d84dde8110321d0f978be4bfc3ea6",
+        sha256="be38d4aab416f9218665777856412f6b41577a02643aeb986744e678b167a944",
+    ),
+    "81": dict(
+        git="6f5b40bb0336b8fb02f9acfe421ee48e657244c2",
+        sha256="d4c7aa06c14f9e0f7398fec229053bfee294ad35a58844c22d0eaaa73ec51af9",
+    ),
     "134": dict(
         git="609683445f465518d669a9d0d10b3ac6b3207590",
         sha256="b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd",
@@ -55,6 +83,13 @@ _ORACLES = {
     "65": "PJ87",
     "66": "PJ87",
     "67": "PJ87",
+    "68": "PJ87",
+    "73": "PJ87",
+    "75": "PJ87",
+    "77": "PJ87",
+    "78": "PJ87",
+    "79": "PJ87",
+    "81": "PJ87",
     "134": "PJ87",
     "138": "PJ87",
 }

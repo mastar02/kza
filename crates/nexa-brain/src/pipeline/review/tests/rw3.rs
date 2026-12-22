@@ -1,6 +1,9 @@
 //! RW3. Exercise the actual private review consumer on Tokio's paused clock.
 mod metrics;
 mod overlap;
+mod rv440;
+pub(in crate::pipeline::review) mod rv442;
+pub(in crate::pipeline::review) mod rv443;
 mod rw14;
 mod rw15;
 mod rw16;
@@ -185,7 +188,8 @@ impl MlClient for Lane {
         };
         if busy {
             guard.outcome = "busy";
-            return Err(Status::resource_exhausted("synthetic CPU occupied"));
+            // Same refusal as ReviewWhisper._operation before model access.
+            return Err(Status::resource_exhausted("review busy"));
         }
         if stage == CPU {
             overlap::cpu_wait(start, due).await;
