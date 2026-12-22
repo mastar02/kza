@@ -37,12 +37,15 @@ def _metrics(i):
     )
 
 
-def _public(i, *, rooms=_ROOMS, edit=None):
-    v = _metrics(i)
-    wake = b"".join(
+def _wake(v):
+    return b"".join(
         _field(watch.WAKE.index(k) + 1, n) for k, n in v.items() if k in watch.WAKE
     )
-    common = {6: v["frames"], 10: v["age_ms"], 16: wake}
+
+
+def _public(i, *, rooms=_ROOMS, edit=None):
+    v = _metrics(i)
+    common = {6: v["frames"], 10: v["age_ms"], 16: _wake(v)}
     return b"".join(
         _mic(i, room, common | (edit if edit and room == "hall" else {}))
         for room in rooms
@@ -72,6 +75,7 @@ class Channel:
     def __init__(self):
         self.ns = self.checked = 0
         self.calls = []
+        self.contract_errors = []
         self.extra = {}
         self.responses = {}
         self.deny = {}
@@ -83,9 +87,11 @@ class Channel:
 
     def wait(self, seconds):
         self.ns += round(seconds * 1e9) + self.skew
+        self.skew = 0
 
     def unary_unary(self, path):
-        assert self.checked
+        if not self.checked:
+            self.contract_errors.append("grant")
 
         def fetch(body, *, timeout, wait_for_ready, metadata=None):
             index = len(self.calls)
@@ -93,13 +99,16 @@ class Channel:
             pair = ("hf12", "pc2") if i % 2 else ("pc2", "hf12")
             mode = ("health", "public", *pair)[step]
             method = "GetHealth" if step == 0 else "GetMicrophones"
-            assert path == "/nexa.v1.AudioService/" + method
-            assert body == b"" and wait_for_ready is False
-            assert timeout == (1 if step < 2 else 2)
-            assert metadata == (
-                None if step < 2 else (("x-nexa-probe-coverage", mode),)
-            )
-            assert self.checked == index + 2
+            if not (
+                path == "/nexa.v1.AudioService/" + method
+                and body == b""
+                and wait_for_ready is False
+                and timeout == (1 if step < 2 else 2)
+                and metadata
+                == (None if step < 2 else (("x-nexa-probe-coverage", mode),))
+                and self.checked == index + 2
+            ):
+                self.contract_errors.append(index)
             self.calls.append((self.ns, mode))
             self.ns += self.extra.get(index, 0)
             if index in self.responses:
@@ -116,9 +125,13 @@ class Channel:
         return fetch
 
     def run(self, n=33):
-        return lab.observe(
-            watch, self, n, self.allow, now=lambda: self.ns / 1e9, wait=self.wait
-        )
+        try:
+            return lab.observe(
+                watch, self, n, self.allow, now=lambda: self.ns / 1e9, wait=self.wait
+            )
+        finally:
+            # Assertions inside a double would be sanitized by the observer.
+            assert not self.contract_errors
 
 
 @pytest.mark.parametrize("n", [33, 1800])
@@ -176,6 +189,15 @@ def test_no_early_read_or_catchup_burst(skew):
     with pytest.raises(ValueError, match=_ERROR):
         wire.run()
     assert len(wire.calls) == 4
+
+
+def test_one_late_wakeup_moves_every_subsequent_poll():
+    wire = Channel()
+    wire.skew = 400_000_000
+    wire.run()
+    assert [t for t, _ in wire.calls[::4]] == [0] + [
+        i * 1_001_000_000 + 400_000_000 for i in range(1, 33)
+    ]
 
 
 @pytest.mark.parametrize("t", [-1, True, float("nan"), float("inf")])
@@ -244,32 +266,59 @@ def test_bad_private_wire_is_not_a_room_gap(mode, fault):
         raw = _private(0, mode, _ROOMS[:-1])
     else:
         raw = _public(0)
-    wire.responses[2 if mode == "pc2" else 3] = raw
+    index = 2 if mode == "pc2" else 3
+    wire.responses[index] = raw
     with pytest.raises(ValueError, match=_ERROR):
         wire.run()
+    assert len(wire.calls) == index + 1 and wire.calls[-1][1] == mode
+    assert wire.checked == index + 2
 
 
 @pytest.mark.parametrize(
-    "raw, edit",
+    "mode, nested, key, value",
     [
-        (False, {"measured_frames": True}),
-        (False, {"measured_frames": 749}),
-        (True, {"measured_frames": 750, "unexpected": 0}),
-        (True, {"raw_live_zero": False}),
+        ("pc2", False, "measured_frames", True),
+        ("pc2", False, "measured_frames", 749),
+        ("pc2", False, "primary_frames", False),
+        ("pc2", False, "both_frames", -1),
+        ("pc2", False, "censored_both", 1 << 64),
+        ("pc2", False, "probe_frames", None),
+        ("pc2", False, "unexpected", 0),
+        ("pc2", False, "starts", None),
+        ("pc2", False, "starts", []),
+        ("pc2", True, "observed", None),
+        ("pc2", True, "no_speech", 0.0),
+        ("pc2", True, "incomplete", False),
+        ("pc2", True, "quiet_observed", -1),
+        ("pc2", True, "quiet_completed", 1 << 64),
+        ("pc2", True, "unexpected", 0),
+        ("hf12", False, "unexpected", 0),
+        ("hf12", False, "raw_live_zero", False),
     ],
 )
-def test_projection_corruption_after_decode(monkeypatch, raw, edit):
+def test_projection_corruption_after_decode(monkeypatch, mode, nested, key, value):
+    wire = Channel()
     original = watch.coverage_snapshot
+    edits = []
 
     def corrupt(*a, **kw):
         rows = original(*a, **kw)
-        if bool(kw.get("raw_pairs")) == raw:
-            rows["escritorio"].update(edit)
+        if kw.get("starts" if mode == "pc2" else "raw_pairs"):
+            block = rows["escritorio"]
+            target = block["starts"] if nested else block
+            if value is None:
+                del target[key]
+            else:
+                target[key] = value
+            edits.append(len(wire.calls))
         return rows
 
     monkeypatch.setattr(watch, "coverage_snapshot", corrupt)
     with pytest.raises(ValueError, match=_ERROR):
-        Channel().run()
+        wire.run()
+    count = 3 if mode == "pc2" else 4
+    assert edits == [count] and len(wire.calls) == count
+    assert wire.calls[-1][1] == mode and wire.checked == count + 1
 
 
 @pytest.mark.parametrize(
@@ -319,12 +368,42 @@ def test_revoke_during_reduction_drops_every_room(monkeypatch):
     assert reduced == [33] * 4 and wire.checked == 134
 
 
-def test_healthy_capture_cannot_hide_public_counter_regression():
+@pytest.mark.parametrize(
+    "key", ["frames", "selected", "published", "recovered", "playback_frames"]
+)
+def test_healthy_capture_cannot_hide_public_counter_regression(key):
     wire = Channel()
-    wire.responses[129] = _public(32, edit={16: b""})
+    if key == "frames":
+        # Capture alone tolerates a plateau for strictly less than one second.
+        wire.responses[128] = _health(32, up=100_000 + 1001 * 31 + 999)
+        edit = {6: _metrics(31)["frames"]}
+    else:
+        edit = {16: _wake(_metrics(32) | {key: _metrics(31)[key] - 1})}
+    wire.responses[129] = _public(32, edit=edit)
     with pytest.raises(ValueError, match=_ERROR):
         wire.run()
-    assert len(wire.calls) == 132
+    assert len(wire.calls) == 130 and wire.calls[-1][1] == "public"
+    assert wire.checked == 131
+
+
+@pytest.mark.parametrize("key", list(_metrics(0)))
+@pytest.mark.parametrize("bad", [False, -1, 1 << 64, 0.0])
+def test_invalid_public_counter_fails_before_any_private_read(monkeypatch, key, bad):
+    wire = Channel()
+    original = watch.room_metrics_from_fields
+    edits = []
+
+    def corrupt(mic):
+        room, row = original(mic)
+        if room == "hall":
+            row[key] = bad
+            edits.append(len(wire.calls))
+        return room, row
+
+    monkeypatch.setattr(watch, "room_metrics_from_fields", corrupt)
+    with pytest.raises(ValueError, match=_ERROR):
+        wire.run()
+    assert edits and len(wire.calls) == 2 and wire.checked == 3
 
 
 def test_reused_health_dict_cannot_hide_a_change(monkeypatch):

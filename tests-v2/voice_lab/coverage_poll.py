@@ -14,7 +14,8 @@ import xvf_monitor as monitor
 import xvf_right_trial as trial
 
 _ROOMS = ("escritorio", "living", "cocina", "hall")
-_FIELDS = ("frames", "selected", "published", "recovered", "playback_frames", "age_ms")
+_TOTALS = ("selected", "published", "recovered", "playback_frames")
+_FIELDS = ("frames", *_TOTALS, "age_ms")
 _INTERVAL = 1_001_000_000
 _LIMIT = 650_000_000
 
@@ -22,6 +23,10 @@ _LIMIT = 650_000_000
 def _need(ok):
     if not ok:
         raise ValueError
+
+
+def _counter(n):
+    return type(n) is int and 0 <= n < 1 << 64
 
 
 def _health(watch, payload, previous):
@@ -35,14 +40,14 @@ def _health(watch, payload, previous):
         and 0 < up < 1 << 64
         and type(counts) is dict
         and counts.keys() == set(trial._HEALTH)
-        and all(type(n) is int and 0 <= n < 1 << 64 for n in counts.values())
+        and all(_counter(n) for n in counts.values())
     )
     if previous is not None:
         _need(up > previous[0] and counts == previous[1])
     return up, counts.copy()
 
 
-def _public(watch, payload):
+def _public(watch, payload, previous):
     rows, seen = {}, set()
     for tag, raw in watch.fields(payload, watch._PC2_SNAPSHOT):
         if tag != 3:
@@ -53,7 +58,21 @@ def _public(watch, payload):
         _need(18 not in mic)
         name, data = watch.room_metrics_from_fields(mic)
         _need(name in _ROOMS and name not in rows)
-        rows[name] = {k: data[k] for k in _FIELDS}
+        values = {k: data[k] for k in _FIELDS}
+        _need(
+            all(_counter(n) for n in values.values())
+            and values["age_ms"] < 2000
+            and values["frames"] > 0
+        )
+        # Capture tolerates brief plateaus. This study requires progress
+        # before requesting either private view, even on the final poll.
+        if previous is not None:
+            old = previous[name]
+            _need(
+                values["frames"] > old["frames"]
+                and all(values[k] >= old[k] for k in _TOTALS)
+            )
+        rows[name] = values
     _need(rows.keys() == trial._ROOMS)
     return rows
 
@@ -68,6 +87,20 @@ def _positions(watch, audio, mode):
             _need(type(block) is dict)
             if mode == "raw_pairs":
                 monitor.check(watch, block, True)
+            else:
+                # The wire decoder checks the count relationships. Require
+                # exactly PC2 (PC1 counters plus its eight start counts).
+                _need(
+                    block.keys() == {*watch._COVERAGE, "starts"}
+                    and all(type(k) is str for k in block)
+                    and all(_counter(block[k]) for k in watch._COVERAGE)
+                )
+                starts = block["starts"]
+                _need(
+                    type(starts) is dict
+                    and starts.keys() == set(watch._STARTS)
+                    and all(type(k) is str and _counter(v) for k, v in starts.items())
+                )
             n = block["measured_frames"]
             _need(type(n) is int and 0 < n < 1 << 64 and n % monitor.FRAMES == 0)
             positions[name] = n
@@ -79,7 +112,7 @@ def _sample(watch, audio, n, allow, now, wait):
     health = audio.unary_unary("/nexa.v1.AudioService/GetHealth")
     microphones = audio.unary_unary("/nexa.v1.AudioService/GetMicrophones")
     series = {room: [] for room in _ROOMS}
-    previous = capture = None
+    previous = capture = public = None
     last = 0
 
     def stamp():
@@ -113,7 +146,7 @@ def _sample(watch, audio, n, allow, now, wait):
         before_read()
         payload = microphones(b"", timeout=1, wait_for_ready=False)
         capture = trial._capture(watch, payload, capture, previous[0])
-        public = _public(watch, payload)
+        public = _public(watch, payload, public)
         del payload
         positions = {}
         for mode in modes:
