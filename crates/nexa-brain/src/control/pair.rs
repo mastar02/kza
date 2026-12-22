@@ -19,6 +19,7 @@ use tonic::{Streaming, transport::server::UdsConnectInfo};
 pub(super) struct Ingress {
     brain: Arc<Brain>,
     audio: PathBuf,
+    checking: Semaphore,
     greeting: Semaphore,
     capacity: Arc<Semaphore>,
 }
@@ -27,6 +28,9 @@ pub(super) fn server(brain: Arc<Brain>, audio: PathBuf) -> ReviewIngressServer<I
     ReviewIngressServer::new(Ingress {
         brain,
         audio,
+        // Bound listener connects independently of authenticated seats.
+        // A second check can overlap a departing peer, with no queue.
+        checking: Semaphore::new(2),
         // One negotiation at a time. Reserve room for a single stalled
         // predecessor, never an unbounded sequence of revoked exchanges.
         greeting: Semaphore::new(1),
@@ -77,13 +81,22 @@ impl ReviewIngress for Ingress {
     ) -> Result<Response<Self::ExchangeStream>, Status> {
         let pid = peer_pid(&request)?;
         let brain = Arc::clone(&self.brain);
-        // Bind to the window before the first yield. Authenticate the
-        // listener before returning a readiness error or taking any seat.
-        let pending = brain.review.begin_pair();
-        check_peer(pid, &self.audio).await?;
         if !brain.config.core.memory.ambient_enabled {
             return Err(unavailable());
         }
+        let stop = brain.shutdown_token();
+        let pending = {
+            let _checking = self.checking.try_acquire().map_err(|_| unavailable())?;
+            // Bind before the first yield. Never occupy a greeting or
+            // exchange seat until the listener also authenticates.
+            let pending = brain.review.begin_pair();
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Err(unavailable()),
+                verified = check_peer(pid, &self.audio) => verified?,
+            }
+            pending
+        };
         // A competing handshake could have finished during check_peer.
         // Recheck under the greeting guard, before waiting on this client.
         let _greeting = self.greeting.try_acquire().map_err(|_| unavailable())?;
@@ -92,7 +105,6 @@ impl ReviewIngress for Ingress {
             .try_acquire_owned()
             .map_err(|_| unavailable())?;
         let mut input = request.into_inner();
-        let stop = brain.shutdown_token();
         let (epoch, cap_levels, ambient) = tokio::select! {
             biased;
             _ = stop.cancelled() => return Err(unavailable()),
@@ -174,11 +186,28 @@ impl ReviewIngress for Ingress {
     }
 }
 
+// Drive the same tonic service manually in lifecycle tests. This lets a
+// test hold a specific RPC between polls without suspending the runtime.
+#[cfg(test)]
+impl super::BoundControl {
+    pub(crate) fn synthetic_pair_server(
+        brain: Arc<Brain>,
+        audio: PathBuf,
+    ) -> ReviewIngressServer<impl ReviewIngress> {
+        server(brain, audio)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::UnixListener;
     use tonic::transport::server::Connected;
+
+    fn refused(status: Status) {
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), "private channel unavailable");
+    }
 
     #[tokio::test]
     async fn paired_peer_must_own_the_listening_audio_socket()
@@ -186,17 +215,22 @@ mod tests {
         let dir = tempfile::tempdir_in("/tmp")?;
         let socket = dir.path().join("audio.sock");
         let mut request = Request::new(());
-        assert!(peer_pid(&request).is_err());
+        refused(peer_pid(&request).unwrap_err());
         let (client, _server) = UnixStream::pair()?;
         request.extensions_mut().insert(client.connect_info());
         let pid = peer_pid(&request)?;
         assert_eq!(pid, i32::try_from(std::process::id())?);
-        assert!(check_peer(pid, &socket).await.is_err());
+        refused(check_peer(pid, &socket).await.unwrap_err());
         let listener = UnixListener::bind(&socket)?;
+        // No accept or read on the server is needed to check credentials.
         check_peer(pid, &socket).await?;
-        assert!(check_peer(pid.saturating_add(1), &socket).await.is_err());
+        refused(
+            check_peer(pid.saturating_add(1), &socket)
+                .await
+                .unwrap_err(),
+        );
         drop(listener);
-        assert!(check_peer(pid, &socket).await.is_err());
+        refused(check_peer(pid, &socket).await.unwrap_err());
         Ok(())
     }
 }
