@@ -15,6 +15,7 @@ use nexa_proto::v1::{self, CommandTailState as Tail};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_stream::wrappers::ReceiverStream;
 
+mod ft218;
 mod polite;
 mod quoted;
 mod recipient;
@@ -188,6 +189,17 @@ async fn fresh_brain(
     private: bool,
     u: &AudioUtterance,
 ) -> Result<Arc<Brain>, BrainError> {
+    fresh_brain_with(dir, script, context, private, u, |_| {}).await
+}
+
+async fn fresh_brain_with(
+    dir: &tempfile::TempDir,
+    script: Arc<Script>,
+    context: Context,
+    private: bool,
+    u: &AudioUtterance,
+    configure: impl FnOnce(&mut LoadedBundle),
+) -> Result<Arc<Brain>, BrainError> {
     let mut core = NexaConfig::from_toml_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../config/nexa/nexa.toml"
@@ -221,6 +233,7 @@ async fn fresh_brain(
             .entities
             .insert(ENTITY.into(), vec![operation.into()]);
     }
+    configure(&mut config);
     let brain = Brain::open(
         config,
         Dependencies {
