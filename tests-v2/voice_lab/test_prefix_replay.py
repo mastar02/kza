@@ -12,6 +12,18 @@ import prefix_replay as lab
 from test_causal_reads import measure
 from test_prefix_words import _bank, CONTROL, OFF
 
+# review.py as used by the FT92-W CPU producer at 2ff6e194.
+REVIEW = lab.whisper.rw.WORKER / "nexa_ml" / "review.py"
+FT92_REVIEW = "51af4991bb5d2af2044ab294e8d556ce4ee152758c9ca8b29409e4795c14b19c"
+
+
+def test_current_worker_cannot_replay_the_historical_cpu_run(monkeypatch):
+    monkeypatch.setattr(lab.exp, "source", lambda: dict(git="d" * 40))
+    assert lab.exp.digest(REVIEW) != FT92_REVIEW
+    assert lab._sources(False)["git"] == "d" * 40
+    with pytest.raises(Invalid, match="^ft93r_source$"):
+        lab._sources(True)
+
 
 def _observed(name, pcm, difference):
     data = measure(pcm)
@@ -42,6 +54,16 @@ def build(tmp_path, monkeypatch):
     root = tmp_path.resolve()
     root.chmod(0o700)
     monkeypatch.setattr(lab.exp, "source", lambda: dict(git="d" * 40))
+    # Simulate just the worker in these historical FT92-W inventories.
+    # Keep all other source checks and the full FT93-R producer pins.
+    current = lab.whisper._source
+
+    def historical_cpu():
+        source = current()
+        source["worker"]["review"] = FT92_REVIEW
+        return source
+
+    monkeypatch.setattr(lab.whisper, "_source", historical_cpu)
     engines = {k: dict(test=k) for k in lab.consensus.NAMES}
     monkeypatch.setattr(
         lab.base, "CONTEXT", {k: sha(encode(v)) for k, v in engines.items()}
@@ -227,6 +249,7 @@ def test_reader_list_and_options_are_closed(build, capsys):
     [
         ("git", "ft93r_identity"),
         ("module", "ft93r_identity"),
+        ("worker", "ft93r_identity"),
         ("geometry", "ft93r_identity"),
         ("bank", "ft93r_identity"),
         ("name", "ft93r_identity"),
@@ -245,7 +268,7 @@ def test_reader_list_and_options_are_closed(build, capsys):
     ],
 )
 def test_resealed_incompatible_inputs_fail_before_publication(build, change, reason):
-    cpu = change in ("whisper", "backend", "schema")
+    cpu = change in ("whisper", "backend", "schema", "worker")
     name = "review-cpu" if cpu else "q17" if change == "tokens" else "rnnte"
     r = build(extended=cpu)
     folder = r.dirs[name]
@@ -255,6 +278,8 @@ def test_resealed_incompatible_inputs_fail_before_publication(build, change, rea
         doc["source"]["reader"]["git"] = "d" * 40
     elif change == "module":
         doc["source"]["modules"]["prefix_words"] = "0" * 64
+    elif change == "worker":
+        doc["source"]["worker"]["review"] = lab.exp.digest(REVIEW)
     elif change in ("bank", "geometry", "name"):
         doc[change] = {"bank": "ba1", "geometry": "1" * 64, "name": "ctces"}[change]
     elif change == "engine":
