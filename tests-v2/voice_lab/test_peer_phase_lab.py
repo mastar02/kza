@@ -10,7 +10,8 @@ import peer_phase as study
 import test_peer_phase as history
 import test_peer_phase_ambient as ambient
 
-lab_tree = history.scoped_tree
+receipt_tree = ambient.receipt_tree
+lab_tree = ambient.lab_tree
 am1_tree = ambient.scoped_tree
 
 _CHANGED = (*history.BEFORE_HF466, history.SOFT_PARENT, *history.LAB_ADDED)

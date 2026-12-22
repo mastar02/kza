@@ -9,7 +9,21 @@ from hybrid_run import sha
 import peer_phase as study
 import test_peer_phase as history
 
-lab_tree = history.scoped_tree
+receipt_tree = history.scoped_tree
+
+
+@pytest.fixture
+def lab_tree(receipt_tree, tmp_path):
+    expected = receipt_tree.copy()
+    for name in history.BEFORE_AF517:
+        key = history._key(name)
+        path = tmp_path / key
+        previous = history._before_receipt(name, path.read_bytes())
+        path.write_bytes(previous)
+        expected[key] = sha(previous)
+    assert study._source()["hf6"] == expected
+    assert history._full_signature(expected) == history.GIT_INVENTORIES[history.HF466]
+    return expected
 
 
 @pytest.fixture

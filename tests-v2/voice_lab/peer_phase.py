@@ -217,7 +217,12 @@ AM1_INVENTORY = "b696dbaeb15904140030e31cc0408f3d00ef823c2084999f6c19179732d8ee6
 # together. HF6 does not execute these optional paths.
 HF466_RUNTIME = "4f5d97a4d925724cad6953eb633a404c11da6d47aa4653f5daf54fef7eea83fb"
 HF466_INVENTORY = "fe335160d5ba9588ed071ef70aa829908c312574dfb5c9db8bebbc1d9d08ed4b"
-RETIREMENT_RUNTIMES = (LP180_RUNTIME, AM1_RUNTIME, HF466_RUNTIME)
+# b6a65768 adds the rejection receipt. Runtime, tail, service and wire
+# change as one unit. HF6 binds their bytes, without sending a receipt.
+AF517_RUNTIME = "a92f31472704658a3e24c02d4180615088c7289c482ff8f008cd3b562b87c1ee"
+AF517_INVENTORY = "53d6b986dc10b6634cd6714b9e3e76f29bcb5db7cd841ed88f417f5a8a1e77c5"
+LAB_RUNTIMES = (HF466_RUNTIME, AF517_RUNTIME)
+RETIREMENT_RUNTIMES = (LP180_RUNTIME, AM1_RUNTIME, *LAB_RUNTIMES)
 JOINT_RUNTIMES = (HF168_RUNTIME, *RETIREMENT_RUNTIMES)
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
@@ -231,6 +236,7 @@ AFTER_HF65 = {
     LP180_RUNTIME: (LP180_INVENTORY, LP203_INVENTORY, HF287_INVENTORY),
     AM1_RUNTIME: (AM1_INVENTORY,),
     HF466_RUNTIME: (HF466_INVENTORY,),
+    AF517_RUNTIME: (AF517_INVENTORY,),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -445,7 +451,7 @@ def _bind_lab(base, baseline, signature):
     module, folder = tests / "soft_pairs.rs", tests / "soft_pairs"
     _check_test_ancestor(tests)
     require(not module.is_symlink() and not folder.is_symlink(), "hf6_raw")
-    enabled = baseline.get("crates/nexa-audiod/src/runtime.rs") == HF466_RUNTIME
+    enabled = baseline.get("crates/nexa-audiod/src/runtime.rs") in LAB_RUNTIMES
     children = [folder / "mixed.rs", folder / "timing.rs"]
     if enabled:
         children.append(folder / "attack.rs")
