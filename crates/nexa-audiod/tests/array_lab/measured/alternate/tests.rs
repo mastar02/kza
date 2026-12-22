@@ -370,16 +370,21 @@ mod admission_contract {
         let (mut traces, mut original) = (vec![], vec![]);
         run(plan, sources, Vad, wake(), &mut traces, &mut original).await;
         let (mut again, mut enriched) = (vec![], vec![]);
+        let arbiters = std::cell::Cell::new(0);
         run_with(
             plan,
             sources,
-            Vad,
-            wake(),
+            (Vad, wake()),
             &mut again,
             &mut enriched,
             admission::WithReceipt,
+            || {
+                arbiters.set(arbiters.get() + 1);
+                WakeArbiter::default()
+            },
         )
         .await;
+        assert_eq!(arbiters.get(), plan.trials.len());
         assert!(traces == again);
         let mut measured = rows(&enriched);
         let mut receipts = vec![];

@@ -714,14 +714,21 @@ async fn synthetic_array_alternate() {
 #[tokio::test]
 #[ignore = "AR369-N. Synthetic AR226 publications with post-election tail evidence."]
 async fn synthetic_array_admission() {
-    tune_replay(Primary::Admission).await;
+    tune_replay(Primary::Admission(WakeArbiter::default)).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[tokio::test]
+#[ignore = "AR429. Synthetic AR369 admission with live-peak arbitration."]
+async fn synthetic_array_live_admission() {
+    tune_replay(Primary::Admission(WakeArbiter::synthetic_live_peak)).await;
 }
 
 #[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
 enum Primary {
     Alternate,
-    Admission,
-    Reserve,
+    Admission(fn() -> WakeArbiter),
+    Reserve(fn() -> WakeArbiter),
 }
 
 #[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
@@ -737,11 +744,23 @@ async fn tune_replay(mode: Primary) {
 #[tokio::test]
 #[ignore = "AR231-N. Synthetic holdout only. Offline, no alternate publication."]
 async fn synthetic_array_reserve() {
+    reserve_replay(WakeArbiter::default).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[tokio::test]
+#[ignore = "AR429. Synthetic AR231 holdout with live-peak arbitration."]
+async fn synthetic_array_live_reserve() {
+    reserve_replay(WakeArbiter::synthetic_live_peak).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+async fn reserve_replay(new_arbiter: fn() -> WakeArbiter) {
     let plan =
         measured::alternate::reserve::read_plan(File::open(path("NEXA_ARRAY_PLAN")).unwrap());
     let bank = path("NEXA_ARRAY_BANK");
     let pcm: Vec<_> = plan.samples.iter().map(|s| s.load_wave(&bank)).collect();
-    primary_replay(&plan, &pcm, Primary::Reserve).await;
+    primary_replay(&plan, &pcm, Primary::Reserve(new_arbiter)).await;
 }
 
 #[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
@@ -756,17 +775,19 @@ async fn primary_replay(plan: &Plan, pcm: &[Vec<f32>], mode: Primary) {
     let traces = BufWriter::new(File::create_new(path("NEXA_ARRAY_TRACES")).unwrap());
     let results = BufWriter::new(File::create_new(path("NEXA_ARRAY_RESULTS")).unwrap());
     match mode {
-        Primary::Reserve => alternate::reserve::run(plan, pcm, vad, wake, traces, results).await,
+        Primary::Reserve(new_arbiter) => {
+            alternate::reserve::run_with(plan, pcm, vad, wake, traces, results, new_arbiter).await
+        }
         Primary::Alternate => alternate::run(plan, pcm, vad, wake, traces, results).await,
-        Primary::Admission => {
+        Primary::Admission(new_arbiter) => {
             alternate::run_with(
                 plan,
                 pcm,
-                vad,
-                wake,
+                (vad, wake),
                 traces,
                 results,
                 alternate::admission::WithReceipt,
+                new_arbiter,
             )
             .await
         }

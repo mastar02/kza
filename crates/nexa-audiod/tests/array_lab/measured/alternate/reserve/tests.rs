@@ -180,15 +180,33 @@ async fn one_primary_crossing_keeps_its_interval_and_first_score_across_eight_re
     #[cfg(feature = "voice-lab")]
     let _fixture = crate::verified::PIPELINE_FIXTURE.lock().await;
     let (mut traces, mut results) = (vec![], vec![]);
+    let sources = [wave];
     run(
         &plan,
-        &[wave],
+        &sources,
         Engines::default(),
         Engines::default(),
         &mut traces,
         &mut results,
     )
     .await;
+    let (mut again, mut replayed) = (vec![], vec![]);
+    let arbiters = std::cell::Cell::new(0);
+    run_with(
+        &plan,
+        &sources,
+        Engines::default(),
+        Engines::default(),
+        &mut again,
+        &mut replayed,
+        || {
+            arbiters.set(arbiters.get() + 1);
+            WakeArbiter::default()
+        },
+    )
+    .await;
+    assert_eq!(arbiters.get(), 8);
+    assert!(traces == again && results == replayed);
     let traces = rows(&traces);
     let results = rows(&results);
     assert_eq!(traces.len(), 4);
