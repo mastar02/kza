@@ -97,13 +97,97 @@ def test_resealed_changed_panels_never_match_the_original(scored, fault):
         study._check(first, frozen["base"])
 
 
-def test_one_direction_cannot_be_replaced(source, scored):
+def test_malformed_batch_cannot_be_replaced(source, scored):
     cache, _, _ = scored
     corrupt = dict(cache)
     old = corrupt[rig.NAMES[0]]
     corrupt[rig.NAMES[0]] = old.replace(b"\n", b"\n\n", 1)
-    with pytest.raises((Invalid, ValueError)):
+    with pytest.raises(Invalid, match="wt474_lines"):
         study._summarize(source, corrupt)
+
+
+@pytest.mark.parametrize(
+    "fault", ["actions", "time", "empty_latency", "change", "drift"]
+)
+def test_rotating_complete_cells_cannot_erase_a_population(
+    source, scored, monkeypatch, fault
+):
+    original = study.groups.report
+
+    def rotated(*args):
+        result = original(*args)
+        p = result["arms"]["nano"]["groups"]
+        if fault == "actions":
+            p["action"] = deepcopy(p["all"])
+        elif fault == "time":
+            p["non_time"] = deepcopy(p["all"])
+            empty = next(q for q in p["time"].values() if not q["n"])
+            p["time"] = dict.fromkeys(study.PARTS, empty)
+            assert not p["time"]["all"]["n"]
+        elif fault == "empty_latency":
+            a = p["f02"]
+            dest = next(x for x in study.PARTS[1:] if not a[x]["n"])
+            src = next(x for x in study.PARTS[1:] if a[x]["n"])
+            a[src]["orders"]["forward"]["verifier_total_us"] -= 1
+            a[dest]["orders"]["forward"]["verifier_total_us"] = 1
+        elif fault == "drift":
+            # Move an order total and the full total together. Their sum and
+            # all subset denominators remain right, the original does not.
+            a = p["f04"]
+            src = next(x for x in study.PARTS[1:] if a[x]["n"])
+            for part in [src, "all"]:
+                a[part]["orders"]["forward"]["verifier_total_us"] += 1
+        else:
+            for name in ("all", "non_time"):
+                a = p[name]
+                src = next(
+                    x
+                    for x in study.PARTS[1:]
+                    if a[x]["n"] > a[x]["cross"]["effect"]["changed_any"]
+                )
+                for part in [src, "all"]:
+                    a[part]["cross"]["effect"]["changed_any"] += 1
+        return result
+
+    monkeypatch.setattr(study.groups, "report", rotated)
+    reasons = {
+        "drift": "wt463_changed",
+        "change": "wt474_slice",
+        "actions": "wt463_changed",
+        "empty_latency": "wt463_counter",
+        "time": "wt474_slice",
+    }
+    with pytest.raises(Invalid, match=reasons[fault]):
+        study._summarize(source, scored[0])
+
+
+def test_parity_cannot_be_resealed_in_a_balanced_partition(scored):
+    _, reports, frozen = scored
+    first = deepcopy(reports["base"])
+    for name in ("all", "non_time"):
+        cells = first["arms"]["nano"]["groups"][name]
+        part = next(
+            k
+            for k in study.PARTS[1:]
+            if cells[k]["n"] > cells[k]["parity"]["different"]
+        )
+        for key in ("all", part):
+            cells[key]["parity"]["different"] += 1
+    with pytest.raises(Invalid, match="wt463_parity"):
+        study._check(first, frozen["base"])
+
+
+def test_substitute_an_entire_valid_opposite_order(source, scored):
+    cache = dict(scored[0])
+    before = next(
+        n for n in rig.NAMES if n.startswith("forward-") and n.endswith("nano.jsonl")
+    )
+    opposite = before.replace("forward-", "reverse-")
+    assert cache[before] != cache[opposite]
+    assert len(cache[before].splitlines()) == len(cache[opposite].splitlines())
+    cache[before] = cache[opposite]
+    with pytest.raises(Invalid):
+        study._summarize(source, cache)
 
 
 def trial(root, monkeypatch, scored, source):
@@ -171,3 +255,18 @@ def test_plan_bound_and_no_single_checkout_mode():
     )
     with pytest.raises(Invalid, match="wt463_paths"):
         study._driver()
+
+
+def test_cli_requires_two_reopens_before_summary(
+    scored, source, monkeypatch, tmp_path, capsys
+):
+    root = tmp_path.resolve()
+    checks = trial(root, monkeypatch, scored, source)
+    assert study.main([str(root)]) == 0
+    assert checks == [study.PIN] * 2
+    outer = capsys.readouterr()
+    assert not outer.err
+    report = study.stage.record(outer.out.strip().encode(), "wt474_output")
+    assert report["comparisons"] == scored[1]
+    assert report["original_index"] == study.PIN
+    assert report["evidence_for_release"] is False
