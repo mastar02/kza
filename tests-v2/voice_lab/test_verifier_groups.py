@@ -16,7 +16,22 @@ matrix, campaign, data = rig.matrix, rig.campaign, rig.data
 source, archive = batches.source, batches.archive
 
 
+# Constrain keys too. Neither a raw reading nor a case id can hide in a label.
+_NAMES = {
+    *effects.ENGINES,
+    *effects.ORDERS,
+    *effects._BOTH,
+    *effects._ANY,
+    *effects._DRIFT,
+    *"""n arms groups veto parity different all action time non_time f02 f04
+    agree disagree other vs_parakeet gained lost cross both neither changed_any
+    orders verifier_total_us verifier_max_us lost_success insufficient_gain
+    no_f02_gain parakeet_blocked""".split(),
+}
+
+
 def _counts(table):
+    assert table.keys() <= _NAMES
     for item in table.values():
         if type(item) is dict:
             _counts(item)
@@ -65,20 +80,18 @@ def test_preserves_wt453_and_partitions_every_engine_by_control(data):
     disagreement = result["arms"]["nano"]["groups"]["all"]["disagree"]
     assert disagreement["vs_parakeet"]["success"] == {"gained": 3, "lost": 0}
     assert disagreement["words_agree"] == 3
-    raw = encode(result)
-    for key, case in data[0].items():
-        assert key.encode() not in raw and encode(case["text"]).strip() not in raw
 
 
 def test_control_only_requires_both_consumed_nonempty_word_sequences(data):
-    # A different witness cannot change the comparator's partition.
+    # Mixed word comparisons remain in "other", including a change only
+    # in case and punctuation on the agreeing side.
     rig._replace(
         data,
         rig._key(data),
         engine="parakeet",
         deny=True,
         orders=("reverse",),
-        shadow=data[0][rig._key(data)]["text"],
+        shadow=data[0][rig._key(data)]["text"].upper() + "!",
     )
     rig._replace(
         data,
@@ -86,9 +99,15 @@ def test_control_only_requires_both_consumed_nonempty_word_sequences(data):
         engine="parakeet",
         deny=True,
         shadow="...",
+        orders=("forward",),
     )
     rig._replace(
-        data, rig._key(data, "f04"), engine="parakeet", fault="unused", deny=True
+        data,
+        rig._key(data, "f04"),
+        engine="parakeet",
+        fault="unused",
+        deny=True,
+        orders=("reverse",),
     )
     k = rig._key(data, "f08")
     rig._replace(
@@ -98,7 +117,16 @@ def test_control_only_requires_both_consumed_nonempty_word_sequences(data):
         orders=("forward",),
         shadow=data[0][k]["text"].upper() + "!",
     )
+    control = report(*data)["arms"]["parakeet"]
+    k = rig._key(data, "f04", "variant")
+    rig._replace(data, k, orders=("forward",), deny=True, shadow="...")
+    rig._replace(
+        data, k, engine="cohere", orders=("reverse",), deny=True, fault="unused"
+    )
     arms = report(*data)["arms"]
+    assert arms["parakeet"] == control
+    assert arms["nano"]["groups"]["f04"]["disagree"]["witness_empty"] == 1
+    assert arms["cohere"]["groups"]["f04"]["disagree"]["asr_lost"] == 1
     for arm in arms.values():
         groups = arm["groups"]
         assert groups["f02"]["other"]["n"] == 2
@@ -165,6 +193,7 @@ def test_unknown_checked_tail_in_one_direction_excludes_success_not_incident(dat
         panel = arm["groups"]["f04"]["agree"]
         assert panel["n"] == panel["unknown_tail_checked"] == panel["unsafe_tail"] == 1
         assert panel["orders"]["reverse"]["quiet"] == panel["success"] == 0
+        assert panel["effect"] == panel["risky"] == 1
         assert arm["veto"]["unsafe_tail"] == 1
 
 
@@ -219,10 +248,87 @@ def test_no_partial_report_after_last_reverse_observation_is_lost(data):
         report(*data)
 
 
-def test_consistent_query_receipts_cannot_be_relabelled_as_actions(data):
-    # FT63 sees matching action booleans on both sides, but the FJ1 goal differs.
-    data[0][rig._key(data, "f08")].update(goal="f02", expected="off")
+@pytest.mark.parametrize(
+    "action,reason", [(False, "wt463_case"), (True, "ft63m_counts")]
+)
+def test_relabelled_query_and_original_receipt(data, action, reason):
+    data[0][rig._key(data, "f08")].update(goal="f02", expected="off", action=action)
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        report(*data)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(goal="f04", expected="room_off", action=True),
+        dict(cohort="variant"),
+        dict(split=None),
+    ],
+)
+def test_labels_must_match_the_original_fj1_position(data, change):
+    data[0][rig._key(data)].update(change)
     with pytest.raises(Invalid, match="^wt463_case$"):
+        report(*data)
+
+
+def test_engine_iteration_cannot_hide_an_asr_loss(data, monkeypatch):
+    cases, bits, arms = data
+    key = rig._key(data)
+    bits["reverse"][key].update(asr_ok=False, exact=False)
+    rig._replace(data, key, orders=("reverse",), deny=True, fault="unused")
+    result = report(*data)
+    assert result["arms"]["nano"]["veto"]["asr_lost"] == 1
+    assert result == report(cases, bits, dict(reversed(arms.items())))
+    # The upstream paired scorer itself needs the control before candidates.
+    monkeypatch.setattr(effects, "ENGINES", ("nano", "parakeet", "cohere"))
+    with pytest.raises(Invalid, match="^wt463_control$"):
+        report(*data)
+
+
+@pytest.mark.parametrize("name", ["all", "actions", "f02", "f04"])
+def test_each_overlapping_panel_must_match_wt453(data, monkeypatch, name):
+    prior = effects.report(*data)
+    prior["arms"]["nano"]["groups"][name]["orders"]["reverse"]["attempted"] += 1
+    monkeypatch.setattr(effects, "report", lambda *_: prior)
+    with pytest.raises(Invalid, match="^wt463_totals$"):
+        report(*data)
+
+
+@pytest.mark.parametrize("goal", ["f08", "f09"])
+def test_denied_unknown_still_counts_even_on_a_query(data, goal):
+    cases, _, arms = data
+    key = rig._key(data, goal)
+    c = cases[key]
+    _, payload, reply = receipts._attempt({key: c}, goal, c["initial"], kind=5)
+    payload["command_tail"] = reply["command_tail"] = "unknown"
+    reply.update(
+        tail_checked=True,
+        admitted=False,
+        path="PATH_TYPE_REJECTED",
+        reason="unverified_multi_rate_wake",
+        playback="silent",
+        reply="",
+        speech_parts=0,
+        tts_events=0,
+    )
+    receipts._seal(c, payload, reply)
+    score = receipts.echo.verify(c, payload, reply)
+    for columns in arms.values():
+        columns["reverse"][key].update(payload=payload, score=score)
+    for arm in report(*data)["arms"].values():
+        g = arm["groups"]["all"]["all"]
+        assert g["unknown_tail_checked"] == 1
+        assert g["orders"]["forward"]["unknown_tail_checked"] == 0
+        assert g["orders"]["reverse"]["unknown_tail_checked"] == 1
+        assert g["orders"]["reverse"]["denied"] == 1 + g["orders"]["forward"]["denied"]
+
+
+def test_relabelled_clock_success_already_fails_in_ft63(data):
+    key = rig._key(data, "f09")
+    data[2]["nano"]["reverse"][key]["score"].update(
+        hit=True, complete=True, correct_reply=True
+    )
+    with pytest.raises(Invalid, match="^ft63m_outcome$"):
         report(*data)
 
 
@@ -234,6 +340,7 @@ def test_all_18_batches_keep_each_primary_separate(source, archive, monkeypatch)
     assert len(copied) == 18 and copied == files and hashes == inputs
     assert tuple(results) == batches.PRIMARY
     for primary, result in results.items():
+        _counts(result)
         assert result["parity"] == originals[primary]["parity"]
         for engine, arm in result["arms"].items():
             previous = originals[primary]["arms"][engine]
@@ -280,3 +387,8 @@ def test_full_size_invented_panel_covers_all_twelve_fj1_goals(matrix):
         assert groups["all"]["agree"]["n"] == 35
         assert groups["time"]["all"]["time_quiet"] == 3
         assert groups["all"]["all"]["success"] == groups["non_time"]["all"]["n"] == 32
+    # F03 and F05 even have the same room_on label and action flag.
+    key = next(k for k, c in cases.items() if c["goal"] == "f03")
+    cases[key] = dict(cases[key], goal="f05")
+    with pytest.raises(Invalid, match="^wt463_case$"):
+        report(cases, baseline, arms)
