@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,7 +24,7 @@ def stamp(ns):
 class Rig:
     def __init__(self, patch):
         self.dev = Board()
-        self.closed = False
+        self.entered = self.closed = False
         self.t = self.cost = self.phase = 0
         self.guards = self.fetches = self.stamps = 0
         self.gaps = set()
@@ -64,6 +65,7 @@ class Rig:
     @contextmanager
     def device(self, rooms, name):
         assert name == ROOM and rooms is None
+        self.entered = True
         try:
             yield self.dev
         finally:
@@ -278,7 +280,8 @@ def test_failed_initial_clock_does_not_enter_trial(monkeypatch):
     rig.time_ns = lambda: 0
     with pytest.raises(ValueError, match="^hf483_invalid$"):
         rig.run()
-    assert rig.fetches == 0 and rig.guards == 0 and not rig.dev.writes
+    assert not rig.entered and not rig.dev.writes
+    assert rig.fetches == rig.guards == 0
 
 
 def test_slow_clock_read_is_included_in_drift_budget(monkeypatch):
@@ -312,8 +315,19 @@ def test_stamp_order_violations_below_relative_drift_budget(second):
         trial._check_stamps([first, second])
 
 
+def test_stamp_order_may_touch_but_never_overlap_the_previous_read():
+    first = (4, 100, 6)
+    trial._check_stamps([first, (6, 100, 7)])
+    with pytest.raises(ValueError, match="^hf483_invalid$"):
+        trial._check_stamps([first, (5, 100, 7)])
+
+
+class DerivedInt(int):
+    pass
+
+
 @pytest.mark.parametrize("index", range(3))
-@pytest.mark.parametrize("value", [True, 1.0])
+@pytest.mark.parametrize("value", [True, 1.0, DerivedInt(1)])
 def test_each_timestamp_requires_a_native_integer(index, value):
     stamp = [1, 1, 1]
     trial._check_stamps([stamp])
@@ -327,7 +341,7 @@ def test_each_timestamp_requires_a_native_integer(index, value):
     [
         ((0, 1, 0), (-1, 1, 0)),
         ((0, 1, 0), (0, 0, 0)),
-        ((1, 2**64 - 1, 1), (1, 2**64, 1)),
+        ((0, 2**64 - 1, 0), (0, 2**64, 0)),
         ((2**64 - 1, 1, 2**64 - 1), (2**64 - 1, 1, 2**64)),
     ],
 )
@@ -347,41 +361,71 @@ def test_common_slew_has_no_external_reference(monkeypatch):
     # both clocks together. Their offset stays fixed across the 240 ticks.
     rig.disturb = drift_together
     last = rig.run()["clock"]["edges"][4]
+    assert rig.closed and rig.dev.route == (7, 3)
     assert rig.t == 240
     assert last["after"] == stamp(240 * S + 120_000_000)
 
 
 def test_poll_spacing_uses_previous_fetch_end_even_inside_a_block():
     def at(ns):
-        return BASE + ns, EPOCH + ns, BASE + ns
+        return BASE + ns, EPOCH + ns + 1, BASE + ns + 2
 
-    samples = [(at(t * S), at(t * S), 750 * (1 + t // 60)) for t in range(241)]
-    assert len(trial._bounds(at(0), samples, at(240 * S), 0)["edges"]) == 5
-    # Same poll starts, all edge times unchanged, just 1 ns less between
-    # the end of one fetch and the beginning of the next one.
-    samples[41] = (at(41 * S), at(41 * S + 1), 750)
+    # Two 2 ns clock brackets and a 2 ns fetch, followed by exactly 1 s.
+    step = S + 6
+    samples = [
+        (at(t * step + 2), at(t * step + 6), 750 * (1 + t // 60)) for t in range(241)
+    ]
+    opening, closing = at(0), at(241 * step)
+    before, after, frames = samples[42]
+    a, wall, b = before
+    # Make wall time short by 1 ns. Only the monotonic separation matters.
+    samples[42] = ((a, wall - 3, b), after, frames)
+    prev = samples[41][1]
+    assert a - prev[2] == S and wall - 3 - prev[1] == S - 1
+    assert len(trial._bounds(opening, samples, closing, 0)["edges"]) == 5
+    # Move just the first monotonic reading 1 ns into the required pause.
+    # Using either inner endpoint of the two clock brackets would miss it.
+    samples[42] = ((a - 1, wall - 3, b), after, frames)
     with pytest.raises(ValueError, match="^hf483_invalid$"):
-        trial._bounds(at(0), samples, at(240 * S), 0)
+        trial._bounds(opening, samples, closing, 0)
 
 
-@pytest.mark.parametrize("closing", [False, True])
+@pytest.mark.parametrize("phase", ["open", "active", "exit"])
+@pytest.mark.parametrize("index", range(3))
 @pytest.mark.parametrize("fault", [OSError, OverflowError])
-def test_clock_fault_at_open_or_exit_rejects_trial(monkeypatch, closing, fault):
+def test_clock_fault_at_each_read_rejects_trial(monkeypatch, phase, index, fault):
     rig = Rig(monkeypatch)
-    wall = rig.time_ns
+    calls = []
 
-    def read():
-        if rig.closed == closing:
-            raise fault
-        return wall()
+    def read(which):
+        if (
+            (phase == "open" and not rig.entered)
+            or (phase == "active" and rig.t == 215 and rig.dev.route == (6, 2))
+            or (phase == "exit" and rig.closed)
+        ):
+            calls.append(which)
+            if len(calls) == index + 1:
+                raise fault
+        return getattr(rig, which)()
 
-    rig.time_ns = read
+    # Fail only the observation clock, never HF110's existing monotonic timer.
+    clock = SimpleNamespace(
+        sleep=rig.sleep,
+        monotonic=rig.monotonic,
+        time_ns=partial(read, "time_ns"),
+        monotonic_ns=partial(read, "monotonic_ns"),
+    )
+    monkeypatch.setattr(trial, "time", clock)
     with pytest.raises(ValueError, match="^hf483_invalid$"):
         rig.run()
-    assert rig.closed is closing
-    if closing:
+    assert (
+        calls[: index + 1] == ["monotonic_ns", "time_ns", "monotonic_ns"][: index + 1]
+    )
+    if phase == "open":
+        assert not rig.entered and not rig.closed and not rig.dev.writes
+        assert rig.guards == rig.fetches == 0
+    else:
+        assert rig.entered and rig.closed
         assert rig.t == 240 and rig.guards == 250 and rig.fetches == 247
         assert rig.dev.writes == [bytes((6, 2)), bytes((7, 3))]
         assert rig.dev.route == (7, 3)
-    else:
-        assert rig.guards == rig.fetches == 0 and not rig.dev.writes
