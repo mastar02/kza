@@ -256,7 +256,11 @@ async def _exercise(stub, agenda, overlap):
     return rows
 
 
-async def worker(root: Path, samples, replica, model, *, target=None):
+async def worker(root: Path, samples, replica, model, *, target=None, locality=None):
+    require(
+        locality is None or (type(locality) is bool and target is None),
+        "rv464_locality",
+    )
     agenda = uds._agenda(samples, replica)
     runtime = prior._runtime(root, prior.ReviewLiteralProbe(root / "assets" / "char"))
     real = runtime.review.transcribe
@@ -272,7 +276,11 @@ async def worker(root: Path, samples, replica, model, *, target=None):
         log.propagate = False
         meter = _Meter(model)
         reader = meter
-        if target is not None:
+        if locality is not None:
+            import locality_probe
+
+            reader = locality_probe.wrap(meter, locality)
+        elif target is not None:
             import priority_probe
 
             reader = priority_probe.wrap(meter, target)
@@ -313,6 +321,8 @@ async def worker(root: Path, samples, replica, model, *, target=None):
                     probe.join()
     require(not overlap.broken, "rv394_contract")
     # Audit a fully drained run without masking an earlier failure or cancellation.
-    if target is not None:
+    if locality is not None:
+        require(reader.check() == len(meter.reads), "rv464_count")
+    elif target is not None:
         require(reader.check() == len(meter.reads), "rv416_count")
     return rows, meter.attach(agenda, rows, overlap.windows)
