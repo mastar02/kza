@@ -27,7 +27,7 @@ campaign = original.campaign
 source = receipts.source
 trial = receipts.trial
 references = receipts.references
-RECENT = ("66", "67", "68", "73", "75")
+RECENT = ("66", "67", "68", "73", "75", "77")
 PJ87_VERSIONS = ("61", "134", "138", "65", *RECENT)
 RECENT_PAIRS = tuple(permutations(RECENT, 2))
 
