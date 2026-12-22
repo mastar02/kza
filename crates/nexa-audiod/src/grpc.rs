@@ -1183,6 +1183,13 @@ impl<A: AmpTransport + 'static, P: PlaybackOutput + 'static> AudioServiceRpc
         Ok(Response::new(Box::pin(stream)))
     }
 
+    async fn release_rejected_wake(
+        &self,
+        _request: Request<nexa_proto::v1::ReleaseRejectedWakeRequest>,
+    ) -> Result<Response<Empty>, Status> {
+        Err(Status::unimplemented("wake release unavailable"))
+    }
+
     async fn wait_for_command_tail(
         &self,
         request: Request<WaitForCommandTailRequest>,
