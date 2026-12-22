@@ -5,6 +5,9 @@ aligned and shifted inputs and repeats both native directions. Counts are
 reported by chronology and as unions over the same synthetic mixture.
 """
 
+from collections import Counter, defaultdict
+from itertools import groupby, product
+from operator import itemgetter
 import os
 from pathlib import Path
 import sys
@@ -89,35 +92,140 @@ def _snapshot(root):
     return data.old._snapshot(root), bank._snapshot(root / data.old.OUT)
 
 
+def _counts(obj):
+    if type(obj) is dict:
+        return all(type(k) is str and _counts(v) for k, v in obj.items())
+    return type(obj) is int and obj >= 0
+
+
+def _facts(row, first):
+    """The pinned pair has full offset support. A lost vote is still data."""
+    flags = score._flags(row, first)
+    c = row["clock"]
+    if c is None:
+        return flags
+    offsets = c["offsets"]
+    require(
+        c["complete"]
+        and all(
+            offsets.get(k) is not None and (k, "n") in flags
+            for k in data._variant_keys(c["winner"])
+        ),
+        "ar380_support",
+    )
+    # Check the decision-bearing part of each row independently of the union.
+    two = c["base"] == 7
+    if two:
+        margin = 40 * (c["half"] - 2 * (c["at"] + 4))
+        require(margin > 640 and ("margin_ms", margin) in flags, "ar380_totals")
+    reasons = set()
+    critical = two and row["state"] == "clear_other" and row["group"] == "off_here"
+    for name, value in offsets.items():
+        kind = "trim" if name == "trim" else "shift"
+        if critical and value != 7:
+            reasons.add(kind + "_critical_lost")
+        if row["state"] == "clear_source" and value == 7:
+            if not two:
+                reasons.add(kind + "_source_gained")
+            if name.startswith("late") and offsets["trim"] != 7:
+                reasons.add("late_vs_trim_source_gained")
+    require(
+        flags.intersection(score._VETO) == reasons
+        and ("vetoed" in flags) == bool(reasons),
+        "ar380_union",
+    )
+    return flags
+
+
+def _census(rows, runs):
+    """Group the original predicates by identity. Union them before counting."""
+    counts = defaultdict(Counter)
+    for (_, profile), positions in groupby(rows, key=itemgetter("id", "profile")):
+        block = list(positions)
+        first = block[0]
+        group = first["group"]
+        groups = {"all", group, "control" if group == "control" else "request"}
+        require(len(block) == len(runs), "ar380_score")
+        facts = [_facts(r, first) for r in block]
+        union = set.union(*facts)
+        for p, g in product(("all", profile), groups):
+            counts["any_run", p, g].update(union)
+            for run, row_flags in zip(runs, facts, strict=True):
+                counts[run, p, g].update(row_flags)
+                counts["chronologies", p, g].update(row_flags)
+    return counts
+
+
+def _check_cell(cell, counts):
+    expected = score._panel(counts)
+    require(type(cell) is dict and cell.keys() == expected.keys(), "ar380_score")
+    actual = cell["offsets"]
+    require(
+        type(actual) is dict and actual.keys() == {"trim", *score._SHIFTS},
+        "ar380_support",
+    )
+    for name, result in actual.items():
+        # The winner varies by chronology; its own two offsets do not exist.
+        n = counts[name, "n"]
+        require(
+            type(result) is dict
+            and all(result.get(key) == n for key in ("n", "supported", "compared"))
+            and result.get("unsupported") == result.get("critical_unsupported") == 0
+            and (not name.startswith("late") or result.get("vs_trim_compared") == n),
+            "ar380_support",
+        )
+    require(
+        all(cell[k] == expected[k] for k in (*score._VETO, "vetoed")), "ar380_union"
+    )
+    require(cell == expected, "ar380_totals")
+
+
 def _summary(rows, reserve):
     before = sha(encode(rows))
     panel = score.report(rows, reserve=reserve)
+    runs = tuple(
+        f"{i}_{order}" for i in range(4 if reserve else 1) for order in score._ORDERS
+    )
     require(
         sha(encode(rows)) == before
         and type(panel) is dict
-        and panel.keys() == {"chronologies", "any_run", "by_run", "veto"},
+        and panel.keys() == {"chronologies", "any_run", "by_run", "veto"}
+        and type(panel["by_run"]) is dict
+        and panel["by_run"].keys() == set(runs),
         "ar380_score",
     )
+    require(_counts(panel), "ar380_counts")
+    counts = _census(rows, runs)
+    profiles = {"all", *(score._RESERVE if reserve else score._PROFILES)}
+    groups = {"all", "request", "control"}
+    if not reserve:
+        groups.add("off_here")
+    for view in ("chronologies", "any_run", *runs):
+        table = panel["by_run"][view] if view in runs else panel[view]
+        require(type(table) is dict and table.keys() == profiles, "ar380_score")
+        for p, row in table.items():
+            require(type(row) is dict and row.keys() == groups, "ar380_score")
+            for g, cell in row.items():
+                _check_cell(cell, counts[view, p, g])
     total = panel["chronologies"]["all"]["all"]
     any_run = panel["any_run"]["all"]["all"]
     triple = (11200, 4512, 248) if reserve else (1392, 162, 14)
     require(
-        all(
-            type(total[k]) is int and total[k] == v
-            for k, v in zip(("n", "clear", "two"), triple, strict=True)
-        )
+        (total["n"], total["clear"], total["two"]) == triple
         and any_run["n"] == (1400 if reserve else 696)
         and total["incomplete_wave"] == 0
-        and len(panel["by_run"]) == (8 if reserve else 2)
+        and total["measured"] == triple[1]
         and sum(total["margin_ms"].values()) == triple[-1]
         and total["delays"]["640"]["strict_lost"] == 0
         and total["delays"]["640"]["strict"] == triple[-1]
-        and (reserve or panel["any_run"]["all"]["off_here"]["critical"] == 3)
-        and encode(panel["veto"])
-        == encode({k: any_run[k] for k in score._VETO if any_run[k]}),
+        and (reserve or panel["any_run"]["all"]["off_here"]["critical"] == 3),
         "ar380_totals",
     )
-    require(bool(panel["veto"]) == bool(any_run["vetoed"]), "ar380_union")
+    require(
+        panel["veto"] == {k: any_run[k] for k in score._VETO if any_run[k]}
+        and bool(panel["veto"]) == bool(any_run["vetoed"]),
+        "ar380_union",
+    )
     return panel
 
 
