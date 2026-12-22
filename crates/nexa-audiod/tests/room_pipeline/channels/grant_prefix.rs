@@ -9,6 +9,8 @@ use nexa_proto::v1::{AudioUtterance, CommandTailState, WaitForCommandTailRequest
 
 #[path = "grant_prefix/leader.rs"]
 mod leader;
+#[path = "grant_prefix/watchdog_floor.rs"]
+mod watchdog_floor;
 
 const W0: usize = 24;
 const END: usize = W0 + 1 + 13; // three voiced frames + ten quiet after W0
