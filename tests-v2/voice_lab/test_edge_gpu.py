@@ -405,11 +405,16 @@ def test_refuse_drift_before_any_model(study, monkeypatch, fault, reason):
         monkeypatch.setattr(bind, "HISTORY", "2" * 64)
     elif fault == "resume_cpu":
         digest = bind.exp.digest
-        monkeypatch.setattr(
-            bind.exp,
-            "digest",
-            lambda path: "2" * 64 if path.name == "resume_cpu.py" else digest(path),
-        )
+        previous = "d94707da3bb0c7f4676acb32bb7d6d430b6551e0148b82025af9c6443ead8432"
+        seen = []
+
+        def pre_cp225(path):
+            if path.name == "resume_cpu.py":
+                seen.append(digest(path))
+                return previous
+            return digest(path)
+
+        monkeypatch.setattr(bind.exp, "digest", pre_cp225)
     elif fault == "policy":
         monkeypatch.setattr(bind, "PLAN", "3" * 64)
     elif fault == "binding":
@@ -422,6 +427,10 @@ def test_refuse_drift_before_any_model(study, monkeypatch, fault, reason):
         monkeypatch.setattr(bind.replay, "_sources", lambda: dict(archive="b" * 40))
     with pytest.raises(Invalid, match=f"^{reason}$"):
         t.run(reader.SCHEDULE[0])
+    if fault == "resume_cpu":
+        assert seen == [
+            "c98810772ffcdb023a1eba3dba25ed69ba09a528fb54d269493c7a2b25450565"
+        ]
     assert not t.loads and not t.router and not t.cell(0).parent.exists()
 
 
