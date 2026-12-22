@@ -45,15 +45,15 @@ async fn run(
     secondary_start: Option<usize>,
     follow_start: usize,
 ) {
-    // Ticks 22 and 23 have identical PCM across all arms. Tick 24 is
-    // quiet except in the separate last-onset control. Tick 25 starts the
-    // same voiced phrase, with the same bank-only crossing at tick 35.
+    // Identical PCM in every arm. Only the detector votes at ticks
+    // 22, 23 and 24 vary. Tick 25 starts the same voiced phrase,
+    // with the same bank-only crossing at tick 35.
     let sample = |tick| match tick {
         17 => 0.0008, // distinct quiet frames in the longer secondary prefix
         18 => 0.0009,
         22 => MARKS[0],
         23 => MARKS[1],
-        24 if votes[2] > 0. => MARKS[2],
+        24 => MARKS[2],
         25.. => voice(tick - 25),
         _ => QUIET,
     };
@@ -103,13 +103,20 @@ async fn run(
         reject(&service, &first, Receipt::Exact).await;
     }
     // Real pacing also clears the arbiter's recent-primary veto, which
-    // would otherwise mask any difference between the two receipts.
+    // would otherwise mask the effect of sending or omitting the notice.
     let start_time = Instant::now();
     for tick in 1..=64 {
         let due = Duration::from_millis(80 * tick as u64);
         tokio::time::sleep_until((start_time + due).into()).await;
         frames(&tx, 1, sample(tick)).await;
+        if tick == 23 && state != CommandTailState::Continued {
+            // Capture alone is not an inference barrier. The observation
+            // must still be live before we provide the decisive last tick.
+            wait_for_input(&service, Some(DESK), 14 + 23).await;
+            assert!(tail(&service, &first).now_or_never().is_none());
+        }
         if tick == 24 {
+            // The RPC waits for the terminal decision or invalidation.
             assert_eq!(tail(&service, &first).await, state, "{votes:?} {notice}");
         }
     }
