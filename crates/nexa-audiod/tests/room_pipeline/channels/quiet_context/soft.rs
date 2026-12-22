@@ -125,17 +125,19 @@ fn totals(stats: ChannelComparison, active: usize, blocks: &[Block]) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Mode {
     Off,
     Enabled,
-    Renew(usize),
+    PlainOnly,
+    Renew(usize, usize), // frame, number of 20 ms periods already captured
 }
 
 async fn run(active: usize, blocks: Vec<Block>, mode: Mode) -> usize {
     let (_, service) = services();
     let mut plain = subscribe(&service, false).await;
-    let mut review = subscribe(&service, true).await;
+    let reviewing = !matches!(mode, Mode::PlainOnly);
+    let mut review = subscribe(&service, reviewing).await;
     let (stop, shutdown) = watch::channel(false);
     let (source, mut input) = mpsc::unbounded_channel();
     let (tap, mut observed) = mpsc::unbounded_channel();
@@ -160,15 +162,19 @@ async fn run(active: usize, blocks: Vec<Block>, mode: Mode) -> usize {
         shutdown,
     ));
     let mut writer = input.recv().await.unwrap();
-    let grant = writer.comparison_generation().unwrap();
+    let grant = writer.comparison_generation();
+    assert_eq!(grant.is_some(), reviewing);
     for (i, block) in blocks.iter().enumerate() {
         for (j, live) in block.live.into_iter().enumerate() {
-            if j == 1 && matches!(mode, Mode::Renew(at) if i == at) {
-                // The first period and the other three belong to different
-                // subscriptions. Neither one can attest the whole frame.
+            if matches!(mode, Mode::Renew(at, period) if (i, j) == (at, period)) {
+                // Previous frames were drained below. Only this frame's first
+                // j periods, if any, can straddle the demand change.
                 drop(review);
                 review = subscribe(&service, true).await;
-                while writer.comparison_generation().is_none_or(|g| g == grant) {
+                while writer
+                    .comparison_generation()
+                    .is_none_or(|g| Some(g) == grant)
+                {
                     tokio::task::yield_now().await;
                 }
             }
@@ -183,11 +189,15 @@ async fn run(active: usize, blocks: Vec<Block>, mode: Mode) -> usize {
                 )
                 .unwrap();
         }
-        if (i + 1).is_multiple_of(16) || matches!(mode, Mode::Renew(at) if i + 1 == at) {
+        if (i + 1).is_multiple_of(16) || matches!(mode, Mode::Renew(at, _) if i + 1 == at) {
             wait_for_frames(&service, (i + 1) as u64).await;
         }
     }
     wait_for_frames(&service, blocks.len() as u64).await;
+    assert_eq!(
+        writer.comparison_generation() != grant,
+        matches!(mode, Mode::Renew(..))
+    );
     let clip = plain.next().await.unwrap().unwrap();
     let mut rich = review.next().await.unwrap().unwrap();
     let shadow = observed.recv().await.unwrap();
@@ -227,13 +237,17 @@ async fn run(active: usize, blocks: Vec<Block>, mode: Mode) -> usize {
         clip.rms.to_bits(),
         frame_rms(&expected[(BASE - start) * FRAME_SAMPLES..]).to_bits()
     );
-    let unbound = matches!(mode, Mode::Renew(at) if at >= start);
-    assert_eq!(clip.audio_start_bound_unix_ms == 0, unbound);
+    // Both subscribers see the same mono bound. A split retained frame
+    // loses its stamp, as does a lead already reserved after W0.
+    let unbound = matches!(mode, Mode::Renew(at, j) if at > W0 || (at >= start && j != 0));
+    assert_eq!(clip.audio_start_bound_unix_ms == 0, unbound, "{mode:?}");
     assert!(clip.audio_start_bound_unix_ms <= clip.captured_at_unix_ms);
-    if unbound {
-        assert!(stats.is_none());
-    } else {
-        totals(stats.unwrap(), active, &blocks[start..end]);
+    // A clean change before the trigger can keep that bound, but the new
+    // reviewer must cover every retained period to receive channel totals.
+    let covered = reviewing && !matches!(mode, Mode::Renew(at, j) if (at, j) > (start, 0));
+    assert_eq!(stats.is_some(), covered, "{mode:?}");
+    if let Some(stats) = stats {
+        totals(stats, active, &blocks[start..end]);
     }
     shadow.len() / FRAME_SAMPLES
 }
@@ -260,12 +274,23 @@ async fn soft_first_vote_keeps_three_whole_frames_on_both_channels() {
 }
 
 #[tokio::test]
-async fn renewal_within_lead_or_body_only_invalidates_review() {
-    let mut widths = Vec::new();
-    for at in [BASE - 1, W0 + 2] {
-        widths.push(width(1, timeline(0, 47), Mode::Renew(at)).await);
+async fn renewal_before_or_during_the_soft_crop_preserves_mono_and_separates_review() {
+    let last = BASE + 47 - 1;
+    for active in 0..2 {
+        for at in [WIDE - 1, WIDE, BASE - 1, W0, W0 + 2, last] {
+            for period in 0..4 {
+                let mode = Mode::Renew(at, period);
+                assert_eq!(width(active, timeline(0, 47), mode).await, 50, "{mode:?}");
+            }
+        }
     }
-    assert_eq!(widths, [50; 2]);
+}
+
+#[tokio::test]
+async fn plain_subscribers_keep_the_soft_crop_and_bound_without_review_demand() {
+    for active in 0..2 {
+        assert_eq!(width(active, timeline(0, 47), Mode::PlainOnly).await, 50);
+    }
 }
 
 #[tokio::test]
