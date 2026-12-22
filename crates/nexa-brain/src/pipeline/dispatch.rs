@@ -1,3 +1,4 @@
+use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,10 @@ use nexa_nlu::{
     router_engine::{Route, RouteContext, RoutedTurn},
     world,
 };
-use nexa_proto::v1::{AudioUtterance, LiveEventKind, SttMode, TranscribeResponse, UtteranceKind};
+use nexa_proto::v1::{
+    AudioUtterance, LiveEventKind, ReleaseRejectedWakeRequest, SttMode, TranscribeResponse,
+    UtteranceKind,
+};
 use serde_json::json;
 use tonic::Status;
 
@@ -65,15 +69,19 @@ fn clear_local_light_question(utterance: &AudioUtterance, stt: &TranscribeRespon
         )
 }
 
+fn recent_wake(utterance: &AudioUtterance, now_ms: u64) -> bool {
+    utterance.captured_at_unix_ms != 0
+        && now_ms
+            .checked_sub(utterance.captured_at_unix_ms)
+            .is_some_and(|age| age < RECOVERY_MAX_AGE_MS)
+}
+
 pub(super) fn recovery_evidence(
     utterance: &AudioUtterance,
     stt: &TranscribeResponse,
     now_ms: u64,
 ) -> bool {
-    utterance.captured_at_unix_ms != 0
-        && now_ms
-            .checked_sub(utterance.captured_at_unix_ms)
-            .is_some_and(|age| age < RECOVERY_MAX_AGE_MS)
+    recent_wake(utterance, now_ms)
         && (0.0..=1.0).contains(&utterance.wake_score)
         && utterance.rms.is_finite()
         && utterance.rms > 0.0
@@ -665,6 +673,11 @@ impl ModelActionWindow {
     }
 }
 
+pub(super) enum VoiceDrop {
+    Silent,
+    ReleaseWake(ReleaseRejectedWakeRequest),
+}
+
 // A reservation is transferred once, outside the command passed to
 // respond(). Dropping a prepared result drops the Turn and frees its zone.
 pub(super) enum VoiceStart {
@@ -855,11 +868,11 @@ impl Brain {
         &self,
         utterance: &AudioUtterance,
         generation: u64,
-    ) -> Result<Option<(PreparedVoice, VoiceStart)>, Status> {
+    ) -> Result<ControlFlow<VoiceDrop, (PreparedVoice, VoiceStart)>, Status> {
         // The subscription branches before calling this method in rehearsal.
         // A future direct caller must not claim a continuation or start a turn.
         if self.config.core.audio.voice_evaluation_only {
-            return Ok(None);
+            return Ok(ControlFlow::Break(VoiceDrop::Silent));
         }
         let room = &utterance.room_id;
         let conversation = &utterance.utterance_id;
@@ -1856,7 +1869,31 @@ impl Brain {
                 && !no_change
                 && reason != "security_order")
         {
-            return Ok(None);
+            // A gate-only denial can have the same public reason. Only a
+            // fresh independent primary that failed wake verification may
+            // release its own acoustic opportunity. This grants no turn.
+            let rejected = if silent_drop_reason == Some("unverified_wake")
+                && wake_evidence_veto
+                && !admitted_route
+                && !restricted
+                && !ring_open
+                && utterance.kind() == UtteranceKind::Command
+                && !utterance.leading_speech_cut
+                && !utterance.ambiguous_source
+                && !utterance.continues_segment
+                && utterance.follow_up_of.is_empty()
+                && recent_wake(utterance, self.now())
+                && self.active.followups.generation() == generation
+            {
+                VoiceDrop::ReleaseWake(ReleaseRejectedWakeRequest {
+                    utterance_id: conversation.clone(),
+                    room_id: room.clone(),
+                    capture_epoch: utterance.capture_epoch,
+                })
+            } else {
+                VoiceDrop::Silent
+            };
+            return Ok(ControlFlow::Break(rejected));
         }
         let mut light = None;
         if admitted_route
@@ -1932,7 +1969,7 @@ impl Brain {
         } else {
             VoiceStart::IdleOnly
         };
-        Ok(Some((prepared, start)))
+        Ok(ControlFlow::Continue((prepared, start)))
     }
 
     pub(super) async fn respond(

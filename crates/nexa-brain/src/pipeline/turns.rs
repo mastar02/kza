@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    ops::ControlFlow,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -18,7 +19,7 @@ use tokio::{
 };
 use tonic::Status;
 
-use super::dispatch::VoiceStart;
+use super::dispatch::{VoiceDrop, VoiceStart};
 use super::pending_light::{Arrival, Handoff, PendingLight};
 use crate::{
     Brain,
@@ -1039,8 +1040,24 @@ impl Brain {
             result = tokio::time::timeout_at(admit_by, prepare) => result,
         };
         let (prepared, start) = match result {
-            Ok(Ok(Some(prepared))) => prepared,
-            Ok(Ok(None)) => return,
+            Ok(Ok(ControlFlow::Continue(prepared))) => prepared,
+            Ok(Ok(ControlFlow::Break(VoiceDrop::Silent))) => return,
+            Ok(Ok(ControlFlow::Break(VoiceDrop::ReleaseWake(request)))) => {
+                // The rejection is final. Neither a stalled peer nor a
+                // transport failure may delay the next admission, retain
+                // audio, or turn this decision into a failed command.
+                drop(admission);
+                drop(utterance);
+                tokio::select! {
+                    biased;
+                    _ = self.shutdown.cancelled() => (),
+                    _ = tokio::time::timeout(
+                        crate::clients::REJECTED_WAKE_RPC,
+                        self.audio.release_rejected_wake(request),
+                    ) => (),
+                }
+                return;
+            }
             Ok(Err(error)) => return self.voice_failed(&utterance, error.code()),
             Err(_) => return self.voice_failed(&utterance, tonic::Code::DeadlineExceeded),
         };

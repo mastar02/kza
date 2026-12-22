@@ -84,7 +84,8 @@ async fn inspect(
     let mut events = brain.events.subscribe();
     let prepared = brain
         .prepare_voice(&u, brain.active.followups.generation())
-        .await?;
+        .await?
+        .continue_value();
     assert_eq!(script.reads.load(Ordering::Relaxed), 1);
     let wake = events.try_recv()?;
     assert_eq!(wake.kind(), LiveEventKind::Wake);

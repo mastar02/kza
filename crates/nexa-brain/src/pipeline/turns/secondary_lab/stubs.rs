@@ -279,7 +279,7 @@ impl Lab {
                     brain
                         .prepare_voice(u, brain.active.followups.generation())
                         .await?
-                        .is_some(),
+                        .is_continue(),
                 )
             } else {
                 Ok(evaluate(brain, u, &case.lease).await.is_some())

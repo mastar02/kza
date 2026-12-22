@@ -98,12 +98,18 @@ pub enum PlaybackStop {
 }
 
 type TailAnswer = std::result::Result<CommandTailResult, Status>;
+type ReleaseProbe = (
+    tokio::sync::oneshot::Sender<std::time::Instant>,
+    tokio::sync::oneshot::Receiver<std::result::Result<(), Status>>,
+);
 
 /// Normal fixtures simulate a live microphone after a quiet endpoint.
 /// A scripted decision may delay or veto a specific utterance instead.
 #[derive(Debug, Default, Clone)]
 pub struct TailScript {
     pub requests: Arc<Mutex<Vec<WaitForCommandTailRequest>>>,
+    pub releases: Arc<Mutex<Vec<ReleaseRejectedWakeRequest>>>,
+    pub next_release: Arc<Mutex<Option<ReleaseProbe>>>,
     replies: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Receiver<TailAnswer>>>>,
 }
 
@@ -146,6 +152,20 @@ pub struct Audio {
 #[tonic::async_trait]
 impl AudioService for Audio {
     type SubscribeUtterancesStream = Stream<AudioUtterance>;
+
+    async fn release_rejected_wake(
+        &self,
+        request: Request<ReleaseRejectedWakeRequest>,
+    ) -> Reply<Empty> {
+        let started = std::time::Instant::now();
+        self.tail.releases.lock().await.push(request.into_inner());
+        let Some((entered, reply)) = self.tail.next_release.lock().await.take() else {
+            return Err(Status::unimplemented("old audio service"));
+        };
+        let _ = entered.send(started);
+        reply.await.map_err(|_| Status::cancelled("test ended"))??;
+        Ok(Response::new(Empty {}))
+    }
 
     async fn wait_for_command_tail(
         &self,
