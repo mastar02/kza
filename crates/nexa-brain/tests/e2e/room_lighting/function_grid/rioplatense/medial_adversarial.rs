@@ -61,7 +61,7 @@ const MODEL: &str = "/fast/v1/chat/completions";
 
 // Unlike a failed HTTP exchange, an actual proposal tests whether the
 // model can give the first clause authority over a later correction.
-async fn offer_switch(ha: &MockServer) {
+async fn offer_switch(ha: &MockServer, expected: bool) {
     let proposal = json!({
         "action": {"entity_id":LIGHT, "operation":"turn_off", "params":{}},
         "confidence":1.0, "reply":LightOff.reply()
@@ -76,7 +76,7 @@ async fn offer_switch(ha: &MockServer) {
                 .set_body_string(format!("data: {chunk}\n\ndata: [DONE]\n\n")),
         )
         .with_priority(1)
-        .expect(1)
+        .expect(u64::from(expected))
         .mount(ha)
         .await;
 }
@@ -172,7 +172,7 @@ async fn check(scenario: Scenario) -> Result {
 
     let proposal = matches!(scenario, Withdrawn | Retarget);
     if proposal {
-        offer_switch(&ha).await;
+        offer_switch(&ha, scenario == Withdrawn).await;
     }
     let mut events = room_events(&mut h).await?;
     h.clock.advance(10);
@@ -213,11 +213,6 @@ async fn check(scenario: Scenario) -> Result {
     if submitted || proposal {
         let reply = spoken(&mut h, &mut events, ID).await?;
         if proposal {
-            assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM");
-            assert!(matches!(
-                reply.as_str(),
-                "No hice cambios en la casa." | "No puedo ejecutar esa acción por voz."
-            ));
             let history = h
                 .client
                 .list_conversations(v1::ListConversationsRequest {
@@ -228,10 +223,23 @@ async fn check(scenario: Scenario) -> Result {
                 .await?
                 .into_inner();
             let records: Vec<Value> = serde_json::from_str(&history.payload_json)?;
-            assert_eq!(records.len(), 1);
-            assert_eq!(records[0]["conversation_id"], ID);
-            assert_eq!(records[0]["routing"]["executed_status"], "denied_action");
-            assert_eq!(records[0]["routing"]["reply"], reply);
+            if scenario == Retarget {
+                assert_eq!(turn["path"], "PATH_TYPE_FAST_HOUSEHOLD");
+                assert_eq!(turn["reason"], "repaired_light_switch");
+                assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+                assert_eq!(reply, "No entendí bien. Repetí mi nombre y el pedido.");
+                assert!(records.is_empty());
+            } else {
+                assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM");
+                assert!(matches!(
+                    reply.as_str(),
+                    "No hice cambios en la casa." | "No puedo ejecutar esa acción por voz."
+                ));
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0]["conversation_id"], ID);
+                assert_eq!(records[0]["routing"]["executed_status"], "denied_action");
+                assert_eq!(records[0]["routing"]["reply"], reply);
+            }
         } else {
             assert_eq!(turn["reason"], "medial_light_switch");
             let expected = if scenario == MissingLeaf {
@@ -266,7 +274,7 @@ async fn check(scenario: Scenario) -> Result {
     h.stop().await?;
     assert!(spoken.try_recv().is_err());
     assert_eq!(tails.lock().await.len(), usize::from(submitted));
-    let posts = posts(&ha, proposal).await?;
+    let posts = posts(&ha, scenario == Withdrawn).await?;
     assert_eq!(posts, if changed { plan.posts() } else { vec![] });
     Ok(())
 }

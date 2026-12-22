@@ -36,6 +36,7 @@ enum Outcome {
     Sent,
     Silent,
     LocalWithdrawal,
+    LocalRepair,
     Model,
 }
 use Outcome::*;
@@ -200,6 +201,7 @@ async fn trial(
     };
     let sent = matches!(input, Direct | NoPlan);
     let withdrawn = turn["reason"] == "withdrawn_light_switch";
+    let repaired = turn["reason"] == "repaired_light_switch";
     if sent {
         // Resend the very same publication after playback. The next child
         // also fences the replay and must expire before a second STT call.
@@ -212,7 +214,7 @@ async fn trial(
                 .split("; ")
                 .any(|s| s == "duplicate_captures=1")
         );
-    } else if withdrawn {
+    } else if withdrawn || repaired {
         no_child(&mut h, TEST).await?;
     }
     let records: Vec<Value> = serde_json::from_str(
@@ -333,6 +335,15 @@ async fn trial(
         assert_eq!(turn["path"], "PATH_TYPE_FAST_HOUSEHOLD");
         assert_eq!(reply, Some(NOTICE));
         return Ok(LocalWithdrawal);
+    }
+    if repaired {
+        assert!(calls.is_empty() && records.is_empty());
+        assert_eq!(turn["path"], "PATH_TYPE_FAST_HOUSEHOLD");
+        assert_eq!(
+            reply,
+            Some("No entendí bien. Repetí mi nombre y el pedido.")
+        );
+        return Ok(LocalRepair);
     }
     // A conversation is not by itself a grant. If the model proposed the
     // switch, require a recorded denial and an actual spoken refusal.

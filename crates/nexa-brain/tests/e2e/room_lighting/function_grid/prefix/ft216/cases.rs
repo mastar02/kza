@@ -285,10 +285,14 @@ async fn a_question_quote_replacement_or_joined_suffix_is_not_a_local_withdrawal
             "Nexa, por fa apagá la luz. ¡Perdón, ¡Cancelá!",
         ),
     ] {
-        // OtherText checks that even an offered switch is denied, with
-        // neither a service call nor a receipt in the simulated house.
+        // Offer a switch even for an unrelated turn. A full replacement
+        // asks for a fresh request without consulting the model.
         let outcome = trial(label, LightOff, text, OtherText, false).await?;
-        assert!(matches!(outcome, Silent | Model), "{label}: {outcome:?}");
+        if label == "replacement" {
+            assert_eq!(outcome, LocalRepair);
+        } else {
+            assert!(matches!(outcome, Silent | Model), "{label}: {outcome:?}");
+        }
     }
     Ok(())
 }

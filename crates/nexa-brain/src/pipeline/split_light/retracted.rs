@@ -182,8 +182,30 @@ fn light_clause(head: &str, closed: bool) -> bool {
     if separated_request(head, closed) {
         return true;
     }
+    // A leading mark on the vocative is optional, as in withdrawn_switch.
+    // Inside a level request, each opening still needs its own close.
     let head = head.strip_prefix('¡').unwrap_or(head);
     named_light_request(head) || withdrawn_percentage(head, closed)
+}
+
+fn corrective_tail(tail: &str) -> bool {
+    if tail.is_empty() || tail.contains(['«', '»', '"', '“', '”']) {
+        return false;
+    }
+    if !tail.contains(['?', '¿']) {
+        return true;
+    }
+    // A room repeated as a question is still a disputed destination.
+    // Other questions do not identify a replacement.
+    let question = tail.strip_prefix('¿').unwrap_or(tail);
+    let question = question.strip_suffix('?').unwrap_or(question);
+    ["la ", "las ", "la luz ", "las luces "]
+        .into_iter()
+        .any(|noun| {
+            question
+                .strip_prefix(noun)
+                .is_some_and(Brain::names_light_location)
+        })
 }
 
 /// A repair after a complete light instruction cannot be sent to chat to
@@ -192,22 +214,24 @@ fn light_clause(head: &str, closed: bool) -> bool {
 pub(in crate::pipeline) fn restarted_light_request(text: &str) -> bool {
     const SEPARATOR: [char; 6] = [' ', ',', ';', '.', '!', '…'];
     ["digo", "perdón", "perdon"].into_iter().any(|marker| {
-        let Some((head, rest)) = text.split_once(marker) else {
+        let Some(end) = text
+            .match_indices(marker)
+            .map(|(index, _)| index + marker.len())
+            .find(|&end| {
+                text[end..].starts_with(SEPARATOR) && repair_prefix(&text[..end]).is_some()
+            })
+        else {
             return false;
         };
-        // Bare interjections and explicit withdrawals have their own
-        // outcomes. Preserve quoted speech and questions as such.
+        // Bare interjections and explicit withdrawals have their own outcomes.
+        let rest = &text[end..];
         let tail = rest.trim_start_matches(SEPARATOR);
-        if tail.len() == rest.len()
-            || tail.is_empty()
-            || tail.contains(['?', '¿', '«', '»', '"', '“', '”'])
-        {
+        if !corrective_tail(tail) {
             return false;
         }
         let separator = &rest[..rest.len() - tail.len()];
-        let clause = &text[..head.len() + marker.len()];
-        let final_mark = text.ends_with('!') && !tail.starts_with('¡');
-        repair_boundary(clause, separator.contains('!'), final_mark)
+        let final_mark = text.ends_with('!') && !rest.contains(['¡', '.', '…']);
+        repair_boundary(&text[..end], separator.contains('!'), final_mark)
             .is_some_and(|(prefix, closed)| light_clause(prefix, closed))
     })
 }
@@ -435,6 +459,8 @@ mod tests {
             "Nexa, apagá la luz. Digo, prendé la luz.",
             "Nexa, apagá la luz. Digo, la del living.",
             "Nexa… prendé las luces, perdón, la de la cocina.",
+            "Nexa, prendé las luces. Perdón, ¿las del living?",
+            "Nexa, apagá la luz, digo la de la cocina?",
             "Nexa, apagá el escritorio. ¡Perdón! Encendé el living.",
             "Nexa, poné la luz al 40%, perdon al 20%.",
             "¡Nexa! ¡Porfa! ¡Apágame la luz! Perdón, la del hall.",
@@ -455,6 +481,11 @@ mod tests {
             "Nexa, apagá la luz. Código, por favor.",
             "Nexa, apagá la luzperdón, la otra.",
             "Nexa, apagá la luz. Digonada, la otra.",
+            "Nexa, ¡poné la luz al 40%, ¡perdón! La del living. ¡Prendela!",
+            "Nexa, apagá la luz. ¡Perdón, la del living. ¡Prendela!",
+            "Nexa, apagá la luz. ¡Perdón. La del living!",
+            "Nexa, apagá el código. Digo, prendé la luz.",
+            "Nexa, te digo, apagá la luz. Digo, prendé la luz.",
             "Nexa, apagá la luz y prendé la del hall.",
             "Nexa, cuando digo apagá la luz, quiero decir la de acá.",
             "Alexa, apagá la luz. Digo, la del living.",
@@ -475,6 +506,7 @@ mod tests {
         for text in [
             "Nexa, apagá la luz. ¡Perdón!",
             "Nexa, apagá el escritorio, ¡digo!",
+            "¡Nexa, apagá el escritorio, ¡digo!",
             "Nexa, ¡poné la luz al 40%, perdón!",
         ] {
             assert!(
