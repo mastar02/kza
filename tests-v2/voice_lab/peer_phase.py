@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from functools import cache
 import hashlib
 from pathlib import Path
@@ -286,6 +287,8 @@ ITEMS = {
     56: "negated",
 }
 STRIDE = hf.FRAMES * 4
+_ZERO_PCM = bytes(hf.N * 2)
+_ZERO_PIN = sha(_ZERO_PCM)
 LIMIT = 8 * 2**20
 PATTERN = r"hf6-phase-[a-z0-9-]{1,48}"
 
@@ -665,6 +668,15 @@ def _catalog(root):
     return sources, controls, anchors
 
 
+def _require_s16(pcm):
+    require(
+        type(pcm) is np.ndarray
+        and pcm.dtype == np.dtype("<i2")
+        and pcm.shape == (hf.N,),
+        "hf6_s16",
+    )
+
+
 class Pool:
     """Hash-identical S16LE only. A new zero state for every distinct window."""
 
@@ -677,8 +689,13 @@ class Pool:
         self.trace = hashlib.sha256()
 
     def observe(self, wave, delta, pcm, padded=False):
-        pin = sha(pcm.tobytes())
-        self.trace.update(struct.pack("<Iq", wave, delta) + bytes.fromhex(pin))
+        _require_s16(pcm)
+        # Whole windows can fall outside the source. Match every byte, never
+        # infer silence from padding, and keep every position in the trace.
+        raw = pcm.tobytes()
+        silent = raw == _ZERO_PCM
+        pin = _ZERO_PIN if silent else sha(raw)
+        record = struct.pack("<Iq", wave, delta) + bytes.fromhex(pin)
         if pin not in self.entries:
             if self.prior is None:
                 x = hf.peaks(self.session, pcm)
@@ -696,7 +713,8 @@ class Pool:
             )
             self.entries[pin] = hf._run_length(x) >= 3
             self.scores.extend(x.tobytes())
-        return ev.Check(self.entries[pin], padded, not bool(np.any(pcm)))
+        self.trace.update(record)
+        return ev.Check(self.entries[pin], padded, silent)
 
     def receipt(self, logical):
         require(self.prior is None or self.prior == self.scores, "hf6_unused")
@@ -716,20 +734,26 @@ class Pool:
 
 
 def _voice(pool, index, src, mark, gain):
-    padded = np.pad(src, hf.N)
+    # The gain is fixed for this wave. HF5 rounds and clips pointwise, so
+    # overlapping windows can slice one conversion in full HF5 blocks.
+    padded = np.pad(src, (hf.N, hf.N + (-len(src)) % hf.N))
+    wave = np.concatenate([hf._s16(block, gain) for block in padded.reshape(-1, hf.N)])
+    wave.flags.writeable = False
 
     @cache
     def lookup(delta):
         end = mark + delta
         # Padding places source offset zero at N. This slice is [end-N,end).
         offset = end if 0 < end < len(src) + hf.N else 0
-        pcm = hf._s16(padded[offset : offset + hf.N], gain)
+        pcm = wave[offset : offset + hf.N]
         return pool.observe(index, delta, pcm, end < hf.N or end > len(src))
 
     return lookup
 
 
 def _control(pool, index, pcm):
+    # Reject partial controls before repetition can produce a full slice.
+    _require_s16(pcm)
     repeated = np.tile(pcm, 2)
 
     @cache
@@ -739,8 +763,34 @@ def _control(pool, index, pcm):
     return lambda delta: phase(delta % hf.N)
 
 
+class _Strata:
+    """Count every classified event, distributing equal tallies by multiplicity."""
+
+    def __init__(self):
+        self.total = Counter()
+        self.rows = {}
+        self.weights = defaultdict(Counter)
+
+    def add(self, tally, **axes):
+        self.total.update(tally)
+        row = self.rows.setdefault(tuple(tally.items()), len(self.rows))
+        for axis, value in axes.items():
+            self.weights[axis, str(value)][row] += 1
+
+    def report(self):
+        table = ev.Table()
+        table.total.update(self.total)
+        rows = list(self.rows)
+        for (axis, label), counts in self.weights.items():
+            group = table.groups[axis][label]
+            for row, count in counts.items():
+                for key, value in rows[row]:
+                    group[key] += count * value
+        return table.report()
+
+
 def _main(sources, anchors, pool):
-    spoken, edges, whole = ev.Table(), ev.Table(), ev.Table()
+    spoken, edges, whole = _Strata(), ev.Table(), _Strata()
     expected = wave = 0
     for v, item, profile, row, src in sources:
         mark = row["onset"]

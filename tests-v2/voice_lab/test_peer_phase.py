@@ -2756,3 +2756,163 @@ def test_cli_with_doubles_reuse_and_verified_without_engine(
     (root / "tune/tune-1-000-0.wav").write_bytes(b"invalid")
     with pytest.raises(Invalid, match="ep_wav"):
         study.run(root, out, seal)
+
+
+def test_cli_phase_windows_and_weights_match_scalar_and_event_oracles():
+    # Exactly representable half-integers straddle both clipping boundaries.
+    # An uneven final block also exercises windows spanning two blocks.
+    values = [-65539, -65535, -3, -1, 0, 1, 3, 65533, 65535, 65539]
+    src = np.resize(np.array(values, dtype="<f4") / 131072.0, hf.N + 3)
+    gain, onset = 65536.0, 1600
+    expected = np.array(
+        [max(-32768, min(32767, round(float(x) * gain))) for x in src], "<i2"
+    )
+
+    class Window:
+        def observe(self, index, delta, pcm, padded=False):
+            assert pcm.dtype == np.dtype("<i2") and pcm.shape == (hf.N,)
+            return index, delta, pcm, padded
+
+    lookup = study._voice(Window(), 3, src, onset, gain)
+    n, end = hf.N, len(src)
+    for stop in (-1, 0, 1, n - 1, n, n + 1, end, end + 1, end + n - 1, end + n):
+        index, delta, pcm, pad = lookup(stop - onset)
+        assert (index, delta, pad) == (3, stop - onset, not n <= stop <= end)
+        window = np.zeros(n, "<i2")
+        a, b = max(0, stop - n), min(stop, end)
+        if a < b:
+            window[a + n - stop : b + n - stop] = expected[a:b]
+        assert pcm.tobytes() == window.tobytes()
+    wrap = study._control(Window(), 4, expected[:n])
+    for shift in (-n - 1, -1, 0, 1, n, n + 1):
+        assert (
+            wrap(shift)[2].tobytes() == expected[(np.arange(n) + shift) % n].tobytes()
+        )
+
+    # A single nonzero sample must still get its own cold verification.
+    pool = study.Pool(prior=bytes(2 * study.STRIDE))
+    pins = []
+    for i, last in enumerate((0, -1, 0)):
+        window = np.zeros(n, "<i2")
+        window[-1] = last
+        pins.append(sha(window.tobytes()))
+        assert pool.observe(0, i, window, True).silent is (last == 0)
+    assert list(pool.entries) == pins[:2]
+    assert pool.receipt(3)["reused"] == 1
+
+    direct, grouped = ev.Table(), study._Strata()
+    observations = (ev.Check(True), ev.Check(False, True, True), ev.Check(None))
+    for voice in (0, 1, 1):
+        for length in ev.LENGTHS:
+            for start, axes in ev.placements(length, end):
+                tally = ev.classify(length, start, end, lambda d: observations[d % 3])
+                direct.add(tally, voice=voice, n=length, **axes)
+                grouped.add(tally, voice=voice, n=length, **axes)
+    assert encode(grouped.report()) == encode(direct.report())
+
+
+def _pool_state(pool):
+    return tuple(pool.entries.items()), bytes(pool.scores), pool.trace.digest()
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("last", [0, -1])
+def test_s16_pool_rejects_malformed_windows_without_touching_any_index(replay, last):
+    session = Cold()
+    pool = (
+        study.Pool(prior=bytes(study.STRIDE)) if replay else study.Pool(session=session)
+    )
+    pcm = np.zeros(hf.N, "<i2")
+    pcm[-1] = last
+    pcm.flags.writeable = False
+    pool.observe(0, -1, pcm)
+    before = _pool_state(pool), session.count
+    # Each alias has the exact bytes of an existing entry. A cache hit
+    # must still check the layout, even when cold inference is bypassed.
+    aliases = (
+        pcm.reshape(1, hf.N),
+        pcm.reshape(-1, 2),
+        pcm.view("<u2"),
+        pcm.view(">i2"),
+        pcm.view("<f2"),
+        pcm.view("<i4"),
+    )
+    assert all(alias.tobytes() == pcm.tobytes() for alias in aliases)
+    for bad in (*aliases, pcm[:-1], np.zeros(hf.N + 1, "<i2"), memoryview(pcm), None):
+        with pytest.raises(Invalid, match="^hf6_s16$"):
+            pool.observe(1, 9, bad, padded=True)
+        assert (_pool_state(pool), session.count) == before
+        with pytest.raises(Invalid, match="^hf6_s16$"):
+            study._control(pool, 2, bad)(0)
+        assert (_pool_state(pool), session.count) == before
+    assert pool.observe(1, 9, pcm, padded=True).silent is (last == 0)
+    assert pool.receipt(2)["reused"] == 1
+
+
+def test_s16_pool_lookup_binds_each_position_independently_of_padding():
+    from hashlib import sha256
+
+    # Construct the wire and its expected digest independently of the HF6
+    # encoding helpers, including signed offsets and little-endian S16 rails.
+    quiet = bytes(2 * hf.N)
+    voice = b"\x00\x80" + quiet[2:-2] + b"\xff\x7f"
+    scores = bytes(hf.FRAMES * 4) + b"\x00\x00\x00\x3f" * 3 + bytes(4 * (hf.FRAMES - 3))
+    pool = study.Pool(prior=scores)
+    events = [
+        (5, -33_000, quiet, True),
+        (8, 129, voice, False),
+        (5, -32_000, quiet, False),
+        (8, 0, voice, True),
+        (10, 129, voice, False),
+        (11, 0, quiet, True),
+    ]
+    trace = sha256()
+    for wave, delta, raw, padded in events:
+        pcm = np.frombuffer(raw, dtype="<i2")
+        observed = pool.observe(wave, delta, pcm, padded)
+        assert observed == ev.Check(raw == voice, padded, raw == quiet)
+        trace.update(wave.to_bytes(4, "little"))
+        trace.update(delta.to_bytes(8, "little", signed=True))
+        trace.update(sha256(raw).digest())
+    order = "".join(sha256(raw).hexdigest() + "\n" for raw in (quiet, voice))
+    assert pool.receipt(len(events)) == dict(
+        unique_windows=2,
+        calls=2 * (hf.N // hf.BLOCK),
+        reused=4,
+        windows_in_both_runs=6,
+        pcm_order=sha256(order.encode("ascii")).hexdigest(),
+        lookup=trace.hexdigest(),
+        peaks=sha256(scores).hexdigest(),
+    )
+
+
+@pytest.mark.parametrize(
+    "second,reason",
+    [
+        (bytes(study.STRIDE - 1), "hf6_missing"),
+        (bytes(study.STRIDE - 4) + b"\0\0\xc0\x7f", "hf6_scores"),
+    ],
+    ids=("short", "nan"),
+)
+def test_s16_invalid_second_prior_cannot_extend_the_lookup(second, reason):
+    pool = study.Pool(prior=bytes(study.STRIDE) + second)
+    pcm = np.zeros(hf.N, "<i2")
+    pool.observe(1, 0, pcm)
+    pool.observe(2, -1, pcm, padded=True)
+    before = _pool_state(pool)
+    pcm[-1] = 1
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        pool.observe(3, 1, pcm)
+    assert _pool_state(pool) == before
+
+
+@pytest.mark.parametrize("extra", [1, study.STRIDE])
+def test_s16_reuse_does_not_consume_excess_prior(extra):
+    pool = study.Pool(prior=bytes(study.STRIDE + extra))
+    pcm = np.zeros(hf.N, "<i2")
+    pool.observe(1, -10, pcm, padded=True)
+    pool.observe(1, 0, pcm)
+    before = _pool_state(pool)
+    with pytest.raises(Invalid, match="^hf6_unused$"):
+        pool.receipt(2)
+    assert _pool_state(pool) == before
