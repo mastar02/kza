@@ -166,3 +166,126 @@ async fn each_reader_can_supply_the_unmarked_request_at_the_same_floor() -> Resu
     }
     Ok(())
 }
+
+const PAUSED_STATUS: &str = "Nexa… ¿cómo está la luz del escritorio, por favor?";
+const PERSONAL_STATUS: &str = "Nexa, ¿me decís cómo está la luz del escritorio?";
+
+// Same room, catalog and signal as VF106. An answer entails no command tail,
+// house service call, model request, state change or action receipt.
+async fn scoped_status(marked: &str, plain: &str) -> Result {
+    for (label, first, other, score, expected) in [
+        ("same", marked, marked, 0.80, Answered),
+        ("threshold", marked, marked, 0.60, Answered),
+        ("first", marked, plain, 0.60, Answered),
+        ("second", plain, marked, 0.60, Answered),
+        ("weak", marked, marked, 0.60_f32.next_down(), Outside),
+        ("weak_first", marked, plain, 0.60_f32.next_down(), Outside),
+        ("weak_second", plain, marked, 0.60_f32.next_down(), Outside),
+    ] {
+        assert_eq!(
+            measure(label, State, DESK, first, Some(other), score).await?,
+            expected,
+            "{label}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn in577_a_pause_preserves_one_courtesy_inside_the_local_question() -> Result {
+    scoped_status(PAUSED_STATUS, PLAIN).await
+}
+
+#[tokio::test]
+async fn in577_the_personal_question_can_identify_the_local_lamp() -> Result {
+    scoped_status(
+        PERSONAL_STATUS,
+        "Nexa me decis como esta la luz del escritorio",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn in588_a_direct_open_question_does_not_require_printed_marks() -> Result {
+    // A recognizer need not punctuate a direct "cómo" question. Check both
+    // orders, without extending this rule to a declarative or yes/no clause.
+    for (marked, plain) in [
+        (
+            PERSONAL_STATUS,
+            "Nexa me decis como esta la luz del escritorio",
+        ),
+        (
+            PAUSED_STATUS,
+            "Nexa… como esta la luz del escritorio por favor",
+        ),
+    ] {
+        for (key, first, second) in [
+            ("both_plain", plain, plain),
+            ("first_plain", plain, marked),
+            ("second_plain", marked, plain),
+        ] {
+            assert_eq!(
+                measure(key, State, DESK, first, Some(second), 0.60).await?,
+                Answered,
+                "{key}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn in577_two_readers_cannot_turn_a_different_clause_into_a_local_read() -> Result {
+    for (i, invalid) in [
+        "Nexa… ¿cómo está la luz del living, por favor?",
+        "Nexa, ¿me decís cómo está la luz del living?",
+        "Nexa, ¿me decís cómo está la luz del escritorio o del living?",
+        "Nexa… ¿cómo está las luces del escritorio, por favor?",
+        "Nexa… ¿cómo está la luz del escritorio, por favor? Mejor no.",
+        "Nexa… cómo está la luz del escritorio. Por favor.",
+        "Nexa… cómo está la luz, del escritorio, por favor",
+        "Nexa… cómo está la luz del escritorio por favor por favor",
+        "Nexa… ¿cómo está la luz, del escritorio, por favor?",
+        "Nexa… ¿cómo está la luz del escritorio? Por favor.",
+        "Nexa… ¿cómo está la luz del escritorio, por favor, por favor?",
+        "Nexa… ¿cómo está la luz del escritorio, porfa, por favor?",
+        "Nexa, ¿me decís cómo está la luz del escritorio, por favor?",
+        "Nexa, ¿me decís cómo está la luz del escritorio, porfa?",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let label = format!("in577.{i}");
+        assert_eq!(
+            measure(&label, State, DESK, invalid, Some(invalid), 0.80).await?,
+            Outside,
+            "{label}"
+        );
+    }
+    for (label, valid, other) in [
+        (
+            "number",
+            PAUSED_STATUS,
+            "Nexa… ¿cómo están las luces del escritorio, por favor?",
+        ),
+        (
+            "target",
+            PERSONAL_STATUS,
+            "Nexa, ¿me decís cómo está la luz del living?",
+        ),
+        (
+            "name",
+            PERSONAL_STATUS,
+            "Alexa, ¿me decís cómo está la luz del escritorio?",
+        ),
+    ] {
+        for (a, b) in [(valid, other), (other, valid)] {
+            assert_eq!(
+                measure(label, State, DESK, a, Some(b), 0.80).await?,
+                Conflict,
+                "{label}"
+            );
+        }
+    }
+    Ok(())
+}
