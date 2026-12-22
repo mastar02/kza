@@ -13,6 +13,10 @@ from hybrid_run import sha
 
 @pytest.fixture
 def data():
+    return receipt_data()
+
+
+def receipt_data():
     # Cross at 47 and dispatch at 48. The first complete objection is later.
     n = 53
     p = lab.PERIOD

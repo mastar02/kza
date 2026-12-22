@@ -1,12 +1,13 @@
 """AR413. Proof boundaries and retrieval of all 144 synthetic receipts."""
 
-from pathlib import Path
+from copy import deepcopy
 
 import pytest
 
 import array_clock_run as lab
 from experiment import Invalid
 from hybrid_run import encode, sha
+from test_array_clock_parse import receipt_data
 
 
 def _doc():
@@ -75,6 +76,31 @@ def _private(tmp_path):
     return root
 
 
+def test_parse_real_receipt_shape_in_all_six_arms():
+    data = receipt_data()
+    rows = []
+    for arm in lab.parse.calendar(8):
+        obs = deepcopy(data.o)
+        lag = arm["delay"] * 1_000_000
+        obs["stall"][1] += lag
+        if arm["observe"]:
+            for frame in obs["frames"][47:]:
+                frame[0]["observed"] += lag
+        else:
+            obs["frames"] = []
+        rows.append(encode(dict(data.row, **arm, observed=obs)))
+    proofs = {936: data.args[2:]}
+    body = b"".join(rows)
+    actual = lab._batch(8, body, proofs)
+    assert [item["frames"] for _, item in actual] == [0] + [212] * 5
+    assert all(d["publications"] == d["historical"] for d, _ in actual)
+    for bad in (rows[::-1], [rows[0], rows[0], *rows[2:]], rows[:-1]):
+        with pytest.raises(Invalid):
+            lab._batch(8, b"".join(bad), proofs)
+    with pytest.raises(Invalid, match="ar413_partial"):
+        lab._batch(8, body.replace(b"\n", b"\r", 1), proofs)
+
+
 def test_measure_binds_each_group_before_aggregating(tmp_path, monkeypatch):
     root = _private(tmp_path)
     old = root / "ar369-first"
@@ -134,17 +160,21 @@ def test_publish_once_and_recompute_without_overwrite(monkeypatch, tmp_path, bad
         lab.store.publish(folder / "extra", b"x")
     if bad == "recomputed":
         monkeypatch.setattr(lab, "_measure", lambda *_: b"changed")
+    saved = {p.name: p.read_bytes() for p in folder.iterdir()}
     with pytest.raises(Invalid):
         lab.run(root, pin, result)
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == saved
 
 
-def test_cli_never_emits_files_or_contents_when_invalid(capsys):
+def test_cli_never_emits_files_or_contents_when_invalid(capsys, tmp_path):
+    root = _private(tmp_path)
     for argv in (
         [],
-        ["/synthetic", "private-path", "--verify", "pin"],
-        ["invalid", "other", "--acquire", "--acquire"],
+        [str(root), "private-path", "--verify", "pin"],
+        [str(root), "other", "--acquire", "--acquire"],
+        [str(root), "private-path", "--acquire"],
     ):
         assert lab.main(argv) == 2
         out, err = capsys.readouterr()
         assert not out and err == "AR413 experiment failed\n"
-    assert not Path(lab.REPORT).exists()
+        assert not list(root.iterdir())

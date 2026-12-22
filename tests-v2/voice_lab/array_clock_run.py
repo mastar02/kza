@@ -68,7 +68,10 @@ def _source():
         protocol=PROTOCOL,
         prior=OLD,
         scope=SCOPE,
-        modules={f: exp.digest(exp.LAB / f) for f in sorted(modules)},
+        modules={
+            f: exp.digest(exp.LAB / f)
+            for f in sorted(modules | {"array_clock_score.py"})
+        },
     )
 
 
@@ -128,8 +131,10 @@ def _past(root):
 
 
 def _batch(group, raw, proofs):
-    lines = raw.splitlines()
-    require(len(lines) == 6 and raw.endswith(b"\n"), "ar413_partial")
+    lines = raw.split(b"\n")
+    require(
+        len(lines) == 7 and lines.pop() == b"" and b"\r" not in raw, "ar413_partial"
+    )
     cards = []
     for line, arm in zip(lines, parse.calendar(group), strict=True):
         row = store.record(line, "ar413_line")
