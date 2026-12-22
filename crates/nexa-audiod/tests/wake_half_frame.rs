@@ -1,4 +1,4 @@
-//! WK554. Screen two independent, unresampled OWW clocks on sealed BA1 only.
+//! WK554 and WA575. Compare independent OWW clocks on sealed BA1 only.
 //! No continuation at EOF, VAD, recognition, publication or actuation.
 //! Assumes a stable private tree. We verify the four named assets before
 //! and after inference, not concurrent changes between those observations.
@@ -15,6 +15,11 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+
+#[path = "wake_half_frame/expand.rs"]
+mod expand;
+#[path = "wake_half_frame/tempo.rs"]
+mod tempo;
 
 const HALF: usize = 640;
 const _: () = assert!(FRAME == HALF * 2);
@@ -243,6 +248,29 @@ fn acquire<W: WakeEngine>(
     pins: &Pins,
     load: impl FnOnce(&Path) -> [W; 2],
 ) {
+    acquire_rows(
+        root,
+        out,
+        ort,
+        reverse,
+        pins,
+        load,
+        |case, pcm, models, writer| {
+            let row = measure(case, pcm, models);
+            serde_json::to_writer(writer, &row).unwrap();
+        },
+    );
+}
+
+fn acquire_rows<W: WakeEngine>(
+    root: &Path,
+    out: &Path,
+    ort: &Path,
+    reverse: bool,
+    pins: &Pins,
+    load: impl FnOnce(&Path) -> [W; 2],
+    write_row: impl Fn(&Case, &[f32], &mut [W; 2], &mut dyn Write),
+) {
     let identity = destination(root, out);
     let mut bank = inventory(root, ort, pins);
     if reverse {
@@ -257,8 +285,7 @@ fn acquire<W: WakeEngine>(
         for (path, case) in &bank {
             let bytes = checked(path, &case.sha256, 2 << 20);
             let pcm = decode(&bytes, case.samples);
-            let row = measure(case, &pcm, &mut models);
-            serde_json::to_writer(&mut writer, &row).unwrap();
+            write_row(case, &pcm, &mut models, &mut writer);
             writeln!(writer).unwrap();
         }
         writer.flush().unwrap();
@@ -290,6 +317,38 @@ fn synthetic_wake_half_frame() {
             init_cpu().unwrap();
             std::array::from_fn(|_| OpenWakeWord::open(file).unwrap())
         },
+    );
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[test]
+#[ignore = "WA575 requires sealed BA1 and CPU ONNX assets"]
+fn synthetic_wake_tempo() {
+    use nexa_audiod::hw::onnx::{OpenWakeWord, init_cpu};
+    let path = |name: &str| PathBuf::from(std::env::var_os(name).unwrap());
+    let reverse = std::env::var_os("NEXA_WA575_REVERSE").is_some_and(|v| {
+        assert_eq!(v, "1");
+        true
+    });
+    let out = path("NEXA_WA575_OUT");
+    assert!(
+        out.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("wk554-wa575-")
+    );
+    acquire_rows(
+        &path("NEXA_WA575_ROOT"),
+        &out,
+        &path("ORT_DYLIB_PATH"),
+        reverse,
+        &BA1,
+        |file| {
+            init_cpu().unwrap();
+            std::array::from_fn(|_| OpenWakeWord::open(file).unwrap())
+        },
+        tempo::write_row,
     );
 }
 
