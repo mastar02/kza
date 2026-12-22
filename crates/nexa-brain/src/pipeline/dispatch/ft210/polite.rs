@@ -41,6 +41,10 @@ async fn trial(
         "FT213 {label} private={private} context={context:?} route={} admitted={admitted} reason={} tails={tails}",
         payload["path"], payload["reason"]
     );
+    if matches!(context, Context::Continued | Context::Unknown) {
+        assert!(!admitted);
+        assert_eq!(tails, 1);
+    }
     let Some((p, start)) = prepared else {
         assert!(!admitted);
         return Ok((None, reason));
@@ -51,6 +55,7 @@ async fn trial(
             .is_some_and(|w| w.allows(brain.now(), generation)),
         "{label}"
     );
+    assert!(!admitted || !matches!(p.routed.route, Route::Media(_)));
     if !admitted || !requests_effect(&p.routed.route) {
         return Ok((None, reason));
     }
@@ -179,6 +184,11 @@ async fn the_acoustic_and_verifier_boundaries_are_checked_before_admission()
     type Edit = fn(&mut AudioUtterance);
     let vetoes: &[(&str, Edit)] = &[
         ("below", |u| u.wake_score = 0.60_f32.next_down()),
+        ("invalid_rms", |u| u.rms = 1.0_f32.next_up()),
+        ("stale", |u| {
+            u.captured_at_unix_ms = NOW - RECOVERY_MAX_AGE_MS;
+            u.audio_start_bound_unix_ms = u.captured_at_unix_ms - 2_000;
+        }),
         ("long", |u| {
             u.audio_start_bound_unix_ms = u.captured_at_unix_ms - 4_001
         }),
@@ -188,14 +198,6 @@ async fn the_acoustic_and_verifier_boundaries_are_checked_before_admission()
         ("parent", |u| u.follow_up_of = "earlier".into()),
         ("continued", |u| u.continues_segment = true),
         ("no_text", |u| u.parakeet_latency_ms = 25),
-        ("question", |u| {
-            u.parakeet_shadow_text = "Nexa, ¿por fa apágame la luz?".into();
-            u.parakeet_latency_ms = 25;
-        }),
-        ("rival", |u| {
-            u.parakeet_shadow_text = "Nexa, por fa Siri, apágame la luz".into();
-            u.parakeet_latency_ms = 25;
-        }),
     ];
     for private in [true, false] {
         for &(label, change) in vetoes {
@@ -223,6 +225,46 @@ async fn the_acoustic_and_verifier_boundaries_are_checked_before_admission()
         )
         .await?;
         assert_eq!(edge, Some(Off));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_second_reading_can_supply_the_primary_only_route() -> Result<(), BrainError> {
+    for private in [true, false] {
+        for (label, shadow) in [
+            ("shadow_question", "Nexa, ¿por fa apágame la luz?"),
+            ("shadow_quote", "Nexa, por fa «apágame la luz»"),
+            ("shadow_rival", "Nexa, por fa Siri, apágame la luz"),
+            ("shadow_no", "Nexa, por fa no apagues la luz"),
+            ("shadow_cancel", "Nexa, por fa apágame la luz. Cancelá."),
+        ] {
+            let (actual, _) = trial(label, SPLIT, private, Context::Clear, Context::Clear, |u| {
+                u.parakeet_shadow_text = shadow.into();
+                u.parakeet_latency_ms = 25;
+            })
+            .await?;
+            assert_eq!(actual, None, "{label}");
+        }
+        for (kind, context, gate) in [
+            (
+                UtteranceKind::RecoveredCommand,
+                Context::Clear,
+                "unverified_recovery",
+            ),
+            (
+                UtteranceKind::MultiRateWake,
+                Context::Agreed,
+                "unverified_multi_rate_wake",
+            ),
+        ] {
+            let (actual, reason) = trial("kind", COMMA, private, context, Context::Clear, |u| {
+                u.kind = kind.into()
+            })
+            .await?;
+            assert_eq!(actual, None);
+            assert_eq!(reason.as_deref(), Some(gate));
+        }
     }
     Ok(())
 }

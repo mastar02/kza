@@ -478,6 +478,35 @@ fn requested_switch<'a>(
     Some((verb, operation))
 }
 
+/// A separated "porfa" can occupy its own exclamation or share the
+/// request's pair of marks. Keep both boundaries and the full imperative.
+/// The two-word spelling is local to this grammar, never an address filler.
+fn separated_courtesy(text: &str, room: &str) -> Option<HomeCommand> {
+    let core = if let Some(body) = text.strip_prefix("¡nexa! ¡porfa") {
+        body.strip_prefix("! ¡")
+            .or_else(|| body.strip_prefix(", "))?
+            .strip_suffix('!')?
+    } else {
+        let body = text.strip_prefix("nexa, por fa ")?;
+        body.strip_suffix('.').unwrap_or(body)
+    };
+    let op = match core.strip_suffix(" la luz")? {
+        "apagá" | "apágame" => Operation::Off,
+        "prendé" | "préndeme" | "encendé" | "encéndeme" => Operation::On,
+        verb => direct_switch(verb)?,
+    };
+    let GrammarMatch::Command(command) = CommandGrammar::default().parse(core, Some(room)) else {
+        return None;
+    };
+    (command.domain == Domain::Light
+        && command.operation == op
+        && !command.room_only
+        && command.target.is_empty()
+        && command.room.as_deref() == Some(room)
+        && command.slots == grammar::Slots::default())
+    .then_some(command)
+}
+
 /// A complete plural imperative, never a suffix correction. Match the
 /// punctuation-preserving view, not the folded courtesy or wake aliases.
 /// Only the device grammar receives the corresponding singular verb.
@@ -548,6 +577,15 @@ impl Brain {
         u: &AudioUtterance,
         turn: &RoutedTurn,
     ) -> Option<HomeCommand> {
+        // Only a bounded primary with no verifier configured or attempted.
+        // Reuse the direct switch's unique destination and permission checks.
+        if matches!(turn.route, Route::SlowLlm)
+            && let Some(command) = separated_courtesy(&turn.decision.normalized_text, &u.room_id)
+        {
+            return (super::multi_rate::bounded_onset(u)
+                && self.medial_switch_allowed(u, &command))
+            .then_some(command);
+        }
         let ordinary_shadow = !self.config.core.audio.parakeet_model.is_empty();
         let command = Self::local_switch_candidate(u, turn, ordinary_shadow)?;
         let action = self.resolve_voice_action(&command, &u.room_id)?;
@@ -901,6 +939,65 @@ mod tests {
         }
         turn.requires_veto = true;
         assert!(!polite_room_pair(&u, TEXT, &turn));
+    }
+
+    #[test]
+    fn separated_courtesy_checks_the_whole_singular_clause_without_folding() {
+        for (verb, op) in [
+            ("apaga", Operation::Off),
+            ("apagá", Operation::Off),
+            ("apagame", Operation::Off),
+            ("apágame", Operation::Off),
+            ("prende", Operation::On),
+            ("prendé", Operation::On),
+            ("prendeme", Operation::On),
+            ("préndeme", Operation::On),
+            ("encende", Operation::On),
+            ("encendé", Operation::On),
+            ("encendeme", Operation::On),
+            ("encéndeme", Operation::On),
+            ("enciende", Operation::On),
+        ] {
+            for (start, end) in [
+                ("¡nexa! ¡porfa! ¡", "!"),
+                ("¡nexa! ¡porfa, ", "!"),
+                ("nexa, por fa ", "."),
+            ] {
+                let text = format!("{start}{verb} la luz{end}");
+                for room in ["escritorio", "living", "hall", "cocina"] {
+                    let command = separated_courtesy(&text, room).expect("literal request");
+                    assert_eq!(command.operation, op);
+                    assert_eq!(command.room.as_deref(), Some(room));
+                }
+            }
+        }
+        for text in [
+            "¡nexa! ¡porfa! apágame la luz!",
+            "¡nexa! ¡porfa! ¡apágame la luz",
+            "¡nexa! ¡porfa, apágame la luz?",
+            "¡nexa! ¡porfa, ¡apágame la luz!",
+            "¡nexa! ¡porfa, apágame la luz!!",
+            "¡nexa! ¡porfa, prendé la luz. mañana!",
+            "¡nexa! ¡porfa! ¡apagá las luces!",
+            "¡nexa! ¡porfa, apagá la luz del living!",
+            "nexa, por fa apagá la luz del escritorio",
+            "nexa, por fa apagá el escritorio",
+            "nexa, por fa pagame la luz",
+            "nexa, por fa apagó la luz",
+            "nexa, por fa prendí la luz",
+            "nexa, por fa prendé la luz al 40%",
+            "nexa, por fa prendé la luz, porfa",
+            "nexa, por fa apagá la luz y prendé la luz",
+            "nexa, por fa «apagá la luz»",
+            "nexa, por fa no apagues la luz",
+            "nexa, por fa, alexa, apagá la luz",
+            "nexa, por fa alexa apagá la luz",
+            "nexa, por fa apagá la luz, siri",
+            "nexa, por fa apagá la luz, mejor no",
+            "nexa, por fa apagá la luz. cancelá.",
+        ] {
+            assert!(separated_courtesy(text, "escritorio").is_none(), "{text}");
+        }
     }
 
     #[test]

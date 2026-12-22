@@ -391,8 +391,8 @@ async fn observe(
 
 #[tokio::test]
 async fn characterize_politely_addressed_switches() -> Result<(), BrainError> {
-    // Keep the four known direct commands. Report the remaining three
-    // without making their current failure to parse a required outcome.
+    // Keep the four original controls. FT213 separately checks the three
+    // courtesy forms, including their stricter limits and verifier policy.
     for private in [true, false] {
         for (label, text, known) in [
             ("here_me", HERE, true),
