@@ -173,6 +173,37 @@ def test_no_implicit_mode_or_relative_target(tmp_path):
             r.run(tmp_path, **opts)
 
 
+@pytest.mark.parametrize("name", ["/bin/other", "../bin", "elsewhere", 1, None])
+def test_reject_binary_name_before_probing(monkeypatch, tmp_path, name):
+    monkeypatch.setattr(r.replay.ft, "BINARY", name)
+    monkeypatch.setattr(
+        r.echo.runner, "_stamp", lambda *_: pytest.fail("read before check")
+    )
+    with pytest.raises(Invalid, match="wt612_binary"):
+        r._targets((tmp_path.resolve(), tmp_path.resolve()))
+
+
+def test_missing_checkout_rejected_before_probing(monkeypatch, tmp_path):
+    p = tmp_path.resolve()
+    monkeypatch.setattr(
+        r.echo.runner, "_stamp", lambda *_: pytest.fail("read before check")
+    )
+    with pytest.raises(Invalid, match="wt612_directory"):
+        r._targets((p / "absent", p))
+
+
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("nested", [False, True])
+def test_output_cannot_dirty_an_input(paired, monkeypatch, side, nested):
+    root, calls, _ = paired
+    trees = [root.parent / name for name in r.SIDES]
+    trees[side] = root.parent if nested else root
+    monkeypatch.setattr(r, "_targets", lambda *_: {})
+    with pytest.raises(Invalid, match="wt612_output"):
+        r.run(root, checkouts=tuple(trees))
+    assert not calls and not (root / r.OUT).exists()
+
+
 @pytest.mark.parametrize(
     "change",
     [

@@ -72,12 +72,19 @@ FIELDS = (
 
 def _targets(checkouts):
     require(type(checkouts) is tuple and len(checkouts) == 2, "wt612_mode")
+    require(
+        type(replay.ft.BINARY) is str
+        and echo._PATH.fullmatch(replay.ft.BINARY)
+        and echo.TEST == "echo63::synthetic_echo",
+        "wt612_binary",
+    )
     targets = {}
     for side, wt in zip(SIDES, checkouts, strict=True):
         require(
             isinstance(wt, Path)
             and wt.is_absolute()
-            and wt.resolve() == wt
+            and wt.is_dir()
+            and wt.resolve(strict=True) == wt
             and wt != exp.ROOT,
             "wt612_directory",
         )
@@ -85,9 +92,7 @@ def _targets(checkouts):
         binary = wt / replay.ft.BINARY
         stamp = echo.runner._stamp(binary)
         require(
-            echo._PATH.fullmatch(replay.ft.BINARY)
-            and echo.TEST == "echo63::synthetic_echo"
-            and Path(echo.git(wt, "rev-parse", "--show-toplevel")) == wt
+            Path(echo.git(wt, "rev-parse", "--show-toplevel")) == wt
             and echo.git(wt, "rev-parse", "HEAD") == head
             and not echo.git(wt, "status", "--porcelain", "--untracked-files=all")
             and exp.digest(binary) == digest
@@ -134,6 +139,7 @@ def _sequence():
 def _signals(cases, base, arms, name, job, raw):
     order, primary, witness = name.removesuffix(".jsonl").split("-")
     column, payloads, _ = job
+    # FT63 authenticates framing, cardinality, gate and receipt types first.
     original = echo.evaluate(raw, cases, payloads)
     out = {}
     phrase = "nexa apaga las luces del escritorio".split()
@@ -157,7 +163,7 @@ def _signals(cases, base, arms, name, job, raw):
         signal["both_plural"] = (
             signal["words_agree"] and measure.words(item["shadow"]) == phrase
         )
-        require(all(type(signal[f]) is bool for f in FIELDS), "wt612_flags")
+        require(all(type(signal.get(f)) is bool for f in FIELDS), "wt612_flags")
         out[key] = {k: signal[k] for k in FIELDS}
     return out
 
@@ -265,6 +271,11 @@ def run(root, *, checkouts=None, verify=None):
     if verify is None:
         require(not os.path.lexists(out), "wt612_new")
         targets = _targets(checkouts)
+        # The result must not be the first untracked file in either input.
+        require(
+            not any(root.is_relative_to(wt) for wt in checkouts),
+            "wt612_output",
+        )
     else:
         snap = replay.bank._snapshot(out)
         cache = _stored(out, verify)
