@@ -1138,6 +1138,9 @@ impl Brain {
 mod interrupted_review;
 
 #[cfg(test)]
+mod notice_pressure;
+
+#[cfg(test)]
 mod secondary_lab;
 
 #[cfg(test)]
