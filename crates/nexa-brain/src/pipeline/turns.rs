@@ -412,22 +412,34 @@ impl Drop for Turn {
 // otherwise a fast reply could fill the voice budget again before join_next.
 struct VoiceJobs {
     tasks: JoinSet<Option<OwnedSemaphorePermit>>,
-    receipts: Arc<Semaphore>,
-    rooms: usize,
+    receipts: HashMap<String, Arc<Semaphore>>,
 }
 
 impl VoiceJobs {
-    fn new(rooms: usize) -> Self {
+    fn new(config: &nexa_config::RoomsConfig) -> Self {
+        // A burst from one room cannot borrow another room's notice.
+        let receipts = config
+            .rooms
+            .iter()
+            .map(|room| (room.room_id.clone(), Arc::new(Semaphore::new(1))))
+            .collect();
         Self {
             tasks: JoinSet::new(),
-            receipts: Arc::new(Semaphore::new(rooms)),
-            rooms,
+            receipts,
         }
     }
 
+    fn available_receipts(&self) -> usize {
+        self.receipts
+            .values()
+            .map(|slot| slot.available_permits())
+            .sum()
+    }
+
     fn full(&self) -> bool {
-        let notices = self.rooms - self.receipts.available_permits();
-        self.tasks.len().saturating_sub(notices) >= self.rooms.saturating_mul(4)
+        let rooms = self.receipts.len();
+        let notices = rooms - self.available_receipts();
+        self.tasks.len().saturating_sub(notices) >= rooms.saturating_mul(4)
     }
 
     fn spawn(&mut self, work: impl Future<Output = ()> + Send + 'static) {
@@ -445,7 +457,7 @@ impl Brain {
     }
 
     async fn listen(self: Arc<Self>) {
-        let mut jobs = VoiceJobs::new(self.config.rooms.rooms.len());
+        let mut jobs = VoiceJobs::new(&self.config.rooms);
         let mut ambient_rooms: HashMap<String, AmbientRoom> = HashMap::new();
         let (distill_tx, mut distill_rx) = mpsc::channel::<ClosedSession>(DISTILL_QUEUE_CAPACITY);
         if self.config.core.audio.voice_evaluation_only {
@@ -486,10 +498,7 @@ impl Brain {
                             biased;
                             _ = self.shutdown.cancelled() => break tonic::Code::Cancelled,
                             Some(result) = jobs.tasks.join_next(), if !jobs.tasks.is_empty() => {
-                                if result.is_err() {
-                                    self.review.job_failed();
-                                    tracing::warn!("voice worker exited unexpectedly");
-                                }
+                                self.voice_completion(result);
                             }
                             item = stream.next() => match item {
                                 Some(Ok(utterance)) => self.accept(utterance, &mut jobs, &mut ambient_rooms, &distill_tx, ambient_enabled),
@@ -529,9 +538,7 @@ impl Brain {
         drop(distill_tx);
         let grace = async {
             while let Some(result) = jobs.tasks.join_next().await {
-                if result.is_err() {
-                    self.review.job_failed();
-                }
+                self.voice_completion(result);
             }
         };
         if tokio::time::timeout(Duration::from_millis(600), grace)
@@ -540,6 +547,16 @@ impl Brain {
         {
             self.review.job_failed();
             jobs.tasks.shutdown().await;
+        }
+    }
+
+    fn voice_completion(
+        &self,
+        result: Result<Option<OwnedSemaphorePermit>, tokio::task::JoinError>,
+    ) {
+        if result.is_err() {
+            self.review.job_failed();
+            tracing::warn!("voice worker exited unexpectedly");
         }
     }
 
@@ -686,6 +703,12 @@ impl Brain {
                 self.events.skipped(AdmissionSkip::Stale);
                 return;
             }
+            // A short job (including a dropped notice) may have finished
+            // after select polled join_next and before this arrival.
+            // Reclaim ready results without waiting for any worker.
+            while let Some(result) = jobs.tasks.try_join_next() {
+                self.voice_completion(result);
+            }
             let skip = if !evaluation
                 && utterance.kind() == UtteranceKind::FollowUp
                 && !self
@@ -750,9 +773,10 @@ impl Brain {
                     return;
                 }
             };
-            let receipts = Arc::clone(&jobs.receipts);
+            // zone() and the immutable receipt map share the same configuration.
+            let receipt = Arc::clone(&jobs.receipts[&utterance.room_id]);
             jobs.tasks
-                .spawn(async move { brain.command(utterance, admission, receipts).await });
+                .spawn(async move { brain.command(utterance, admission, receipt).await });
         }
     }
 
@@ -1057,7 +1081,7 @@ impl Brain {
         &self,
         utterance: AudioUtterance,
         mut admission: Admission,
-        receipts: Arc<Semaphore>,
+        receipt: Arc<Semaphore>,
     ) -> Option<OwnedSemaphorePermit> {
         let room = &utterance.room_id;
         let deadline = admission.received + TURN_TIMEOUT;
@@ -1085,7 +1109,7 @@ impl Brain {
                 // audio, or turn this decision into a failed command.
                 drop(admission);
                 drop(utterance);
-                let Ok(permit) = receipts.try_acquire_owned() else {
+                let Ok(permit) = receipt.try_acquire_owned() else {
                     // The optional notice may be lost. Never wait for capacity
                     // or retry an acknowledgement from an older subscription.
                     tracing::warn!("negative wake receipt budget exhausted");
@@ -1486,7 +1510,7 @@ mod tests {
             .ok_or("could not start active turn")?;
         let mut ambient_rooms = HashMap::new();
         let (distill_tx, _distill_rx) = mpsc::channel(1);
-        let mut jobs = VoiceJobs::new(brain.config.rooms.rooms.len());
+        let mut jobs = VoiceJobs::new(&brain.config.rooms);
         let now = brain.now();
         for invalid in ["", "    "] {
             let mut invalid_id = utterance.clone();

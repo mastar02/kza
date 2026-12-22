@@ -143,6 +143,7 @@ enum Backlog {
     HeldReceipt,
     RealWork,
     AllReceiptsHeld,
+    NoisyRoom,
 }
 
 async fn trial(free: usize, backlog: Backlog) -> Result<Outcome, BrainError> {
@@ -162,7 +163,7 @@ async fn trial(free: usize, backlog: Backlog) -> Result<Outcome, BrainError> {
         ha_controls: Default::default(),
     };
     let (notices, mut entered) = mpsc::unbounded_channel();
-    let rejected_inputs = if backlog == Backlog::AllReceiptsHeld {
+    let rejected_inputs = if matches!(backlog, Backlog::AllReceiptsHeld | Backlog::NoisyRoom) {
         config.rooms.rooms.len() + 1
     } else {
         1
@@ -186,7 +187,7 @@ async fn trial(free: usize, backlog: Backlog) -> Result<Outcome, BrainError> {
     .await?;
     let (tx, _rx) = mpsc::channel(1);
     let mut rooms = HashMap::new();
-    let mut jobs = VoiceJobs::new(brain.config.rooms.rooms.len());
+    let mut jobs = VoiceJobs::new(&brain.config.rooms);
     let capacity = brain.config.rooms.rooms.len() * 4;
     for _ in 0..capacity - free {
         jobs.spawn(std::future::pending());
@@ -203,38 +204,61 @@ async fn trial(free: usize, backlog: Backlog) -> Result<Outcome, BrainError> {
                 800 + 1600 * (rejected_inputs - i) as u64,
             )
         };
-        let first = capture(&uid, age);
+        let mut first = capture(&uid, age);
+        let noisy = backlog == Backlog::NoisyRoom;
+        if backlog == Backlog::AllReceiptsHeld && i < jobs.receipts.len() {
+            first.room_id = brain.config.rooms.rooms[i].room_id.clone();
+        } else if noisy && i == jobs.receipts.len() {
+            first.room_id = "hall".into();
+        }
         brain.accept(first.clone(), &mut jobs, &mut rooms, &tx, false);
-        if i < jobs.rooms {
-            let (notice, reply) = entered.recv().await.unwrap();
+        // This test runs on one thread. A rejected job runs until its
+        // first RPC wait or completion. Leave completed drops unjoined,
+        // as when stream input becomes ready just after the join poll.
+        while brain.events.counts().unverified_wake < (i + 1) as u64
+            && brain.events.counts().queue_full == 0
+        {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(brain.events.counts().queue_full, 0, "arrival {i}");
+        if let Ok((notice, reply)) = entered.try_recv() {
             assert_eq!(notice.utterance_id, first.utterance_id);
-            assert_eq!(notice.room_id, ROOM);
+            assert_eq!(notice.room_id, first.room_id);
             assert_eq!(notice.capture_epoch, first.capture_epoch);
             if hold {
-                waiting.push(reply);
+                waiting.push((notice.room_id, reply));
             } else {
                 reply.send(()).unwrap();
                 assert!(jobs.tasks.join_next().await.unwrap()?.is_some());
             }
         } else {
-            // With every receipt permit in use, only this optional RPC is lost.
-            assert!(jobs.tasks.join_next().await.unwrap()?.is_none());
-            assert!(entered.is_empty());
+            assert!(
+                waiting.iter().any(|(id, _)| *id == first.room_id),
+                "room {} lost its first receipt",
+                first.room_id
+            );
         }
         assert_eq!(brain.events.counts().unverified_wake, (i + 1) as u64);
         assert_eq!(script.reads.load(Ordering::Relaxed), i + 1);
         assert_eq!(script.played.load(Ordering::Relaxed), 0);
         assert_eq!(
-            brain.active.admission.lock().unwrap().lanes[ROOM]
+            brain.active.admission.lock().unwrap().lanes[&first.room_id]
                 .slots
                 .available_permits(),
             ROOM_ADMISSIONS
         );
         assert_eq!(
-            jobs.receipts.available_permits(),
-            jobs.rooms - waiting.len()
+            jobs.available_receipts(),
+            jobs.receipts.len() - waiting.len()
         );
-        assert!(!jobs.full());
+    }
+    if backlog == Backlog::NoisyRoom {
+        assert_eq!(waiting.len(), 2);
+        assert_eq!(waiting[0].0, ROOM);
+        assert_eq!(waiting[1].0, "hall");
+    }
+    if backlog == Backlog::AllReceiptsHeld {
+        assert_eq!(waiting.len(), jobs.receipts.len());
     }
     if fill_last {
         assert_eq!(free, 1);
@@ -257,11 +281,11 @@ async fn trial(free: usize, backlog: Backlog) -> Result<Outcome, BrainError> {
         "AF644 capacity={capacity} free={free} held={hold} rejected={} queue_full={} reads={reads} admitted={} played={played} filled={fill_last}",
         counts.rejected, counts.queue_full, counts.admitted,
     );
-    for reply in waiting {
+    for (_, reply) in waiting {
         reply.send(()).unwrap();
         assert!(jobs.tasks.join_next().await.unwrap()?.is_some());
     }
-    assert_eq!(jobs.receipts.available_permits(), jobs.rooms);
+    assert_eq!(jobs.available_receipts(), jobs.receipts.len());
     assert!(entered.is_empty());
     assert_eq!(
         (counts.rejected, counts.failed),
@@ -287,6 +311,7 @@ async fn af644_notice_pressure() -> Result<(), BrainError> {
         assert_eq!(trial(1, Backlog::AnsweredReceipt).await?, Outcome::Answered);
         assert_eq!(trial(2, Backlog::HeldReceipt).await?, Outcome::Answered);
         assert_eq!(trial(1, Backlog::HeldReceipt).await?, Outcome::Answered);
+        assert_eq!(trial(1, Backlog::NoisyRoom).await?, Outcome::Answered);
         assert_eq!(trial(1, Backlog::AllReceiptsHeld).await?, Outcome::Answered);
         // An extra foreground task, unlike a held notice, really fills the set.
         assert_eq!(trial(1, Backlog::RealWork).await?, Outcome::QueueFull);
@@ -312,13 +337,20 @@ async fn af644_notice_pressure() -> Result<(), BrainError> {
 async fn af642_completed_and_cancelled_notices_are_bounded_and_reaped() {
     // Test the accounting boundary independently of recognizer timing.
     for rooms in [1, 4] {
-        let mut jobs = VoiceJobs::new(rooms);
+        let mut config = RoomsConfig::load_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/nexa/rooms.example.toml"
+        ))
+        .unwrap();
+        config.rooms.truncate(rooms);
+        let mut jobs = VoiceJobs::new(&config);
+        assert_eq!(jobs.receipts.len(), rooms);
         for _ in 0..rooms * 4 - 1 {
             jobs.spawn(std::future::pending());
         }
         let mut finished = Vec::new();
-        for _ in 0..rooms {
-            let slots = Arc::clone(&jobs.receipts);
+        for slot in jobs.receipts.values() {
+            let slots = Arc::clone(slot);
             finished.push(
                 jobs.tasks
                     .spawn(async move { Some(slots.try_acquire_owned().unwrap()) }),
@@ -327,8 +359,12 @@ async fn af642_completed_and_cancelled_notices_are_bounded_and_reaped() {
         while finished.iter().any(|task| !task.is_finished()) {
             tokio::task::yield_now().await;
         }
-        assert_eq!(jobs.receipts.available_permits(), 0);
-        assert!(Arc::clone(&jobs.receipts).try_acquire_owned().is_err());
+        assert_eq!(jobs.available_receipts(), 0);
+        assert!(
+            Arc::clone(&jobs.receipts[ROOM])
+                .try_acquire_owned()
+                .is_err()
+        );
         assert!(
             !jobs.full(),
             "finished replies still in the set cost no voice slot"
@@ -337,7 +373,7 @@ async fn af642_completed_and_cancelled_notices_are_bounded_and_reaped() {
         assert!(jobs.full());
         for available in 1..=rooms {
             assert!(jobs.tasks.join_next().await.unwrap().unwrap().is_some());
-            assert_eq!(jobs.receipts.available_permits(), available);
+            assert_eq!(jobs.available_receipts(), available);
             assert!(
                 jobs.full(),
                 "reaping a receipt does not free a voice worker"
@@ -345,7 +381,7 @@ async fn af642_completed_and_cancelled_notices_are_bounded_and_reaped() {
         }
         jobs.tasks.shutdown().await;
         assert!(jobs.tasks.is_empty());
-        let slots = Arc::clone(&jobs.receipts);
+        let slots = Arc::clone(&jobs.receipts[ROOM]);
         let (ready, waiting) = oneshot::channel();
         jobs.tasks.spawn(async move {
             let permit = slots.try_acquire_owned().unwrap();
@@ -354,8 +390,8 @@ async fn af642_completed_and_cancelled_notices_are_bounded_and_reaped() {
             Some(permit)
         });
         waiting.await.unwrap();
-        assert_eq!(jobs.receipts.available_permits(), rooms - 1);
+        assert_eq!(jobs.available_receipts(), rooms - 1);
         jobs.tasks.shutdown().await;
-        assert_eq!(jobs.receipts.available_permits(), rooms);
+        assert_eq!(jobs.available_receipts(), rooms);
     }
 }
