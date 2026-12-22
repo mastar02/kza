@@ -72,9 +72,10 @@ def _directory(directory):
     return info.st_dev, info.st_ino
 
 
-def open_model(directory: Path, compute: str):
+def open_model(directory: Path, compute: str, *, threads: int = 1):
     """Force KZA offline settings before importing the optional model package."""
     _cpu(compute)
+    require(type(threads) is int and threads in (1, 2, 4, 8), "cr195_threads")
     try:
         identity = _directory(directory)
         offline, _ = _context(loading=True)
@@ -94,7 +95,7 @@ def open_model(directory: Path, compute: str):
             device="cpu",
             device_index=0,
             compute_type=compute,
-            cpu_threads=1,
+            cpu_threads=threads,
             num_workers=1,
             local_files_only=True,
         )
