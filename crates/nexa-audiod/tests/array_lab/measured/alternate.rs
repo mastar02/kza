@@ -2,7 +2,7 @@
 //! Delays are already in the synthetic mixtures. Another role never gets
 //! a shifted interval, another detection attempt or a publication.
 use super::{Arm, Cache, Hasher, Plan, SHA256, hex, synthesize};
-use crate::{ROOMS, WakeArbiter, replay_observed};
+use crate::{Input, Profile, ROOMS, Trial, WakeArbiter, replay_observed};
 use nexa_audiod::dsp::FRAME_SAMPLES;
 use nexa_audiod::traits::{VadEngine, WakeEngine};
 use nexa_proto::v1::AudioUtterance;
@@ -20,29 +20,7 @@ pub(crate) fn validate(plan: &Plan) {
     // Only the registered lossless subset of array_lab.py.
     for (name, p) in &plan.profiles {
         assert!(matches!(name.as_str(), "clear" | "gain" | "impact" | "tie"));
-        let tie = name == "tie";
-        assert_eq!(p.loss, None);
-        assert_eq!(p.hit, (name == "impact").then_some(1));
-        assert_eq!(p.shared_noise, tie);
-        assert_eq!(p.wake, [5; 4]);
-        assert_eq!(p.score, [740; 4]);
-        assert_eq!(
-            p.signal,
-            if tie {
-                [1000; 4]
-            } else {
-                [1000, 470, 270, 150]
-            }
-        );
-        assert_eq!(p.delay, if tie { [0; 4] } else { [0, 1, 2, 1] });
-        assert_eq!(
-            p.gain,
-            if name == "gain" {
-                [550, 1950, 1100, 1000]
-            } else {
-                [1000; 4]
-            }
-        );
+        validate_profile(name, p);
     }
     for t in &plan.trials {
         assert!(t.sample < plan.samples.len() && t.rotation < ROOMS.len());
@@ -51,6 +29,32 @@ pub(crate) fn validate(plan: &Plan) {
         order.sort_unstable();
         assert_eq!(order, [0, 1, 2, 3]);
     }
+}
+
+fn validate_profile(name: &str, p: &Profile) {
+    let tie = name == "tie";
+    assert_eq!(p.loss, None);
+    assert_eq!(p.hit, (name == "impact").then_some(1));
+    assert_eq!(p.shared_noise, tie);
+    assert_eq!(p.wake, [5; 4]);
+    assert_eq!(p.score, [740; 4]);
+    assert_eq!(
+        p.signal,
+        if tie {
+            [1000; 4]
+        } else {
+            [1000, 470, 270, 150]
+        }
+    );
+    assert_eq!(p.delay, if tie { [0; 4] } else { [0, 1, 2, 1] });
+    assert_eq!(
+        p.gain,
+        if name == "gain" {
+            [550, 1950, 1100, 1000]
+        } else {
+            [1000; 4]
+        }
+    );
 }
 
 fn fingerprint(bytes: &[u8]) -> String {
@@ -110,6 +114,46 @@ impl Streams {
     }
 }
 
+pub(crate) trait Observer: Sync {
+    fn publication(&self, u: &AudioUtterance, event: &mut Value, detected: u64);
+}
+
+impl Observer for Streams {
+    fn publication(&self, u: &AudioUtterance, event: &mut Value, _: u64) {
+        self.annotate(u, event);
+    }
+}
+
+async fn emit(
+    index: usize,
+    t: &Trial,
+    p: &Profile,
+    inputs: [Input; 4],
+    observer: &dyn Observer,
+    results: &mut impl Write,
+) {
+    let hashes = inputs
+        .each_ref()
+        .map(|v| v.feed.as_ref().unwrap().trace.hash.clone());
+    let observed = tokio::time::timeout(
+        Duration::from_secs(15),
+        replay_observed(t, p, inputs, WakeArbiter::default(), |_| {}, Some(observer)),
+    )
+    .await
+    .unwrap();
+    let events = observed["publications"].as_array().unwrap();
+    for room in ROOMS {
+        let count = events.iter().filter(|e| e["room"] == room).count();
+        assert_eq!(observed["counts"][room]["published"], count);
+    }
+    writeln!(
+        results,
+        "{}",
+        json!({"index":index,"hashes":hashes,"observed":observed})
+    )
+    .unwrap();
+}
+
 pub(crate) async fn run(
     plan: &Plan,
     sources: &[Vec<f32>],
@@ -130,30 +174,11 @@ pub(crate) async fn run(
             input.feed = Some(feed);
             input
         });
-        let hashes = inputs
-            .each_ref()
-            .map(|v| v.feed.as_ref().unwrap().trace.hash.clone());
         let streams = Streams {
             by_role: inputs.each_ref().map(|v| v.pcm.clone()),
             rotation: t.rotation,
         };
-        let observed = tokio::time::timeout(
-            Duration::from_secs(15),
-            replay_observed(t, p, inputs, WakeArbiter::default(), |_| {}, Some(&streams)),
-        )
-        .await
-        .unwrap();
-        let events = observed["publications"].as_array().unwrap();
-        for room in ROOMS {
-            let count = events.iter().filter(|e| e["room"] == room).count();
-            assert_eq!(observed["counts"][room]["published"], count);
-        }
-        writeln!(
-            results,
-            "{}",
-            json!({"index":index,"hashes":hashes,"observed":observed})
-        )
-        .unwrap();
+        emit(index, t, p, inputs, &streams, &mut results).await;
     }
     cache.flush();
     results.flush().unwrap();
@@ -162,3 +187,6 @@ pub(crate) async fn run(
 #[cfg(test)]
 #[path = "alternate/tests.rs"]
 mod tests;
+
+#[path = "alternate/reserve.rs"]
+pub(crate) mod reserve;

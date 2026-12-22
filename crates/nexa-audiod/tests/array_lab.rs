@@ -516,7 +516,7 @@ async fn replay_observed(
     inputs: [Input; 4],
     arbiter: WakeArbiter,
     mut before_frame: impl FnMut(usize),
-    alternate: Option<&measured::alternate::Streams>,
+    alternate: Option<&dyn measured::alternate::Observer>,
 ) -> Value {
     let mut order = t.order;
     order.sort_unstable();
@@ -611,7 +611,11 @@ async fn replay_observed(
             event["witness"] = streams.observe(&u.room_id, &u.pcm_f32le);
         }
         if let Some(streams) = alternate {
-            streams.annotate(&u, &mut event);
+            streams.publication(
+                &u,
+                &mut event,
+                counts[&u.room_id]["detected"].as_u64().unwrap(),
+            );
         }
         published.push(event);
     }
@@ -683,19 +687,39 @@ async fn synthetic_array_onnx() {
 #[tokio::test]
 #[ignore = "AR226-N. Synthetic primary only. Offline, no alternate publication."]
 async fn synthetic_array_alternate() {
-    use nexa_audiod::hw::onnx::{OpenWakeWord, Silero, init_cpu};
-
     let plan: Plan = serde_json::from_reader(File::open(path("NEXA_ARRAY_PLAN")).unwrap()).unwrap();
     measured::alternate::validate(&plan);
     let bank = path("NEXA_ARRAY_BANK");
     let pcm: Vec<_> = plan.samples.iter().map(|s| s.load(&bank)).collect();
+    primary_replay(&plan, &pcm, false).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+#[tokio::test]
+#[ignore = "AR231-N. Synthetic holdout only. Offline, no alternate publication."]
+async fn synthetic_array_reserve() {
+    let plan =
+        measured::alternate::reserve::read_plan(File::open(path("NEXA_ARRAY_PLAN")).unwrap());
+    let bank = path("NEXA_ARRAY_BANK");
+    let pcm: Vec<_> = plan.samples.iter().map(|s| s.load_wave(&bank)).collect();
+    primary_replay(&plan, &pcm, true).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "hardware", feature = "voice-lab"))]
+async fn primary_replay(plan: &Plan, pcm: &[Vec<f32>], reserve: bool) {
+    use nexa_audiod::hw::onnx::{OpenWakeWord, Silero, init_cpu};
+
     let models = path("NEXA_ARRAY_MODELS");
     init_cpu().unwrap();
     let vad = Silero::open(&models.join("vad/silero_vad.onnx")).unwrap();
     let wake = OpenWakeWord::open(&models.join("wakeword/nexa.onnx")).unwrap();
     let traces = BufWriter::new(File::create_new(path("NEXA_ARRAY_TRACES")).unwrap());
     let results = BufWriter::new(File::create_new(path("NEXA_ARRAY_RESULTS")).unwrap());
-    measured::alternate::run(&plan, &pcm, vad, wake, traces, results).await;
+    if reserve {
+        measured::alternate::reserve::run(plan, pcm, vad, wake, traces, results).await;
+    } else {
+        measured::alternate::run(plan, pcm, vad, wake, traces, results).await;
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "hardware"))]
