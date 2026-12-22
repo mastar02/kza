@@ -14,7 +14,7 @@ scoped_tree = history.scoped_tree
 # Reverse the changed hunks only, from the bottom of each pinned source.
 # No fixture supplies an entire source or substitutes a digest for its bytes.
 _HUNKS = {
-    history.TURN_WIRE[0]: ((138, 25, b""),),
+    history.TURN_WIRE[0]: ((138, 28, b""),),
     history.COVERAGE: (
         (408, 1, b""),
         (
@@ -35,14 +35,14 @@ _HUNKS = {
         (7, 1, b"use crate::runtime::{PrimaryStep, reset::LiveWindow};\n"),
     ),
     "grpc.rs": (
-        (1742, 1, b""),
+        (1749, 1, b""),
         (
-            1658,
+            1665,
             4,
             b"        if !valid_hf16_block(&counts) || !valid_mixed_voice(counts.channel_floor.as_ref()?) {\n",
         ),
-        (1614, 11, b""),
-        (1461, 30, b""),
+        (1621, 11, b""),
+        (1461, 37, b""),
         (1451, 1, b"    (750..270_000).contains(&frames)\n"),
         (
             1438,

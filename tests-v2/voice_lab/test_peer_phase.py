@@ -182,7 +182,7 @@ HF168 = "d6b40578"
 LP180 = "8831af4c"
 LP203 = "3182fd95"
 HF287 = "f9b8fcf2"
-AM1 = "eafc3c36"
+AM1 = "ddeeebff"
 # SHA-256 of each scoped Git inventory (63 to 92 entries), independent
 # of the reader's allowlist. These certify provenance, not verifier timing.
 GIT_INVENTORIES = {
@@ -202,7 +202,7 @@ GIT_INVENTORIES = {
     LP180: "5f3d4c3786c91c62a31d9d0b282b872e8f5a6bd34802962ddc912da782d0aaa5",
     LP203: "32eb7da364cb24b086959f9b1ca38b10333ebcb74895de15003dd406319e61e3",
     HF287: "ef5c322dadfc99a6e981f1e264ec96cb35f63d1a2081fd485125f7e0a857d8c4",
-    AM1: "331ff98980c5452766bd6df1d9977a4b15ca2e1b7aaeff1d189c93438e87867b",
+    AM1: "1f5a3b0f16e69561f63cdf135cd96b3774be66e1dab976ed0153d452a7d726d8",
 }
 HF84_ARBITER = "2d16295d2b0407c67b6d8f061abbad05d08fb71fa0972745cc730e2eea41def6"
 VF107_RUNTIME = "846e46fc3ae6ebaa2c873e19cecde8b1cf00da200c0da4af734951a28399217d"
@@ -581,7 +581,7 @@ BEFORE_AM1 = {
     "grpc.rs": "9ec104ad660c8b07b59259286f871c9c63e45d282528cb5e158ae01788dde279",
     TURN_WIRE[0]: "bdabd185cf32be118a5002fc4ddd11669e85dbebb5feaa1deddfd99372ec13f4",
 }
-AM1_RUNTIME = "9c8b47061f7a551b8343b87525059699fa8e09c6f3170bd451b8b2a8cc933521"
+AM1_RUNTIME = "c6c5f2a2157f89bf9ce91cd20a1480f6433d3c7214b17aadf5f6a658bd086a38"
 AM1_COVERAGE = "766f106eddc6576c98a36a66002fa7fdfb49fc9847be2646d43328651cd5356e"
 RETIREMENT = (LP180_FILES["runtime.rs"], AM1_RUNTIME)
 
