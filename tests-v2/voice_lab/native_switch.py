@@ -1,7 +1,9 @@
 """WT277-P. Inert local-light proposals on the same synthetic crop.
 
 The caller authenticates the readers, their common PCM and the FT58-I2
-receipts. These diagnostics never supply a missing name, infer independence
+receipts, including empty and whitespace-only complete peer reads. Only
+the caller sees the peer token count and verifies truncation at its limit.
+These synthetic observations never supply a missing name, infer independence
 or authorize anything. Every contributing proposal still requires a veto.
 """
 
@@ -38,12 +40,15 @@ def _peer_text(peer):
         and peer["status"] in ("truncated", "ok" if peer["text"].strip() else "empty"),
         "wt277_peer",
     )
-    # A truncated hypothesis has no usable FT58 receipt even if its bytes
-    # happen to match a different, complete reader.
+    # The token limit can hide more words, even when the excerpt looks
+    # complete. FT58 skips it, so a shared digest cannot provide its vote.
+    # An explicitly empty peer also abstains, including whitespace only.
     return peer["text"] if peer["status"] == "ok" else ""
 
 
 def _read(text, receipts):
+    # CT2 supplies a string without peer status. Bind even whitespace-only
+    # nonempty bytes before checking the surface. They cannot vote.
     digest = router.key(text)
     if not text:
         return None
@@ -52,6 +57,9 @@ def _read(text, receipts):
     try:
         row = router._receipt(encode(raw), digest)
     except (TypeError, ValueError, OverflowError, RecursionError):
+        row = None
+    if row is None:
+        # Leave the handler before raising so the serializer is not chained.
         raise Invalid("wt277_receipt") from None
 
     surface = re.sub(r"[ \t]+", " ", normalize("NFC", text).lower()).strip(" ")
@@ -87,7 +95,11 @@ def _read(text, receipts):
 
 
 def decisions(base, wla2, peer, receipts):
-    """Return five separate observations. Only bridge can use an unnamed base."""
+    """Return five separate observations of a synthetic crop.
+
+    The missing-name case is exactly bridge is not None and joint is None.
+    Otherwise a bridge can only repeat a joint proposal confirmed by the peer.
+    """
     require(type(receipts) is dict, "wt277_receipts")
     a = _read(base, receipts)
     b = _read(wla2, receipts)
