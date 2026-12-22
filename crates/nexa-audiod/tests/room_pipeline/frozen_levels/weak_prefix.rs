@@ -164,6 +164,12 @@ fn unchanged_energy_does_not_hide_altered_samples_or_invalid_rms() {
         ..Default::default()
     };
     assert!(exact_clip(&u, expected, rms));
+    u.rms = rms.next_up();
+    assert!(!exact_clip(&u, expected, rms));
+    u.rms = rms;
+    u.sample_rate = 16_001;
+    assert!(!exact_clip(&u, expected, rms));
+    u.sample_rate = 16_000;
     for byte in [3, u.pcm_f32le.len() - 1] {
         u.pcm_f32le[byte] ^= 0x80;
         assert!(!exact_clip(&u, expected, rms));
