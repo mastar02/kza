@@ -5,8 +5,8 @@ import pytest
 import review_switch_pairs as s
 
 
-def _done(name=True, intent="light_off", target="escritorio"):
-    return "done", dict(named=name, intent=intent, target=target, percent=None)
+def _done(name=True, intent="light_off", target="escritorio", percent=None):
+    return "done", dict(named=name, intent=intent, target=target, percent=percent)
 
 
 def _voice(first=4):
@@ -25,6 +25,95 @@ def _compare(a, b, c, voice=None):
     return s.compare_views(
         "escritorio", dict(zip(s.PROFILES, (a, b, c), strict=True)), voice
     )
+
+
+def _only(row, *ones):
+    assert len(row) == 42 and tuple(row) == s.FIELDS
+    assert all(type(value) is int and value in (0, 1) for value in row.values())
+    assert {key for key, value in row.items() if value} == {"rows", *ones}
+
+
+@pytest.mark.parametrize("room", ["escritorio", "living", "cocina", "hall"])
+@pytest.mark.parametrize(
+    "pair,left,right,absent",
+    [
+        ("np", "neutral", "peak", "missing"),
+        ("nh", "neutral", "hp100", "pending"),
+        ("ph", "peak", "hp100", "unavailable"),
+    ],
+)
+def test_local_pair_directions_with_one_absent_profile(room, pair, left, right, absent):
+    named = _done(target=room)
+    unnamed = _done(False, target=room)
+    on = _done(False, "light_on", room)
+    # Deliberately reverse insertion order. Only the profiles determine direction.
+    views = dict.fromkeys(("hp100", "peak", "neutral"), (absent, None))
+    for a, b, changes in (
+        (named, on, ("name_loss", "off_loss", "opposite")),
+        (on, named, ("name_gain", "off_gain", "opposite")),
+        (named, unnamed, ("name_loss", "both_off", "same_off_loss_name")),
+        (unnamed, named, ("name_gain", "both_off", "same_off_gain_name")),
+    ):
+        views[left], views[right] = a, b
+        _only(
+            s.compare_views(room, views, None),
+            "unmeasured",
+            "any_off",
+            *(("incompatible",) if "opposite" in changes else ()),
+            *(f"{pair}_{flag}" for flag in ("available", *changes)),
+        )
+
+
+@pytest.mark.parametrize("first,span", [(3, "early"), (4, "prefix")])
+@pytest.mark.parametrize(
+    "vote,off,paired",
+    [
+        (_done(), ("all_off", "all_named_off"), ("both_off", "both_named_off")),
+        (_done(False), ("all_off",), ("both_off",)),
+        (_done(intent="light_on"), (), ()),
+        (_done(intent="room_off"), (), ()),
+        (_done(target="living"), (), ()),
+    ],
+)
+def test_identical_complete_views(first, span, vote, off, paired):
+    row = _compare(vote, vote, vote, _voice(first))
+    _only(
+        row,
+        span,
+        "complete",
+        *(("any_off", span + "_off", *off) if off else ()),
+        *(f"{p}_{flag}" for p in ("np", "nh", "ph") for flag in ("available", *paired)),
+    )
+
+
+def test_no_guesses_is_not_off_or_a_disagreement():
+    _only(
+        _compare(("missing", None), ("pending", None), ("unavailable", None)),
+        "unmeasured",
+    )
+
+
+@pytest.mark.parametrize("pct", [0, 1, 50, 100])
+def test_brightness_never_counts_as_a_switch(pct):
+    level = _done(intent="brightness", percent=pct)
+    _only(
+        _compare(_done(), level, _done(intent="light_on", target="other"), _voice(3)),
+        "early",
+        "early_off",
+        "complete",
+        "any_off",
+        "np_available",
+        "np_off_loss",
+        "nh_available",
+        "nh_off_loss",
+        "ph_available",
+    )
+
+
+@pytest.mark.parametrize("pct", [None, -1, 101, 0.0, 100.0, False, True, "50"])
+def test_brightness_requires_an_integer_percent(pct):
+    with pytest.raises(ValueError, match="^rv600_projection$"):
+        _compare(_done(), _done(), _done(intent="brightness", percent=pct))
 
 
 @pytest.mark.parametrize(
@@ -127,7 +216,9 @@ def test_missing_bounds_and_brief_voice_do_not_become_a_measured_prefix():
         {"named": 1},
         {"intent": "new"},
         {"percent": 1},
+        {"percent": 0},
         {"target": "unlisted"},
+        {"target": []},
         {"text": ""},
         {"audio": b""},
         {"token": ""},
@@ -145,8 +236,13 @@ def test_no_additional_fields_or_free_text(invalid):
     [
         None,
         ("pending", _done()[1]),
+        ("unavailable", _done()[1]),
+        ("missing", _done()[1]),
         ("error", None),
+        (False, None),
+        ("pending",),
         ("done", None),
+        ("done", []),
         ["done", _done()[1]],
     ],
 )
@@ -158,6 +254,8 @@ def test_unknown_or_inconsistent_status_fails_closed(entry):
 @pytest.mark.parametrize(
     "patch",
     [
+        {"bounds": None},
+        {"bounds": []},
         {"frames": True},
         {"voiced": 2},
         {"longest": 0},
@@ -174,3 +272,100 @@ def test_unknown_or_inconsistent_status_fails_closed(entry):
 def test_invalid_neutral_anchors(patch):
     with pytest.raises(ValueError, match="^rv600_projection$"):
         _compare(_done(), _done(), _done(), _voice() | patch)
+
+
+@pytest.mark.parametrize("room", ["other", "Hall", "", None, [], 0])
+def test_room_must_be_one_of_the_four_sources(room):
+    with pytest.raises(ValueError, match="^rv600_projection$"):
+        s.compare_views(room, dict.fromkeys(s.PROFILES, _done()), None)
+
+
+@pytest.mark.parametrize("level", ["views", "guess", "voice", "bounds"])
+def test_exact_closed_objects_at_each_level(level):
+    views = dict(neutral=_done(), peak=_done(), hp100=_done())
+    voice = _voice()
+    obj = {
+        "views": views,
+        "guess": views["hp100"][1],
+        "voice": voice,
+        "bounds": voice["bounds"],
+    }[level]
+
+    class Key(str):
+        pass
+
+    for key in tuple(obj):
+        if level == "voice" and key == "bounds":
+            continue  # Legacy activity may omit the entire extension.
+        original = obj.pop(key)
+        with pytest.raises(ValueError, match="^rv600_projection$"):
+            s.compare_views("escritorio", views, voice)
+        obj[Key(key)] = original  # Same spelling and equality, wrong key type.
+        with pytest.raises(ValueError, match="^rv600_projection$"):
+            s.compare_views("escritorio", views, voice)
+        obj[key] = obj.pop(key)
+    assert s.compare_views("escritorio", views, voice)["all_named_off"] == 1
+    obj["extra"] = None
+    with pytest.raises(ValueError, match="^rv600_projection$"):
+        s.compare_views("escritorio", views, voice)
+
+
+def test_single_frame_counts_and_bounds_reject_boolean_and_float_aliases():
+    voice = dict(
+        frames=1,
+        voiced=1,
+        strong=1,
+        longest=1,
+        bounds=dict(first=1, last=1, first_strong=1, last_strong=1),
+    )
+    assert _compare(_done(), _done(), _done(), voice)["brief"] == 1
+    for obj in (voice, voice["bounds"]):
+        for key in obj.keys() - {"bounds"}:
+            for imitation in (True, 1.0):
+                obj[key] = imitation
+                with pytest.raises(ValueError, match="^rv600_projection$"):
+                    _compare(_done(), _done(), _done(), voice)
+            obj[key] = 1
+
+
+def _gapped():
+    # Weak endpoints 3 and 11, strong runs 4..6 and 8..10, gap at 7.
+    return dict(
+        frames=11,
+        voiced=8,
+        strong=6,
+        longest=3,
+        bounds=dict(first=3, last=11, first_strong=4, last_strong=10),
+    )
+
+
+def test_weak_edges_determine_the_prefix_even_with_a_gap_between_strong_runs():
+    voice = _gapped()
+    assert _compare(_done(), _done(), _done(), voice)["early_off"] == 1
+    voice["bounds"]["first"] = 4
+    voice["voiced"] -= 1
+    assert _compare(_done(), _done(), _done(), voice)["prefix_off"] == 1
+    assert (
+        _compare(_done(), _done(), _done(), _voice(85) | {"frames": 87})["prefix_off"]
+        == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "patch,edges",
+    [
+        ({"voiced": 7}, {}),  # Two outer endpoints require two weak frames.
+        ({"longest": 2}, {}),  # Six strong frames need two gaps inside their span.
+        ({"longest": 6}, {}),  # A single run cannot cover a gap.
+        ({}, {"first_strong": 2}),  # Outside the voiced span.
+        ({"frames": 12}, {"last_strong": 12}),
+        ({}, {"last_strong": 8}),  # Too narrow for six strong frames.
+        ({"strong": 1, "longest": 1}, {}),  # A singleton has identical bounds.
+        ({"strong": 0, "longest": 0}, {}),  # No strong voice requires zero bounds.
+    ],
+)
+def test_impossible_gaps_and_edges_fail_closed(patch, edges):
+    voice = _gapped() | patch
+    voice["bounds"].update(edges)
+    with pytest.raises(ValueError, match="^rv600_projection$"):
+        _compare(_done(), _done(), _done(), voice)
