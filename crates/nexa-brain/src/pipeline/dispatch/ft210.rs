@@ -15,6 +15,7 @@ use nexa_proto::v1::{self, CommandTailState as Tail};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_stream::wrappers::ReceiverStream;
 
+mod quoted;
 mod recipient;
 
 const NOW: u64 = 1_800_000_000_000;
