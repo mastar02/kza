@@ -14,6 +14,7 @@ from journey_signal import COMMANDS
 import switch_effects as effects
 import switch_journey as run
 import switch_signal as signal
+import switch_vad as vad
 from experiment import require
 from hybrid_run import encode, sha
 
@@ -67,8 +68,12 @@ def _block(root, slots, label, pin, plan):
 def _score(root, case, row, joins):
     e = effects.evaluate(case, row)
     a = signal.assess(root, case, row, joins)
+    v = vad.assess(root, case, row)
     require(
         e.keys() & a.keys() == COMMON | {"asr_ok"}
+        and v["command_n"] == a["command_n"]
+        and v["samples"] == case["end"] - case["onset"]
+        and v["named"] is case["named"]
         and all(e[k] is a[k] for k in COMMON)
         and e["request"] is case["request"]
         and e["action"] is case["action"]
@@ -79,6 +84,10 @@ def _score(root, case, row, joins):
     )
     # A usable client reply need not be a valid primary/worker pairing.
     metrics = {**e, **a, "client_usable": e["asr_ok"], "house_ok": e["success"]}
+    # Preserve full conversation-only coverage without making a publication
+    # eligible as a command. Coverage can include multiple non-command clips.
+    metrics.update({"vad_" + k: value for k, value in v.items()})
+    metrics["ambient_recovered_wave"] = v["ambient_only"] and v["ambient_union_full"]
     for k in LOSSES:
         metrics.pop(k)
     metrics["success"] = (

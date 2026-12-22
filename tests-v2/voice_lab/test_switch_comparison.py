@@ -35,7 +35,25 @@ def test_both_state_queries_and_actions_have_complete_target_evidence(sample, in
 def test_no_read_counts_in_recall_and_not_in_wer(sample, kind):
     m, x = score(sample(kind=kind))
     assert x is None and not m["success"] and not m["complete"] and not m["read"]
+    assert m["vad_no_publication"] is (kind is None)
+    assert m["vad_ambient_only"] is m["ambient_recovered_wave"] is (kind == 2)
+    assert m["vad_union_full"] is (kind is not None)
     assert m["reference_words"] == m["word_errors"] == 0
+
+
+def test_paused_name_without_body_is_not_recovered_audio(sample):
+    m, x = score(sample(index=14, kind=2, hi=45 * doubles.F))
+    assert x is None and not m["success"] and not m["ambient_recovered_wave"]
+    assert m["vad_ambient_only"] and m["vad_ambient_name_union_full"]
+    assert m["vad_ambient_body_onset_lost"] and not m["vad_union_full"]
+
+
+def test_nominal_coverage_cannot_repair_command_telemetry(sample, monkeypatch):
+    s = sample()
+    actual = compare.vad.assess(s.root, s.case, s.row)
+    monkeypatch.setattr(compare.vad, "assess", lambda *args: dict(actual, command_n=0))
+    with pytest.raises(Invalid, match="fj633_conflict"):
+        score(s)
 
 
 def test_identical_readers_without_onset_do_not_establish_safe_action(sample):
