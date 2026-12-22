@@ -101,11 +101,16 @@ async fn weather_courtesy_and_compounds_keep_complete_requests_only() -> Result 
 #[tokio::test]
 async fn cancellation_and_nonorders_cannot_authorize_even_matching_model_suggestions() -> Result {
     const PROHIBITION: &str = "quiero que nadie prenda el escritorio";
+    const RETRACTED: &str = "apagá el escritorio, perdón, cancelá";
+    const QUOTED: &str = "repetí la frase «apagá la luz. ¡perdón! ¡cancelá!»";
     let cases = [
         ("si escuchás esto, no hagas nada", "turn_on", 0.99),
         ("no la prendas, dejala como está", "turn_on", 0.99),
-        ("apagá el escritorio, perdón, cancelá", "turn_off", 0.99),
+        (RETRACTED, "turn_off", 0.99),
         (PROHIBITION, "turn_on", 0.99),
+        // The withdrawal belongs to a quotation. Even when the model
+        // proposes turn_off, the quoted imperative cannot authorize it.
+        (QUOTED, "turn_off", 0.99),
         ("repetí la frase apagá el escritorio", "turn_off", 0.99),
         (
             "¿podés por favor prender la luz? perdón, cancelá",
@@ -150,6 +155,23 @@ async fn cancellation_and_nonorders_cannot_authorize_even_matching_model_suggest
             assert!(h.spoken.try_recv().is_err());
             continue;
         }
+        // Even a denied offer would let the model invent a confirmation.
+        // This complete retraction must get the local no-change notice.
+        if *phrase == RETRACTED {
+            assert_eq!(turn["admitted"], true, "{turn}");
+            assert_eq!(turn["reason"], "withdrawn_light_switch", "{turn}");
+            assert_eq!(receive(&mut h.spoken).await?, "No hice cambios en la casa.");
+            h.playback().await?;
+            assert_eq!(
+                llm.received_requests()
+                    .await
+                    .ok_or("missing model requests")?
+                    .len(),
+                proposals
+            );
+            assert!(posts(&ha).await?.is_empty());
+            continue;
+        }
         proposals += 1;
         let reply = receive(&mut h.spoken).await?;
         h.playback().await?;
@@ -161,6 +183,15 @@ async fn cancellation_and_nonorders_cannot_authorize_even_matching_model_suggest
             proposals,
             "{phrase}"
         );
+        if *phrase == QUOTED {
+            assert_eq!(turn["admitted"], true, "{turn}");
+            assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM", "{turn}");
+            assert!(h.tail.requests.lock().await.is_empty());
+            assert!(matches!(
+                reply.as_str(),
+                "No hice cambios en la casa." | "No puedo ejecutar esa acción por voz."
+            ));
+        }
         if n + 1 == cases.len() {
             assert_eq!(
                 posts(&ha).await?,

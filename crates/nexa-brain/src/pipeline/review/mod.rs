@@ -554,6 +554,8 @@ struct PageRequest {
     spanish_pair: bool,
     #[serde(default, deserialize_with = "explicit_detail")]
     phase_contrast: bool,
+    #[serde(default, deserialize_with = "explicit_detail")]
+    onset_contrast: bool,
 }
 
 fn explicit_detail<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -760,6 +762,7 @@ impl Review {
             || (q.command_origin && !q.acoustic_only)
             || (q.read_coverage && !q.command_origin)
             || (q.phase_contrast && (!q.command_origin || q.read_coverage))
+            || (q.onset_contrast && (!q.command_origin || q.read_coverage || q.phase_contrast))
             || (q.literal_probe && (!q.signal_bands || q.acoustic_only || q.command_origin))
             || (q.cap_levels && !q.literal_probe)
             || (q.spanish_pair && (!q.signal_bands || q.acoustic_only || q.literal_probe))
@@ -805,8 +808,8 @@ impl Review {
         let mut page = if q.spanish_pair {
             archive.spanish_page(room, &q.room_id, q.before, now)
         } else if q.acoustic_only {
-            if q.phase_contrast {
-                archive.phase_page(room, &q.room_id, q.before, now)
+            if q.phase_contrast || q.onset_contrast {
+                archive.contrast_page(room, &q.room_id, q.before, now, q.onset_contrast)
             } else if q.read_coverage {
                 archive.read_coverage_page(room, &q.room_id, q.before, now)
             } else {

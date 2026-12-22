@@ -129,6 +129,15 @@ fn foreign_recipient(text: &str) -> bool {
         .is_some_and(other_assistant)
 }
 
+// A recognizer can omit a pause or move a name from the end to the
+// middle of a command. Start after the first token: address() checks
+// the opening (including the special, separately verified "next up").
+// This can veto typed routes and model proposals. It must never prevent
+// delivery of an otherwise valid title, message or non-actionable chat.
+fn rival_inside(plain: &str) -> bool {
+    plain.split_whitespace().skip(1).any(other_assistant)
+}
+
 // Read-only household intents can disclose lists, reminders, calendar
 // entries or integration details. Only these narrow local queries can
 // stand alone without an initial name.
@@ -250,61 +259,114 @@ enum Address {
     Absent,
 }
 
-// Inspect punctuation before words() erases quotation marks. Aliases
-// useful to a recognizer must not become household permissions.
-fn address(text: &str) -> Address {
-    const PAUSE: &[char] = &[' ', ',', '.', '!', ':', ';', '-', '—', '–', '…', '?'];
-    let other = |mut body: &str| {
-        // The grammar removes fillers and repeated names. Check the
-        // addressee and quotation marks under them before trusting a route.
-        for _ in 0..6 {
-            let Some(next) = nexa_nlu::normalize::ADDRESS_FILLERS
-                .iter()
-                .copied()
-                .chain(["nexa"])
-                .find_map(|word| {
-                    body.strip_prefix(word)
-                        .filter(|tail| tail.starts_with(PAUSE))
-                })
-            else {
-                break;
+// A courtesy can introduce another assistant or a whole quoted request.
+// Distinguish a quote after a preamble from a direct quote: a named question
+// about a quotation may still receive an ordinary non-actionable answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prefix {
+    Plain,
+    Other,
+    QuotedRequest,
+}
+
+fn prefix(text: &str) -> Prefix {
+    let folded = nexa_nlu::normalize::fold(text);
+    let mut rest = folded.as_str();
+    let boundary = |c: char| !c.is_alphanumeric() && c != '_';
+    const QUOTES: &[char] = &[
+        '«', '»', '“', '”', '‘', '’', '"', '\'', '`', '＂', '＇', '„', '‹', '›',
+    ];
+    let mut modal = false;
+    loop {
+        let body = rest.trim_start_matches(boundary);
+        if rest[..rest.len() - body.len()].contains(QUOTES) {
+            return if modal {
+                Prefix::QuotedRequest
+            } else {
+                Prefix::Other
             };
-            body = next
+        }
+        let (word, tail) = body.split_at(body.find(boundary).unwrap_or(body.len()));
+        if word.is_empty() {
+            return Prefix::Plain;
+        }
+        if other_assistant(word) || word == "casa" {
+            return Prefix::Other;
+        }
+        match word {
+            "por" => {
+                // Skip only the pair, never a free preposition ("por casa").
+                let next = tail.trim_start_matches(boundary);
+                if tail[..tail.len() - next.len()].contains(QUOTES) {
+                    // A quoted object of "por" can be an ordinary subject
+                    // of conversation. Never promote the quote to an action.
+                    return if next.split(boundary).next().is_some_and(other_assistant) {
+                        Prefix::Other
+                    } else {
+                        Prefix::QuotedRequest
+                    };
+                }
+                let Some(courtesy @ ("favor" | "fa")) = next.split(boundary).next() else {
+                    return Prefix::Plain;
+                };
+                rest = &next[courtesy.len()..];
+                continue;
+            }
+            "podes" | "podrias" | "puedes" | "podras" | "queres" | "quieres" => modal = true,
+            // Even punctuation outside the household parser's short list
+            // can precede a quoted request. This pass can only veto.
+            "me" | "nos" | "le" | "les" | "no" | "nexa" | "ok" | "hey" => (),
+            filler if nexa_nlu::normalize::ADDRESS_FILLERS.contains(&filler) => (),
+            _ => return Prefix::Plain,
+        }
+        rest = tail;
+    }
+}
+
+fn address(text: &str) -> Address {
+    inspect_address(text).0
+}
+
+// "Casa" is also an ordinary destination ("la luz de casa"). Only
+// count a separate vocative here, before words() erases the pauses.
+// Literal reminder titles and announcements keep their content.
+fn separate_house_address(text: &str) -> bool {
+    text.split([',', ';', ':', '—', '–', '…', '!', '?', '.', '-'])
+        .skip(1)
+        .any(|clause| without_courtesies(&words(clause)) == "casa")
+}
+
+// Keep exact verification separate from negative evidence. Neither the
+// folded preamble nor the second reader can supply a missing wake word.
+fn inspect_address(text: &str) -> (Address, bool) {
+    const PAUSE: &[char] = &[' ', ',', '.', '!', ':', ';', '-', '—', '–', '…', '?'];
+    let (name, body) = if let Some(body) = text.strip_prefix("next up, ") {
+        (Address::Split, body)
+    } else {
+        let text = text.strip_prefix(['¡', '¿']).unwrap_or(text);
+        if let Some(body) = text.strip_prefix("nexa")
+            && body.starts_with(PAUSE)
+        {
+            let body = body
                 .trim_start_matches(PAUSE)
                 .trim_start_matches(['¡', '¿']);
-        }
-        body.starts_with(['«', '»', '“', '”', '‘', '’', '"', '\'', '`'])
-            || body
-                .rsplit_once(',')
-                .is_some_and(|(_, tail)| other_assistant(&words(tail)))
-            || words(body)
-                .split_whitespace()
-                .next()
-                .is_some_and(|word| word == "casa" || other_assistant(word))
-    };
-    if text.starts_with("next up, ") {
-        return Address::Split;
-    }
-    let text = text.strip_prefix(['¡', '¿']).unwrap_or(text);
-    if let Some(body) = text.strip_prefix("nexa")
-        && body.starts_with(PAUSE)
-    {
-        let body = body
-            .trim_start_matches(PAUSE)
-            .trim_start_matches(['¡', '¿']);
-        return if words(body).split_whitespace().all(|word| word == "nexa") {
-            Address::Absent
-        } else if other(body) {
-            Address::Other
+            if words(body).split_whitespace().all(|word| word == "nexa") {
+                return (Address::Absent, false);
+            }
+            (Address::Nexa, body)
         } else {
-            Address::Nexa
-        };
+            (Address::Absent, text)
+        }
+    };
+    let cue = prefix(body);
+    if cue == Prefix::Other
+        || body
+            .rsplit_once(',')
+            .is_some_and(|(_, tail)| other_assistant(&words(tail)))
+    {
+        return (Address::Other, false);
     }
-    if other(text) {
-        Address::Other
-    } else {
-        Address::Absent
-    }
+    (name, cue == Prefix::QuotedRequest)
 }
 
 // During an active ring the household parser also recognizes anonymous
@@ -932,7 +994,7 @@ impl Brain {
                         && intent.operation == HouseholdOperation::Stop
                         && intent.reason == Some("ring_stop")
                         && intent.complement.is_empty()));
-        let name = address(&routed.decision.normalized_text);
+        let (name, quoted) = inspect_address(&routed.decision.normalized_text);
         let addressed = if protected {
             name == Address::Nexa
         } else {
@@ -1317,7 +1379,16 @@ impl Brain {
         // A trailing wake spelling can also be dropped by the parser. It
         // may identify a different recipient even with no comma. A name
         // inside a reminder or message is not by itself an addressee.
-        let foreign_tail = protected && (foreign_recipient(&primary) || foreign_recipient(&shadow));
+        // Consent to retain audio must not change the recipient of a command.
+        let foreign_tail = foreign_recipient(&primary) || foreign_recipient(&shadow);
+        let shadow_text = normalize_utterance(&utterance.parakeet_shadow_text);
+        let (shadow_name, shadow_quoted) = inspect_address(&shadow_text);
+        let quoted_request = quoted || shadow_quoted;
+        let rival = foreign_tail
+            || rival_inside(&primary)
+            || rival_inside(&shadow)
+            || separate_house_address(&routed.decision.normalized_text)
+            || separate_house_address(&shadow_text);
         // Local answers can disclose private information or start a new
         // listening window. Check the recipient even for a notice on a
         // rejected light request. Literal message bodies remain distinct.
@@ -1331,7 +1402,7 @@ impl Brain {
             | Route::RoomRequired => true,
             // Keep the original route during admission. Some state and
             // clock questions are only resolved just before answering.
-            Route::SlowLlm if foreign_tail => {
+            Route::SlowLlm if rival || quoted_request => {
                 self.router
                     .home_state_query(&routed, query_source)
                     .is_some()
@@ -1351,10 +1422,14 @@ impl Brain {
             ),
             _ => false,
         };
-        let conflicting_address = (protected
-            && !utterance.parakeet_shadow_text.trim().is_empty()
-            && address(&normalize_utterance(&utterance.parakeet_shadow_text)) == Address::Other)
-            || (foreign_tail && checks_recipient);
+        let conflicting_address =
+            (protected && shadow_name == Address::Other) || (rival && checks_recipient);
+        // A legacy secondary conflict already has its own diagnostic.
+        // A quotation after a preamble cannot be applied or read out, even
+        // when the other reading drops every quote. A general chat about
+        // it is still possible without a model action window.
+        let disputed_request = (!protected && shadow_name == Address::Other)
+            || (quoted_request && (!matches!(routed.route, Route::SlowLlm) || checks_recipient));
         let ordinary_followup_denied = protected
             && follow_up
             && !light_followup
@@ -1382,7 +1457,8 @@ impl Brain {
         } else if ordinary_followup_denied {
             Some("unverified_followup")
         } else if (private_unnamed && !light_followup && !read_only_route(&routed.route))
-            || (protected && (name == Address::Other || (recovered && !addressed)))
+            || name == Address::Other
+            || (protected && recovered && !addressed)
         {
             Some("missing_initial_name")
         } else if conflicting_address {
@@ -1428,8 +1504,9 @@ impl Brain {
             Some(drop_reason)
         } else if low_confidence_llm {
             Some("low_confidence_llm")
-        } else if !routed.acceptance.ring_stop
-            && self.conflicting_action_evidence(utterance, &stt.text, &routed.route, context)
+        } else if disputed_request
+            || (!routed.acceptance.ring_stop
+                && self.conflicting_action_evidence(utterance, &stt.text, &routed.route, context))
         {
             Some("conflicting_action_evidence")
         } else if admitted
@@ -1456,6 +1533,26 @@ impl Brain {
             Some("unverified_modal_lights")
         } else if needs_room && !room_prompt {
             Some("ambiguous_source")
+        } else if admitted
+            && notice.is_none()
+            && matches!(routed.route, Route::SlowLlm)
+            && super::split_light::separated_light_request(&routed.decision.normalized_text)
+        {
+            // The local route already had its chance. Even without an
+            // action window, a generated reply could announce success.
+            Some("unverified_light_courtesy")
+        } else if admitted
+            && notice.is_none()
+            // A verified request for an explicit room is answered locally
+            // below, before the model window can be considered.
+            && !room_prompt
+            && matches!(routed.route, Route::SlowLlm)
+            && super::split_light::exclaimed_switch(&routed.decision.normalized_text, room)
+                .is_some()
+        {
+            // An exact switch after an exclamation is not a chat topic
+            // merely because its independent verification failed.
+            Some("unverified_exclaimed_switch")
         } else if admitted
             && notice.is_none()
             && name == Address::Nexa
@@ -1522,7 +1619,8 @@ impl Brain {
             && !multi_rate
             && !private_unnamed
             && !split
-            && !foreign_tail
+            && !rival
+            && !quoted_request
             && !private_turn
             && direct_command
             && trusted
@@ -1592,21 +1690,33 @@ impl Brain {
         // This is still a replacement. Do not reclassify it as a read,
         // salvage an older operation or open another listening window.
         let may_withdraw = admitted_route && !restricted && notice.is_none();
-        let withdrawn_switch = may_withdraw
-            && matches!(routed.route, Route::SlowLlm)
-            && name == Address::Nexa
-            && super::split_light::withdrawn_switch(&routed.decision.normalized_text);
-        let withdrawn =
-            withdrawn_switch || (may_withdraw && withdrawn_query(&routed.route, &primary, &shadow));
+        let local_switch_reply =
+            may_withdraw && matches!(routed.route, Route::SlowLlm) && name == Address::Nexa;
+        let text = &routed.decision.normalized_text;
+        let switch_notice = if local_switch_reply && super::split_light::withdrawn_switch(text) {
+            Some((
+                crate::events::WITHDRAWN_LIGHT_SWITCH,
+                crate::events::NO_CHANGE_PROMPT,
+            ))
+        } else if local_switch_reply && super::split_light::restarted_light_request(text) {
+            Some((
+                crate::events::REPAIRED_LIGHT_SWITCH,
+                crate::events::REPEAT_PROMPT,
+            ))
+        } else {
+            None
+        };
+        let withdrawn = switch_notice.is_some()
+            || (may_withdraw && withdrawn_query(&routed.route, &primary, &shadow));
         let private_turn = private_turn || withdrawn;
-        let notice = if withdrawn_switch {
+        let notice = if let Some((reason, prompt)) = switch_notice {
             // A denied tool offer would be safe, but free text can still
             // claim an effect. No model, action window or generated reply.
             model_window = None;
             routed.route = Route::RefusalOnly;
             routed.decision.path = nexa_proto::v1::PathType::FastHousehold;
-            routed.decision.reason = Some(crate::events::WITHDRAWN_LIGHT_SWITCH.into());
-            Some(crate::events::NO_CHANGE_PROMPT)
+            routed.decision.reason = Some(reason.into());
+            Some(prompt)
         } else if withdrawn {
             let reason = if reminder_read(&routed.route) {
                 "withdrawn_reminder_read"
@@ -2173,6 +2283,9 @@ impl Brain {
 }
 
 #[cfg(test)]
+mod ft210;
+
+#[cfg(test)]
 mod wake_trace;
 
 #[cfg(test)]
@@ -2465,6 +2578,19 @@ mod tests {
             ("Nexa— prendé la luz", Nexa),
             ("Nexa? prendé la luz", Nexa),
             ("Nexa, ¿qué hora es?", Nexa),
+            ("Nexa, por casa está lloviendo?", Nexa),
+            ("Nexa, ¿por qué se apagó la luz?", Nexa),
+            ("Nexa, ¡por fa! ¡Apagame la luz!", Nexa),
+            ("Nexa, podés, por favor, NEXIA, poné un timer", Other),
+            ("Nexa, por fa, Alexa, llamá a casa", Other),
+            ("Nexa, podri\u{301}as — Siri, apagá la luz", Other),
+            ("Nexa, podrÁs… ¿Ok Google, apagá la luz?", Other),
+            ("Nexa, no — casa, apagá la luz", Other),
+            ("Nexa, no… ＂apagá la luz＂", Other),
+            ("Nexa, «podés» apagar la luz", Other),
+            ("Nexa, che, por, favor… ¡google!", Other),
+            ("Nexa, activá la escena antes de ir a casa", Nexa),
+            ("Next up, por favor, Siri, apagá la luz", Other),
             ("«Nexa, prendé la luz»", Other),
             ("Nexa— «prendé la luz»", Other),
             ("Nexa ... “prendé la luz”", Other),

@@ -26,7 +26,6 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
     // An opening before the name does not invalidate a clear withdrawal.
     // Save the actual final sign before removing e.g. ", por favor!".
     let closed = text.ends_with('!');
-    let text = text.strip_prefix('¡').unwrap_or(text);
     let body = without_terminal_courtesy(text);
     let body = body.strip_suffix(['.', '!']).unwrap_or(body);
     let Some(head) = body
@@ -36,6 +35,13 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
     else {
         return false;
     };
+    // A single spoken repair may introduce the *explicit* veto above.
+    // Preserve the original left boundary for the complete-clause tests.
+    let (head, closed) = before_repair(head, closed).unwrap_or((head, closed));
+    if separated_request(head, closed) {
+        return true;
+    }
+    let head = head.strip_prefix('¡').unwrap_or(head);
     // Require a real boundary. Keep any punctuation inside the instruction.
     let trimmed = head.trim_end();
     if trimmed.ends_with('?') {
@@ -51,6 +57,71 @@ pub(in crate::pipeline) fn withdrawn_switch(text: &str) -> bool {
         return beneficiary_question(trimmed, Brain::names_light_location).is_some();
     }
     named_light_request(head) || withdrawn_percentage(head, closed)
+}
+
+// Preserve the separator before the whole interjection, including its
+// optional opening mark. Never strip "digo" from e.g. "código".
+fn repair_prefix(clause: &str) -> Option<&str> {
+    let head = clause
+        .strip_suffix("perdón")
+        .or_else(|| clause.strip_suffix("perdon"))
+        .or_else(|| clause.strip_suffix("digo"))?;
+    head.strip_suffix('¡')
+        .unwrap_or(head)
+        .ends_with([' ', ',', ';', '.', '!', '?', '…'])
+        .then_some(head)
+}
+
+// Return the intact request and whether its inner exclamation may still
+// use the final '!'. Each inverted opening needs its own closing mark.
+fn before_repair(head: &str, closed: bool) -> Option<(&str, bool)> {
+    let (head, closed) = match head.strip_suffix('¡') {
+        Some(prefix) if closed => (prefix, false),
+        Some(_) => return None,
+        None => (head, closed),
+    };
+    let trimmed = head.trim_end();
+    let clause = match trimmed
+        .strip_suffix("...")
+        .or_else(|| trimmed.strip_suffix([',', ';', '.', '!', '…']))
+    {
+        Some(prefix) => prefix.trim_end(),
+        None if trimmed.len() < head.len() => trimmed,
+        None => return None,
+    };
+    repair_boundary(clause, trimmed.ends_with('!'), closed)
+}
+
+// Keep the closing mark on a repair separate from a possible second
+// mark on the cancellation. A mark can close at most one opening.
+fn repair_boundary(clause: &str, own: bool, final_mark: bool) -> Option<(&str, bool)> {
+    let head = repair_prefix(clause)?;
+    match head.strip_suffix('¡') {
+        None => Some((head, own || final_mark)),
+        Some(prefix) if own => Some((prefix, final_mark)),
+        Some(prefix) => final_mark.then_some((prefix, false)),
+    }
+}
+
+// Share the exact spoken form, including its opening and closing marks,
+// without resolving a destination or creating an operation. A joined
+// suffix is not a second clause.
+fn separated_request(head: &str, closed: bool) -> bool {
+    let head = if closed {
+        head.strip_suffix('¡').unwrap_or(head)
+    } else {
+        head
+    };
+    let trimmed = head.trim_end();
+    let request = match trimmed
+        .strip_suffix("...")
+        .or_else(|| trimmed.strip_suffix([',', ';', '…']))
+    {
+        Some(clause) => clause.trim_end(),
+        None if head.len() != trimmed.len() || trimmed.ends_with(['.', '!']) => trimmed,
+        None => return false,
+    };
+    super::separated_light_request(request)
 }
 
 // This check sees only the complete clause before the withdrawal. It can
@@ -99,15 +170,68 @@ fn withdrawn_percentage(head: &str, closed: bool) -> bool {
 /// withdrawal this neither acknowledges cancellation nor affects a pending
 /// switch. Keep the entire instruction, including any quotation marks.
 pub(in crate::pipeline) fn incomplete_light_correction(text: &str) -> bool {
-    let text = text.strip_prefix('¡').unwrap_or(text);
     let body = text
         .strip_suffix("...")
         .or_else(|| text.strip_suffix(['.', '!', '…', ',']))
         .unwrap_or(text);
-    body.strip_suffix("perdón")
-        .or_else(|| body.strip_suffix("perdon"))
-        .or_else(|| body.strip_suffix("digo"))
-        .is_some_and(named_light_request)
+    repair_boundary(body, text.ends_with('!'), false)
+        .is_some_and(|(head, closed)| light_clause(head, closed))
+}
+
+fn light_clause(head: &str, closed: bool) -> bool {
+    if separated_request(head, closed) {
+        return true;
+    }
+    // A leading mark on the vocative is optional, as in withdrawn_switch.
+    // Inside a level request, each opening still needs its own close.
+    let head = head.strip_prefix('¡').unwrap_or(head);
+    named_light_request(head) || withdrawn_percentage(head, closed)
+}
+
+fn corrective_tail(tail: &str) -> bool {
+    if tail.is_empty() || tail.contains(['«', '»', '"', '“', '”']) {
+        return false;
+    }
+    if !tail.contains(['?', '¿']) {
+        return true;
+    }
+    // A room repeated as a question is still a disputed destination.
+    // Other questions do not identify a replacement.
+    let question = tail.strip_prefix('¿').unwrap_or(tail);
+    let question = question.strip_suffix('?').unwrap_or(question);
+    Brain::questions_light_destination(question)
+}
+
+/// A repair after a complete light instruction cannot be sent to chat to
+/// decide which half to execute. Only used to ask for a fresh request.
+/// Never resolve the new object or use the original clause as authority.
+pub(in crate::pipeline) fn restarted_light_request(text: &str) -> bool {
+    const SEPARATOR: [char; 6] = [' ', ',', ';', '.', '!', '…'];
+    ["digo", "perdón", "perdon"].into_iter().any(|marker| {
+        let Some(end) = text
+            .match_indices(marker)
+            .map(|(index, _)| index + marker.len())
+            .find(|&end| {
+                text[end..].starts_with(SEPARATOR) && repair_prefix(&text[..end]).is_some()
+            })
+        else {
+            return false;
+        };
+        // Bare interjections and explicit withdrawals have their own outcomes.
+        let rest = &text[end..];
+        let tail = rest.trim_start_matches(SEPARATOR);
+        if !corrective_tail(tail) {
+            return false;
+        }
+        // A mark before the next sentence closes the innermost open
+        // exclamation once. Never borrow one from a later instruction.
+        let closes = rest
+            .split(['¡', '.', '…', ';', '¿', '?'])
+            .next()
+            .is_some_and(|part| part.contains('!'));
+        repair_boundary(&text[..end], false, closes)
+            .is_some_and(|(prefix, closed)| light_clause(prefix, closed))
+    })
 }
 
 fn after_name(named: &str) -> Option<&str> {
@@ -168,6 +292,305 @@ fn named_light_request(head: &str) -> bool {
 mod tests {
     use super::{incomplete_light_correction, withdrawn_switch};
     use nexa_nlu::normalize::normalize_utterance;
+
+    #[test]
+    fn a_courtesy_veto_keeps_the_place_and_the_sentence_boundary() {
+        for text in [
+            "Nexa, por fa prendé la luz de la cocina... Cancelá.",
+            "Nexa, por fa prendé las luces… Mejor no.",
+            "¡Nexa! ¡Porfa, prendé la luz! Cancelá!",
+            "¡Nexa! ¡Porfa, prendé la luz!¡Mejor no!",
+        ] {
+            assert!(withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+        for text in [
+            "Nexa, por fa apagá la luz¡Cancelá!",
+            "Nexa, por fa apagá la luzcancelá!",
+            "Nexa, por fa prendé la luz del living a las dos. Mejor no.",
+            "¡Nexa! ¡Porfa, apagá la luz! ¿Mejor no?",
+            "Nexa, por fa prendé la luz de la cocina. «Cancelá».",
+        ] {
+            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+        for text in [
+            "¡Nexa! ¡Porfa, apagá la luz de la cocina! Perdón!",
+            "Nexa, por fa apagá la luz del living... ¡Perdón!",
+        ] {
+            assert!(
+                incomplete_light_correction(&normalize_utterance(text)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_separate_exclamation_or_ellipsis_can_delimit_a_veto() {
+        for request in [
+            "¡Nexa! ¡Porfa! ¡Apágame la luz!",
+            "Nexa, por fa prendé la luz",
+        ] {
+            for join in [" ", "... ", "… "] {
+                for end in ["¡Cancelá!", "¡Mejor no!", "Cancelá."] {
+                    let text = normalize_utterance(&format!("{request}{join}{end}"));
+                    assert!(withdrawn_switch(&text), "{text}");
+                    assert!(!incomplete_light_correction(&text));
+                }
+                for end in ["¡Perdón!", "¡Digo!", "digo..."] {
+                    let text = normalize_utterance(&format!("{request}{join}{end}"));
+                    assert!(!withdrawn_switch(&text));
+                    assert!(incomplete_light_correction(&text), "{text}");
+                }
+                for end in [
+                    "¿Mejor no?",
+                    "«Cancelá»",
+                    "¡Cancelá.",
+                    "¡Perdón.",
+                    "¿Perdón?",
+                    "dijo cancelá",
+                    "Perdón, la de la cocina",
+                ] {
+                    let text = normalize_utterance(&format!("{request}{join}{end}"));
+                    assert!(!withdrawn_switch(&text), "{text}");
+                    assert!(!incomplete_light_correction(&text), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_retracted_separated_courtesy_cannot_get_a_success_claim() {
+        for request in [
+            "¡Nexa! ¡Porfa! ¡Apágame la luz!",
+            "¡Nexa! ¡Porfa, prendé la luz!",
+            "Nexa, por fa apagame la luz",
+            "Nexa, por fa encéndeme la luz.",
+        ] {
+            for end in [
+                " Mejor no.",
+                " Cancelá.",
+                " Cancela, por favor!",
+                ", cancelá",
+            ] {
+                let text = normalize_utterance(&format!("{request}{end}"));
+                assert!(withdrawn_switch(&text), "{text}");
+                assert!(!incomplete_light_correction(&text));
+            }
+            for end in [" Perdón.", " Digo…"] {
+                let text = normalize_utterance(&format!("{request}{end}"));
+                assert!(!withdrawn_switch(&text));
+                assert!(incomplete_light_correction(&text), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_spoken_withdrawal_requires_a_separate_clause_and_a_complete_request() {
+        for text in [
+            "Nexa, por fa apágame la luzcancelá.",
+            "Nexa, por fa «apagá la luz». Mejor no.",
+            "¡Nexa! ¡Porfa! «¡Apágame la luz!» Cancelá.",
+            "Nexa, por fa, ella dijo apágame la luz. Mejor no.",
+            "Nexa, por fa apagame la luz. ¿Mejor no?",
+            "Nexa, por fa apagame la luz, cancelá la alarma.",
+            "¡Nexa! ¡Porfa! ¡Apágame la luz! Mejor no, prendela.",
+            "¡Nexa! ¡Porfa! ¡Apágame la luz! Perdón, la del hall.",
+            "Nexa, por fa porfa apagame la luz. Mejor no.",
+            "Nexa, por fa apagame la. Cancelá.",
+            "¡Nexa! ¡Porfa, prendé la luz. Mejor no.",
+            "¡Alexa! ¡Porfa! ¡Apágame la luz! Cancelá.",
+            "Nexa, por fa apagó la luz. Cancelá.",
+        ] {
+            let body = normalize_utterance(text);
+            assert!(!withdrawn_switch(&body), "{text}");
+            assert!(!incomplete_light_correction(&body), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_explicit_veto_can_follow_one_spoken_repair() {
+        for text in [
+            "Nexa, apagá la luz, perdón, cancelá.",
+            "Nexa, apagá la luz. Perdón, mejor no.",
+            "Nexa, apagá el escritorio, perdón, cancelá",
+            "Nexa prendé la luz del living perdon cancela",
+            "Nexa… por favor, encendé las luces. Digo, mejor no.",
+            "¡Nexa! ¡Porfa! ¡Apágame la luz! Perdón. ¡Cancelá!",
+            "Nexa, poné la luz al cuarenta por ciento, perdón, cancelá.",
+            "¡Nexa, poné la luz al 40%… perdón… mejor no!",
+            "Nexa, prendé el escritorio. Digo... cancelá, por favor.",
+        ] {
+            let text = normalize_utterance(text);
+            assert!(withdrawn_switch(&text), "{text}");
+            assert!(!incomplete_light_correction(&text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_repair_never_strips_a_suffix_from_a_word_or_level() {
+        // Check the split itself. The remaining request could be invalid
+        // for unrelated reasons after accidentally chopping a word.
+        for ending in ["código", "índigo", "luzperdon", "40%perdón", "40%¡digo!"] {
+            let head = format!("nexa, poné la luz al {ending} ");
+            assert!(super::before_repair(&head, false).is_none(), "{head}");
+        }
+    }
+
+    #[test]
+    fn a_repair_can_have_its_own_exclamation_before_the_veto() {
+        for text in [
+            "Nexa, apagá la luz. ¡Perdón! Cancelá.",
+            "Nexa, apagá la luz. ¡Perdón! ¡Cancelá!",
+            "Nexa, por fa apagá la luz. ¡Digo!¡Mejor no!",
+            "Nexa, poné la luz al 40%, ¡perdon! Cancela.",
+            "Nexa, por fa apagá la luz. ¡Perdón, cancelá!",
+            "Nexa, ¡poné la luz al 40%! ¡Perdón! ¡Cancelá!",
+        ] {
+            let text = normalize_utterance(text);
+            assert!(withdrawn_switch(&text), "{text}");
+            assert!(!incomplete_light_correction(&text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_second_instruction_requires_a_complete_first_request_and_a_separate_repair() {
+        for text in [
+            "Nexa, apagá la luz. Digo, prendé la luz.",
+            "Nexa, apagá la luz. Digo, la del living.",
+            "Nexa… prendé las luces, perdón, la de la cocina.",
+            "Nexa, prendé las luces. Perdón, ¿las del living?",
+            "Nexa, apagá la luz, digo la de la cocina?",
+            "Nexa, apagá la luz. Digo, ¿el living?",
+            "Nexa, apagá la luz. Perdón, ¿el del living?",
+            "Nexa, apagá el escritorio. Perdón, ¿el hall?",
+            "Nexa, prendé la luz. Digo, ¿la cocina?",
+            "Nexa, apagá la luz. Digo, ¿en el escritorio?",
+            "Nexa, apagá la luz. Perdón, ¿del living?",
+            "Nexa, apagá la luz. ¡Perdón, la del living! Por favor.",
+            "Nexa, apagá la luz. ¡Perdón, la del living! ¡Prendela!",
+            "Nexa, apagá el escritorio. ¡Perdón! Encendé el living.",
+            "Nexa, poné la luz al 40%, perdon al 20%.",
+            "¡Nexa! ¡Porfa! ¡Apágame la luz! Perdón, la del hall.",
+        ] {
+            let text = normalize_utterance(text);
+            assert!(super::restarted_light_request(&text), "{text}");
+            assert!(!withdrawn_switch(&text));
+            assert!(!incomplete_light_correction(&text));
+        }
+        for text in [
+            "Nexa, apagá la luz. Digo…",
+            "Nexa, apagá la luz. Perdón,",
+            "Nexa, apagá la luz. ¿Digo la del living?",
+            "Nexa, ¿cómo está la luz? Digo, la del living.",
+            "Nexa, apagá la luz. Digo, ¿qué hora es?",
+            "Nexa, apagá la luz. Digo, ¿el living está ocupado?",
+            "Nexa, apagá la luz. Digo, ¿el libro?",
+            "Nexa, apagá la luz. Digo, ¿qué significa «el hall»?",
+            "Nexa, apagá la luz. Digo, ¿el living de quién?",
+            "Nexa, ¡poné la luz al 40%, ¡perdón! La del living!",
+            "Nexa, ¡poné la luz al 40%, ¡perdón! La del living; prendela!",
+            "Nexa, «apagá la luz». Digo, prendé la luz.",
+            "Nexa, apagá la luz. Digo, «prendé la luz».",
+            "Nexa, apagá la luz. Código, por favor.",
+            "Nexa, apagá la luzperdón, la otra.",
+            "Nexa, apagá la luz. Digonada, la otra.",
+            "Nexa, ¡poné la luz al 40%, ¡perdón! La del living. ¡Prendela!",
+            "Nexa, apagá la luz. ¡Perdón, la del living. ¡Prendela!",
+            "Nexa, apagá la luz. ¡Perdón. La del living!",
+            "Nexa, apagá el código. Digo, prendé la luz.",
+            "Nexa, te digo, apagá la luz. Digo, prendé la luz.",
+            "Nexa, apagá la luz y prendé la del hall.",
+            "Nexa, cuando digo apagá la luz, quiero decir la de acá.",
+            "Alexa, apagá la luz. Digo, la del living.",
+        ] {
+            let text = normalize_utterance(text);
+            assert!(!super::restarted_light_request(&text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_closing_mark_after_a_repair_may_finish_exactly_one_exclamation() {
+        for text in [
+            "Nexa, ¡poné la luz al 40%, perdón! Cancelá.",
+            "Nexa, ¡poné la luz al 40%, perdón! ¡Cancelá!",
+        ] {
+            assert!(withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+        for text in [
+            "Nexa, apagá la luz. ¡Perdón!",
+            "Nexa, apagá el escritorio, ¡digo!",
+            "¡Nexa, apagá el escritorio, ¡digo!",
+            "Nexa, ¡poné la luz al 40%, perdón!",
+        ] {
+            assert!(
+                incomplete_light_correction(&normalize_utterance(text)),
+                "{text}"
+            );
+        }
+        for text in [
+            "Nexa, apagá la luz. ¡Perdón.",
+            "Nexa, apagá la luz. Código.",
+            "Nexa, poné la luz al 40%perdón.",
+            "Nexa, ¡poné la luz al 40%, ¡perdón!",
+        ] {
+            assert!(
+                !incomplete_light_correction(&normalize_utterance(text)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_closing_bang_cannot_close_two_openings() {
+        for text in [
+            "Nexa, por fa apagá la luz. ¡Perdón, ¡Cancelá!",
+            "Nexa, ¡poné la luz al 40%, perdón, ¡cancelá!",
+            "Nexa, apagá la luz. ¡Perdón! ¡Cancelá.",
+            "Nexa, apagá la luz. ¡Perdón. Cancelá.",
+        ] {
+            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn punctuation_does_not_make_a_quote_question_or_replacement_a_veto() {
+        for text in [
+            "Nexa, apagá la luz. ¡Perdón! ¿Cancelá?",
+            "Nexa, ¿está la luz prendida? ¡Perdón! Cancelá.",
+            "Nexa, «apagá la luz». ¡Perdón! Cancelá.",
+            "Nexa, apagá la luz. ¡Perdón! «Cancelá».",
+            "Nexa, apagá la luz. ¡Perdón! Encendé la del hall.",
+            "Nexa, apagá la luz. ¡Perdón! Cancelá la del living.",
+            "Nexa, apagá la luz¡Perdón! Cancelá.",
+            "Nexa, apagá la luz. ¡Perdóncancelá!",
+            "Nexa, poné la luz al 40%perdón, cancelá.",
+        ] {
+            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_interjection_is_never_permission_to_crop_an_unrelated_request() {
+        for text in [
+            "Nexa, apagá la luz, perdón, cancelá el timer.",
+            "Nexa, apagá la luz, perdón, ¿mejor no?",
+            "Nexa, apagá la luz, perdón, no.",
+            "Nexa, apagá la luz. Perdón, la del living.",
+            "Nexa, apagá la luz. Digo, encendé la del hall.",
+            "Nexa, ¿está la luz apagada? Perdón, cancelá.",
+            "Nexa, «apagá la luz», perdón, cancelá.",
+            "Nexa, dijo apagá la luz. Perdón, mejor no.",
+            "Nexa, apagá la luz. Perdón, digo, cancelá.",
+            "Nexa, apagá la luz. Después, cancelá.",
+            "Nexa, apagá la luz. Perdóncancelá.",
+            "Nexa, apagá la luzperdón, cancelá.",
+            "Nexa, apagá la luz. Código, cancelá.",
+            "Nexa, apagá la luz. ¿Perdón? Cancelá.",
+            "Alexa, apagá la luz, perdón, cancelá.",
+            "Apagá la luz, perdón, cancelá.",
+        ] {
+            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+    }
 
     #[test]
     fn a_dangling_repair_only_vetoes_a_whole_named_request() {

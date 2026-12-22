@@ -194,11 +194,20 @@ fn quality_is_explicit_and_only_the_authorized_extension_reaches_brain() {
 
 #[test]
 fn phase_requires_exactly_the_origin_chain_and_forwards_only_brain_extensions() {
+    contrast_negotiation("phase_contrast", Panel::PhaseContrast, "onset_contrast");
+}
+
+#[test]
+fn onset_requires_exactly_the_origin_chain_and_forwards_only_brain_extensions() {
+    contrast_negotiation("onset_contrast", Panel::OnsetContrast, "phase_contrast");
+}
+
+fn contrast_negotiation(key: &str, panel: Panel, sibling: &str) {
     let bare = json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
     let origin = &CAPABILITIES[..12];
     for mask in 0u32..(1 << CAPABILITIES.len()) {
         let mut body = bare.clone();
-        body["phase_contrast"] = json!(true);
+        body[key] = json!(true);
         for (i, key) in CAPABILITIES.iter().enumerate() {
             if (mask >> i) & 1 != 0 {
                 body[*key] = json!(true);
@@ -213,6 +222,7 @@ fn phase_requires_exactly_the_origin_chain_and_forwards_only_brain_extensions() 
             "cap_levels",
             "spanish_pair",
             "read_coverage",
+            sibling,
         ] {
             for value in [json!(true), json!(false), Value::Null] {
                 let mut mixed = body.clone();
@@ -229,18 +239,18 @@ fn phase_requires_exactly_the_origin_chain_and_forwards_only_brain_extensions() 
             json!([true]),
         ] {
             let mut bad = body.clone();
-            bad["phase_contrast"] = value;
+            bad[key] = value;
             assert!(take_panel(&mut bad).is_err());
         }
-        assert_eq!(take_panel(&mut body).ok(), Some(Panel::PhaseContrast));
+        assert_eq!(take_panel(&mut body).ok(), Some(panel));
         assert_eq!(body, bare);
         assert!(query(&body).is_ok());
         let mut expected = bare.clone();
         for key in &origin[4..] {
             expected[*key] = json!(true);
         }
-        expected["phase_contrast"] = json!(true);
-        assert_eq!(Panel::PhaseContrast.rpc(&body), expected.to_string());
+        expected[key] = json!(true);
+        assert_eq!(panel.rpc(&body), expected.to_string());
     }
 }
 
@@ -252,13 +262,38 @@ fn explicit_false_or_null_never_preserves_an_older_negotiation() {
     for prefix in 0..=CAPABILITIES.len() {
         let mut old = request.clone();
         assert!(take_panel(&mut old).is_ok() && query(&old).is_ok());
-        for value in [json!(false), Value::Null] {
-            let mut invalid = request.clone();
-            invalid["phase_contrast"] = value;
-            assert!(take_panel(&mut invalid).is_err(), "prefix {prefix}");
+        for key in ["phase_contrast", "onset_contrast"] {
+            for value in [json!(false), Value::Null] {
+                let mut invalid = request.clone();
+                invalid[key] = value;
+                assert!(take_panel(&mut invalid).is_err(), "{key} prefix {prefix}");
+            }
         }
         if let Some(&next) = CAPABILITIES.get(prefix) {
             request[next] = json!(true);
+        }
+    }
+}
+
+#[test]
+fn text_extensions_reject_even_disabled_contrast_flags() {
+    for branch in [
+        &["spanish_pair"][..],
+        &["literal_probe"],
+        &["literal_probe", "cap_levels"],
+    ] {
+        let mut request =
+            json!({"view":"private_review","room_id":"fixture","revision":"rev","before":0});
+        for &key in CAPABILITIES[..10].iter().chain(branch) {
+            request[key] = json!(true);
+        }
+        assert!(take_panel(&mut request.clone()).is_ok());
+        for key in ["phase_contrast", "onset_contrast"] {
+            for value in [json!(true), json!(false), Value::Null] {
+                let mut mixed = request.clone();
+                mixed[key] = value;
+                assert!(take_panel(&mut mixed).is_err());
+            }
         }
     }
 }
@@ -281,6 +316,7 @@ fn ordinary_filters_reject_private_keys_even_in_otherwise_ignored_metadata() {
         "command_origin",
         "read_coverage",
         "phase_contrast",
+        "onset_contrast",
         "second",
         "third",
         "bands",
@@ -337,13 +373,22 @@ fn reject(r: &Value) {
 }
 
 #[test]
-fn otherwise_valid_text_rows_reject_even_an_empty_phase_contrast() {
+fn otherwise_valid_text_rows_reject_even_empty_acoustic_contrasts() {
     let original = row();
     for panel in PANELS
         .into_iter()
         .chain([Panel::LiteralProbe, Panel::CapLevels])
     {
         assert_eq!(project(&original, panel), Some(json!({"rows":[original]})));
+        for onset in [
+            Value::Null,
+            json!([null, null, null, null]),
+            json!(["both_floor", "below", "under_two", "eight_up"]),
+        ] {
+            let mut extra = original.clone();
+            extra["onset_contrast"] = onset;
+            assert!(project(&extra, panel).is_none(), "{panel:?}");
+        }
         for phase in [
             Value::Null,
             json!([null, null, null, null]),
@@ -371,6 +416,7 @@ fn quality_indicators_are_optional_and_only_exposed_to_the_asking_client() {
     assert!(project(&r, Panel::CommandOrigin).is_none());
     assert!(project(&r, Panel::ReadCoverage).is_none());
     assert!(project(&r, Panel::PhaseContrast).is_none());
+    assert!(project(&r, Panel::OnsetContrast).is_none());
     for n in 1..=8 {
         let r = with_code(&json!(n));
         let doc = json!({"rows":[r]});
