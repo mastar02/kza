@@ -1,10 +1,12 @@
 """HF522. Reduce paired coverage polls from one room to integer totals.
 
-The caller authenticates the room, service, permission and polling procedure.
-PC and HF are positions of closed 750-frame blocks. They can reset and their
-polls are sequential. Matching positions do not establish block identity.
-Advancing public frames rule out a stalled counter between these readings,
-but cannot prove lossless capture. An absent projection is not lost audio.
+The caller must verify room and service continuity, permission, health, wire
+validity and the polling schedule. Here PC and HF are supplied positions of
+closed 750-frame blocks, or None for an unavailable projection. Positions can
+reset. The two reads may differ in time even within one poll, so matching
+positions do not establish identity. Public frames must advance between
+polls. These snapshots cannot rule out an intervening stall or frame loss,
+or determine why a projection was absent.
 """
 
 _COUNTERS = ("frames", "selected", "published", "recovered", "playback_frames")
@@ -25,6 +27,8 @@ _RUN = (
     "playback_span",
     "return_both",
     "return_both_known",
+    "returned",
+    "returned_known",
 )
 
 
@@ -76,10 +80,13 @@ def _run(seq, start, end, out):
     when this is already the first return. Unknown counts missing anchors,
     unknown_after counts missing anchors OR missing start + 1 observations.
 
-    Return_both counts both projections at the first return, even if their
-    positions differ. Return_both_known additionally requires an anchor.
-    Playback_span tests playback up to and including that first return and
-    requires both endpoints. Each counter counts runs, not events or frames.
+    Returned counts runs with a first subsequent poll showing either view.
+    It is the denominator of return_both, which counts both views in that
+    poll even when positions differ. Returned_known additionally requires
+    an anchor. It is the denominator of return_both_known and playback_span
+    (playback advanced from the anchor through the return). A left-censored
+    run may return but has no anchor. Right-censored runs, including a fully
+    missing series, have no observed return. Each counter counts runs.
     """
     ms = seq[start][0]
     returned = end < len(seq)
@@ -93,6 +100,7 @@ def _run(seq, start, end, out):
         out[f"{group}_{name}"] += int(present)
 
     add("runs")
+    add("returned", returned)
     both = returned and seq[end][2] is not None and seq[end][3] is not None
     add("return_both", both)
     anchor = start - 1
@@ -109,6 +117,7 @@ def _run(seq, start, end, out):
     add("selected_rescue", selected and current["recovered"] > before["recovered"])
     add("return_both_known", both)
     if returned:
+        add("returned_known")
         add("playback_span", seq[end][1]["playback_frames"] > before["playback_frames"])
     if start + 1 == len(seq):
         add("unknown_after")
@@ -129,8 +138,8 @@ def summarize(seq):
     32000 ms of history and outside thereafter. Missing means neither view.
     Runs touching either edge are censored regardless of observed duration.
     Otherwise elapsed time goes from the first missing poll to the first
-    return of either projection. These associations are discretized, not
-    causal, and never identify an utterance, a speaker or a wake decision.
+    return of either projection. Time windows describe sampled counter
+    changes only. They cannot attribute a gap to a particular event.
     """
     _validate(seq)
     out = {k: seq[-1][1][k] - seq[0][1][k] for k in _COUNTERS}

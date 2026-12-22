@@ -1,6 +1,8 @@
 """HF522. Invented public counters and two sampled block positions only."""
 
+from bisect import bisect_right
 from copy import deepcopy
+from itertools import combinations, pairwise
 
 import pytest
 
@@ -13,7 +15,8 @@ TAGS = ("untagged", "recent", "outside")
 GROUPS = ("brief", "middle", "long", "censored")
 PER_RUN = (
     "runs unknown unknown_after selected published recovered playback "
-    "selected_published selected_rescue playback_span return_both return_both_known"
+    "selected_published selected_rescue playback_span return_both return_both_known "
+    "returned returned_known"
 ).split()
 
 
@@ -142,7 +145,15 @@ def test_elapsed_includes_the_first_return(length, extra, expected):
     out = summarize(seq)
     for group in GROUPS:
         found = int(group == expected)
-        check_runs(out, group, runs=found, return_both=found, return_both_known=found)
+        check_runs(
+            out,
+            group,
+            runs=found,
+            return_both=found,
+            return_both_known=found,
+            returned=found,
+            returned_known=found,
+        )
 
 
 @pytest.mark.parametrize("tick", [4, 5, 10, 11, 12, 15, 16])
@@ -163,6 +174,8 @@ def test_anchor_and_three_distinct_event_windows(tick):
         selected_published=to_first,
         selected_rescue=to_first,
         playback_span=int(4 < tick <= 15),
+        returned=1,
+        returned_known=1,
         return_both=1,
         return_both_known=1,
     )
@@ -174,13 +187,23 @@ def test_anchor_uses_elapsed_time_and_near_selection_alone_cannot_imply_an_outco
     position(seq, 12, None, 750)
     rise(seq, 4, "selected")
     rise(seq, 11, "published", "recovered")
-    check_runs(summarize(seq), "brief", runs=1, published=1, recovered=1)
+    check_runs(
+        summarize(seq),
+        "brief",
+        runs=1,
+        returned=1,
+        returned_known=1,
+        published=1,
+        recovered=1,
+    )
     # Tick 4 now precedes the gap by 5999ms. Use tick 3 as the anchor.
     seq[4] = (seq[4][0] + 1, *seq[4][1:])
     check_runs(
         summarize(seq),
         "brief",
         runs=1,
+        returned=1,
+        returned_known=1,
         selected=1,
         selected_published=1,
         published=1,
@@ -205,6 +228,8 @@ def test_event_counters_use_independent_evidence_and_each_run_only_once():
         summarize(seq),
         "brief",
         runs=4,
+        returned=4,
+        returned_known=4,
         published=1,
         recovered=1,
         selected=2,
@@ -226,6 +251,7 @@ def test_censored_runs_keep_available_endpoints_and_denominators():
         runs=2,
         unknown=1,
         unknown_after=1,
+        returned=1,
         return_both=1,
         selected=1,
         selected_published=1,
@@ -251,10 +277,128 @@ def test_missing_anchor_and_missing_next_are_independent():
         runs=2,
         unknown=1,
         unknown_after=1,
+        returned=2,
+        returned_known=1,
         return_both=2,
         return_both_known=1,
     )
     check_runs(out, "censored", runs=1, unknown_after=1, selected=1, selected_rescue=1)
+
+
+def test_one_sided_return_disambiguates_otherwise_identical_censored_totals():
+    # Both series are shorter than 32s, with 30 misses, two full polls,
+    # one partial poll and <6s of history at the onset of the missing run.
+    left, right = sequence(spacing=750), sequence(spacing=750)
+    gap(left, 0, 30)
+    position(left, 30, 750, None)
+    gap(right, 3, 33)
+    position(right, 2, 750, None)
+    a, b = summarize(left), summarize(right)
+    assert a.pop("censored_returned") == 1
+    assert b.pop("censored_returned") == 0
+    assert a == b
+
+
+def check_returns(seq):
+    # Independent oracle. Consecutive visible indices, with two sentinels,
+    # delimit the missing intervals. Use the first timestamp to decide
+    # whether an anchor exists and bisect to find the playback baseline.
+    times = [row[0] for row in seq]
+    visible = [i for i, row in enumerate(seq) if any(row[2:])]
+    expect = {key: [] for key in GROUPS}
+    for before, stop in pairwise([-1, *visible, len(seq)]):
+        start = before + 1
+        if start == stop:
+            continue
+        returned = stop in visible
+        anchored = times[start] - times[0] >= 6000
+        both = returned and all(seq[stop][2:])
+        group = "censored"
+        if returned and before != -1:
+            elapsed = times[stop] - times[start]
+            group = ("brief", "middle", "long")[bisect_right((3500, 12000), elapsed)]
+        span = False
+        if returned and anchored:
+            anchor = bisect_right(times, times[start] - 6000) - 1
+            span = seq[stop][1]["playback_frames"] != seq[anchor][1]["playback_frames"]
+        expect[group].append(
+            dict(
+                runs=1,
+                unknown=not anchored,
+                returned=returned,
+                returned_known=returned and anchored,
+                return_both=both,
+                return_both_known=both and anchored,
+                playback_span=span,
+            )
+        )
+    out = summarize(seq)
+    for group, runs in expect.items():
+        counts = {key: out[f"{group}_{key}"] for key in PER_RUN}
+        for key in (
+            "runs",
+            "unknown",
+            "returned",
+            "returned_known",
+            "return_both",
+            "return_both_known",
+            "playback_span",
+        ):
+            assert counts[key] == sum(run[key] for run in runs), (group, key)
+        assert (
+            counts["return_both_known"] <= counts["return_both"] <= counts["returned"]
+        )
+        assert (
+            counts["return_both_known"]
+            <= counts["returned_known"]
+            <= counts["returned"]
+        )
+        assert counts["playback_span"] <= counts["returned_known"]
+        anchored = counts["runs"] - counts["unknown"]
+        if group == "censored":
+            assert counts["returned_known"] == 0
+            assert counts["returned"] <= counts["unknown"]
+        else:
+            assert counts["returned"] == counts["runs"]
+            assert counts["returned_known"] == anchored
+
+
+@pytest.mark.parametrize("spacing", [750, 1000, 1800])
+def test_all_single_missing_intervals_and_first_return_shapes(spacing):
+    n = 33
+    shapes = [(750, None), (None, 750), (1500, 1500), (750, 1500)]
+    for start, stop in combinations(range(n + 1), 2):
+        seq = sequence(n, spacing)
+        gap(seq, start, stop)
+        if stop == n:
+            # Includes the completely missing series as well as right censoring.
+            check_returns(seq)
+            continue
+        rise(seq, stop, "playback_frames")
+        for pc, hf in shapes:
+            position(seq, stop, pc, hf)
+            check_returns(seq)
+
+
+def test_several_gaps_count_only_their_first_return_even_at_anchor_boundary():
+    seq = sequence(60)
+    for start, stop, pair in [
+        (0, 1, (None, 750)),
+        (2, 5, (1500, 1500)),
+        (6, 7, (750, None)),
+        (8, 10, (1500, 750)),
+        (12, 16, (750, 750)),
+        (18, 30, (None, 1500)),
+        (32, 49, (750, 1500)),
+    ]:
+        gap(seq, start, stop)
+        position(seq, stop, *pair)
+    gap(seq, 50, 60)
+    rise(seq, 7, "playback_frames")
+    check_returns(seq)
+    # The first sample is now 5999ms before the third onset, one ms short.
+    shift(seq, 6, -1)
+    check_returns(seq)
 
 
 def invalid(seq):
