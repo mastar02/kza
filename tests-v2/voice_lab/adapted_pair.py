@@ -33,6 +33,9 @@ PLAN = "7ae29926438a4da7859e76255a6ea923a5ea102d88651a237da9601757bc8cfa"
 PJ68 = "8733d94b10ed843a4ac43f19be375b5f7f79bd44"
 PJ68_BINARY = "afe6b9f2a79340251f8d2da9dbdeb855d4c2c825630d6aa4479c844218ba526d"
 PJ68_PLAN = "f736e4b7385f92bbfc7901fe33e1c9e88902e65efec52c7507e3474fe3fe78e0"
+PJ81 = "333d5f0a5717e9d6aa9ab5ec0d34d7139f698f3c"
+PJ81_BINARY = "dda5bf0bdd80700de476bd4fd3ad0d0daac85ba5e889c94052c3b9e5baf90419"
+PJ81_PLAN = "ba8c40f73a270c1418ca0ee4e785d21c7e0b01164605af5dc72f40c86348605b"
 ENGINES = ("base", "wla1", "wla2")
 SCHEMA = "nexa-synthetic-wt136-pair-v1"
 
@@ -63,12 +66,24 @@ def _snapshot(root, paths, wt, binary):
     code = reader._code()
     require(code.get(driver.name) == exp.digest(driver), "wt136_source")
     target, plan = reader._target(wt, binary)
-    require(
-        (target["git"], target["sha256"], plan)
-        in ((LP134, NATIVE, PLAN), (PJ68, PJ68_BINARY, PJ68_PLAN))
-        and pj._registry().get(target["git"]) == target["sha256"],
-        "wt190_source",
-    )
+    profile = (target["git"], target["sha256"], plan)
+    if target["git"] == PJ81:
+        # The general PJ87 reader cannot attest the extra clock fields.
+        # Accept this native only through the WT307 checked path.
+        require(
+            profile
+            == (PJ81, PJ81_BINARY, PJ81_PLAN)
+            == (reader.PJ81, reader.PJ81_BINARY, reader.PJ81_PLAN)
+            and code.get("adapted_bracket.py")
+            == exp.digest(run.ROOT / "adapted_bracket.py"),
+            "wt307_source",
+        )
+    else:
+        require(
+            profile in ((LP134, NATIVE, PLAN), (PJ68, PJ68_BINARY, PJ68_PLAN))
+            and pj._registry().get(target["git"]) == target["sha256"],
+            "wt190_source",
+        )
     stamps = [run._stamp(root, path) for path, _ in paths]
     for path, pin in paths:
         storage.locked(path / "index.json", pin)
@@ -102,6 +117,34 @@ def _bound_rows(cases, folder, index, batch):
     return sealed
 
 
+def _bounded(row, item, reading, bracket):
+    # pj._reading has independently checked the whole historical result.
+    # Keep all its observed effects. A tied or later observation cannot
+    # certify a success or make an effect safe, even within the same ms.
+    if not (bracket["has_uncertain"] or bracket["has_after"]):
+        return item, reading
+    clock = item["clock"]
+    reason = "observation_late" if bracket["has_after"] else "observation_tie"
+    revised = score._item(
+        item["case"],
+        row,
+        item["signal"],
+        item["effects"],
+        dict(clock, clock_ok=False, reasons=sorted(set(clock["reasons"]) | {reason})),
+        item["kind"],
+    )
+    old, bits = item["bits"], revised["bits"]
+    require(
+        not bits["success"]
+        and (not old["risky"] or bits["risky"])
+        and all(old[k] == bits[k] for k in old if k not in ("success", "risky")),
+        "wt307_veto",
+    )
+    return revised, dict(
+        reading, bits=bits, labels=dict(reading["labels"], first=revised["first"])
+    )
+
+
 def _adapted(root, cases, paths, wt, binary, engine, options, source, target):
     rows, items, records = [], [], []
     basis = None
@@ -124,6 +167,13 @@ def _adapted(root, cases, paths, wt, binary, engine, options, source, target):
             "wt136_acquisition",
         )
         batch = _bound_rows(cases, folder, index, batch)
+        bracket = {}
+        if target["git"] == PJ81:
+            require(index["plan"] == PJ81_PLAN, "wt307_source")
+            samples = [reader.adapted_bracket.check(row) for row in batch]
+            bracket["clock"] = {
+                key: sum(item[key] for item in samples) for key in samples[0]
+            }
         origin = dict(
             driver=source["git"],
             driver_sha256=sha(encode(source)),
@@ -142,6 +192,7 @@ def _adapted(root, cases, paths, wt, binary, engine, options, source, target):
                 native=dict(index["native"]),
                 calls=dict(calls["counts"]),
                 asr_load_ns=calls["load_ns"],
+                **bracket,
             )
         )
     keys = [k for k, c in cases.items() if c["cohort"] == options["arm"]]
@@ -151,7 +202,6 @@ def _adapted(root, cases, paths, wt, binary, engine, options, source, target):
         [r["case"]["id"] for r in rows] == [x["case"]["id"] for x in items] == keys,
         "wt136_inventory",
     )
-    counts, bits = score.summarize(cases, items)
     perf = journey_times.summarize(
         rows, [x["clock"] for x in items], [x["signal"] for x in items]
     )
@@ -168,6 +218,22 @@ def _adapted(root, cases, paths, wt, binary, engine, options, source, target):
         k: pj._reading(cases[k], r, x, guides)
         for k, r, x in zip(keys, rows, items, strict=True)
     }
+    extra = {}
+    if target["git"] == PJ81:
+        audit = dict(uncertified=0, withheld=0, added_risk=0)
+        for i, (k, row, original) in enumerate(zip(keys, rows, items, strict=True)):
+            bounds = reader.adapted_bracket.check(row)
+            current, readings[k] = _bounded(row, original, readings[k], bounds)
+            audit["uncertified"] += int(bounds["has_uncertain"] or bounds["has_after"])
+            audit["withheld"] += int(
+                original["bits"]["success"] and not current["bits"]["success"]
+            )
+            audit["added_risk"] += int(
+                not original["bits"]["risky"] and current["bits"]["risky"]
+            )
+            items[i] = current
+        extra["observation"] = audit
+    counts, bits = score.summarize(cases, items)
     require(encode(reasons._bits(readings)) == encode(bits), "wt136_bits")
     return (
         dict(
@@ -177,6 +243,7 @@ def _adapted(root, cases, paths, wt, binary, engine, options, source, target):
             engine=engine,
             options=options,
             acquisitions=records,
+            **extra,
             counts=counts,
             performance=perf,
             incomplete_light_correction=pj._corrections(cases, rows),
@@ -238,6 +305,8 @@ def build(
         )
         snapshot = _snapshot(root, paths, wt, binary)
         source, target, header, code_sha256 = snapshot[:4]
+        if target["git"] == PJ81:
+            require(left != "original", "wt307_original")
         cases = inputs.bank(root)
         matrix = encode(list(cases.items()))
         options = dict(inputs.DEFAULTS, arm=arm, order=order)

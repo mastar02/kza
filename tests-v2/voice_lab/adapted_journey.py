@@ -20,6 +20,7 @@ import journey_inputs as src
 import journey_join as wire
 import journey_run as run
 import profile_stage as storage
+import adapted_bracket
 
 PLAN = "7ae29926438a4da7859e76255a6ea923a5ea102d88651a237da9601757bc8cfa"
 REVISION = "609683445f465518d669a9d0d10b3ac6b3207590"
@@ -27,6 +28,9 @@ BINARY = "b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd"
 PJ68 = "8733d94b10ed843a4ac43f19be375b5f7f79bd44"
 PJ68_BINARY = "afe6b9f2a79340251f8d2da9dbdeb855d4c2c825630d6aa4479c844218ba526d"
 PJ68_PLAN = "f736e4b7385f92bbfc7901fe33e1c9e88902e65efec52c7507e3474fe3fe78e0"
+PJ81 = "333d5f0a5717e9d6aa9ab5ec0d34d7139f698f3c"
+PJ81_BINARY = "dda5bf0bdd80700de476bd4fd3ad0d0daac85ba5e889c94052c3b9e5baf90419"
+PJ81_PLAN = "ba8c40f73a270c1418ca0ee4e785d21c7e0b01164605af5dc72f40c86348605b"
 EXPORT = "3568e1b9891c79baa7642d98b76c02fa07eb054d5f5fca485c35961ade03be6f"
 SCHEMA = "nexa-synthetic-wt136-acquisition-v1"
 BATCHES = dict(reference=1, variant=2, control=13, wiring=1)
@@ -37,6 +41,7 @@ RECEIPTS, ASR, INDEX = run.OUTPUTS
 def _code():
     modules = (
         sys.modules[__name__],
+        adapted_bracket,
         command,
         command.runs,
         command.ct2,
@@ -100,7 +105,16 @@ def _target(wt, binary):
         "wt190_checkout",
     )
     revision = src.git(wt, "rev-parse", "HEAD")
-    if revision == PJ68:
+    if revision == PJ81:
+        document = run.ROOT / "ADAPTED_CLOCK.md"
+        require(
+            document.is_file()
+            and document == document.resolve(strict=True)
+            and exp.digest(document) == PJ81_PLAN,
+            "wt307_plan",
+        )
+        pin, plan = PJ81_BINARY, PJ81_PLAN
+    elif revision == PJ68:
         document = run.ROOT / "ADAPTED_CAPTURE.md"
         require(
             document.is_file()
@@ -126,6 +140,9 @@ def _stamps(plan, **files):
     files["protocol"] = run.ROOT / "ADAPTED_JOURNEY.md"
     if plan == PJ68_PLAN:
         files["capture"] = run.ROOT / "ADAPTED_CAPTURE.md"
+    elif plan == PJ81_PLAN:
+        files["capture"] = run.ROOT / "ADAPTED_CLOCK.md"
+        files["clock"] = run.ROOT / "adapted_bracket.py"
     return exp.stamps(files)
 
 
@@ -176,6 +193,14 @@ def _decode(fixed, order, body, raw, reads):
     calls = storage.record(reads, "wt136_calls")
     require(encode(calls) == reads, "wt136_encoding")
     _check(rows, calls, fixed["service"])
+    if fixed["plan"] == PJ81_PLAN:
+        require(
+            fixed["journey"]["binary"]["git"] == PJ81
+            and fixed["journey"]["binary"]["sha256"] == PJ81_BINARY,
+            "wt307_target",
+        )
+        for row in rows:
+            adapted_bracket.check(row)
     return rows, calls, index
 
 
