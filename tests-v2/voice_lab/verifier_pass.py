@@ -6,6 +6,7 @@ the publication inventory, producer and full payload independently. The
 observed latencies describe new reads only and do not replace the house clock.
 """
 
+import math
 from pathlib import Path
 import subprocess
 
@@ -36,7 +37,9 @@ def _native(value):
         return all(type(k) is str and _native(v) for k, v in value.items())
     if type(value) is list:
         return all(map(_native, value))
-    return value is None or type(value) in (str, int, float, bool)
+    if type(value) is float:
+        return math.isfinite(value)
+    return value is None or type(value) in (str, int, bool)
 
 
 def _header(root, name, pcm):
@@ -102,6 +105,15 @@ def verify(root: Path, name: str, pcm, payload) -> tuple[dict, dict]:
     """Return each text with its own wall time, in first-use order both ways."""
     try:
         header = _header(root, name, pcm)
+        return _observations(name, pcm, payload, header)
+    except _BAD:
+        pass
+    raise Invalid("wt453q_verify") from None
+
+
+def _observations(name, pcm, payload, header):
+    """Decode a checked envelope. This alone never attests a native runtime."""
+    try:
         require(
             type(payload) is dict
             and _native(payload)
