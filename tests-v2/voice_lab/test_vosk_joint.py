@@ -99,6 +99,61 @@ def test_one_shared_clock_until_first_hit_and_complete_isolated_readers(
             assert times[key]["p50"] < 50_000_000
 
 
+def test_union_pays_both_steps_through_vosk_hit_and_stops_before_later_p12_hit(
+    monkeypatch,
+):
+    # Time only actual work in the doubles. Tick 15 costs exactly the budget
+    # with P12 included. Its three later steps and the control scan are dearer.
+    now = 0
+    ms = 1_000_000
+
+    def spend(cost):
+        nonlocal now
+        now += cost * ms
+
+    class TimedDecoder(Fake):
+        def AcceptWaveform(self, raw):
+            result = super().AcceptWaveform(raw)
+            spend(5 if self.tick == 15 else 2)
+            return result
+
+    def factory():
+        spend(11)
+        return TimedDecoder(None)
+
+    class TimedPair(Pair):
+        def start(self):
+            spend(7)
+            step = super().start()
+
+            def timed(frame):
+                value = step(frame)
+                tick = self.ticks[-1]
+                spend(3 if tick < 15 else 75 if tick == 15 else 90)
+                return value
+
+            return timed
+
+        def verify(self, pcm, hit):
+            spend(900)
+            super().verify(pcm, hit)
+
+    monkeypatch.setattr(vk, "perf_counter_ns", lambda: now)
+    monkeypatch.setattr(vk, "process_time_ns", lambda: now)
+    pair = TimedPair(18)
+    probe = vk.Observer(factory, "strict", pair)
+    assert probe(_wave(18)) == 15
+    assert pair.ticks == [18] and pair.matched == 1
+    assert probe.advance_ns == [13 * ms, *([2 * ms] * 13), 5 * ms]
+    assert probe.combined_ns == [23 * ms, *([5 * ms] * 13), 80 * ms]
+    times = probe.timing(1)
+    assert times["first_ns"]["p99"] == 13 * ms
+    assert times["first_union_ns"]["p99"] == 23 * ms
+    assert times["union_ns"]["overdue"] == 1
+    assert times["union_ns"]["p99"] == 80 * ms
+    assert times["readers_cpu_ns"] == (23 + 13 * 5 + 80 + 3 * 90) * ms
+
+
 def test_mismatch_against_reference_aborts():
     check = vk._CrossCheck.__new__(vk._CrossCheck)
     check.scan = lambda *_: {"first": 12}
@@ -129,6 +184,21 @@ def _pass():
             name: {key: {"p99": 79_999_999} for key in vk.CLOCKS} for name in vk.BANKS
         },
     }
+
+
+def test_first_frame_overdue_count_does_not_replace_the_p99_veto():
+    a, b = _pass(), _pass()
+    times = b["cost"]["hf2"]
+    samples = [80_000_000] + [79_999_999] * 99
+    times["first_union_ns"] = q = vk._quantiles(samples)
+    assert q["p99"] == 79_999_999 and q["overdue"] == 1
+    assert vk._compare(a, b)["discard_mode"] is False
+    samples[-1] += 1
+    times["first_union_ns"] = q = vk._quantiles(samples)
+    assert q["p99"] == 80_000_000 and q["overdue"] == 2
+    report = vk._compare(a, b)
+    assert report["discard_mode"] is True
+    assert report["discard"] == {"segmental": False, "union": True}
 
 
 @pytest.mark.parametrize("bank", vk.BANKS)
