@@ -1093,7 +1093,7 @@ pub(crate) enum AmbientStep {
     LevelRejected,
     Opened,
     Ongoing,
-    TooShort { near: bool },
+    TooShort { votes: usize },
     Published,
     Unsent,
 }
@@ -3612,7 +3612,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         let votes = segment.voiced;
         let Some((recording, capped)) = segment.finish() else {
             if let Some(step) = diagnostic {
-                *step = AmbientStep::TooShort { near: votes >= 7 };
+                *step = AmbientStep::TooShort { votes };
             }
             continue;
         };
