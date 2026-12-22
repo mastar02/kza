@@ -311,10 +311,8 @@ async def worker(root: Path, samples, replica, model, *, target=None):
             finally:
                 if probe is not None:
                     probe.join()
-                    if target is not None:
-                        require(
-                            reader.check() == len(meter.reads),
-                            "rv416_count",
-                        )
     require(not overlap.broken, "rv394_contract")
+    # Audit a fully drained run without masking an earlier failure or cancellation.
+    if target is not None:
+        require(reader.check() == len(meter.reads), "rv416_count")
     return rows, meter.attach(agenda, rows, overlap.windows)
