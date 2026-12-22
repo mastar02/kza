@@ -13,6 +13,7 @@ import test_peer_phase_ambient as ambient
 receipt_tree = history.scoped_tree
 lab_tree = ambient.lab_tree
 _CHANGED = tuple(history.BEFORE_AF517)
+_COUPLED = (*_CHANGED, *history.LAB_ONLY, *history.AMBIENT)
 
 
 @pytest.mark.parametrize("bits", tuple(product((False, True), repeat=len(_CHANGED))))
@@ -41,7 +42,7 @@ def test_only_original_or_complete_receipt_trees_are_accepted(
     assert history._full_signature(expected) == history.GIT_INVENTORIES[ref]
 
 
-@pytest.mark.parametrize("name", (*_CHANGED, *history.LAB_ONLY, *history.AMBIENT))
+@pytest.mark.parametrize("name", _COUPLED)
 def test_each_receipt_source_requires_the_original_regular_bytes(
     receipt_tree, tmp_path, name
 ):
@@ -63,7 +64,7 @@ def test_each_receipt_source_requires_the_original_regular_bytes(
 
 
 @pytest.mark.parametrize("fixture", ("lab_tree", "receipt_tree"))
-@pytest.mark.parametrize("left,right", tuple(combinations(_CHANGED, 2)))
+@pytest.mark.parametrize("left,right", tuple(combinations(_COUPLED, 2)))
 def test_receipt_pins_bind_each_digest_to_its_path(
     tmp_path, request, fixture, left, right
 ):

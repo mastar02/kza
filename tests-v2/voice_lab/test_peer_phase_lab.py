@@ -1,6 +1,7 @@
 """HF466. Cross the six changed files on disk using the current HF6 reader."""
 
 from itertools import product
+from os.path import abspath
 from pathlib import Path
 
 import pytest
@@ -64,8 +65,14 @@ def test_lab_rejects_missing_modified_or_linked_files(tmp_path, lab_tree, name):
     assert study._source()["hf6"] == lab_tree
 
 
+def _aliases(path):
+    # Keep both the link spelling and its target, even for a missing leaf or
+    # a temporary directory reached through macOS's /var -> /private/var.
+    return {Path(abspath(path)), path.resolve(strict=False)}
+
+
 @pytest.mark.parametrize("fixture", ("receipt_tree", "lab_tree", "am1_tree"))
-def test_closed_soft_pairs_branch_rejects_redirects_before_reading(
+def test_soft_pairs_redirects_fail_before_path_open_or_iterdir(
     tmp_path, request, monkeypatch, fixture
 ):
     expected = request.getfixturevalue(fixture)
@@ -75,29 +82,43 @@ def test_closed_soft_pairs_branch_rejects_redirects_before_reading(
     with pytest.raises(Invalid, match="^hf6_raw$"):
         study._source()
     extra.unlink()
-    original_open = Path.open
-    reads = []
+    children = {folder / "mixed.rs", folder / "timing.rs"}
+    if fixture != "am1_tree":
+        children.add(folder / "attack.rs")
+    assert set(folder.iterdir()) == children
 
-    def observe(path, *args, **kwargs):
-        reads.append(path)
+    original_open, original_iterdir = Path.open, Path.iterdir
+    opened, listed = set(), set()
+
+    def observe_open(path, *args, **kwargs):
+        opened.update(_aliases(path))
         return original_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", observe)
+    def observe_iterdir(path):
+        listed.update(_aliases(path))
+        return original_iterdir(path)
+
+    monkeypatch.setattr(Path, "open", observe_open)
+    monkeypatch.setattr(Path, "iterdir", observe_iterdir)
     for path in (folder, folder.parent):
         saved = path.rename(tmp_path / "saved")
         for target in (saved, tmp_path / "absent"):
             path.symlink_to(target, target_is_directory=True)
-            reads.clear()
+            forbidden = _aliases(path) | _aliases(saved) | _aliases(target)
+            opened.clear()
+            listed.clear()
             with pytest.raises(Invalid, match="^hf6_raw$"):
                 study._source()
             assert not any(
-                p.is_relative_to(path) or p.is_relative_to(target) for p in reads
+                p.is_relative_to(root) for p in opened | listed for root in forbidden
             )
             path.unlink()
         saved.rename(path)
-    reads.clear()
+    opened.clear()
+    listed.clear()
     assert study._source()["hf6"] == expected
-    assert set(folder.iterdir()).issubset(reads)
+    assert folder in listed
+    assert children | {folder.with_suffix(".rs")} <= opened
 
 
 def test_am1_rejects_orphans_or_partial_soft_pairs(tmp_path, am1_tree):
