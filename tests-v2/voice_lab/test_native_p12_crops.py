@@ -331,6 +331,22 @@ def test_control_identity_multiset_ignores_background_and_withdrawals(cases, exp
     assert paired["fewer_commands"] == (1 if exposure else 2)
 
 
+@pytest.mark.parametrize("old,new", [(0, 1), (1, 2), (1, 0), (2, 1), (1, 1), (0, 0)])
+def test_control_presence_and_multiplicity_use_disjoint_counts(cases, old, new):
+    series = _series(cases, "control")
+    k = _goal(cases, "control", None)[-1]
+    _assign(series["ordinary"], k, *[_pub() for _ in range(old)])
+    _assign(series["probe"], k, *[_pub() for _ in range(new)])
+    result = lab.report(ROOT, cases, "control", series)
+    paired = result["orders"]["forward"]["groups"]["all"]["paired"]
+    assert paired["extra"] == int(old == 0 < new)
+    assert paired["lost"] == int(new == 0 < old)
+    assert paired["more_commands"] == int(0 < old < new)
+    assert paired["fewer_commands"] == int(0 < new < old)
+    assert paired["new_command_identity"] == int(new > old)
+    assert result["veto"] == ({"new_control_command": 1} if new > old else {})
+
+
 def test_crop_identity_binds_length_digest_and_location_individually(cases):
     case = cases[rig.OFF]
     row = dict(case=dict(id=rig.OFF, scene="solo"), events=[_pub(), _pub(29, 71)])
@@ -413,7 +429,7 @@ def test_missing_publication_field(cases, field, code):
 
 @pytest.fixture
 def before_locating(monkeypatch):
-    def unexpected(*args):
+    def unexpected(*args, **kwargs):
         pytest.fail("should validate the inventory first")
 
     monkeypatch.setattr(lab.journey_crops, "locate", unexpected)

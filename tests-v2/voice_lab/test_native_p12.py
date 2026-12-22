@@ -245,6 +245,11 @@ def test_cli_seals_each_mode_and_keeps_errors_closed(rig, capsys):
         assert not invoke(flag, value, "--preflight")
     assert not invoke("--policy", r.other, "--preflight")
     assert not invoke("--binary", "private-marker", "--preflight")
+    invalid = r.cli.copy()
+    invalid[invalid.index("--binary") + 1] = str(r.root / "absent-binary")
+    assert wk.main(invalid + ["--preflight"]) == 1
+    assert capsys.readouterr() == ("", "wk475_failure\n")
+    assert signal.getsignal(signal.SIGTERM) == old
     pin = invoke("--preflight")
     assert pin and not invoke("--acquire", "private-marker") and not r.reads
     assert not invoke("--acquire", pin, "--acquire", pin)
@@ -408,9 +413,9 @@ async def test_replay_rejects_corruption_even_after_resealing(
 
 
 def _external_pins(r, plan, patch):
-    # Simulate an independent, trusted witness with the preflight identity
-    # and synthetic measurement. It computes the expected index pin before
-    # staging, without reading the published folder or relying on stdout.
+    # Model a caller that kept the synthetic inputs before installation.
+    # Reuse the plan and measurement but compute the expected index here.
+    # Neither the installed directory nor a failed command's stdout is trusted.
     _, _, fixed, _ = wk._freeze(r.root, *r.args[:3], wk._options(*r.args[2:]))
     assert sha(encode(fixed)) == plan
     external = []
@@ -419,7 +424,14 @@ def _external_pins(r, plan, patch):
     async def witnessed(*args, **kwargs):
         result = await measure(*args, **kwargs)
         assert not r.folder.exists()
-        external.append(sha(wk.driver._index(fixed, *result)))
+        perf, raw, reads = result
+        index = dict(
+            fixed,
+            native=perf,
+            preflight=plan,
+            files={"receipts.jsonl": sha(raw), "asr.json": sha(reads)},
+        )
+        external.append(sha(encode(index)))
         return result
 
     patch.setattr(wk.driver, "_measure", witnessed)
@@ -515,7 +527,7 @@ def test_synthetic_stop_cancels_work_or_leaves_an_uncertified_folder(
                 wk.verified(r.root, r.folder, pin, *r.args)
         with pytest.raises(Invalid, match="^wk475_new$"):
             asyncio.run(wk.acquire(r.root, r.folder, *r.args, pin=plan))
-        # Only the separate witness supplies a trusted pin for this new operation.
+        # Even when output matched, the prior command failed. Use the saved pin.
         assert wk.main(r.cli + ["--verify", seal]) == 0
         assert capsys.readouterr() == (seal + "\n", "")
         assert len(r.reads) == 1
