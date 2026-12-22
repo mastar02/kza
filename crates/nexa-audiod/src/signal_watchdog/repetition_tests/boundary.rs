@@ -107,15 +107,15 @@ async fn replay(pcm: &[i16], offset: usize, active: usize, expect: Evidence) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_same_four_frame_cycle_depends_on_alignment_and_reuse_of_one_block() {
+async fn the_same_four_frame_cycle_is_visible_even_with_an_aligned_reused_block() {
     let mut cycle = s16(4);
     cycle.copy_within(..FRAME_SAMPLES, 2 * FRAME_SAMPLES);
     // A B A C has a fundamental period of four, but the nearest match for
     // each A is two frames away. B and C differ at their first sample.
     assert_ne!(cycle[FRAME_SAMPLES], cycle[3 * FRAME_SAMPLES]);
     for lane in [0, 1] {
-        replay(&cycle, 0, lane, Evidence::Neither).await;
-        for shift in [1, PERIOD] {
+        // HF281-A missed only the aligned case by taking the nearest match.
+        for shift in [0, 1, PERIOD] {
             replay(&cycle, shift, lane, Evidence::Passive(4)).await;
         }
     }
@@ -161,4 +161,87 @@ async fn tone_veto_is_passive_only_and_muted_checks_cannot_grant_recovery() {
     }
     assert!(quiet.iter().all(|x| x.unsigned_abs() < 128));
     replay(&quiet, 0, 0, Evidence::Neither).await;
+}
+
+#[test]
+fn a_nearer_match_does_not_erase_another_lag_or_report_its_harmonic() {
+    for lag in 4..=8 {
+        let reports = Reports::default();
+        let _listener = reports.listen();
+        let mut input = microphone(lag);
+        input[2] = input[0];
+        let mut watch = SignalWatchdog::default();
+        for (i, block) in input.iter().cycle().take(FRAMES).enumerate() {
+            assert_eq!(watch.observe(block, false), None);
+            let expected = if i + 1 >= lag + RUN_FRAMES { lag } else { 0 };
+            assert_eq!(reports.sum(), expected, "lag {lag}, frame {}", i + 1);
+        }
+    }
+}
+
+#[test]
+fn changing_the_period_preserves_only_the_shared_suffix() {
+    let reports = Reports::default();
+    let _listener = reports.listen();
+    let [a, b, c, d]: [Block; 4] = microphone(4).try_into().unwrap();
+    let mut watch = SignalWatchdog::default();
+    feed(&mut watch, &[a, b, a, c], 84);
+    assert_eq!(reports.sum(), 4); // No second event at lag eight.
+    // The preceding A B A C is also the start of A B A C A D. D
+    // mismatches the old cycle, then 75 consecutive lag-six matches follow.
+    for (i, block) in [a, d, a, b, a, c].iter().cycle().take(FRAMES).enumerate() {
+        assert_eq!(watch.observe(block, false), None);
+        assert_eq!(reports.sum(), if i < 1 + RUN_FRAMES { 4 } else { 4 + 6 });
+    }
+}
+
+#[test]
+fn one_tonal_block_vetoes_the_whole_cycle_and_its_harmonic_until_it_changes() {
+    let [a, b, c]: [Block; 3] = microphone(3).try_into().unwrap();
+    let tone = blocks(1, |i| 0.1 * (std::f32::consts::TAU * i as f32 / 80.).sin())[0];
+    for phase in 0..4 {
+        let reports = Reports::default();
+        let _listener = reports.listen();
+        let mut watch = SignalWatchdog::default();
+        let mut looped = [a, b, a, tone];
+        looped.rotate_left(phase);
+        feed(&mut watch, &looped, 160);
+        assert_eq!(reports.sum(), 0);
+        let mut clean = [a, b, a, c];
+        clean.rotate_left(phase);
+        feed(&mut watch, &clean, RUN_FRAMES + 8);
+        assert_eq!(reports.sum(), 4);
+    }
+}
+
+#[test]
+fn one_exclusion_clears_every_partial_period() {
+    let [a, b, c]: [Block; 3] = microphone(3).try_into().unwrap();
+    let input = [a, b, a, c];
+    let mut rail = a;
+    rail[FRAME_SAMPLES - 1] = -1.;
+    for (excluded, same) in [
+        (rail, false),
+        ([1. / 1024.; FRAME_SAMPLES], false),
+        (b, true),
+    ] {
+        let reports = Reports::default();
+        let _listener = reports.listen();
+        // A single excluded block in every cycle also has to veto the
+        // diagnostic: treating it as an ordinary mismatch would report four.
+        let mut periodic = SignalWatchdog::default();
+        for _ in 0..40 {
+            feed(&mut periodic, &[a, b], 2);
+            assert_eq!(periodic.observe(&excluded, same), None);
+            assert_eq!(periodic.observe(&c, false), None);
+        }
+        assert_eq!(reports.sum(), 0);
+        let mut watch = SignalWatchdog::default();
+        feed(&mut watch, &input, 4 + RUN_FRAMES - 1); // Ends in B.
+        assert_eq!(watch.observe(&excluded, same), None);
+        feed(&mut watch, &input, 4 + RUN_FRAMES - 1);
+        assert_eq!(reports.sum(), 0);
+        assert_eq!(watch.observe(&a, false), None);
+        assert_eq!(reports.sum(), 4);
+    }
 }
