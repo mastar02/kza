@@ -42,18 +42,21 @@ PRODUCER = "367e7871f60bd85d2faa985d9fd69ab67bfe2b6f"
 PLAN = "c8b3d048659f73a6f1d921ca2c1f35c0c3b938c0026f4eda6befdb0019620c2e"
 HALF = 240
 # 0f95939d added capture_synthetic_wire to the Rust Brain test harness.
+# 03556ea1 includes the rejected-wake RPC stub and optional system clock.
 # FT67 and FT77 hashed that file as a runner but neither replay executes it.
 SUPPORT = "crates/nexa-brain/tests/support/mod.rs"
 ORIGINAL = "61fa6cc1c6b3676978c60ea9d7b1f92a056a43f46b3b178de592bbf6a5a2846b"
 WIRE = "ee32a97fb44b8d233f0522ac598097c2e8f1e30be1731a3e586028ecc2275308"
 WIRE_BASIS = "db05ff85d093c2d97ef961a46d9d14b6aa3c69f291665bbcd358d01e9668b309"
+TIMED = "0d09269337e0ffc56765808dcca7cb6f3bb9b3e48f606dd9d14f93948181264b"
+TIMED_BASIS = "90f0ba82a6f18fcdac952c4ae17727c35ae41d682c51ea346992d0696f4992a8"
 
 
 def _origin(current, producer):
     require(
         identity.revision(current["git"])
         and current["dirty"] is False
-        and current["runners"][SUPPORT] in (ORIGINAL, WIRE),
+        and current["runners"][SUPPORT] in (ORIGINAL, WIRE, TIMED),
         "wla7a_runner",
     )
     runners = {**current["runners"], SUPPORT: ORIGINAL}
@@ -67,16 +70,16 @@ def _basis(plan):
 
 
 def _ba1(root, current):
-    if current["runners"][SUPPORT] == ORIGINAL:
+    helper = current["runners"][SUPPORT]
+    if helper == ORIGINAL:
         return causal.load(root, IPA, BA_READERS)
-    # FT75-I for exactly the other known helper. Preserve both preflights,
+    # FT75-I for the two later helper versions. Preserve both preflights,
     # the sealed FT67 plan and every inventory, vote and final drift check.
     paths, live = ipa._source(root)
     plan = dict(live, source=_origin(current, reach.PRODUCER))
     require(
-        current["runners"][SUPPORT] == WIRE
-        and live["source"] == current
-        and _basis(live) == WIRE_BASIS
+        live["source"] == current
+        and (helper, _basis(live)) in ((WIRE, WIRE_BASIS), (TIMED, TIMED_BASIS))
         and _basis(plan) == reach.BASIS,
         "wla7a_basis",
     )
