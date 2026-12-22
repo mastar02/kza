@@ -281,6 +281,47 @@ def test_irregular_witness_invalidates_its_six_pairs_not_its_neighbor(data, witn
     assert ("diagnostic" in out["veto"]) is (witness == "cohere")
 
 
+@pytest.mark.parametrize(
+    ("invalid", "neighbor"), [("nano", "cohere"), ("cohere", "nano")]
+)
+@pytest.mark.parametrize("changed", ["witness", "primary"])
+def test_drift_requires_a_verified_reader_and_a_verified_pair(
+    data, invalid, neighbor, changed
+):
+    source = invalid if changed == "witness" else "wla1"
+    for index in range(3):
+        _read(data, index, OFF, lab.ENGINES)
+    _read(data, 0, ON, (source,), ("reverse",))
+    _read(data, 1, OFF + ".", (source,), ("reverse",))
+    _read(data, 2, ON, (neighbor,), ("reverse",))
+    before = lab.report(*data)
+    clean = _panel(before)["readers"][source]
+    assert clean["raw_drift"] == 2 and clean["word_drift"] == 1
+    assert _method(before, name=f"wla1_{invalid}_words")["raw_drift"] == 2
+
+    data[2][invalid] = 1
+    out = lab.report(*data)
+    for arm in lab.ARMS:
+        prior = _panel(before, arm=arm)
+        panel = _panel(out, arm=arm)
+        reader = panel["readers"][invalid]
+        assert reader["unverified"] == panel["published"]
+        assert reader["raw_drift"] == reader["word_drift"] == 0
+        for name in ("wla1", neighbor):
+            assert panel["readers"][name] == prior["readers"][name]
+        for name, m in panel["methods"].items():
+            if invalid not in name:
+                assert m == prior["methods"][name]
+                continue
+            assert m["unverified"] == panel["published"]
+            assert m["measured"] == m["raw_drift"] == m["decision_drift"] == 0
+            reasons = out["arms"][arm]["veto"][name]
+            assert reasons["diagnostic"] == 1 and "raw_drift" not in reasons
+    assert _method(out, name=f"wla1_{neighbor}_words")["raw_drift"] == (
+        3 if changed == "primary" else 1
+    )
+
+
 def test_all_four_targets_and_role_specific_cut_on_a_shared_interval(data):
     for index, text in (
         (1, OFF),
