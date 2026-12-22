@@ -85,15 +85,22 @@ def _end(e):
     return e["start"] + e["samples"]
 
 
-def _diff(a, b):
-    # Compare publications in delivery order. Only pairs have comparable
-    # roles, flags and endpoints. An unmatched suffix changes the count.
-    diff = {"count"} if len(a) != len(b) else set()
-    for old, new in zip(a, b, strict=False):
-        diff.update(k for k in _FIELDS if old[k] != new[k])
-        if _end(old) != _end(new):
-            diff.add("end")
-    return diff
+def _gaps(a, b):
+    # Preserve the ordinal: one interval may diverge while another converges.
+    # An unmatched suffix affects count. Roles and flags have no magnitude.
+    gaps = {}
+    if len(a) != len(b):
+        gaps[-1, "count"] = abs(len(a) - len(b))
+    for i, (x, y) in enumerate(zip(a, b, strict=False)):
+        for k in ("start", "samples"):
+            if x[k] != y[k]:
+                gaps[i, k] = abs(x[k] - y[k])
+        if _end(x) != _end(y):
+            gaps[i, "end"] = abs(_end(x) - _end(y))
+        for k in ("role", *_FLAGS):
+            if x[k] != y[k]:
+                gaps[i, k] = 1
+    return gaps
 
 
 def _stream(events, name):
@@ -114,7 +121,7 @@ def _position(row):
     a, b = row["before"], row["after"]
     pairs = list(zip(a, b, strict=False))
     single = len(a) == len(b) == 1
-    diff = _diff(a, b)
+    diff = {k for _, k in _gaps(a, b)}
     flags = dict(
         changed=bool(diff),
         **{k + "_changed": k in diff for k in ("count", *_FIELDS, "end")},
@@ -132,7 +139,8 @@ def _position(row):
             )
             for k in ("clipped", "recovered")
         },
-        full_lost=any(old["full"] and not new["full"] for old, new in pairs),
+        full_lost=any(old["full"] and not new["full"] for old, new in pairs)
+        or any(e["full"] for e in a[len(b) :]),
         full_gained=any(not old["full"] and new["full"] for old, new in pairs),
         later_start=any(old["start"] < new["start"] for old, new in pairs),
         earlier_end=any(_end(old) > _end(new) for old, new in pairs),
@@ -164,19 +172,33 @@ def _variation(block, axis):
     # Compare orders at fixed rotation, rotations at fixed order. A new
     # discrepancy on one pair cannot cancel a resolved one on another.
     before, after, added, removed = set(), set(), set(), set()
+    role_pair_changed = False
     for x, y in combinations(block, 2):
         if axis == "order":
             if x["rotation"] != y["rotation"]:
                 continue
         elif x["index"] % 2 != y["index"] % 2:
             continue
-        a = _diff(x["before"], y["before"])
-        b = _diff(x["after"], y["after"])
-        before.update(a)
-        after.update(b)
-        added.update(b - a)
-        removed.update(a - b)
-    result = {axis + "_compared": axis == "order" or len(block) > 2}
+        a = _gaps(x["before"], y["before"])
+        b = _gaps(x["after"], y["after"])
+        before.update(k for _, k in a)
+        after.update(k for _, k in b)
+        for i, k in a.keys() | b.keys():
+            old, new = a.get((i, k), 0), b.get((i, k), 0)
+            if new > old:
+                added.add(k)
+            elif old > new:
+                removed.add(k)
+            elif k == "role":
+                # Both role pairs disagree at this ordinal. Substitution or
+                # reversal changes their identity, not the size of the gap.
+                role_pair_changed |= any(
+                    r["before"][i]["role"] != r["after"][i]["role"] for r in (x, y)
+                )
+    result = {
+        axis + "_compared": axis == "order" or len(block) > 2,
+        axis + "_role_pair_changed": role_pair_changed,
+    }
     for name, fields in (
         ("before", before),
         ("after", after),
@@ -225,12 +247,17 @@ def report(rows, *, reserve: bool) -> dict:
     separately on a request mixture in reserve. An unchanged all-source
     control arm cannot count as a gain. Controls are reviewed separately.
 
-    Any count change or multiple candidate publications veto. A change to
-    a non-ambiguous publication, loss of full coverage, later
-    start or earlier exclusive end vetoes, even when both spans are full.
-    A new order difference in any publication field also vetoes. Rotation
-    differences are reported separately. Reason indices denote positions,
-    except order/rotation changes which use the first index of the mixture.
+    Veto any count change, multiple candidate publications, change to an
+    unambiguous publication, removal of ambiguity, new cut or recovery, or
+    loss of a request source. Loss of full coverage also vetoes, including
+    disappearance of a full publication. A later start or earlier exclusive
+    end vetoes even when both spans are full.
+
+    A new order difference or a larger absolute gap in publication count,
+    start, duration or end also vetoes. A changed pair of still-disagreeing
+    roles is categorical only. Rotation variation is reported separately.
+    Order and rotation reasons count once per mixture using its first index.
+    Other reasons identify individual positions.
     """
     width = _validate(rows, reserve)
     classes = ("all", "requests", "controls")
@@ -271,8 +298,10 @@ def report(rows, *, reserve: bool) -> dict:
         for k in (
             "order_increased",
             "order_reduced",
+            "order_role_pair_changed",
             "rotation_increased",
             "rotation_reduced",
+            "rotation_role_pair_changed",
         ):
             if mixture[k]:
                 reasons.setdefault(k, []).append(start)

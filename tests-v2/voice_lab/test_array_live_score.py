@@ -169,7 +169,8 @@ def test_source_lost_to_silence_is_distinct_from_switching_to_another_role(tune)
     assert out["reasons"]["request_source_lost"] == [0, 1]
     p = out["groups"]["requests"]["positions"]
     assert p["source_lost"] == 0 and p["single_to_empty_role0"] == 2
-    assert out["veto"] == ["publication_lost", "request_source_lost"]
+    assert out["reasons"]["full_lost"] == [0, 1]
+    assert out["veto"] == ["full_lost", "publication_lost", "request_source_lost"]
 
 
 def test_unchanged_duplicate_is_still_multiple_but_not_a_new_publication(tune):
@@ -250,6 +251,90 @@ def test_order_identity_includes_flags_and_geometry_without_role_change(tune):
     assert out["reasons"]["full_gained"] == [0]
     assert out["reasons"]["samples_changed"] == out["reasons"]["end_changed"] == [0]
     assert out["veto"] == ["order_increased"]
+
+
+@pytest.mark.parametrize(
+    "fixed,old,new",
+    [
+        # Differences in both duration and end grow. The last sample may be
+        # beyond 112000, the limit applies to the duration only.
+        ((1280, 17920), (1280, 18560), (1280, 112000)),
+        # Isolate growth in duration alone, then end alone.
+        ((1280, 17920), (3840, 19200), (2560, 20480)),
+        ((1280, 19840), (2560, 17920), (2560, 21760)),
+    ],
+)
+def test_widening_existing_order_gaps_vetoes_once(tune, fixed, old, new):
+    def event(span):
+        return [_event(2, start=span[0], samples=span[1])]
+
+    _set(tune, 0, event(fixed), event(fixed))
+    _set(tune, 1, event(old), event(new))
+    out = score.report(tune, reserve=False)
+    assert out["veto"] == ["order_increased"]
+    assert out["reasons"]["order_increased"] == [0]
+    m = out["profiles"]["clear"]["requests"]["mixtures"]
+    assert m["order_before"] == m["order_after"] == m["order_increased"] == 1
+
+
+def test_start_gap_grows_while_end_gap_shrinks(tune):
+    _set(tune, 0, [_event(1, start=2560)], [_event(1, start=2560, samples=19200)])
+    _set(tune, 1, [_event(1, samples=21760)], [_event(1, start=0, samples=23040)])
+    out = score.report(tune, reserve=False)
+    assert out["veto"] == ["order_increased"]
+    m = out["profiles"]["clear"]["requests"]["mixtures"]
+    assert m["order_increased"] == m["order_reduced"] == 1
+
+
+def test_publication_count_gap_grows_and_unmatched_full_suffix_is_lost(tune):
+    # Old orders publish 3 vs 2, new orders publish 3 vs 1.
+    a = [_event(1), _event(2), _event(3)]
+    _set(tune, 0, a, a)
+    _set(tune, 1, a[:2], a[:1])
+    _set(tune, 2, [_event(2, full=False)], [])
+    out = score.report(tune, reserve=False)
+    assert out["reasons"]["order_increased"] == [0]
+    assert out["reasons"]["full_lost"] == [1]
+    assert out["reasons"]["publication_lost"] == [1, 2]
+
+
+def test_role_substitution_and_inversion_do_not_magnify_order_gaps(tune):
+    # Controls isolate categorical variation from the request source veto.
+    for i, (old, new) in enumerate(
+        ((1, 1), (2, 3), (1, 0), (0, 1), (1, 2), (1, 2)), 200
+    ):
+        _set(tune, i, [_event(old)], [_event(new)])
+    # Opposite signed duration difference, same absolute magnitude.
+    _set(tune, 206, [_event(1)], [_event(1, samples=19200)])
+    _set(tune, 207, [_event(1, samples=18560)], [_event(1, samples=18560)])
+    out = score.report(tune, reserve=False)
+    assert not out["veto"]
+    assert out["reasons"]["order_role_pair_changed"] == [200, 202]
+    m = out["groups"]["controls"]["mixtures"]
+    assert (
+        m["order_role_before"]
+        == m["order_role_after"]
+        == m["order_role_pair_changed"]
+        == 2
+    )
+    assert m["order_increased"] == m["order_reduced"] == 0
+
+
+def test_rotation_pair_changes_stay_separate_from_order_veto():
+    rows = _grid(True)
+    # Several discordant rotation pairs in each order. All keep matching
+    # their opposite arrival order within each individual rotation.
+    for i in range(2400, 2408):
+        if i < 2404:
+            _set(rows, i, [_event(1)], [_event(1)])
+        else:
+            _set(rows, i, [_event(2, samples=18560)], [_event(3, samples=19200)])
+    out = score.report(rows, reserve=True)
+    assert out["veto"] == ["outside_not_sustained"]
+    assert out["reasons"]["rotation_role_pair_changed"] == [2400]
+    m = out["groups"]["controls"]["mixtures"]
+    assert m["rotation_increased"] == m["rotation_role_pair_changed"] == 1
+    assert m["rotation_role_increased"] == m["order_role_pair_changed"] == 0
 
 
 def test_reserve_counts_once_per_mixture_across_both_axes():
