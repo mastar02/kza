@@ -1260,6 +1260,10 @@ impl Brain {
                                 archive.defer_comparison(id, false);
                             } else if matches!(response, Err(archive::Failure::Busy)) {
                                 // A canceled native inference can still be winding down.
+                                #[cfg(test)]
+                                if let Ok(Err(status)) = &result {
+                                    tests::rw3::rv442::note(id, status);
+                                }
                                 archive.defer_comparison(id, true);
                                 after = Instant::now() + IDLE;
                             } else {

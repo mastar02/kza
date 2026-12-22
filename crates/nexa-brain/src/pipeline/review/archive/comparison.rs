@@ -501,9 +501,12 @@ impl Archive {
             }
             // Keep a single difficult segment from repeatedly loading the
             // native queue under sustained live activity.
+            let charged = c.interruptions;
+            #[cfg(test)]
+            let charged = super::super::tests::rw3::rv442::debits(id, charged, c.busy);
             c.check = if c.busy > 2 {
                 Check::Failed(Failure::Busy)
-            } else if c.interruptions >= 4 {
+            } else if charged >= 4 {
                 Check::Failed(Failure::Interrupted)
             } else {
                 r.resume_after = self.count.saturating_add(1);
