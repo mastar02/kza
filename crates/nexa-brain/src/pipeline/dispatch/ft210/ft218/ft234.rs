@@ -266,3 +266,29 @@ async fn a_discussion_can_reach_chat_without_an_action_window() -> Result<(), Br
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn explicit_cancellation_after_a_repair_must_not_reach_generation() -> Result<(), BrainError>
+{
+    // This is a completed withdrawal, not a dangling "perdón" or a
+    // replacement instruction. A silent veto or a local notice is fine.
+    const REPAIR: &str = "Nexa, apagá la luz. Perdón, cancelá.";
+    let mut escaped = Vec::new();
+    for private in [false, true] {
+        for source in [Shadow, Additional] {
+            for (heard, pair) in [
+                ("both", (REPAIR, REPAIR)),
+                ("primary", (REPAIR, PLAIN)),
+                ("secondary", (PLAIN, REPAIR)),
+            ] {
+                let s = inspect(heard, pair, source, private).await?;
+                assert!(s.lights.is_empty());
+                if s.model_route {
+                    escaped.push((private, source, heard));
+                }
+            }
+        }
+    }
+    assert!(escaped.is_empty(), "generative route: {escaped:?}");
+    Ok(())
+}
