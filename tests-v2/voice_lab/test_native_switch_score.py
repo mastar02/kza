@@ -124,7 +124,8 @@ def test_missing_or_truncated_cannot_corroborate(grid):
         for k in col:
             col[k] = dict(status="truncated", text=rescue.OFF, tokens=64)
     review = lab.report(*grid)["reviews"]["q17"]
-    assert review["subsets"]["all"]["peer_incomplete"] == 5
+    assert review["subsets"]["all"]["peer_truncated"] == 5
+    assert review["subsets"]["all"]["peer_empty"] == 0
     assert review["arms"]["peer"]["groups"]["switch"]["stable"] == 0
 
 
@@ -220,3 +221,33 @@ def test_scoring_rejects_forged_observations(grid, monkeypatch):
     monkeypatch.setattr(lab, "decisions", forged)
     with pytest.raises(Invalid):
         lab.report(*grid)
+
+
+@pytest.mark.parametrize("form", ["empty", "opposite", "both", "extra"])
+def test_verify_the_full_omission_instead_of_trusting_a_bridge(form, monkeypatch):
+    name = rescue.OFF
+    first, base = {
+        "empty": ("", None),
+        "opposite": (rescue.ON, "light_on"),
+        "both": (name, "light_off"),
+        "extra": ("Por favor apagá la luz", None),
+    }[form]
+    forged = dict.fromkeys(lab.ARMS, "light_off") | dict(base=base, joint=None)
+    monkeypatch.setattr(lab, "decisions", lambda *_: forged)
+    r = samples._receipt(first)
+    if form == "extra":
+        r["named"] = False
+    receipts = {key(first): r, key(name): samples._receipt(name)}
+    col = {"base": {"a": (first, True)}, "wla2": {"a": (name, True)}}
+    with pytest.raises(Invalid):
+        lab._decide(col, {"a": samples._item(name)}, receipts, {"a"})
+
+
+def test_no_serialization_error_chain(monkeypatch):
+    def invalid(*args):
+        raise KeyError("synthetic-canary")
+
+    monkeypatch.setattr(lab, "_report", invalid)
+    with pytest.raises(Invalid, match="^wt277_input$") as err:
+        lab.report(None)
+    assert err.value.__cause__ is err.value.__context__ is None

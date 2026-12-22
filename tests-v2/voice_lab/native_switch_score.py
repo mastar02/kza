@@ -8,6 +8,7 @@ import cross_reader_score as cross
 import ct2_rescue as cs
 from experiment import Invalid, require
 from hybrid_run import encode, sha
+import native_switch as rules
 from native_switch import decisions
 from voice_design_capture import BAD
 
@@ -77,11 +78,9 @@ def _decide(column, observations, receipts, keys):
             "wt277_verdicts",
         )
         candidate = verdicts["adapted"]
+        expected_joint = candidate if candidate == verdicts["base"] else None
         require(
-            (
-                verdicts["joint"] is None
-                or verdicts["joint"] == candidate == verdicts["base"]
-            )
+            verdicts["joint"] == expected_joint
             and (
                 verdicts["peer"] is None
                 or (
@@ -98,6 +97,18 @@ def _decide(column, observations, receipts, keys):
             ),
             "wt277_consistency",
         )
+        if verdicts["bridge"] and not expected_joint:
+            unnamed = rules._read(first, receipts)
+            require(
+                verdicts["base"] is None
+                and unnamed is not None
+                and not unnamed["named"]
+                and unnamed["requires_veto"]
+                and cs.typed._facts(unnamed) == cs.typed._goal(candidate, "light")
+                and rules.measure.words(rules.normalize("NFC", first))
+                == rules.measure.words(rules.normalize("NFC", adapted))[1:],
+                "wt277_omission",
+            )
         # Assert the complete typed local projection independently on each
         # positive. Do not infer target, permission or veto from a string.
         for tag, text in (
@@ -289,10 +300,13 @@ def _report(suite, slots, pcm, layout, tapes, primary, overlap, readings, altern
             for arm in ARMS
         }
         missing = {i for i, k in native.items() if pair[0][k] is None}
-        incomplete = {
-            i
-            for i, k in native.items()
-            if i not in missing and any(col[k]["status"] != "ok" for col in pair)
+        status = {
+            label: {
+                i
+                for i, k in native.items()
+                if i not in missing and any(col[k]["status"] == label for col in pair)
+            }
+            for label in ("truncated", "empty")
         }
         changed = {i for i, k in native.items() if pair[0][k] != pair[1][k]}
         records[name] = dict(
@@ -305,7 +319,8 @@ def _report(suite, slots, pcm, layout, tapes, primary, overlap, readings, altern
                     full=len(ids & spans["full"]),
                     partial=len(ids & spans["partial"]),
                     peer_missing=len(ids & missing),
-                    peer_incomplete=len(ids & incomplete),
+                    peer_truncated=len(ids & status["truncated"]),
+                    peer_empty=len(ids & status["empty"]),
                     peer_changed=len(ids & changed),
                 )
                 for group, ids in groups.items()
@@ -331,4 +346,6 @@ def report(*args):
     try:
         return _report(*args)
     except BAD:
-        raise Invalid("wt277_input") from None
+        pass
+    del args
+    raise Invalid("wt277_input") from None
