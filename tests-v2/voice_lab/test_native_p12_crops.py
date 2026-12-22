@@ -22,6 +22,10 @@ from test_boundary_trace import _manifest
 ROOT = Path("/synthetic")
 
 
+class Alias(str):
+    pass
+
+
 @lru_cache
 def _wave(n):
     # Many cases intentionally share the same bytes. Repeated leading frames
@@ -148,6 +152,7 @@ def test_added_lost_substituted_and_same_bytes_different_kind(cases):
     assert paired["different_pcm"] == paired["same_pcm_other_kind"] == 1
     assert paired["named_onset_lost"] == paired["warning_added"] == 1
     assert paired["coverage_gained"] == 1 and paired["coverage_lost"] == 2
+    assert paired["unique_coverage_gained"] == 0 and paired["unique_coverage_lost"] == 1
     assert paired["publication_changed"] == 5
     _closed(out)
     serialized = encode(out)
@@ -174,6 +179,7 @@ def test_first_publication_matches_fj1_on_full_synthetic_rows(cases):
     assert off["before"]["coverage"] == off["after"]["onset_lost"] == 0
     assert off["after"]["coverage"] == off["after"]["leading_speech_cut"] == 1
     assert off["paired"]["named_onset_gained"] == off["paired"]["substituted"] == 1
+    assert off["paired"]["unique_coverage_gained"] == 1 and not out["veto"]
 
 
 def test_ambiguous_absent_and_unaligned_never_certify_the_same_crop(cases):
@@ -206,6 +212,9 @@ def test_ambiguous_absent_and_unaligned_never_certify_the_same_crop(cases):
         r["paired"][k] for k in ("same_crop", "substituted", "named_onset_lost")
     )
     assert r["paired"]["room_changed"] == 1 and r["paired"]["different_pcm"] == 0
+    assert (
+        r["paired"]["coverage_lost"] == 1 and r["paired"]["unique_coverage_lost"] == 0
+    )
     assert r["before"]["unique"] == r["before"]["coverage"] == 1
     assert r["after"]["named_unique"] == r["after"]["coverage"] == 0
 
@@ -276,6 +285,40 @@ def test_control_losses_are_descriptive_and_extras_do_not_cancel(cases):
     _closed(out)
 
 
+@pytest.mark.parametrize("exposure", [False, True])
+def test_control_identity_multiset_ignores_background_and_withdrawals(cases, exposure):
+    series = _series(cases, "control")
+    first, second, third = _pub(), _pub(32, 56), _pub(28, 61)
+    if exposure:
+        changes = [
+            ([first], [second]),
+            ([first, second], [third]),
+            ([first, second], [second, second]),
+            ([first], [_pub(kind=5)]),
+            ([first], [_pub(room="living")]),
+            ([first], [_pub(ambiguous=True)]),
+            ([first], [_pub(solo=False)]),
+            ([first], [_pub(leading_speech_cut=True)]),
+        ]
+    else:
+        changes = [
+            ([first, second], [second]),
+            ([first, second], [second, first]),
+            ([first, second], [first, _pub(32, 56, id="fresh", shadow_ms=3)]),
+            ([first], [first, _pub(kind=2)]),
+            ([], [_pub(kind=3)]),
+        ]
+    keys = _goal(cases, "control", None)[-len(changes) :]
+    for k, (old, new) in zip(keys, changes, strict=True):
+        _assign(series["ordinary"], k, *old)
+        _assign(series["probe"], k, *new)
+    result = lab.report(ROOT, cases, "control", series)
+    assert result["veto"] == ({"new_control_command": len(changes)} if exposure else {})
+    paired = result["orders"]["forward"]["groups"]["all"]["paired"]
+    assert paired["new_command_identity"] == (len(changes) if exposure else 0)
+    assert paired["more_commands"] == paired["extra"] == 0
+
+
 def test_half_open_nominal_onset_and_nonfirst_command_loss(cases):
     series = _series(cases)
     k = next(k for k in _goal(cases) if cases[k]["onset"] == 30 * F)
@@ -294,11 +337,14 @@ def test_half_open_nominal_onset_and_nonfirst_command_loss(cases):
 @pytest.mark.parametrize(
     "change,code",
     [
+        (dict(room=Alias("escritorio")), "wk485_publication"),
+        (dict(pcm_sha256=Alias("f" * 64)), "wk485_publication"),
         (dict(kind=True), "wk485_publication"),
         (dict(kind=6), "wk485_publication"),
         (dict(solo=1), "wk485_publication"),
         (dict(leading_speech_cut=0), "wk485_publication"),
         (dict(samples=0), "fj_crop_publication"),
+        (dict(samples=True), "fj_crop_publication"),
         (dict(pcm_sha256="stale"), "fj_crop_publication"),
         (dict(rate=8000), "fj_crop_publication"),
     ],
@@ -316,6 +362,7 @@ def test_later_publication_malformed(cases, change, code):
         ("branch", "wk485_schedule"),
         ("reverse", "wk485_schedule"),
         ("wrong_order", "wk485_inventory"),
+        ("duplicate_order", "wk485_inventory"),
         ("duplicated", "wk485_inventory"),
         ("missing_last", "wk485_inventory"),
         ("bad_scene", "wk485_inventory"),
@@ -333,6 +380,8 @@ def test_rejects_mixed_populations_before_opening(cases, error, code, monkeypatc
         del series["probe"]["reverse"]
     elif error == "wrong_order":
         rows.reverse()
+    elif error == "duplicate_order":
+        series["probe"]["reverse"] = series["probe"]["forward"]
     elif error == "duplicated":
         rows[-1] = rows[0]
     elif error == "missing_last":
@@ -353,3 +402,51 @@ def test_rejects_mixed_populations_before_opening(cases, error, code, monkeypatc
     monkeypatch.setattr(lab.journey_crops, "locate", unexpected)
     with pytest.raises(Invalid, match=f"^{code}$"):
         lab.report(ROOT, cases, "reference", series)
+
+
+@pytest.mark.parametrize(
+    "field,value,reason",
+    [
+        ("goal", None, "wk485_labels"),
+        ("control", None, "wk485_labels"),
+        ("cohort", Alias("control"), "wk485_labels"),
+        ("room", Alias("escritorio"), "wk485_case"),
+        ("named", 0.0, "wk485_case"),
+        ("speaker", False, "wk485_case"),
+        ("seed", True, "wk485_case"),
+        ("length_scale", 1, "wk485_case"),
+        ("clipped", -1, "wk485_case"),
+        ("clipped", 400001, "wk485_case"),
+        ("extra", 1, "wk485_case"),
+    ],
+)
+def test_closed_conditions_and_nullable_fields(cases, field, value, reason):
+    k = rig.OFF if field == "control" else rig.OTHER
+    assert not cases[rig.OTHER]["named"]
+    changed = dict(cases[k])
+    if value is None:
+        assert changed.pop(field) is None
+    else:
+        changed[field] = value
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        lab.report(ROOT, cases | {k: changed}, "reference", _series(cases))
+
+
+@pytest.mark.parametrize(
+    "cohort,order",
+    [("variant", "forward"), ("variant", "reverse"), ("control", "forward")],
+)
+@pytest.mark.parametrize("damage", ["duplicate", "switch", "alias", "truncated"])
+def test_last_page_identity(cases, cohort, order, damage):
+    series = _series(cases, cohort)
+    rows = series["probe"][order]
+    if damage == "duplicate":
+        rows[-1] = rows[-2]
+    elif damage == "switch":
+        rows[-1], rows[-2] = rows[-2], rows[-1]
+    elif damage == "truncated":
+        rows.pop()
+    else:
+        rows[-1]["case"]["id"] = Alias(rows[-1]["case"]["id"])
+    with pytest.raises(Invalid, match="^wk485_inventory$"):
+        lab.report(ROOT, cases, cohort, series)

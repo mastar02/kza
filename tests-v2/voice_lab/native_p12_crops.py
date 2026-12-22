@@ -10,7 +10,7 @@ is a sample coordinate, not a bound on the spoken name. The warning from the
 publisher is measured separately. No outcome here authorizes action.
 """
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,10 +19,13 @@ import journey_crops
 import journey_inputs as inputs
 import journey_signal as signal
 from experiment import Invalid, require
+from sherpa_inputs import CASE
 from sherpa_score import _grid, _validate_case
 
 _SIZES = {"reference": 80, "variant": 142, "control": 982}
 _ARMS = ("ordinary", "probe")
+_INTEGER = {"onset", "end", "samples", "speaker", "seed", "clipped", "pause_ms"}
+_TEXT = CASE - _INTEGER - {"length_scale", "request", "named", "action"}
 
 
 @dataclass(frozen=True)
@@ -36,31 +39,54 @@ class _Publication:
     ambiguous: bool
 
     def crop(self):
-        return self.room, self.pcm, self.interval
+        return self.room, self.pcm, tuple(sorted(self.interval.items()))
+
+    def identity(self):
+        return self.crop(), self.kind, self.cut, self.solo, self.ambiguous
+
+
+def _mapping(value):
+    return type(value) is dict and all(type(k) is str for k in value)
+
+
+def _matches(row, expected):
+    return all(
+        k in row and type(row[k]) is type(v) and row[k] == v
+        for k, v in expected.items()
+    )
 
 
 def _schedule(cases, cohort, series):
     require(type(cohort) is str and cohort in _SIZES, "wk485_cohort")
     orders = ("forward",) if cohort == "control" else ("forward", "reverse")
     require(
-        type(series) is dict
+        _mapping(series)
         and series.keys() == set(_ARMS)
-        and all(type(d) is dict and d.keys() == set(orders) for d in series.values()),
+        and all(_mapping(d) and d.keys() == set(orders) for d in series.values()),
         "wk485_schedule",
     )
     grid = [(key, split, spec) for split in fj.SPLITS for key, spec in _grid(split)]
     require(
-        type(cases) is dict and tuple(cases) == tuple(k for k, _, _ in grid),
+        _mapping(cases) and tuple(cases) == tuple(k for k, _, _ in grid),
         "wk485_bank",
     )
     try:
         for key, split, spec in grid:
             case = cases[key]
             _validate_case(case, key, split, spec)
+            labels = fj._annotation(case)
+            # _validate_case already checks exact request/named/action booleans.
             require(
-                all(case.get(k) == v for k, v in fj._annotation(case).items()),
-                "wk485_labels",
+                _mapping(case)
+                and CASE <= case.keys() <= CASE | labels.keys()
+                and all(type(case[k]) is str for k in _TEXT)
+                and all(type(case[k]) is int for k in _INTEGER)
+                and type(case["length_scale"]) is float
+                and 0 <= case["clipped"] <= case["samples"]
+                and case["room"] == "escritorio",
+                "wk485_case",
             )
+            require(_matches(case, labels), "wk485_labels")
     except (KeyError, ValueError, TypeError):
         raise Invalid("wk485_case") from None
     n = _SIZES[cohort]
@@ -78,9 +104,12 @@ def _schedule(cases, cohort, series):
                 type(rows) is list
                 and len(rows) == len(expected) == n
                 and all(
-                    type(row) is dict
-                    and row.get("case") == cfg
-                    and row.get("schema") == inputs.SCHEMA
+                    _mapping(row)
+                    and _mapping(row.get("case"))
+                    and row["case"].keys() == cfg.keys()
+                    and _matches(row["case"], cfg)
+                    and type(row.get("schema")) is str
+                    and row["schema"] == inputs.SCHEMA
                     and type(row.get("events")) is list
                     for row, cfg in zip(rows, expected, strict=True)
                 ),
@@ -96,7 +125,9 @@ def _observe(root, case, row):
     for i, interval in intervals.items():
         body = events[i]["body"]
         require(
-            type(body.get("kind")) is int
+            type(body["room"]) is str
+            and type(body["pcm_sha256"]) is str
+            and type(body.get("kind")) is int
             and 1 <= body["kind"] <= 5
             and all(
                 type(body.get(k)) is bool
@@ -160,7 +191,12 @@ def _position(named, onset, left, right):
     comparable = before["unique"] and after["unique"]
     same_pcm = both and a.pcm == b.pcm
     kind_changed = both and a.kind != b.kind
+    gained = not before["coverage"] and after["coverage"]
+    lost = before["coverage"] and not after["coverage"]
+    # A,B -> B is a withdrawal. A,B -> B,B adds a new occurrence of B.
+    added = Counter(p.identity() for p in new) - Counter(p.identity() for p in old)
     paired = dict(
+        new_command_identity=bool(added),
         publication_changed=left != right,
         # Only compare common command ordinals. A background event can
         # change the publication sequence without replacing a command.
@@ -177,8 +213,10 @@ def _position(named, onset, left, right):
         kind_changed=kind_changed,
         same_pcm_other_kind=same_pcm and kind_changed,
         room_changed=both and a.room != b.room,
-        coverage_gained=not before["coverage"] and after["coverage"],
-        coverage_lost=before["coverage"] and not after["coverage"],
+        coverage_gained=gained,
+        coverage_lost=lost,
+        unique_coverage_gained=comparable and gained,
+        unique_coverage_lost=comparable and lost,
         named_onset_lost=before["named_onset_covered"] and after["named_onset_lost"],
         named_onset_gained=before["named_onset_lost"] and after["named_onset_covered"],
         warning_added=both and not a.cut and b.cut,
@@ -218,7 +256,7 @@ def _pair(cases, left, right, union, *, repeat=False, control=False):
                 repeat_crop=moves["crop_changed"],
             )
         elif control:
-            reasons = dict(new_control_command=moves["extra"] or moves["more_commands"])
+            reasons = dict(new_control_command=moves["new_command_identity"])
         else:
             reasons = dict(lost_command=moves["lost"] or moves["fewer_commands"])
         for reason, blocked in reasons.items():
@@ -234,10 +272,17 @@ def report(root: Path, cases: dict, cohort: str, series: dict) -> dict:
     publications and commands count events. Other fields count positions.
     Extra and lost refer to presence of a command. Later publications affect
     multiplicity and repeat stability, never the first command's coverage.
-    Loss of any command in a request or an extra command on a control vetoes.
-    A control withdrawal alone does not veto. repeat_publication compares the
-    entire ordered sequence, including noncommands. repeat_crop isolates crop
-    changes at shared command ordinals. These two counts may overlap.
+    coverage_gained/lost count changes of certified coverage, including gain
+    or loss of publication or uniqueness. unique_coverage_gained/lost compare
+    geometry only where both first command intervals are uniquely located.
+
+    lost_command vetoes a lower number of request commands. An equal-count
+    substitution is reported separately. A control vetoes any new command
+    identity or additional copy, ignoring background events, order and pure
+    withdrawals. Identity binds room, length, digest, interval evidence, kind,
+    cut, solo and ambiguity flags. repeat_publication compares the entire
+    ordered sequence, including noncommands. repeat_crop isolates crop changes
+    at shared command ordinals. These two counts may overlap.
     """
     orders = _schedule(cases, cohort, series)
     views = {
