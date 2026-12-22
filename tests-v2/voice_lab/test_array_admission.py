@@ -89,7 +89,33 @@ def test_two_identical_forged_copies_still_need_the_external_digest(tmp_path):
     stamps = {k: sha(v) for k, v in files.items()}
     seal = sha(encode(stamps))
     assert d._copies(root, seal) == (files, stamps)
-    for name in d.COPIES:
+    for name in d.COPIES[::-1]:
         (root / name / d.ARTIFACTS[2]).write_bytes(b"tampered")
         with pytest.raises(Invalid, match="^ar369_replication$"):
             d._copies(root, seal)
+
+
+def test_recovered_event_no_longer_clipped(pair):
+    current, past, e, m = pair
+    old = past[-1]["observed"]["publications"][0]
+    old["clipped"] = True
+    e["recovered"] = old["recovered"] = True
+    m["kind"] = 4
+    _, meta, delta = d._separate(current, past)
+    assert meta[-1] == [m] and delta["now_clear"] == delta["flag_changed"] == 1
+    old["receipt"] = m
+    with pytest.raises(Invalid, match="^ar369_shape$"):
+        d._separate(current, past)
+
+
+@pytest.mark.parametrize("field", ["index", "observed", "counts", "signals", "size"])
+def test_malformed_record_or_modified_counters(pair, field):
+    current, past, _, _ = pair
+    if field == "size":
+        current.pop()
+    elif field in ("index", "observed"):
+        del current[0][field]
+    else:
+        current[0]["observed"][field] = {"extra": 1}
+    with pytest.raises(Invalid, match="^ar369_(positions|record|position_change)$"):
+        d._separate(current, past)

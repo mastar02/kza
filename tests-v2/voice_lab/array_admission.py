@@ -100,6 +100,16 @@ def _separate(rows, past):
     stripped = []
     metadata = []
     for i, (row, ref) in enumerate(zip(rows, past, strict=True)):
+        require(
+            all(
+                type(r) is dict
+                and type(r.get("index")) is int
+                and type(r.get("observed")) is dict
+                and type(r["observed"].get("publications")) is list
+                for r in (row, ref)
+            ),
+            "ar369_record",
+        )
         require(row["index"] == ref["index"] == i, "ar369_order")
         source = row["observed"]
         old = ref["observed"]
@@ -114,8 +124,11 @@ def _separate(rows, past):
         for e, prior in zip(events, old["publications"], strict=True):
             require(
                 type(e) is dict
+                and type(prior) is dict
+                and "receipt" not in prior
                 and e.keys() == prior.keys() | {"receipt"}
-                and type(e["clipped"]) is type(prior["clipped"]) is bool,
+                and type(e.get("clipped")) is type(prior.get("clipped")) is bool
+                and type(e.get("recovered")) is bool,
                 "ar369_shape",
             )
             m = e["receipt"]
