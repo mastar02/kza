@@ -8,7 +8,7 @@ use crate::dsp::NOISE_FLOOR_MIN;
 const FROM: usize = START - 2;
 const WINDOW: usize = FRAME_SAMPLES / 4; // 20 ms
 const THROUGH: usize = START + 8; // W−7
-const _: () = assert!(WINDOW == 320 && FROM == 7 && THROUGH == 17);
+const _: () = assert!(WINDOW == 320 && FRAME_SAMPLES == WINDOW * 4 && FROM == 7 && THROUGH == 17);
 
 impl History {
     // A quiet-to-voiced transition can be inside the first VAD vote itself.
@@ -48,7 +48,9 @@ impl History {
             let level = frame_rms(window);
             if !level.is_finite()
                 || level <= 0.0
-                || (i == 0 && level >= threshold)
+                // A high ambient floor can put the relative threshold
+                // above the absolute ceiling for the preceding quiet run.
+                || (i == 0 && (level > 0.004 || level >= threshold))
                 || (i == 3 && level < sustained)
                 || (crossed && level < threshold)
             {

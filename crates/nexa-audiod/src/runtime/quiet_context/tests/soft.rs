@@ -244,6 +244,46 @@ fn each_attack_window_must_be_positive_and_finite() {
 }
 
 #[test]
+fn the_first_quarter_is_quiet_even_when_the_relative_bridge_is_higher() {
+    // A floor of .003 leaves the relative bridge at .0045. The first
+    // quarter must still be quiet on the same absolute scale as the history.
+    let mut p = attack(START);
+    p[..START].fill(([0.003; 4], 0.1));
+    for level in [0.004_f32.next_down(), 0.004, 0.004_f32.next_up(), 0.0044] {
+        p[START].0 = [level, 0.0041, 0.0041, 0.0091];
+        let scene = observed(p);
+        assert!(scene.history.rms[START] > 0.004 && scene.history.rms[START] < 0.006);
+        assert_eq!(
+            scene.history.soft_onset(START, &scene.frames),
+            level <= 0.004
+        );
+        assert_eq!(scene.lead().is_some(), level <= 0.004);
+    }
+}
+
+#[test]
+fn the_window_guard_checks_the_retained_pcm_even_after_a_valid_vote() {
+    // Isolate the PCM check. Corrupt one window or vote *after* observation
+    // so that invalid history cannot short-circuit the check under test.
+    let mut scene = ordinary(attack(START));
+    for i in 0..4 {
+        let at = START + i;
+        scene.frames[at].1 = false;
+        assert!(!scene.history.soft_onset(START, &scene.frames));
+        scene.frames[at].1 = true;
+        for j in 0..4 {
+            let original = scene.frames[at].0;
+            for invalid in [0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                scene.frames[at].0.as_chunks_mut::<{ FRAME / 4 }>().0[j].fill(invalid);
+                assert!(!scene.history.soft_onset(START, &scene.frames));
+                scene.frames[at].0 = original;
+                assert!(scene.history.soft_onset(START, &scene.frames));
+            }
+        }
+    }
+}
+
+#[test]
 fn an_older_clause_or_missing_origin_still_blocks_the_wider_crop() {
     let mut scene = observed(attack(START));
     let mut clause = PrefixGuard::default();
@@ -276,10 +316,12 @@ fn an_older_clause_or_missing_origin_still_blocks_the_wider_crop() {
 
 #[test]
 fn preserve_all_three_or_none_and_keep_the_tail_decision_and_vetoes() {
-    let mut p = attack(START);
-    p[BEGIN].0.fill(0.0005);
-    p[BEGIN + 1].0.fill(0.0008);
-    check_commit(&ordinary(p));
+    for first in START..=START + 3 {
+        let mut p = attack(first);
+        p[BEGIN].0.fill(0.0005);
+        p[BEGIN + 1].0.fill(0.0008);
+        check_commit(&ordinary(p));
+    }
 }
 
 fn check_commit(scene: &Scene) {
