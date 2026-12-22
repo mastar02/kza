@@ -107,6 +107,13 @@ async fn cancellation_and_nonorders_cannot_authorize_even_matching_model_suggest
         ("no la prendas, dejala como está", "turn_on", 0.99),
         (RETRACTED, "turn_off", 0.99),
         (PROHIBITION, "turn_on", 0.99),
+        // The withdrawal belongs to a quotation. Even when the model
+        // proposes turn_off, the quoted imperative cannot authorize it.
+        (
+            "repetí la frase «apagá la luz. ¡perdón! ¡cancelá!»",
+            "turn_off",
+            0.99,
+        ),
         ("repetí la frase apagá el escritorio", "turn_off", 0.99),
         (
             "¿podés por favor prender la luz? perdón, cancelá",

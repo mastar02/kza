@@ -243,6 +243,16 @@ async fn explicit_withdrawals_after_a_separated_courtesy_stay_local() -> Result 
                 "Nexa, apagá la luz. Perdón, mejor no.",
             ),
             (
+                "repair_exclaimed",
+                LightOff,
+                "Nexa, apagá la luz. ¡Perdón! Cancelá.",
+            ),
+            (
+                "both_exclaimed",
+                LightOff,
+                "Nexa, apagá la luz. ¡Perdón! ¡Cancelá!",
+            ),
+            (
                 "repair_split",
                 LightOff,
                 "¡Nexa! ¡Porfa! ¡Apágame la luz! Perdón. ¡Cancelá!",
@@ -260,5 +270,25 @@ async fn explicit_withdrawals_after_a_separated_courtesy_stay_local() -> Result 
         }
     }
     assert!(escaped.is_empty(), "{escaped:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_question_quote_replacement_or_joined_suffix_is_not_a_local_withdrawal() -> Result {
+    for (label, text) in [
+        ("question", "Nexa, apagá la luz. ¡Perdón! ¿Cancelá?"),
+        ("quote", "Nexa, «apagá la luz». ¡Perdón! Cancelá."),
+        ("replacement", "Nexa, apagá la luz. ¡Perdón! La del living."),
+        ("joined", "Nexa, apagá la luz¡Perdón! Cancelá."),
+        (
+            "unbalanced",
+            "Nexa, por fa apagá la luz. ¡Perdón, ¡Cancelá!",
+        ),
+    ] {
+        // OtherText checks that even an offered switch is denied, with
+        // neither a service call nor a receipt in the simulated house.
+        let outcome = trial(label, LightOff, text, OtherText, false).await?;
+        assert!(matches!(outcome, Silent | Model), "{label}: {outcome:?}");
+    }
     Ok(())
 }

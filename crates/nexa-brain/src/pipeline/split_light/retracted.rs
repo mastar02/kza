@@ -354,6 +354,61 @@ mod tests {
     }
 
     #[test]
+    fn a_repair_never_strips_a_suffix_from_a_word_or_level() {
+        // Check the split itself. The remaining request could be invalid
+        // for unrelated reasons after accidentally chopping a word.
+        for ending in ["código", "índigo", "luzperdon", "40%perdón", "40%¡digo!"] {
+            let head = format!("nexa, poné la luz al {ending} ");
+            assert!(super::before_repair(&head, false).is_none(), "{head}");
+        }
+    }
+
+    #[test]
+    fn a_repair_can_have_its_own_exclamation_before_the_veto() {
+        for text in [
+            "Nexa, apagá la luz. ¡Perdón! Cancelá.",
+            "Nexa, apagá la luz. ¡Perdón! ¡Cancelá!",
+            "Nexa, por fa apagá la luz. ¡Digo!¡Mejor no!",
+            "Nexa, poné la luz al 40%, ¡perdon! Cancela.",
+            "Nexa, por fa apagá la luz. ¡Perdón, cancelá!",
+            "Nexa, ¡poné la luz al 40%! ¡Perdón! ¡Cancelá!",
+        ] {
+            let text = normalize_utterance(text);
+            assert!(withdrawn_switch(&text), "{text}");
+            assert!(!incomplete_light_correction(&text), "{text}");
+        }
+    }
+
+    #[test]
+    fn one_closing_bang_cannot_close_two_openings() {
+        for text in [
+            "Nexa, por fa apagá la luz. ¡Perdón, ¡Cancelá!",
+            "Nexa, ¡poné la luz al 40%, perdón, ¡cancelá!",
+            "Nexa, apagá la luz. ¡Perdón! ¡Cancelá.",
+            "Nexa, apagá la luz. ¡Perdón. Cancelá.",
+        ] {
+            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn punctuation_does_not_make_a_quote_question_or_replacement_a_veto() {
+        for text in [
+            "Nexa, apagá la luz. ¡Perdón! ¿Cancelá?",
+            "Nexa, ¿está la luz prendida? ¡Perdón! Cancelá.",
+            "Nexa, «apagá la luz». ¡Perdón! Cancelá.",
+            "Nexa, apagá la luz. ¡Perdón! «Cancelá».",
+            "Nexa, apagá la luz. ¡Perdón! Encendé la del hall.",
+            "Nexa, apagá la luz. ¡Perdón! Cancelá la del living.",
+            "Nexa, apagá la luz¡Perdón! Cancelá.",
+            "Nexa, apagá la luz. ¡Perdóncancelá!",
+            "Nexa, poné la luz al 40%perdón, cancelá.",
+        ] {
+            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+    }
+
+    #[test]
     fn an_interjection_is_never_permission_to_crop_an_unrelated_request() {
         for text in [
             "Nexa, apagá la luz, perdón, cancelá el timer.",
