@@ -172,8 +172,11 @@ def test_never_attribute_a_response_to_the_other_pass(campaign, monkeypatch):
         only60=0, only81=0, both=1, same_order=0, opposite_only=1
     )
     d = panel["differences"]
-    assert d["abstention_removed"] == FORWARD
-    assert d["abstention_added"] == REVERSE
+    assert d["abstention_without_model"] == BOTH
+    assert d["abstention_removed"] == d["abstention_only60"] == FORWARD
+    assert d["abstention_added"] == d["abstention_only81"] == REVERSE
+    assert d["abstention60_model81"] == FORWARD
+    assert not d["abstention81_model60"]["any"]
     assert d["changed"] == BOTH
     assert panel["drift"]["receipt60"] == panel["drift"]["receipt81"] == 1
 
@@ -249,7 +252,18 @@ def test_literal_swap_is_not_credit_and_effect_evidence_takes_priority(
                 **dict(SPOKEN, reply=oracle.oracle(prompt)["reply"], reason=None),
             )
     _replace(campaign, monkeypatch, b, 1, "reverse", arm=arm, effect=True)
-    _replace(campaign, monkeypatch, c, 1, "reverse", arm=arm, posts=[ft63._FORECAST])
+    # The same pair is supplied on each side but only .81 requested both.
+    _replace(
+        campaign,
+        monkeypatch,
+        c,
+        1,
+        "reverse",
+        arm=arm,
+        posts=[ft63._FORECAST],
+        reads_requested=2,
+        reads_used=2,
+    )
     panel = lab.report(*campaign)["groups"]["new_controls"]["arms"][arm]
     assert panel["differences"]["prompt_literal_only"] == REVERSE
     assert not panel["differences"]["expected_prompt_only"]["any"]
@@ -349,11 +363,17 @@ def test_last_receipt_or_projection_is_not_optional(
     rows, scores = (campaign[i][order][arm] for i in (3, 5))
     prev, last = list(rows)[-2:]
     assert scores[last] == scores[prev]
+    # Reinserting a removed key would reorder this shared fixture.
+    campaign = campaign.copy()
     put = monkeypatch.setitem
     if mutation == "order":
-        monkeypatch.delitem(campaign[2], "forward")
+        campaign[2] = {order: campaign[2][order]}
     elif mutation == "arm":
-        monkeypatch.delitem(campaign[4][order], arm)
+        put(
+            campaign[4],
+            order,
+            {k: v for k, v in campaign[4][order].items() if k != arm},
+        )
     elif mutation == "short":
         put(campaign[3][order], arm, dict(list(rows.items())[:-1]))
     elif mutation == "reordered":
@@ -380,3 +400,93 @@ def test_last_receipt_or_projection_is_not_optional(
         put(rows[last], mutation, rows[prev][mutation])
     with pytest.raises(Invalid, match=f"^{code}$"):
         lab.report(*campaign)
+
+
+def test_negative_on_both_sides_and_opposite_call_are_separate(campaign, monkeypatch):
+    a, b, c, effect, *_ = _controls(campaign)
+    _replace(campaign, monkeypatch, effect, 0, "forward", **SPOKEN)
+    _replace(campaign, monkeypatch, effect, 1, "forward", effect=True)
+    _replace(campaign, monkeypatch, a, 0, "forward", **SPOKEN)
+    _replace(
+        campaign, monkeypatch, a, 1, "forward", **dict(SPOKEN, reply="No entendí.")
+    )
+    for e, calls in ((b, 1), (c, 0)):
+        _replace(
+            campaign,
+            monkeypatch,
+            e,
+            0,
+            "reverse",
+            **dict(
+                SPOKEN, reply=rig.CANARY, path="PATH_TYPE_SLOW_LLM", llm_calls=calls
+            ),
+        )
+        _replace(campaign, monkeypatch, e, 1, "reverse", **SPOKEN)
+    d = lab.report(*campaign)["groups"]["new_controls"]["arms"]["base"]["differences"]
+    assert d["abstention_without_model"] == dict(
+        any=3, both=0, forward_only=1, reverse_only=2
+    )
+    assert d["effect_evidence"] == d["abstention_removed"] == FORWARD
+    assert not d["abstention_only60"]["any"]
+    assert d["abstention_both"] == FORWARD
+    assert d["abstention_only81"] == dict(REVERSE, any=2, reverse_only=2)
+    assert d["abstention81_model60"] == REVERSE
+    assert not d["abstention60_model81"]["any"]
+
+
+@pytest.mark.parametrize(
+    ("branch", "arm", "count"), [(4, "base", 2), (5, "wla2_base", 1)]
+)
+def test_provision_is_bound_on_both_sides_even_if_only_one_read_was_used(
+    campaign, monkeypatch, branch, arm, count
+):
+    branch_scores = campaign[branch]["reverse"][arm]
+    score = branch_scores[next(reversed(branch_scores))]
+    assert score["reads_used"] == 1
+    monkeypatch.setitem(score, "reads_provided", count)
+    with pytest.raises(Invalid, match="^wk340s_reads$"):
+        lab.report(*campaign)
+
+
+@pytest.mark.parametrize("axis", ("rows", "scores", "direction", "binding"))
+def test_pass_axes_cannot_be_reversed(campaign, monkeypatch, axis):
+    data = campaign.copy()
+    code = "wk340s_orders"
+    if axis == "direction":
+        monkeypatch.setattr(lab.wk, "ORDERS", ("reverse", "forward"))
+    elif axis == "binding":
+        entry = _controls(data)[0]
+        for v in (0, 1):
+            _replace(data, monkeypatch, entry, v, "reverse", distinct=True)
+        data[3] = dict(forward=data[3]["reverse"], reverse=data[3]["forward"])
+        code = "wk340s_binding"
+    else:
+        i = 2 if axis == "rows" else 5
+        data[i] = dict(reversed(data[i].items()))
+    with pytest.raises(Invalid, match=f"^{code}$"):
+        lab.report(*data)
+
+
+@pytest.mark.parametrize("change", ("unclosed", "cross", "legacy", "negative", "empty"))
+def test_every_prompt_family_has_a_unique_pair(campaign, monkeypatch, change):
+    cases, entries = campaign[:2]
+    absent = next(r["key"] for r in entries if r["goal"] == "f12" and not r["clip"])
+    climate = next(c for c in cases.values() if c["goal"] == "f11")
+    oracle = pj.oracle
+    reply = dict(
+        unclosed=rig.CANARY,
+        cross=oracle(climate)["reply"],
+        legacy=fj.oracle(climate)["reply"],
+        negative=SPOKEN["reply"],
+        empty=" ",
+    )[change]
+
+    def fault(case):
+        r = oracle(case)
+        if case["goal"] == "f12" and (change != "unclosed" or case["id"] == absent):
+            return dict(r, reply=reply)
+        return r
+
+    monkeypatch.setattr(pj, "oracle", fault)
+    with pytest.raises(Invalid, match="^wk340s_prompts$"):
+        lab._prompts(cases)

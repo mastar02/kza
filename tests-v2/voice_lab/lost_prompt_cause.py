@@ -12,7 +12,11 @@ joined within a pass before taking either/both. Across compares either-pass
 sets between versions, distinguishing disjoint orders. Differences compare
 versions within each order. A changed receipt has one kind per order, in
 priority order: device evidence, isolated literal F11/F12 prompt change,
-at least one explicit negative reply without a model, other. Kinds can differ by order.
+at least one explicit negative reply without a model, other. The condition
+abstention_without_model applies to the abstaining side only. Its only60,
+only81 and both counts partition each pass. A model call by the opposite
+side is counted separately, regardless of nominal route. Kinds and sides
+can differ by order, so the either-pass counts are not additive.
 Input drift is separate from output drift. No raw evidence leaves the report.
 """
 
@@ -21,6 +25,7 @@ import re
 import delivery_echo_receipts as ft63
 from experiment import Invalid, require
 import function_journey as fj
+from hybrid_run import encode
 import journey_reasons as reasons
 import lost_effects as wk
 import prompt_reference as pj
@@ -46,24 +51,40 @@ _SIGNALS += ["literal_" + name for name in _LITERALS]
 _DELTA = (
     "changed effect_evidence prompt_literal_only abstention_without_model other "
     "reply_only expected_prompt_only reply route reason admission model playback score "
-    "abstention_added abstention_removed score_only"
+    "abstention_added abstention_removed score_only "
+    "abstention_only60 abstention_only81 abstention_both "
+    "abstention60_model81 abstention81_model60"
 ).split()
 
 
 def _prompts(cases):
-    """Only these two exact historical substitutions get a separate label."""
-    pairs = {}
-    for expected, name in (("ask_scene", "scene"), ("ask_climate", "climate")):
-        c = next(c for c in cases.values() if c["expected"] == expected)
-        old, new = fj.oracle(c), pj.oracle(c)
+    """One distinct substitution per family, including positions without a clip."""
+    names = {"ask_scene": "scene", "ask_climate": "climate"}
+    families = {}
+    for case in cases.values():
+        name = names.get(case["expected"])
+        if name is None:
+            continue
+        old, new = fj.oracle(case), pj.oracle(case)
+        a, b = old["reply"], new["reply"]
         require(
             old["kind"] == "clarification"
-            and old["reply"] != new["reply"]
-            and dict(old, reply=new["reply"]) == new,
+            and type(a) is type(b) is str
+            and encode(dict(old, reply=b)) == encode(new)
+            and a.strip()
+            and b.strip()
+            and reasons._CLARIFY.get(a) == name
+            and b not in reasons._CLARIFY
+            and a not in reasons._NEGATIVE
+            and b not in reasons._NEGATIVE
+            and families.setdefault(name, (a, b)) == (a, b),
             "wk340s_prompts",
         )
-        pairs[old["reply"], new["reply"]] = name
-    return pairs
+    require(
+        len({text for pair in families.values() for text in pair}) == 4,
+        "wk340s_prompts",
+    )
+    return {pair: name for name, pair in families.items()}
 
 
 def _check(r, s, c, arm, expected):
@@ -250,6 +271,16 @@ def _difference(a, b, x, y, left, right, pairs):
             flags.add("expected_prompt_only")
     elif "abstention" in left | right:
         flags.add("abstention_without_model")
+        if "abstention" in left & right:
+            flags.add("abstention_both")
+        elif "abstention" in left:
+            flags.add("abstention_only60")
+            if "model" in right:
+                flags.add("abstention60_model81")
+        else:
+            flags.add("abstention_only81")
+            if "model" in left:
+                flags.add("abstention81_model60")
     else:
         flags.add("other")
     return flags
@@ -264,6 +295,13 @@ def _one(k, arm, cases, rows, scores, expected, prompts, pairs, seen):
     for order in wk.ORDERS:
         a, b = (r[order][arm][k] for r in rows)
         x, y = (s[order][arm][k] for s in scores)
+        # The scripts must agree on provision. Demand and use may differ.
+        provided = x["reads_provided"]
+        require(
+            type(provided) is type(y["reads_provided"]) is int
+            and provided == y["reads_provided"],
+            "wk340s_reads",
+        )
         for r, s, oracle in zip((a, b), (x, y), expected, strict=True):
             _check(r, s, cases[k], arm, oracle)
         require(
@@ -273,8 +311,7 @@ def _one(k, arm, cases, rows, scores, expected, prompts, pairs, seen):
         # Identical scripts may recur for one position, even across arms.
         token, pin = a["key"], a["input_sha256"]
         require(
-            seen[0].setdefault(token, (k, pin, x["reads_provided"]))
-            == (k, pin, x["reads_provided"])
+            seen[0].setdefault(token, (k, pin, provided)) == (k, pin, provided)
             and seen[1].setdefault(pin, token) == token,
             "wk340s_duplicate",
         )
@@ -300,8 +337,12 @@ def _one(k, arm, cases, rows, scores, expected, prompts, pairs, seen):
 
 def _columns(cases, entries, rows, scores):
     keys = wk._inventory(cases, entries)
+    # _mask assigns positional bits. WK340-W emits both rows and scores in this order.
+    require(wk.ORDERS == ("forward", "reverse"), "wk340s_orders")
     for data in (*rows, *scores):
-        require(wk._mapping(data, wk.ORDERS), "wk340s_orders")
+        require(
+            wk._mapping(data, wk.ORDERS) and tuple(data) == wk.ORDERS, "wk340s_orders"
+        )
         for columns in data.values():
             require(wk._mapping(columns, wk.ARMS), "wk340s_arms")
             for table in columns.values():
