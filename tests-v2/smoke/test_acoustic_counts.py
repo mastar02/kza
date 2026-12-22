@@ -894,6 +894,7 @@ def test_joint_excludes_noncommands_cut_and_secondary_from_every_bucket():
     }
     for group in groups.values():
         assert group["clips"] == 1
+        assert "both_levels" not in group
         assert not _joint_counts(group)
 
 
@@ -911,3 +912,75 @@ def test_joint_weakness_and_voice_must_coincide_on_the_same_crop_without_pw1():
     assert hit["both_levels_without_pair"] == miss["both_levels_without_pair"] == 2
     assert hit["joint_weak_a_b_only"] == hit["joint_weak_a_quiet_b_sustained"] == 1
     assert not any(k.startswith("joint_weak_") for k in miss)
+
+
+@pytest.mark.parametrize(
+    "kind,origin",
+    [
+        ("command", "cut"),
+        ("command", "secondary"),
+        *(
+            (kind, origin)
+            for kind in ("conversation", "incomplete", "follow_up", "recovered")
+            for origin in (None, "not_command")
+        ),
+    ],
+)
+@pytest.mark.parametrize("pair", [False, True])
+def test_joint_rejects_forbidden_second_channel_instead_of_skipping_it(
+    kind, origin, pair
+):
+    item = _stereo(
+        3,
+        view("quiet"),
+        view("sustained", "below_four"),
+        pair=pair,
+        origin=origin,
+        bound="missing" if kind == "incomplete" else "unclassified",
+    )
+    item["kind"] = kind
+    origins = origin is not None
+    lab = Local(item, origins=origins)
+    if kind == "conversation":
+        lab.status.update(saved_requests=2, saved_segments=1)
+    with pytest.raises(ac.Changed) as error:
+        lab.read(command_origin=origins, joint_channels=True)
+    assert type(error.value.__context__) is ac.Changed
+    # A rejected page must never be acknowledged, even without a PW1 result.
+    assert lab.counter == 1 and len(lab.requests) == 2
+    assert [m["type"] for m in lab.ws.sent] == ["live_hello", "live_reset_ack"]
+
+
+def test_joint_valid_rounding_changes_invalidate_the_tape_even_at_equal_counts():
+    def inventory(first, second):
+        return Local(
+            _stereo(4, view("brief"), view("sustained"), bound=first),
+            _stereo(3, view("brief"), view("sustained"), bound=second),
+        )
+
+    # Both arrangements pass independently and have the same aggregate cells.
+    stable = inventory("live", "indeterminate").read(joint_channels=True)
+    assert stable == inventory("indeterminate", "live").read(joint_channels=True)
+    counts = stable["living"]["command"]
+    assert counts["contrast_live"] == counts["both_levels"] == 2
+    assert counts["rounding_live"] == counts["rounding_indeterminate"] == 1
+
+    lab = inventory("live", "indeterminate")
+
+    def swap_bounds(reply):
+        if lab.counter == 2:
+            a, b = reply["snapshot"]["rows"][:2]
+            a["rounding_contrast"], b["rounding_contrast"] = (
+                b["rounding_contrast"],
+                a["rounding_contrast"],
+            )
+
+    lab.alter = swap_bounds
+    with pytest.raises(ac.Changed) as error:
+        lab.read(joint_channels=True)
+    assert type(error.value.__context__) is ac.Changed
+    # Both pages passed validation and were acknowledged before comparison.
+    assert lab.counter == 3 and len(lab.requests) == 8
+    assert lab.ws.sent[2:] == [
+        dict(type="live_ack", receipts=[envelope(n)["receipt"]]) for n in (2, 6)
+    ]
