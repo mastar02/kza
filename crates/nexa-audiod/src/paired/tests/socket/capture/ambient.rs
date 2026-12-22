@@ -75,6 +75,8 @@ pub(super) async fn second_block(
     expected.vad_rejected += 750 - 1 - 3 - ongoing - cooldown;
     expected.too_short += 2;
     expected.near_minimum += 1;
+    // Nine votes then six with exactly eight negatives in between.
+    expected.bridgeable_pairs += 1;
     expected.published += 1;
     assert_eq!(actual, expected);
 

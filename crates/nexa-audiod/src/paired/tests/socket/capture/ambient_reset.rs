@@ -75,7 +75,17 @@ pub(super) async fn rotate(
         for _ in 0..9 {
             feed.send(0.03125).await.unwrap();
         }
-        coverage::silence(service, feed, 728).await;
+        // End on eight negatives, then four idle rejections (two of
+        // each kind). At the inclusive twelve-frame edge this is one
+        // pair in the old grant, never a credit in its replacement.
+        for level in [0.; 8]
+            .into_iter()
+            .chain([1. / 32768., 0., 1. / 32768., 0.])
+            .chain([0.0625; 6])
+        {
+            feed.send(level).await.unwrap();
+        }
+        coverage::silence(service, feed, 710).await;
         let first = coverage::view(service, Some(witness.connect_info()), &["am1"])
             .await
             .unwrap();
@@ -84,11 +94,13 @@ pub(super) async fn rotate(
             first.ambient,
             Some(PrivateAmbientCoverage {
                 unknown: 1,
-                vad_rejected: 732,
-                opened: 1,
-                ongoing: 16,
-                too_short: 1,
+                vad_rejected: 716,
+                level_rejected: 2,
+                opened: 2,
+                ongoing: 29,
+                too_short: 2,
                 near_minimum: 1,
+                bridgeable_pairs: 1,
                 ..Default::default()
             })
         );
@@ -171,6 +183,7 @@ pub(super) async fn rotate(
                 opened: 1,
                 ongoing: 13,
                 too_short: 1,
+                bridgeable_pairs: 0,
                 ..Default::default()
             })
         );
