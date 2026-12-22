@@ -225,8 +225,44 @@ def test_mismatched_model_or_projection_on_a_return_trip_is_rejected(monkeypatch
         check()
 
 
-def test_do_not_load_anything_when_cpu_contract_inactive(tmp_path, monkeypatch):
-    pytest.importorskip("grpc")
+def test_device_guard_precedes_any_worker_or_decoder_import(tmp_path, monkeypatch):
+    import builtins
+
+    original = builtins.__import__
+
+    def tracked(name, *args, **kwargs):
+        assert name.split(".")[0] not in ("nexa_ml", "faster_whisper", "parallel_uds")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", tracked)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     with pytest.raises(Invalid, match="rv394_env"):
         run._measure(tmp_path, [], 1)
+
+
+@pytest.mark.parametrize("flag", ["HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"])
+def test_successful_native_return_cannot_repair_disabled_flags(
+    tmp_path, monkeypatch, flag
+):
+    import os
+
+    pytest.importorskip("nexa_ml")
+    monkeypatch.setattr(run, "sys", SimpleNamespace(platform="linux"))
+    state = dict(
+        HF_HUB_OFFLINE="1",
+        TRANSFORMERS_OFFLINE="1",
+        CUDA_VISIBLE_DEVICES="",
+        OPENBLAS_NUM_THREADS="1",
+        OMP_NUM_THREADS="2",
+    )
+    for key, value in state.items():
+        monkeypatch.setenv(key, value)
+
+    def drift(*args):
+        monkeypatch.setenv(flag, "0")
+        return "not accepted"
+
+    monkeypatch.setattr(run, "_run", drift)
+    with pytest.raises(Invalid, match="rv394_env"):
+        run.run(tmp_path, [], None, None, [])
+    assert os.environ[flag] == "0"

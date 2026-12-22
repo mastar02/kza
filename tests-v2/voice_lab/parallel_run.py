@@ -156,8 +156,6 @@ def _receipt(bound, replica, rows, native, cost):
 
 
 def _offline():
-    from nexa_ml import offline
-
     require(
         sys.platform == "linux"
         and all(
@@ -172,7 +170,10 @@ def _offline():
         ),
         "rv394_env",
     )
-    offline.enforce_offline_env()
+    # Both flags must already be set, including on return. Do not repair
+    # missing state or import a worker before checking the CPU environment.
+    from nexa_ml import offline
+
     offline.assert_offline_effective()
 
 
