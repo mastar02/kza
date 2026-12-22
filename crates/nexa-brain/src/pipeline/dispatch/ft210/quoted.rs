@@ -22,6 +22,7 @@ enum Path {
     HomeList,
     Item,
     Title,
+    HouseTitle,
     State,
     Time,
     Weather,
@@ -49,6 +50,29 @@ async fn probe(text: &'static str, shadow: &str, private: bool) -> Result<Path, 
         admitted,
     } = prepare(&brain, &script, &u, generation).await?;
     let tails = script.checks.load(Ordering::Relaxed);
+    // The event must not acquire a third transcript or a literal-value
+    // field when the disputed turn came from the second recognizer.
+    let view = payload.as_object().ok_or("missing closed turn")?;
+    assert_eq!(view.len(), 10);
+    for key in [
+        "kind",
+        "transcript",
+        "normalized",
+        "avg_logprob",
+        "compression_ratio",
+        "path",
+        "reason",
+        "wake_gate",
+        "multi_rate_gate",
+        "admitted",
+    ] {
+        assert!(view.contains_key(key));
+    }
+    // The review configuration is independent of the visibility of an
+    // ordinary admitted command. A restricted turn always hides both.
+    if !admitted || prepared.as_ref().is_some_and(|(p, _)| p.private_turn) {
+        assert!(view["transcript"].is_null() && view["normalized"].is_null());
+    }
     assert_eq!(
         admitted,
         prepared
@@ -95,12 +119,16 @@ async fn probe(text: &'static str, shadow: &str, private: bool) -> Result<Path, 
                 (List, Query) if content.ends_with("cosas para casa") => HomeList,
                 (List, AddItem) if content.contains("cable de alexa") => Item,
                 (Reminder, Create) if content.ends_with("comprar cable para alexa") => Title,
+                (Reminder, Create) if content.ends_with("comprar llave casa") => HouseTitle,
                 _ => panic!("unexpected household operation or content"),
             }
         }
         _ => panic!("unexpected prepared route"),
     };
-    assert_eq!(tails, usize::from(matches!(path, Item | Title)));
+    assert_eq!(
+        tails,
+        usize::from(matches!(path, Item | Title | HouseTitle))
+    );
     Ok(path)
 }
 
@@ -120,11 +148,16 @@ async fn direct_reads_literal_titles_and_conversation_remain_distinct() -> Resul
         ),
         ("Nexa, ¿qué significa la palabra Alexa?", Chat),
         ("Nexa, por casa hay una plaza", Chat),
+        (
+            "Nexa, recordame en diez minutos comprar llave — casa",
+            HouseTitle,
+        ),
+        ("Nexa, por «casa» hay una plaza", Chat),
         ("Nexa, me podés explicar qué quiere decir «casa»", Chat),
     ] {
         for private in [true, false] {
             for shadow in ["", text] {
-                assert_eq!(probe(text, shadow, private).await?, expected);
+                assert_eq!(probe(text, shadow, private).await?, expected, "{text}");
             }
         }
     }
@@ -138,7 +171,6 @@ async fn quoted_speech_alone_does_not_resolve_into_a_late_local_answer() -> Resu
         "Nexa, podés «qué luces están prendidas?»",
         "Nexa, podés «¿cómo está la luz del escritorio?»",
         "Nexa, podés por «apagar la luz»",
-        "Nexa, por «Alexa, apagá la luz»",
         "Nexa, me podés «apagar la luz»",
     ] {
         for private in [true, false] {
@@ -175,6 +207,25 @@ async fn a_second_read_can_veto_a_typed_request_without_echoing_it() -> Result<(
     ] {
         for private in [true, false] {
             assert_eq!(probe(text, shadow, private).await?, Denied);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rival_at_the_head_cannot_start_a_conversation() -> Result<(), BrainError> {
+    for rival in [
+        "Nexa, por «Alexa, apagá la luz»",
+        "Nexa, me podés, casa, leer la lista de compras",
+        "Nexa, nos podrías, Siri, leer la lista de compras",
+        "Nexa, ok casa, leeme la lista de compras",
+        "Nexa casa, leeme la lista de compras",
+        "Casa, leeme la lista de compras",
+    ] {
+        for private in [false, true] {
+            for (first, other) in [(rival, ""), (rival, rival), (LIST, rival), (rival, LIST)] {
+                assert_eq!(probe(first, other, private).await?, Denied);
+            }
         }
     }
     Ok(())
