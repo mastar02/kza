@@ -177,7 +177,11 @@ def _offline():
     offline.assert_offline_effective()
 
 
-def _measure(root, samples, replica, target=None):
+def _measure(root, samples, replica, target=None, *, locality=None):
+    require(
+        locality is None or (type(locality) is bool and target is None),
+        "rv461_lane",
+    )
     _offline()
     from faster_whisper import WhisperModel
     import parallel_uds
@@ -198,7 +202,11 @@ def _measure(root, samples, replica, target=None):
         )
 
     t, c = time.monotonic_ns(), time.process_time_ns()
-    if target is None:
+    if locality is not None:
+        import locality_probe
+
+        model, audit = locality_probe.load(factory, locality)
+    elif target is None:
         model = factory()
     else:
         import priority_probe
@@ -212,8 +220,9 @@ def _measure(root, samples, replica, target=None):
             "rv394_cpu",
         )
         t, c = time.monotonic_ns(), time.process_time_ns()
+        lane = dict(target=target) if locality is None else dict(locality=locality)
         rows, native = asyncio.run(
-            parallel_uds.worker(root, samples, replica, model, target=target)
+            parallel_uds.worker(root, samples, replica, model, **lane)
         )
         cost = dict(
             load_ns=load,
@@ -222,7 +231,7 @@ def _measure(root, samples, replica, target=None):
             cpu_ns=time.process_time_ns() - c,
             max_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         )
-        if target is None:
+        if target is None and locality is None:
             return rows, native, cost
         return rows, native, cost, audit
     finally:
@@ -255,23 +264,25 @@ def _contrast(first, second):
     )
 
 
-def run(root, paths, series, replica, pins, *, target=None):
+def run(root, paths, series, replica, pins, *, target=None, locality=None):
     old = os.umask(0o077)
     try:
         _offline()
-        result = _run(root, paths, series, replica, pins, target)
+        policy = {} if locality is None else dict(locality=locality)
+        result = _run(root, paths, series, replica, pins, target, **policy)
         _offline()
         return result
     finally:
         os.umask(old)
 
 
-def _run(root, paths, series, replica, pins, target=None):
+def _run(root, paths, series, replica, pins, target=None, *, locality=None):
     require(
         type(series) is str
         and re.fullmatch("[a-z][a-z0-9]{0,23}", series)
         and len(paths) == 4
         and (target is None or (type(target) is int and target in (13, 19)))
+        and (locality is None or (type(locality) is bool and target is None))
         and all(type(p) is str and re.fullmatch("[0-9a-f]{64}", p) for p in pins)
         and (
             (type(replica) is int and replica in (1, 2) and len(pins) <= 1)
@@ -279,11 +290,16 @@ def _run(root, paths, series, replica, pins, target=None):
         ),
         "rv394_arguments",
     )
-    prioritized = target is not None
-    if prioritized:
-        import priority_result
+    audit = None
+    folder = root / f"rv394-{series}"
+    if locality is not None:
+        import locality_result as audit
 
-    folder = root / (f"rv416-{series}-{target}" if prioritized else f"rv394-{series}")
+        folder = root / f"rv461-{series}-{'local' if locality else 'control'}"
+    elif target is not None:
+        import priority_result as audit
+
+        folder = root / f"rv416-{series}-{target}"
     nodes = {p: store.private(p, folder=True) for p in (root, folder)}
 
     def location(i):
@@ -298,7 +314,9 @@ def _run(root, paths, series, replica, pins, target=None):
 
     def bind():
         held = _identity(root, paths)
-        return priority_result.bind(held, target) if prioritized else held
+        if audit is None:
+            return held
+        return audit.bind(held, locality if locality is not None else target)
 
     current = bind()
 
@@ -309,26 +327,30 @@ def _run(root, paths, series, replica, pins, target=None):
             type(doc) is dict and doc.keys() >= {"rows", "native", "cost"}, "rv394_json"
         )
         new = _receipt(current, i, doc["rows"], doc["native"], doc["cost"])
-        if prioritized:
-            new = priority_result.augment(new, doc.get("audit"))
+        if audit is not None:
+            new = audit.augment(new, doc.get("audit"))
         require(encode(new) == raw, "rv394_verify")
         return new
 
     if replica is None:
         first, second = verify(1, pins[0]), verify(2, pins[1])
         contrast = _contrast(first, second)
-        if prioritized:
-            contrast = priority_result.pair(contrast, first, second)
+        if audit is not None:
+            contrast = audit.pair(contrast, first, second)
         result = encode(contrast).decode().strip()
     elif pins:
         verify(replica, pins[0])
         result = pins[0]
     else:
         require(not os.path.lexists(location(replica)), "rv394_existing")
-        if prioritized:
-            rows, native, cost, audit = _measure(root, current[0], replica, target)
+        if audit is not None:
+            if locality is not None:
+                measured = _measure(root, current[0], replica, locality=locality)
+            else:
+                measured = _measure(root, current[0], replica, target)
+            rows, native, cost, census = measured
             saved = _receipt(current, replica, rows, native, cost)
-            raw = encode(priority_result.augment(saved, audit))
+            raw = encode(audit.augment(saved, census))
         else:
             raw = encode(
                 _receipt(current, replica, *_measure(root, current[0], replica))
@@ -349,7 +371,9 @@ def main(argv=None):
     parser.add_argument("root", type=Path)
     parser.add_argument("--paths", type=Path, nargs=4, required=True)
     parser.add_argument("--series", required=True)
-    parser.add_argument("--priority", type=int, choices=(13, 19))
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--priority", type=int, choices=(13, 19))
+    policy.add_argument("--affinity", choices=("control", "local"))
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--replica", type=int, choices=(1, 2))
     group.add_argument("--compare", nargs=2)
@@ -364,6 +388,7 @@ def main(argv=None):
             args.replica,
             args.compare or args.verify or [],
             target=args.priority,
+            locality=None if args.affinity is None else args.affinity == "local",
         )
         print(result)
         return 0
