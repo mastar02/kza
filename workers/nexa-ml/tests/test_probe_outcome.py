@@ -23,11 +23,13 @@ _STANDARD = vars(logging.LogRecord("", 0, "", 0, "", (), None)).keys() | {"messa
 
 @pytest.fixture
 def probe_logs(caplog):
+    caplog.set_level(logging.DEBUG)
     caplog.set_level(logging.DEBUG, logger="nexa_ml")
     return caplog
 
 
 def check_warning(logs, phase, reason):
+    assert "synthetic-private" not in logs.text
     records = [r for r in logs.records if r.name == "nexa_ml" or r.name.startswith("nexa_ml.")]
     if phase not in _LOADS:
         assert not records
@@ -40,6 +42,17 @@ def check_warning(logs, phase, reason):
     assert all(type(value) is str for value in record.args)
     assert vars(record).keys() <= _STANDARD
     assert record.exc_info is record.exc_text is record.stack_info is None
+
+
+@pytest.mark.parametrize("logger", [None, "synthetic.backend"])
+@pytest.mark.parametrize("phase", ["literal", "prepare"])
+def test_warning_check_rejects_private_diagnostics_from_any_logger(probe_logs, logger, phase):
+    if phase == "prepare":
+        review.logger.warning(_WARNING, "late", "spanish")
+    check_warning(probe_logs, phase, "late")
+    logging.getLogger(logger).debug("diagnostic=%s", "synthetic-private-diagnostic")
+    with pytest.raises(AssertionError):
+        check_warning(probe_logs, phase, "late")
 
 
 def test_warning_check_requires_emission_and_closed_arguments(probe_logs):
@@ -271,7 +284,9 @@ async def test_native_timeout_error_before_the_budget_is_unavailable(lane, clock
 
 @pytest.mark.parametrize("phase", ["load_literal", "prepare"])
 @pytest.mark.parametrize("reason", ["unavailable", "late"])
-async def test_failed_auxiliary_warning_cannot_discard_ordinary_read(lane, clock, monkeypatch, phase, reason):
+async def test_failed_auxiliary_warning_cannot_discard_ordinary_read(
+    lane, clock, monkeypatch, phase, reason, probe_logs, capsys
+):
     worker, events = lane
     if reason == "late":
         events.hooks[phase] = lambda: setattr(clock, "now", clock.now + 1.75)
@@ -283,6 +298,9 @@ async def test_failed_auxiliary_warning_cannot_discard_ordinary_read(lane, clock
     q = lab.grant()
     result = await lab.native.transcribe(worker, lab.signal(), q)
     sink.assert_called_once_with(_WARNING, reason, _LOADS[phase])
+    # The failed sink must not re-log its exception or print a fallback.
+    check_warning(probe_logs, None, reason)
+    assert capsys.readouterr() == ("", "")
     assert events.order.count(phase) == 1 and result.text == "review hola mundo"
     assert q.status == "ok" and q.result == lab.native.BASE and q.rates == lab.native.RATES
     if phase == "prepare":
