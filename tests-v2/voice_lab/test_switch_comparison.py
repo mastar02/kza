@@ -7,6 +7,7 @@ import pytest
 from experiment import Invalid
 from hybrid_run import encode, sha
 import switch_comparison as compare
+import test_journey_run as fake
 import test_switch_signal as doubles
 
 grid, trial, sample = doubles.grid, doubles.trial, doubles.sample
@@ -239,36 +240,141 @@ def test_pins_are_external_distinct_and_canonical(cohort, bad):
             pilot=1 if bad == "bool" else False,
         )
     assert "private" not in str(error.value)
+    if bad == "preflight":
+        assert str(error.value) == "ac7_seal"
+
+
+@pytest.fixture
+def sealed_blocks(tmp_path, grid, monkeypatch):
+    """Use the actual index, schedule, receipt and RPC readers without a child."""
+    run = compare.run
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    slots = {c["id"]: c for c in grid}
+    monkeypatch.setattr(run, "BANK", sha(b"".join(map(encode, grid))))
+    monkeypatch.setattr(run, "PLAN", doubles._publish(root / "in614.plan", b"plan\n"))
+
+    def write(label, block, change=None):
+        out = root / ("in614r-" + label)
+        out.mkdir(mode=0o700)
+        order = run.calendar(slots, block)
+        rows = [dict(fake.row(c), schema=run.WIRE) for c in order]
+        rows[-1]["events"] = [doubles.rpc.begin(), doubles.rpc.answer()]
+        files = {
+            "receipts.jsonl": doubles._publish(
+                out / "receipts.jsonl", b"".join(map(encode, rows))
+            ),
+            "asr.json": doubles._publish(out / "asr.json", encode(fake.registry())),
+        }
+        source = fake.source(compare.PRODUCER)
+        source["journey"]["journey_child.py"] = "9" * 64
+        driver = dict.fromkeys(run.DRIVER, "8" * 64)
+        binary = dict(
+            _index(label)["binary"],
+            path="target/release/deps/voice_lab-0123456789abcdef",
+            test=run.TEST,
+        )
+        base = run._basis(source, driver, binary, block, order)
+        native = dict(
+            wall_ns=1,
+            clock=run.fj.CLOCK,
+            cpu_user_s=0.0,
+            cpu_sys_s=0.0,
+            child_peak_rss_kib=1,
+            stdout_sha256="f" * 64,
+        )
+        # Recompute BOTH seals, even when injecting an inconsistent identity.
+        if change:
+            change(base)
+        data = encode(dict(base, files=files, native=native))
+        return doubles._publish(out / "index.json", data), sha(encode(base))
+
+    return root, slots, write
+
+
+@pytest.mark.parametrize("block,alias", [(0, False), (1, True), (16, 16.0)])
+def test_reopened_schedule_rejects_equal_non_integer_blocks(
+    sealed_blocks, block, alias
+):
+    root, slots, write = sealed_blocks
+    a, b = f"a{block}", f"b{block}"
+    _, rows, joins = compare._block(root, slots, a, *write(a, block))
+    ids = list(slots)
+    expected = ids[:16:4] if block == 16 else ids[24 * block : 24 * (block + 1)]
+    assert [r["case"]["id"] for r in rows] == expected
+    assert len(joins) == len(rows) and joins[-1][0]["paired"]
+    seals = write(b, block, lambda base: base.update(block=alias))
+    with pytest.raises(Invalid, match="^in614r_block$"):
+        compare._block(root, slots, b, *seals)
+
+
+@pytest.mark.parametrize("bad", ["arm", "revision", "binary", "block", "source"])
+def test_matching_preflight_does_not_authorize_another_origin(sealed_blocks, bad):
+    root, slots, write = sealed_blocks
+
+    def change(base):
+        revision, binary = compare.BUILDS["a"]
+        if bad in ("arm", "revision"):
+            base["binary"]["git"] = revision
+        if bad in ("arm", "binary"):
+            base["binary"]["sha256"] = binary
+        if bad == "source":
+            base["source"]["git"] = "0" * 40
+
+    pin, plan = write("b1", 0 if bad == "block" else 1, change)
+    # This is a valid acquisition in isolation. Its assigned label is wrong.
+    compare.run.verified(root, root / "in614r-b1", pin, slots)
+    with pytest.raises(Invalid, match="^fj633_origin$"):
+        compare._block(root, slots, "b1", pin, plan)
+
+
+def test_incomplete_driver_fails_verification_even_when_resealed(sealed_blocks):
+    root, slots, write = sealed_blocks
+    seals = write("b16", 16, lambda base: base.update(driver={}))
+    with pytest.raises(Invalid, match="^in614r_source$"):
+        compare._block(root, slots, "b16", *seals)
+
+
+@pytest.mark.parametrize("field", ["driver", "source"])
+def test_preflight_and_cross_arm_identity_are_separate_checks(
+    sealed_blocks, monkeypatch, field
+):
+    root, slots, write = sealed_blocks
+    pins, plans = {}, {}
+
+    def change(base):
+        plans["b16"] = sha(encode(base))
+        if field == "driver":
+            base["driver"]["switch_journey.py"] = "7" * 64
+        else:
+            base["source"]["journey"]["journey_child.py"] = "7" * 64
+
+    pins["a16"], plans["a16"] = write("a16", 16)
+    pins["b16"], updated = write("b16", 16, change)
+    with pytest.raises(Invalid, match="^fj633_origin$"):
+        compare._block(root, slots, "b16", pins["b16"], plans["b16"])
+    plans["b16"] = updated
+    monkeypatch.setattr(compare, "_score", lambda *args: {"read": False})
+    with pytest.raises(Invalid, match="^fj633_identity$"):
+        list(compare._points(root, slots, pins, plans))
 
 
 @pytest.mark.parametrize(
-    "bad",
+    "bad,reason",
     [
-        "arm",
-        "block",
-        "source",
-        "driver",
-        "identity",
-        "lost",
-        "duplicate",
-        "permuted",
-        "joins",
+        ("identity", "fj633_identity"),
+        ("lost", "fj633_alignment"),
+        ("duplicate", "fj633_repeat"),
+        ("permuted", "fj633_alignment"),
+        ("joins", "fj_invalid"),
     ],
 )
-def test_resealed_inconsistent_acquisitions_are_refused(cohort, monkeypatch, bad):
+def test_inconsistent_paired_acquisitions_are_refused(cohort, monkeypatch, bad, reason):
     previous = compare.run.verified
 
     def changed(*args):
         rows, reads, h = previous(*args)
         if args[1].name == "in614r-b16":
-            if bad == "arm":
-                h["binary"] = _index("a16")["binary"]
-            if bad == "block":
-                h["block"] = True
-            if bad == "source":
-                h["source"]["git"] = "0" * 40
-            if bad == "driver":
-                h["driver"] = {}
             if bad == "identity":
                 reads["identity"] = "other"
             if bad == "lost":
@@ -284,5 +390,5 @@ def test_resealed_inconsistent_acquisitions_are_refused(cohort, monkeypatch, bad
         monkeypatch.setattr(
             compare.run.transport, "join", lambda rows, raw: [[], [], []]
         )
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match=f"^{reason}$"):
         result(cohort, True)
