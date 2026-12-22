@@ -363,6 +363,15 @@ def _bind_quiet(base, baseline):
         baseline[path.relative_to(exp.ROOT).as_posix()] = _raw_pin(path)
 
 
+def _check_test_ancestor(folder):
+    # Older inventories can omit these branches. A regular file here would
+    # make every child look absent, even when its parent is malformed.
+    require(
+        not folder.is_symlink() and (folder.is_dir() or not folder.exists()),
+        "hf6_raw",
+    )
+
+
 def _bind_joint(base, baseline):
     # Bind three arbiter test parents and the two branches below them.
     # Other siblings under arbiter/tests are outside this inventory.
@@ -372,7 +381,7 @@ def _bind_joint(base, baseline):
     continuity = base / "runtime/primary_continuity"
     # An old runtime cannot mask an orphan branch, including a dangling link.
     for folder in (tests.parent, tests, closing, trigger):
-        require(not folder.is_symlink(), "hf6_raw")
+        _check_test_ancestor(folder)
     if baseline.get("crates/nexa-audiod/src/runtime.rs") not in JOINT_RUNTIMES:
         for path in (continuity, closing / "ar163.rs", trigger / "origin.rs", origin):
             require(not path.is_symlink() and not path.exists(), "hf6_raw")
@@ -434,7 +443,8 @@ def _bind_lab(base, baseline, signature):
     arbiter = base / "arbiter/tests/ar426.rs"
     tests = base / "paired/incomplete/coverage/tests"
     module, folder = tests / "soft_pairs.rs", tests / "soft_pairs"
-    require(not any(p.is_symlink() for p in (tests, module, folder)), "hf6_raw")
+    _check_test_ancestor(tests)
+    require(not module.is_symlink() and not folder.is_symlink(), "hf6_raw")
     enabled = baseline.get("crates/nexa-audiod/src/runtime.rs") == HF466_RUNTIME
     children = [folder / "mixed.rs", folder / "timing.rs"]
     if enabled:

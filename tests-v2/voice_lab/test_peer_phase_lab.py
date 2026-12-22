@@ -146,3 +146,40 @@ def test_before_mixed_only_matching_soft_parent_preserves_inventory(monkeypatch,
         else:
             with pytest.raises(Invalid, match="^hf6_raw$"):
                 study._source()
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "paired/incomplete/coverage/tests",
+        "arbiter/tests",
+        history.CLOSING,
+        history.TRIGGER,
+    ),
+)
+def test_optional_test_ancestors_must_be_directories(
+    tmp_path, am1_tree, monkeypatch, name
+):
+    # Use the physical AM1 copy. Restore the HF160 layout for branches
+    # that were already mandatory by AM1. The ancestor itself is never hidden.
+    ref = history.AM1
+    if name.startswith("arbiter/"):
+        history._view(monkeypatch, history.BEFORE_HF168)
+        ref = history.HF160
+    path = tmp_path / history._key(name)
+    saved = path.rename(tmp_path / "saved")
+    expected = study._source()["hf6"]
+    assert history._full_signature(expected) == history.GIT_INVENTORIES[ref]
+    path.mkdir()
+    (path / "unrelated.rs").touch()
+    assert study._source()["hf6"] == expected
+    path.rename(tmp_path / "unrelated")
+    for target in (saved, tmp_path / "absent"):
+        path.symlink_to(target, target_is_directory=True)
+        with pytest.raises(Invalid, match="^hf6_raw$"):
+            study._source()
+        path.unlink()
+    path.write_bytes(b"not a directory")
+    assert path.is_file()
+    with pytest.raises(Invalid, match="^hf6_raw$"):
+        study._source()
