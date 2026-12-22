@@ -984,7 +984,10 @@ def _ambient_counts(data, n):
     complete = counts["published"] + counts["unsent"]
     terminals = short + complete + counts["interrupted"] + counts["censored"]
     # Near and paired closures can certify the same additional voice votes.
-    extra = max(6 * counts["near_minimum"], 8 * pairs)
+    near = counts["near_minimum"]
+    # Beyond one near closure per pair, a second near costs at least
+    # four more votes. Above two per pair, each costs six on its own.
+    extra = max(6 * near, 8 * pairs, 4 * (near + pairs))
     # At a block boundary one witnessed opening may still be unresolved.
     if (
         frames != n

@@ -1480,7 +1480,12 @@ fn valid_ambient_block(c: &PrivateWakeCoverage) -> bool {
     // the much longer 150-frame cap. An interruption uses an excluded step.
     let short = u128::from(a.too_short);
     let complete = u128::from(a.published) + u128::from(a.unsent);
-    let extra = (6 * u128::from(a.near_minimum)).max(8 * u128::from(a.bridgeable_pairs));
+    let near = u128::from(a.near_minimum);
+    let pairs = u128::from(a.bridgeable_pairs);
+    // Paired closures need at least eight extra votes per pair. Each
+    // near closure beyond one per pair costs at least four more votes
+    // (7+7 instead of 7+3). Unpaired near closures require six more.
+    let extra = (6 * near).max(8 * pairs).max(4 * (near + pairs));
     let closed = short + complete;
     let terminals = closed + u128::from(a.interrupted) + u128::from(a.censored);
     valid_wake_block(c)

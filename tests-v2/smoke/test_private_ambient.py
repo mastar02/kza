@@ -157,6 +157,16 @@ def test_elided_zeroes_and_single_unresolved_are_not_missing_data():
     # 7*8 + 5*6 for short closures and 9*17 for the complete ones.
     assert read(block(ongoing=239, excluded=179))["ongoing"] == 239
     assert read(block(excluded=3, ongoing=415))["interrupted"] == 3
+    # Distinguish tags 14 and 15, even when both values are nonzero.
+    assert read(block(bridgeable_pairs=1)) == EXPECTED | {"bridgeable_pairs": 1}
+    # Three pairs and four near closures require two 7+3 and one 7+7,
+    # plus 9 complete closures. An unpaired short adds eight quiet frames.
+    assert (
+        read(block(bridgeable_pairs=3, near_minimum=4, ongoing=237, excluded=181))[
+            "bridgeable_pairs"
+        ]
+        == 3
+    )
     assert (
         read(block(near_minimum=0, bridgeable_pairs=3, ongoing=233, excluded=185))[
             "ongoing"
@@ -175,6 +185,7 @@ def test_elided_zeroes_and_single_unresolved_are_not_missing_data():
         {"cooldown_voice": 13},
         {"near_minimum": 8},
         {"bridgeable_pairs": 4},
+        {"bridgeable_pairs": 3, "near_minimum": 4, "ongoing": 236, "excluded": 182},
         {"bridgeable_pairs": (1 << 64) - 1},
         {"near_minimum": 0, "bridgeable_pairs": 3, "ongoing": 232, "excluded": 186},
         {"ongoing": 238, "excluded": 180},

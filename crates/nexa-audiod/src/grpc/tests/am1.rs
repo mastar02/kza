@@ -154,6 +154,43 @@ fn interruption_and_pause_pairs_spend_disjoint_observations() {
 }
 
 #[test]
+fn two_pairs_share_at_most_two_first_near_closures() {
+    for (short, near, frames, expected) in [
+        (3, 1, 52, false),
+        (4, 3, 50, false),
+        (4, 3, 51, false),
+        (4, 3, 52, true),
+        (4, 4, 55, false),
+        (4, 4, 56, true),
+        (5, 5, 69, false),
+        (5, 5, 70, true),
+    ] {
+        let ongoing = frames + 17;
+        let opened = short + 1;
+        let counts = PrivateWakeCoverage {
+            measured_frames: 750,
+            ambient: Some(Ambient {
+                unknown: 1,
+                vad_rejected: 749 - opened - ongoing,
+                opened,
+                ongoing,
+                too_short: short,
+                near_minimum: near,
+                bridgeable_pairs: 2,
+                published: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            project_coverage(counts, "am1").is_some(),
+            expected,
+            "{short}/{near}/{frames}"
+        );
+    }
+}
+
+#[test]
 fn invalid_partitions_subsets_and_opening_balances_never_project() {
     let empty = PrivateWakeCoverage {
         ambient: Some(Ambient::default()),

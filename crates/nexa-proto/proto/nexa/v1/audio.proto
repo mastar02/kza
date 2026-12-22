@@ -158,7 +158,7 @@ message PrivateAmbientCoverage {
   uint64 near_minimum = 10; // Subset of 9 with seven through nine votes.
   uint64 published = 11;
   uint64 unsent = 12;       // Passed length, publication failed or refused.
-  uint64 interrupted = 13;  // Observed change of route during an open segment.
+  uint64 interrupted = 13;  // Subset of excluded, while a segment was open.
   uint64 censored = 14;     // Lost measurement continuity after an opening.
   // Disjoint adjacent short closures with >=10 votes combined and 8..12
   // quiet frames between bursts. Counts only, never inferred user requests.

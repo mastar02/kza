@@ -674,20 +674,20 @@ mod reliability_tests {
         let am1 = PrivateWakeCoverage {
             ambient: Some(PrivateAmbientCoverage {
                 unknown: 2,
-                excluded: 450,
+                excluded: 449,
                 cooldown: 50,
                 cooldown_voice: 10,
                 vad_rejected: 90,
                 level_rejected: 80,
-                opened: 5,
+                opened: 6,
                 ongoing: 73,
-                too_short: 1,
+                too_short: 2,
                 near_minimum: 1,
                 published: 1,
                 unsent: 1,
                 interrupted: 1,
                 censored: 1,
-                bridgeable_pairs: 0,
+                bridgeable_pairs: 1,
             }),
             ..pc1
         };
