@@ -19,6 +19,7 @@ from test_adapted_pair import _bracket
 import test_prompt_pair as demo
 
 series = demo.series
+STDOUT = b"test result: ok. 1 passed; 0 failed;\n"
 RUNS = (
     ("ordinary", "forward"),
     ("probe", "forward"),
@@ -60,10 +61,7 @@ def _assets(root, wt, patch):
     return binary
 
 
-@pytest.fixture
-def series_native(series, tmp_path, monkeypatch):
-    """Use fresh evidence per test, keeping the source ramps and PJ68 files intact."""
-    cases = deepcopy(series[1])
+def _workspace(cases, tmp_path, monkeypatch):
     wt = tmp_path.resolve() / "tree"
     root = tmp_path.resolve() / "bank"
     root.mkdir(mode=0o700)
@@ -73,9 +71,15 @@ def series_native(series, tmp_path, monkeypatch):
         return cases
 
     monkeypatch.setattr(wk.src, "bank", bank)
-    s = SimpleNamespace(
+    return SimpleNamespace(
         root=root, wt=wt, binary=_assets(root, wt, monkeypatch), cases=cases
     )
+
+
+@pytest.fixture
+def series_native(series, tmp_path, monkeypatch):
+    """Use fresh evidence per test, keeping the source ramps and PJ68 files intact."""
+    s = _workspace(deepcopy(series[1]), tmp_path, monkeypatch)
     s.specs = _acquisitions(series, s, "reference", "pj68")
     return s
 
@@ -100,25 +104,32 @@ def _acquisitions(series, s, cohort, build):
         assert len(pages) == wk.driver.BATCHES[cohort]
         for batch, (path, pin) in enumerate(pages):
             _, rows, calls, old = wk.run.verified(source, path, pin, s.cases)
-            _bracket(rows, calls, old)
             options = wk._options(policy, cohort, order, batch)
             assert old["options"] == options
-            _, schedule, fixed, _ = wk._freeze(s.root, s.wt, s.binary, policy, options)
-            assert [row["case"] for row in rows] == schedule
-            calls["identity"] = fixed["service"]
-            label = f"{cohort}-{policy}-{order}"
-            if len(pages) > 1:
-                label += f"-{batch}"
-            perf = dict(old["native"], stdout_sha256=sha(encode(label)))
-            raw, reads = b"".join(map(encode, rows)), encode(calls)
-            body = wk.driver._index(fixed, perf, raw, reads)
-            wk.storage.store_new(
-                s.root,
-                s.root / ("wk475-" + label),
-                {wk.RECEIPTS: raw, wk.ASR: reads, wk.INDEX: body},
-            )
-            specs.append(label + "=" + sha(body))
+            _bracket(rows, calls, old)
+            specs.append(_store(s, policy, rows, calls, old))
     return specs
+
+
+def _store(s, policy, rows, calls, old):
+    options = old["options"]
+    _, schedule, fixed, _ = wk._freeze(s.root, s.wt, s.binary, policy, options)
+    assert [row["case"] for row in rows] == schedule
+    calls["identity"] = fixed["service"]
+    cohort, order = options["arm"], options["order"]
+    label = f"{cohort}-{policy}-{order}"
+    if wk.driver.BATCHES[cohort] > 1:
+        label += f"-{options['batch']}"
+    # Identical inert libtest output. Only the acquisition binds arm and schedule.
+    perf = dict(old["native"], stdout_sha256=sha(STDOUT))
+    raw, reads = b"".join(map(encode, rows)), encode(calls)
+    body = wk.driver._index(fixed, perf, raw, reads)
+    wk.storage.store_new(
+        s.root,
+        s.root / ("wk475-" + label),
+        {wk.RECEIPTS: raw, wk.ASR: reads, wk.INDEX: body},
+    )
+    return label + "=" + sha(body)
 
 
 def _read(s, spec, policy, order, cohort="reference", batch=0):
@@ -151,6 +162,7 @@ def test_reference_series_replays_both_tests_and_both_orders(series_native):
     for (policy, order), spec in zip(RUNS, s.specs, strict=True):
         cases, rows, calls, index = _read(s, spec, policy, order)
         assert cases == s.cases
+        assert index["native"]["stdout_sha256"] == sha(STDOUT)
         assert index["policy"] == policy
         assert index["journey"]["options"]["order"] == order
         assert (
@@ -207,6 +219,7 @@ def test_variant_pages_keep_their_order_alongside_references(series, series_nati
             spec = specs[2 * n + batch]
             cases, rows, _, index = _read(s, spec, policy, order, "variant", batch)
             assert cases == s.cases and len(rows) == size
+            assert index["native"]["stdout_sha256"] == sha(STDOUT)
             assert index["journey"]["options"]["batch"] == batch
             ids.extend(row["case"]["id"] for row in rows)
         assert ids == (keys if order == "forward" else keys[::-1])
