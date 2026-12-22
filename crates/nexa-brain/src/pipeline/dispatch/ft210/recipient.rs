@@ -212,3 +212,83 @@ async fn modal_light_mentions_do_not_become_switches_or_proposals() -> Result<()
     ])
     .await
 }
+
+#[tokio::test]
+async fn a_modal_cannot_hide_a_new_recipient_before_a_household_request() -> Result<(), BrainError>
+{
+    no_authority(&[
+        (
+            "dnd_rival",
+            "Nexa, podés, Alexa, activá el no molestar",
+            DND,
+        ),
+        (
+            "list_rival",
+            "Nexa, podés, Alexa, leeme la lista de compras",
+            LIST,
+        ),
+    ])
+    .await
+}
+
+#[tokio::test]
+async fn a_middle_vocative_cannot_leave_a_timer_or_a_compound_plan() -> Result<(), BrainError> {
+    no_authority(&[
+        (
+            "timer_rival",
+            "Nexa, poné un temporizador, Alexa, de dos segundos",
+            TIMER,
+        ),
+        (
+            "timer_siri",
+            "Nexa, poné un temporizador, Siri, de dos segundos",
+            TIMER,
+        ),
+        (
+            "timer_google",
+            "Nexa, poné un temporizador, Google, de dos segundos",
+            TIMER,
+        ),
+        (
+            "mixed_rival",
+            "Nexa, poné un temporizador de dos segundos, Alexa, y apagá la luz del living",
+            MIXED,
+        ),
+        (
+            "first_clause",
+            "Nexa, poné un temporizador de dos segundos y, Alexa, apagá la luz del living",
+            MIXED,
+        ),
+    ])
+    .await
+}
+
+#[tokio::test]
+async fn a_quoted_or_redirected_reading_cannot_disclose_the_list() -> Result<(), BrainError> {
+    no_authority(&[
+        (
+            "list_quote",
+            "Nexa, podés «leeme la lista de compras»",
+            LIST,
+        ),
+        ("list_mid", "Nexa, leeme, Alexa, la lista de compras", LIST),
+    ])
+    .await
+}
+
+#[tokio::test]
+async fn the_room_default_cannot_survive_a_rival_around_a_modal_switch() -> Result<(), BrainError> {
+    no_authority(&[
+        (
+            "polite_rival",
+            "Nexa, por favor, Alexa, podés apagar la luz",
+            POLITE,
+        ),
+        (
+            "suffix",
+            "Nexa, podés apagar la luz, Alexa, por favor",
+            MODAL,
+        ),
+    ])
+    .await
+}
