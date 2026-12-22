@@ -245,3 +245,55 @@ fn one_exclusion_clears_every_partial_period() {
         assert_eq!(reports.sum(), 4);
     }
 }
+
+#[test]
+fn one_block_cannot_impersonate_period_two_without_the_comparison_hint() {
+    let reports = Reports::default();
+    let _listener = reports.listen();
+    let mut watch = SignalWatchdog::default();
+    let input = microphone(1);
+    for n in 1..=FRAMES {
+        // feed deliberately omits the previous-frame comparison. Even then,
+        // a single nonconstant block cannot establish a multi-block cycle.
+        feed(&mut watch, &input, 1);
+        assert_eq!(reports.sum(), 0, "frame {n}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_block_on_the_stereo_ring_remains_an_active_freeze_only() {
+    let pcm = s16(1);
+    for lane in [0, 1] {
+        replay(&pcm, 0, lane, Evidence::Frozen(FrozenSignal::Repeated)).await;
+    }
+}
+
+#[test]
+fn one_block_run_cannot_seed_a_later_two_block_cycle() {
+    let input = microphone(2);
+    for length in [2, 3, RUN_FRAMES - 1, RUN_FRAMES, RUN_FRAMES + 1] {
+        for hint in [true, false] {
+            let reports = Reports::default();
+            let _listener = reports.listen();
+            let mut watch = SignalWatchdog::default();
+            for n in 1..=length {
+                let signal = watch.observe(&input[0], hint && n > 1);
+                assert_eq!(
+                    signal,
+                    (hint && n >= RUN_FRAMES).then_some(FrozenSignal::Repeated)
+                );
+            }
+            // Start B A B A after the excluded A run. The final A of that
+            // run cannot supply a match for the second block of this cycle.
+            for n in 1..=RUN_FRAMES + 8 {
+                assert_eq!(watch.observe(&input[n % 2], false), None);
+                let expected = if n < RUN_FRAMES + 2 { 0 } else { 2 };
+                assert_eq!(
+                    reports.sum(),
+                    expected,
+                    "length {length}, hint {hint}, frame {n}"
+                );
+            }
+        }
+    }
+}

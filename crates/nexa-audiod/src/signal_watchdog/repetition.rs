@@ -31,7 +31,9 @@ impl Repetition {
 struct Window {
     key: RandomState,
     recent: [u64; MAX_PERIOD],
-    used: usize,
+    // None before the first frame. Some(0) keeps only the tag needed
+    // to recognize another adjacent duplicate, never a lag candidate.
+    used: Option<u8>,
     runs: [Run; MAX_PERIOD - 1],
 }
 
@@ -51,6 +53,15 @@ impl Window {
             tag.write_u32(sample.to_bits());
         }
         let tag = tag.finish();
+        // The caller normally excludes adjacent repeats. Even without
+        // that hint, a tag match may veto a diagnostic, never seed one.
+        if self.used.is_some() && self.recent[0] == tag {
+            self.used = Some(0);
+            self.recent[1..].fill(0);
+            self.runs = Default::default();
+            return;
+        }
+        let used = usize::from(self.used.unwrap_or_default());
         // In A B A C, A also matches at lag two. Test every lag against
         // the same history before advancing it. The shortest confirmed
         // period owns the episode, including its tone veto, so multiples
@@ -59,7 +70,7 @@ impl Window {
         let mut tone = None;
         for (index, run) in self.runs.iter_mut().enumerate() {
             let lag = index + 2;
-            if lag > self.used || self.recent[lag - 1] != tag {
+            if lag > used || self.recent[lag - 1] != tag {
                 *run = Run::default();
                 continue;
             }
@@ -83,7 +94,7 @@ impl Window {
         }
         self.recent.copy_within(..MAX_PERIOD - 1, 1);
         self.recent[0] = tag;
-        self.used = (self.used + 1).min(MAX_PERIOD);
+        self.used = Some((used + 1).min(MAX_PERIOD) as u8);
     }
 }
 
