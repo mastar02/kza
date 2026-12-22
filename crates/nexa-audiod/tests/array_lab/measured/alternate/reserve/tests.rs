@@ -279,3 +279,149 @@ fn the_first_crossing_must_belong_to_the_delivered_interval_and_role() {
         assert!(std::panic::catch_unwind(|| check(&observer, 1)).is_err());
     }
 }
+
+// AR240. Use the registered mixer and order with an invented 112-frame
+// pulse and head scores. No model, WAV or observed trace is loaded.
+#[cfg(feature = "voice-lab")]
+#[tokio::test]
+async fn a_loud_preroll_can_reverse_the_recording_or_leave_four_yields() {
+    use crate::measured::{Feed, Trace};
+
+    const W: usize = 42;
+    let _fixture = crate::verified::PIPELINE_FIXTURE.lock().await;
+    let mut plan = read_plan(grid().as_slice());
+    let mut wave = vec![0.; 112 * F];
+    wave[30 * F..38 * F].fill(0.3125);
+    wave[38 * F..45 * F].fill(0.015625);
+
+    for (profile, winners) in [("echo", [Some(2), Some(1)]), ("skew", [Some(0), None])] {
+        let skew = profile == "skew";
+        let p = &plan.profiles[profile];
+        let trials: Vec<_> = plan
+            .trials
+            .iter()
+            .filter(|t| t.seed == 3_224_287_928 && t.profile == profile)
+            .collect();
+        assert_eq!(trials.len(), 8);
+        let sample = &mut plan.samples[trials[0].sample];
+        sample.samples = wave.len();
+        sample.end = 45 * F;
+        let first = [0, 1, 2, 3].map(|i| (skew || i != 3).then_some((W, 0.8 - i as f32 * 0.05)));
+        let views = [0, 1, 2, 3].map(|role| {
+            let mut input = mix(sample, &wave, p, trials[0], role);
+            let mut vad = vec![0.02; 112];
+            // Pre-roll evidence for all, a sustained voiced triple only on skew 0.
+            vad[30..45].fill(0.4);
+            vad[W + 1] = 0.95;
+            if skew && role == 0 {
+                vad[W..W + 3].fill(0.95);
+            }
+            let mut primary = vec![0.; 112];
+            if let Some((n, score)) = first[role] {
+                primary[n] = score;
+            }
+            input.feed = Some(Feed {
+                arm: Arm::Primary,
+                pcm: input.pcm.clone(),
+                trace: Arc::new(Trace {
+                    hash: sha(&input.pcm),
+                    vad,
+                    primary,
+                    probe: vec![],
+                }),
+            });
+            input
+        });
+        // Compute the closing RMS directly from each waveform, including the
+        // 15 pre-trigger frames that are absent from the live peak.
+        let closing = views
+            .each_ref()
+            .map(|v| frame_rms(&v.pcm[(W - 15) * F..(W + 14) * F]).to_bits());
+        for t in trials {
+            let winner = match t.order {
+                [3, 2, 0, 1] => winners[0],
+                [1, 0, 2, 3] => winners[1],
+                _ => panic!("unexpected test order"),
+            };
+            let streams = Streams {
+                by_role: views.each_ref().map(|v| v.pcm.clone()),
+                rotation: t.rotation,
+            };
+            let arb = WakeArbiter::synthetic_rank_witness();
+            let observer = Checked { streams, first };
+            let replay = replay_observed(
+                t,
+                p,
+                views.clone(),
+                arb.clone(),
+                |n| arb.synthetic_frame(n),
+                Some(&observer),
+            );
+            let row = tokio::time::timeout(Duration::from_secs(15), replay)
+                .await
+                .unwrap();
+            let room = |i: usize| ROOMS[(i + t.rotation) % 4];
+            let clips = row["publications"].as_array().unwrap();
+            assert_eq!(clips.len(), usize::from(winner.is_some()));
+            if let Some(i) = winner {
+                assert_eq!(clips[0]["room"], room(i));
+                assert_eq!(clips[0]["ambiguous"], true);
+                assert_eq!(clips[0]["start"], (W - 15) * F);
+                assert_eq!(clips[0]["samples"], 29 * F);
+            }
+            for (i, hit) in first.iter().enumerate() {
+                let c = &row["counts"][room(i)];
+                assert_eq!(c["detected"], usize::from(hit.is_some()));
+                assert_eq!(c["selected"], usize::from(winner == Some(i)));
+                assert_eq!(
+                    c["yielded"],
+                    usize::from(hit.is_some() && winner != Some(i))
+                );
+                assert_eq!(c["dropped"], 0);
+            }
+
+            // Each snapshot precedes max(live_peak, closing_rms).
+            let audit = arb.synthetic_rank_events();
+            let mut finishes = audit.iter().filter(|e| e["event"] == "finish");
+            for role in t.order.into_iter().filter(|&i| first[i].is_some()) {
+                let e = finishes.next().unwrap();
+                assert_eq!(e["frame"], W + 13);
+                assert_eq!(e["reserve"], false);
+                let active = e["active"].as_array().unwrap();
+                let own = active.iter().find(|c| c["id"] == e["id"]).unwrap();
+                assert_eq!(own["room"], room(role));
+                assert_eq!(own["voice"].as_u64().unwrap() > 0, skew && role == 0);
+                assert_eq!(e["closing"], closing[role]);
+                if winner.is_none() && role >= 2 {
+                    // Both remaining claims still face the sustained voice
+                    // of 0 even though it yielded. Nobody has won.
+                    assert!(active.iter().all(|c| c["won"] == false));
+                    assert!(own["prior_voice"].as_u64().unwrap() > 0);
+                }
+                if !skew && winner == Some(role) {
+                    // Peak ranking with no sustained voice. First finisher
+                    // outranks every live rival without any score tie.
+                    assert!(
+                        active
+                            .iter()
+                            .all(|c| c["peak"].as_u64().unwrap() < u64::from(closing[role]))
+                    );
+                }
+                if skew && role == 0 {
+                    // Only the closing level of 1 exceeds the closing level
+                    // of 0. Yielding first leaves that higher value as a veto.
+                    let peak = own["peak"].as_u64().unwrap().max(u64::from(closing[0]));
+                    if winner.is_none() {
+                        assert_eq!(own["veto"], closing[1]);
+                        assert!(u64::from(closing[1]) > peak);
+                    } else {
+                        let live = active.iter().find(|c| c["room"] == room(1)).unwrap();
+                        assert!(live["peak"].as_u64().unwrap() < peak);
+                        assert!(own["veto"].as_u64().unwrap() < peak);
+                    }
+                }
+            }
+            assert!(finishes.next().is_none());
+        }
+    }
+}
