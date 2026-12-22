@@ -14,6 +14,7 @@ use nexa_proto::v1::{
 use tokio_stream::StreamExt;
 
 mod ambient;
+mod ambient_reset;
 mod coverage;
 mod floor;
 mod peer;
@@ -77,6 +78,7 @@ fn service() -> Arc<AudioService<Ma1260, Simulation>> {
 }
 
 enum Trial {
+    Reset,
     Rejected,
     Mono,
     Stereo(u8),
@@ -142,6 +144,12 @@ async fn run(trial: Trial) {
         )
     };
     until(|| hub.sources.lock().unwrap().contains_key(ROOM)).await;
+    if matches!(trial, Trial::Reset) {
+        ambient_reset::rotate(&service, &feed, &meter, public, &witness).await;
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        return;
+    }
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let path = dir.path().join("brain.sock");
     let listener = UnixListener::bind(&path).unwrap();
