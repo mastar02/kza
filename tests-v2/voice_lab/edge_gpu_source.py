@@ -17,8 +17,10 @@ reader = lp.reader
 replay = compare.replay
 PLAN = "7e0a6feca84bd4e5fb8188e25828dd21b9d99fd85a12a7c00ed056ec57e44170"
 # SHA-256 of encode({filename: sha256(bytes)}) for the 22 inherited
-# files at 9410f8eadcf01800f558e68317acb0b9e24969b9.
-HISTORY = "e52744452e1e3549fcb1a346f4082c2d63f462a313567014c709210711af2818"
+# files at 2368e9356d7c01cc69b079d611be5e5d0a23bc52. Only resume_cpu.py
+# changed since 9410f8ea (CP225 added an explicit, default-one thread count).
+# Reproduce older acquisition seals at their exact producer revision.
+HISTORY = "45995453dad1a785680bb6c7f84c532a4eb9bc8044883803babe185aba91a154"
 
 
 def _proof(root, binary):

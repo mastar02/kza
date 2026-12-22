@@ -380,6 +380,7 @@ def test_resealed_cell_still_requires_both_catalogs_and_wt102_evidence(
         ("grid", "lp206_grid"),
         ("count", "lp236_count"),
         ("history", "lp236_history"),
+        ("resume_cpu", "lp236_history"),
         ("policy", "lp236_files"),
         ("binding", "lp236_binding"),
         ("options", "lp236_model"),
@@ -402,6 +403,13 @@ def test_refuse_drift_before_any_model(study, monkeypatch, fault, reason):
         monkeypatch.setattr(lab, "POSITIONS", 32)
     elif fault == "history":
         monkeypatch.setattr(bind, "HISTORY", "2" * 64)
+    elif fault == "resume_cpu":
+        digest = bind.exp.digest
+        monkeypatch.setattr(
+            bind.exp,
+            "digest",
+            lambda path: "2" * 64 if path.name == "resume_cpu.py" else digest(path),
+        )
     elif fault == "policy":
         monkeypatch.setattr(bind, "PLAN", "3" * 64)
     elif fault == "binding":
