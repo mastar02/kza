@@ -45,10 +45,20 @@ def _original(root, cases, pcm, ledger):
 def _producer_source(current):
     """Match the sealed FT59 reader, including its original binary registry."""
     source = dict(current, reader=dict(current["reader"], git=PRODUCER))
+    # WK475 split out a separate launcher. Replay reads sealed journeys without
+    # launching them. Only the complete 1c81a3f3 inventory maps back to V60.
+    inventory = _digest(source)
+    if inventory == "12b2a7b144f18b918c1a2abfdae0b61c4898e637d68c0a47055e7d120ee0fd0c":
+        modules = dict(
+            source["modules"],
+            journey_run="25bc106effe7fcaf2991d03947ac613107c9594d39746b564f7fbb4c145ad6fd",
+        )
+        source = dict(source, modules=modules)
+        inventory = _digest(source)
     # FJ2 and the subsequent build registrations extend only NATIVES.
     # Pin each complete source, never a registry subset or a module in isolation.
     # Preserve the live inventory for the final drift check.
-    if _digest(source) in (
+    if inventory in (
         "e7df9925cbf1fce43836edac35ab83bd3f0e6fea5f50f94e9380b3d527f493d6",
         "b8249b38aabcd131dafa0f952ea22adadf4e0cd1bf10b666188cf8d625af7fc2",
         "acfc4499c4cb69f0b45dc3136f8030b66cf8d05a0d5b8ebe08aae15477b0dda4",
