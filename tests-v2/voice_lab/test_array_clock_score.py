@@ -349,3 +349,48 @@ def test_compare_clocks_only_for_same_published_role_and_receipt(rows):
     assert p["240"]["all"]["vs_zero_margin_lost"] == 0
     assert p["plain"]["all"]["vs_run1_clock_n"] == 0
     assert p["240"]["all"]["negative_margin"] == 1
+
+
+@pytest.mark.parametrize("flag", ["clipped", "recovered", "ambiguous"])
+def test_any_publication_guard_denies_timing_support_even_for_two_witnesses(rows, flag):
+    for r in rows:
+        if r["index"] == 938:
+            for source in ("publications", "historical"):
+                r[source][0].update(solo=False, **{flag: True})
+    report = lab.report(rows)
+    panel = report["total"]["critical_938"]
+    assert panel["protected"] == 12
+    assert panel["two"] == panel["timely"] == panel["unsupported"] == 10
+    assert not panel["supported_two"]
+    assert report["veto"] == ["critical_lost", "unsupported"]
+
+
+def test_same_double_objection_to_a_different_room_is_a_lost_critical(rows):
+    for r in rows:
+        if r["index"] == 936:
+            r["publications"][0]["role"] = 3
+            if r["observe"]:
+                r["witnesses"][3] = r["witnesses"][2]
+                r["witnesses"][2] = None
+    report = lab.report(rows)
+    panel = report["total"]["critical_936"]
+    assert panel["supported_two"] == panel["critical_lost"] == 10
+    assert panel["vs_historical_role"] == 12 and not panel["vs_zero_changed"]
+    assert report["veto"] == ["critical_lost"]
+
+
+@pytest.mark.parametrize("where", ["historical", "publications"])
+@pytest.mark.parametrize("fault", ["list", "extra", "bool", "both"])
+def test_only_closed_publication_schema_can_be_aggregated(rows, where, fault):
+    target = _row(rows)
+    event = target[where][0]
+    if fault == "list":
+        target[where] = tuple(target[where])
+    if fault == "extra":
+        event["text"] = "synthetic"
+    if fault == "bool":
+        event["role"] = True
+    if fault == "both":
+        event["recovered"] = True
+    with pytest.raises(Invalid, match="ar413s_events?"):
+        lab.report(rows)
