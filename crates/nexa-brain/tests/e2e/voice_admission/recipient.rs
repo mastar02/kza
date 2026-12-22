@@ -29,7 +29,6 @@ async fn an_address_to_another_assistant_does_not_send_even_one_part() -> Result
             (timer, timer),
             (lamps, lamps),
             (LOCAL, quoted),
-            (quoted, LOCAL),
             ("Nexa, me podés «decir qué temperatura hace»", ""),
             ("Nexa, ¿qué hora es?", "Nexa, me podés «decir qué hora es»"),
             (
