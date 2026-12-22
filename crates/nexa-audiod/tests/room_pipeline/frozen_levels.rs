@@ -7,6 +7,8 @@ use futures_util::FutureExt;
 use nexa_proto::v1::AudioUtterance;
 use serde_json::{Value, json};
 
+#[path = "frozen_levels/post_trigger.rs"]
+mod post_trigger;
 #[path = "frozen_levels/protocol.rs"]
 mod protocol;
 #[path = "frozen_levels/tests.rs"]
@@ -175,9 +177,21 @@ async fn run(slot: Arc<Slot>, enabled: bool) -> Value {
 async fn run_inspected(
     slot: Arc<Slot>,
     enabled: bool,
-    mut inspect: impl FnMut(&AudioUtterance),
+    inspect: impl FnMut(&AudioUtterance),
 ) -> Value {
     let (_, service) = services();
+    run_source(Feed(slot.clone()), service, slot, enabled, inspect).await
+}
+
+// Staged fixtures can pause the source between frames. Keep the production
+// processor, inference fences, publication census and shutdown checks shared.
+async fn run_source(
+    source: impl CaptureSource,
+    service: Arc<AudioService<Ma1260, Simulation>>,
+    slot: Arc<Slot>,
+    enabled: bool,
+    mut inspect: impl FnMut(&AudioUtterance),
+) -> Value {
     let mut events = service
         .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
             include_ambient: false,
@@ -193,7 +207,7 @@ async fn run_inspected(
         index: 0,
         completed,
     });
-    let pipe = RoomPipeline::new(&room("escritorio"), Feed(slot.clone()), vad, bank, 0.4);
+    let pipe = RoomPipeline::new(&room("escritorio"), source, vad, bank, 0.4);
     let pipe = if enabled {
         pipe.with_quiet_context()
     } else {
