@@ -14,6 +14,8 @@ import journey_identity as provenance
 import journey_inputs as src
 from journey_run import CLOCK, DONE
 
+SWITCH = "journey::live_synthetic_switch"
+
 
 async def _output(pipe, count):
     stream = asyncio.StreamReader(limit=4096)
@@ -107,10 +109,17 @@ async def design(binary, runtime, env, count):
     )
 
 
+async def switch(binary, runtime, env, count):
+    """Only the IN614 pilot or a complete block, outside the FJ1 wire schema."""
+    require(type(count) is int and count in (4, 24), "fj_batch")
+    return await _spawn(binary, runtime, env, count, SWITCH)
+
+
 async def _spawn(binary, runtime, env, count, test):
     require(
         type(test) is str
-        and test in (src.TEST, src.MARGIN_TEST, "journey::live_synthetic_voice_design"),
+        and test
+        in (src.TEST, src.MARGIN_TEST, "journey::live_synthetic_voice_design", SWITCH),
         "fj_binary",
     )
     start = time.perf_counter_ns()
