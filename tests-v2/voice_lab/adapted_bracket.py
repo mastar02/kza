@@ -1,4 +1,4 @@
-"""WT307. Audit a parsed synthetic journey from d20e27f3, without scoring it.
+"""WT307. Audit a parsed synthetic journey from 333d5f0a, without scoring it.
 
 Trace times concern observation, not emission or execution. The new bracket
 binds the end of observation, not the earlier feed marker. The original
@@ -18,7 +18,7 @@ def _structure(index, name, body, pending):
     # Trace::record returns rows.len() before insertion, including subscribe
     # and feed_end. Completions may interleave or never be recorded.
     if name in (*_LIVE, "publication", "feed_end"):
-        return  # The historical reader checks live events and publications.
+        return  # Only time is in scope here. RPC bodies are checked by journey_join.
     if name in ("asr", "tail"):
         if name == "asr":
             require(type(body) is dict and body.keys() == rpc.START, "wt307_asr")
