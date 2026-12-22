@@ -99,8 +99,10 @@ def test_independent_witnesses_disagreeing_is_not_a_measured_failure(
         score(s)
 
 
-def _lines(order):
-    return "".join(f"{tag}={sha(tag.encode())}\n" for tag in order).encode()
+def _lines(order, pins=None):
+    if pins is None:
+        pins = {tag: sha(tag.encode()) for tag in order}
+    return "".join(f"{tag}={pins[tag]}\n" for tag in order).encode()
 
 
 def _index(tag):
@@ -108,7 +110,7 @@ def _index(tag):
     return dict(
         block=int(tag[1:]),
         source=dict(git=compare.PRODUCER),
-        driver={"run": "constant"},
+        driver=dict.fromkeys(compare.run.DRIVER, "8" * 64),
         binary=dict(git=rev, sha256=binary),
     )
 
@@ -167,8 +169,8 @@ def cohort(grid, tmp_path, monkeypatch):
     return root
 
 
-def result(root, pilot=False):
-    raw = _lines(compare.PILOT if pilot else compare.ORDER)
+def result(root, pilot=False, *, pins=None):
+    raw = _lines(compare.PILOT if pilot else compare.ORDER, pins)
     return compare.compare(root, raw, sha(raw), pilot=pilot)
 
 
@@ -268,13 +270,13 @@ def sealed_blocks(tmp_path, grid, monkeypatch):
         }
         source = fake.source(compare.PRODUCER)
         source["journey"]["journey_child.py"] = "9" * 64
-        driver = dict.fromkeys(run.DRIVER, "8" * 64)
+        identity = _index(label)
         binary = dict(
-            _index(label)["binary"],
+            identity["binary"],
             path="target/release/deps/voice_lab-0123456789abcdef",
             test=run.TEST,
         )
-        base = run._basis(source, driver, binary, block, order)
+        base = run._basis(source, identity["driver"], binary, block, order)
         native = dict(
             wall_ns=1,
             clock=run.fj.CLOCK,
@@ -322,15 +324,26 @@ def test_matching_preflight_does_not_authorize_another_origin(sealed_blocks, bad
             base["source"]["git"] = "0" * 40
 
     pin, plan = write("b1", 0 if bad == "block" else 1, change)
-    # This is a valid acquisition in isolation. Its assigned label is wrong.
+    # Reopening validates the recorded acquisition, not its assignment to FJ633.
     compare.run.verified(root, root / "in614r-b1", pin, slots)
     with pytest.raises(Invalid, match="^fj633_origin$"):
         compare._block(root, slots, "b1", pin, plan)
 
 
-def test_incomplete_driver_fails_verification_even_when_resealed(sealed_blocks):
+@pytest.mark.parametrize("bad", ["empty", "missing", "extra", "renamed"])
+def test_wrong_driver_keys_fail_verification_even_when_resealed(sealed_blocks, bad):
     root, slots, write = sealed_blocks
-    seals = write("b16", 16, lambda base: base.update(driver={}))
+
+    def change(base):
+        driver = base["driver"]
+        if bad == "empty":
+            driver.clear()
+        if bad in ("missing", "renamed"):
+            del driver["profile_stage.py"]
+        if bad in ("extra", "renamed"):
+            driver["unexpected.py"] = "8" * 64
+
+    seals = write("b16", 16, change)
     with pytest.raises(Invalid, match="^in614r_source$"):
         compare._block(root, slots, "b16", *seals)
 
@@ -357,6 +370,60 @@ def test_preflight_and_cross_arm_identity_are_separate_checks(
     monkeypatch.setattr(compare, "_score", lambda *args: {"read": False})
     with pytest.raises(Invalid, match="^fj633_identity$"):
         list(compare._points(root, slots, pins, plans))
+
+
+@pytest.mark.parametrize(
+    "pilot,field,reason",
+    [
+        (True, "source", "fj633_origin"),
+        (True, "driver", "fj633_identity"),
+        (False, "driver", "fj633_identity"),
+    ],
+)
+def test_public_resealed_block(sealed_blocks, monkeypatch, pilot, field, reason):
+    root, slots, write = sealed_blocks
+    # Exercise real index, receipt, RPC and preflight validation. The waveform
+    # bank and acoustic scoring are outside this synthetic provenance check.
+    monkeypatch.setattr(compare.run.bank, "load", lambda *_: slots)
+    fields = "detected command read complete exact admitted effect success harm exposure post"
+    monkeypatch.setattr(
+        compare, "_score", lambda *_: dict.fromkeys(fields.split(), False)
+    )
+
+    labels = compare.PILOT if pilot else compare.ORDER
+    pins = {}
+    # All 34 preflight lines are mandatory. No index from the other schedule
+    # should be opened, so only the selected schedule has physical blocks.
+    plans = {tag: sha(tag.encode()) for tag in compare.PILOT + compare.ORDER}
+    for tag in labels:
+        pins[tag], plans[tag] = write(tag, int(tag[1:]))
+
+    def check():
+        raw = _lines(compare.PILOT + compare.ORDER, plans)
+        monkeypatch.setattr(
+            compare, "PREFLIGHT", doubles._publish(root / "rc627pre1.pins", raw)
+        )
+        return result(root, pilot, pins=pins)
+
+    assert check()["wiring_only"] is pilot
+    # B closes the pilot. A closes the final BA pair in the full run.
+    tag = labels[-1]
+    path = root / f"in614r-{tag}" / "index.json"
+    index = compare.run.storage.record(path.read_bytes(), "test_index")
+    if field == "source":
+        index["source"]["git"] = "0" * 40
+    else:
+        index["driver"]["switch_journey.py"] = "7" * 64
+    pins[tag] = doubles._publish(path, encode(index))
+    with pytest.raises(Invalid, match="^fj633_origin$"):
+        check()
+
+    # Updating the preflight only seals the altered basis. FJ633 still checks
+    # the producer per block and the shared identity across both arms.
+    base = {k: v for k, v in index.items() if k not in ("files", "native")}
+    plans[tag] = sha(encode(base))
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        check()
 
 
 @pytest.mark.parametrize(
