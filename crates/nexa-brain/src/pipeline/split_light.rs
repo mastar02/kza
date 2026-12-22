@@ -509,12 +509,31 @@ fn separated_clause(text: &str) -> Option<(&str, Operation)> {
 /// do not invite the model to invent a receipt. Recognizing an explicit
 /// place here never makes the request eligible for the local switch.
 pub(super) fn separated_light_request(text: &str) -> bool {
-    separated_clause(text).is_some()
-        || separated_body(text)
-            .and_then(|core| core.split_once(" la luz "))
-            .is_some_and(|(verb, place)| {
-                separated_operation(verb).is_some() && Brain::names_light_location(place)
-            })
+    // Final punctuation and plural nouns may suppress a reply. Keep
+    // these out of separated_clause, the singular action grammar.
+    let core = match text.strip_prefix("nexa, por fa ") {
+        Some(body) => body
+            .strip_suffix("...")
+            .or_else(|| body.strip_suffix(['.', '!', '…']))
+            .unwrap_or(body),
+        None => {
+            let Some(body) = separated_body(text) else {
+                return false;
+            };
+            body
+        }
+    };
+    let Some((verb, object)) = core.split_once(' ') else {
+        return false;
+    };
+    separated_operation(verb).is_some()
+        && ["la luz", "las luces"].iter().any(|noun| {
+            object == *noun
+                || object
+                    .strip_prefix(*noun)
+                    .and_then(|tail| tail.strip_prefix(' '))
+                    .is_some_and(Brain::names_light_location)
+        })
 }
 
 fn separated_courtesy(text: &str, room: &str) -> Option<HomeCommand> {
