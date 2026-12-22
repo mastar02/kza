@@ -966,6 +966,35 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_courtesy_can_block_chat_without_authorizing_a_lamp() {
+        use nexa_nlu::normalize::normalize_utterance;
+
+        for text in [
+            "¡Nexa! ¡Porfa! ¡Apágame la luz de la cocina!",
+            "Nexa, por fa prendé la luz del living...",
+            "Nexa, por fa apagame la luz!",
+            "Nexa, por fa prendé las luces…",
+            "¡Nexa! ¡Porfa, encendé las luces en la cocina!",
+        ] {
+            let primary = normalize_utterance(text);
+            assert!(separated_light_request(&primary), "{text}");
+            assert!(separated_courtesy(&primary, "escritorio").is_none());
+        }
+        for text in [
+            "Nexa, por fa apagame la luz del living si no hay nadie",
+            "Nexa, por fa prendé la luz del living y apagá la de la cocina",
+            "Nexa, por fa encendé las luces de la cámara",
+            "Nexa, por fa «prendé la luz»",
+            "Nexa, por fa ¿prendé la luz?",
+            "¡Nexa! ¡Porfa, no me apagues la luz!",
+            "¡Nexa! ¡Porfa! ¡Apágame la luz y después charlamos!",
+        ] {
+            let primary = normalize_utterance(text);
+            assert!(!separated_light_request(&primary), "{text}");
+        }
+    }
+
+    #[test]
     fn separated_courtesy_checks_the_whole_singular_clause_without_folding() {
         for (verb, op) in [
             ("apaga", Operation::Off),

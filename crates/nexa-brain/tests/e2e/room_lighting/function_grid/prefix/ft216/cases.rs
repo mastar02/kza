@@ -73,6 +73,24 @@ async fn a_shadow_or_a_fallback_offer_cannot_supply_authority() -> Result {
                 "Nexa, por fa apágame la luz del living",
                 OtherText,
             ),
+            (
+                "explicit_exclaimed",
+                LightOff,
+                "¡Nexa! ¡Porfa! ¡Apágame la luz de la cocina!",
+                OtherText,
+            ),
+            (
+                "bang_shadow",
+                LightOn,
+                "Nexa, por fa prendé la luz!",
+                Shadow("Nexa, apagá la luz"),
+            ),
+            (
+                "plural_no_grant",
+                LightOff,
+                "Nexa, por fa apagá las luces…",
+                NoGrant,
+            ),
         ] {
             assert_eq!(
                 trial(label, goal, text, input, private).await?,

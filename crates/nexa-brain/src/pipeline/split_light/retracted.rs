@@ -196,6 +196,36 @@ mod tests {
     use nexa_nlu::normalize::normalize_utterance;
 
     #[test]
+    fn a_courtesy_veto_keeps_the_place_and_the_sentence_boundary() {
+        for text in [
+            "Nexa, por fa prendé la luz de la cocina... Cancelá.",
+            "Nexa, por fa prendé las luces… Mejor no.",
+            "¡Nexa! ¡Porfa, prendé la luz! Cancelá!",
+            "¡Nexa! ¡Porfa, prendé la luz!¡Mejor no!",
+        ] {
+            assert!(withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+        for text in [
+            "Nexa, por fa apagá la luz¡Cancelá!",
+            "Nexa, por fa apagá la luzcancelá!",
+            "Nexa, por fa prendé la luz del living a las dos. Mejor no.",
+            "¡Nexa! ¡Porfa, apagá la luz! ¿Mejor no?",
+            "Nexa, por fa prendé la luz de la cocina. «Cancelá».",
+        ] {
+            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+        for text in [
+            "¡Nexa! ¡Porfa, apagá la luz de la cocina! Perdón!",
+            "Nexa, por fa apagá la luz del living... ¡Perdón!",
+        ] {
+            assert!(
+                incomplete_light_correction(&normalize_utterance(text)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn a_separate_exclamation_or_ellipsis_can_delimit_a_veto() {
         for request in [
             "¡Nexa! ¡Porfa! ¡Apágame la luz!",

@@ -36,7 +36,9 @@ async fn trial(
         admitted,
     } = prepare(&brain, &script, &u, generation).await?;
     let reason = payload["reason"].as_str().map(str::to_owned);
-    if matches!(text, SEPARATE | COMMA | SPLIT) && reason.as_deref() != Some("local_light_courtesy")
+    if (matches!(text, SEPARATE | COMMA | SPLIT)
+        && reason.as_deref() != Some("local_light_courtesy"))
+        || reason.as_deref() == Some("unverified_light_courtesy")
     {
         assert!(!admitted, "{label} {context:?} {reason:?}");
         assert!(payload["transcript"].is_null() && payload["normalized"].is_null());
