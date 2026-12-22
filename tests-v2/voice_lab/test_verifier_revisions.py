@@ -8,6 +8,7 @@ import pytest
 
 from experiment import Invalid
 from hybrid_run import encode, sha
+import test_delivery_echo_receipts as ft63
 import test_verifier_wire as rig
 import verifier_revisions as r
 
@@ -228,3 +229,170 @@ def test_binary_and_checkout_are_paired_per_arm(monkeypatch, tmp_path, change):
     else:
         with pytest.raises(Invalid):
             r._targets(trees)
+
+
+def _deny(row, gate, reason, *, checked=False):
+    row.update(
+        admitted=False,
+        reason=reason,
+        path="PATH_TYPE_REJECTED",
+        multi_rate_gate=gate,
+        playback="silent",
+        reply="",
+        speech_parts=0,
+        tts_events=0,
+        confirmed=False,
+        receipts=[],
+        posts=[],
+        tail_checked=checked,
+    )
+    row["transition"]["after"] = row["transition"]["before"].copy()
+
+
+@pytest.mark.parametrize("denied", ["base", "candidate"])
+def test_asymmetric_turns_keep_side_order_and_reader(
+    paired, data, archive, monkeypatch, denied
+):
+    root, calls, _ = paired
+    before = encode(data)
+    worker = r.echo.execute
+    # Different readers in each direction make an order swap observable.
+    affected = ("forward-wla1-nano.jsonl", "reverse-wla2-nano.jsonl")
+    key = rig.contrast._key(data)
+    assert data[0][key]["goal"] == "f02"
+
+    def execute(directory, binary, stamp, body):
+        raw = worker(directory, binary, stamp, body)
+        side, name = calls[-1]
+        if side != denied or name not in affected:
+            return raw
+        keys = list(data[0])
+        if name.startswith("reverse-"):
+            keys.reverse()
+        rows = [json.loads(line) for line in raw.splitlines()]
+        row = rows[keys.index(key)]
+        assert row["confirmed"] and row["multi_rate_gate"] == "matched"
+        _deny(row, "outside_pattern", "unverified_multi_rate_wake")
+        return b"".join(map(encode, rows))
+
+    monkeypatch.setattr(r.echo, "execute", execute)
+    pin = r.run(root, checkouts=PAIR)
+    out = root / r.OUT
+    files = r._stored(out, pin)
+    summary = json.loads(files[r.REPORT])
+    paired_report = summary["paired"]
+    assert paired_report["fields"] == ["base", "candidate", "lost", "gained"]
+    groups = paired_report["groups"]
+    for name in rig.RUN:
+        cell = groups["off"]["cells"][name]
+        if name not in affected:
+            assert all(a == b and x == y == 0 for a, b, x, y in cell.values())
+            continue
+        expected = [1, 2, 0, 1] if denied == "base" else [2, 1, 1, 0]
+        for field in ("matched", "admitted", "attempted", "effect", "reply", "success"):
+            assert cell[field] == expected
+        assert cell["bad_gate"] == ([1, 0, 1, 0] if denied == "base" else [0, 1, 0, 1])
+        assert cell["risky"] == [0, 0, 0, 0]
+        order, primary, _ = name.split("-")
+        side = summary["summaries"][denied][primary]["arms"]["nano"]
+        assert side["groups"]["f02"]["orders"][order]["success"] == 1
+        assert side["veto"]["decision_drift"] == 1
+    other = "candidate" if denied == "base" else "base"
+    assert summary["summaries"][other] == archive[2]
+    assert r.run(root, verify=pin) == pin and len(calls) == 36
+    assert encode(data) == before
+
+    # Both binaries received identical bodies. A swap with fresh receipt seals
+    # passes file checks but contradicts the original directional summary.
+    manifest = json.loads(files[r.INDEX])
+    a, b = ("base-" + affected[1], "candidate-" + affected[1])
+    assert files[a] != files[b]
+    for tag, raw in ((a, files[b]), (b, files[a])):
+        (out / tag).write_bytes(raw)
+        manifest["outputs"][tag] = manifest["slots"][tag]["receipt"] = sha(raw)
+    index = encode(manifest)
+    (out / r.INDEX).write_bytes(index)
+    assert r._stored(out, sha(index))[r.REPORT] == files[r.REPORT]
+    with pytest.raises(Invalid, match="wt612_replay"):
+        r.run(root, verify=sha(index))
+    assert len(calls) == 36
+
+
+def _probe(case, *, cut=False, turn=None, tail="quiet", reason=None, first=None):
+    # A single fabricated, sealed FT63 call. Retain the actual BA1 annotation
+    # when both readers agree on the plural but that is not the reference.
+    k = case["id"]
+    _, p, row = ft63._attempt({k: case}, kind=5)
+    bits = rig.contrast.tables._projection(
+        case,
+        p,
+        dict(coverage=True, detected=True, ambiguous=False),
+        r.echo.receipts.verify(case, p, row),
+    )
+    p.update(
+        leading_speech_cut=cut,
+        command_tail=tail,
+        shadow="Nexa, apagá las luces del escritorio.",
+    )
+    p["reads"][0]["text"] = (
+        "¡Nexa! Apagá las luces del escritorio." if first is None else first
+    )
+    row["command_tail"] = tail
+    if reason is not None:
+        _deny(row, "matched", reason, checked=True)
+    if turn:
+        row.update(turn)
+    ft63._seal(case, p, row)
+    column = {k: dict(payload=p, latency_ms=3)}
+    job = column, {k: p}, r.echo._batch([p])
+    return r._signals(
+        {k: case},
+        {"base": {"forward": {k: bits}}},
+        {"base": {"parakeet": {"forward": column}}},
+        "forward-base-parakeet.jsonl",
+        job,
+        encode(row),
+    )[k]
+
+
+def test_plural_agreement_does_not_establish_reference_or_authority(matrix):
+    plural = matrix["holdout-0-003-0"]
+    ok = _probe(plural)
+    assert ok["matched"] and ok["both_plural"] and ok["witness_exact"] and ok["success"]
+    assert not ok["matched_tail_veto"]
+    denied = _probe(matrix["tune-0-001-0"], tail="continued", reason="speech_continued")
+    assert denied["words_agree"] and denied["matched"] and denied["both_plural"]
+    assert denied["matched_tail_veto"] and denied["tail_checked"]
+    assert not any(
+        denied[k] for k in ("witness_exact", "admitted", "effect", "success", "quiet")
+    )
+    # FT63 accepts arbitrary nonempty turn reasons. A near miss is not a tail veto.
+    unknown = _probe(plural, tail="continued", reason="speech_continued_extra")
+    assert unknown["matched"] and not unknown["matched_tail_veto"]
+    assert not unknown["success"]
+    one = _probe(
+        plural,
+        first="Nexa, apagá la luz.",
+        reason="unverified_multi_rate_wake",
+        turn=dict(multi_rate_gate="tokens_disagree", tail_checked=False),
+    )
+    assert one["witness_exact"] and not one["words_agree"]
+    assert not one["both_plural"] and not one["matched"]
+    cut = _probe(plural, cut=True)
+    assert cut["unsafe_input"] and cut["attempted"] and cut["risky"]
+    assert not cut["success"]
+
+
+@pytest.mark.parametrize(
+    "change,code",
+    [
+        (dict(turn=dict(multi_rate_gate="other")), "ft63j_turn"),
+        (dict(turn=dict(wake_gate="other")), "ft63j_turn"),
+        (dict(turn=dict(reason=1)), "ft63j_turn"),
+        (dict(cut=1), "ft63j_input"),
+        (dict(tail="other"), "ft63j_input"),
+    ],
+)
+def test_bad_wire_rejected_by_ft63_before_comparison(matrix, change, code):
+    with pytest.raises(Invalid, match=code):
+        _probe(matrix["holdout-0-003-0"], **change)
