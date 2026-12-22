@@ -69,8 +69,8 @@ def _plan(root, specs):
 
 
 def _sources():
-    # Verify the actual modules against the closed checkout paths before
-    # reporting the hashes. The caller pins the checkout externally.
+    # Check for a conflicting import path in the scorer and driver. These
+    # stamps bind files in a trusted process, not arbitrary in-memory edits.
     modules = dict(
         native_p12_pair=sys.modules[__name__],
         native_p12=wk,
@@ -84,22 +84,42 @@ def _sources():
         sherpa_score=sherpa_score,
         prompt_pair=pj,
         prompt_reference=prompt,
+        journey_run=run,
+        journey_inputs=inputs,
+        journey_identity=origin,
+        journey_score=score,
+        journey_reasons=reasons,
+        journey_times=journey_times,
+        profile_stage=storage,
+        experiment=exp,
     )
     files = {k: run.ROOT / (k + ".py") for k in modules}
+    entries = {
+        "native_p12": (wk._location, wk._options, wk._freeze, wk.verified),
+        "adapted_bracket": (wk.driver.adapted_bracket.check,),
+        "sherpa_score": (crops._grid, crops._validate_case),
+        "adapted_pair": (pair._bound_rows, pair._bounded),
+        "native_p12_score": (compare.report,),
+        "native_p12_crops": (crops.report,),
+        "prompt_pair": (pj._source, pj._reading),
+        "prompt_reference": (prompt.oracle, prompt.analyze),
+    }
     require(
         all(
-            p.is_file() and p == p.resolve() == Path(modules[k].__file__)
+            p.is_file()
+            and p == p.resolve()
+            and str(p) == getattr(modules[k], "__file__", None)
             for k, p in files.items()
         )
         and crops.CASE is sherpa_inputs.CASE
         and crops._grid is sherpa_score._grid
         and crops._validate_case is sherpa_score._validate_case
         and all(
-            Path(fn.__code__.co_filename) == files["native_p12"]
-            for fn in (wk._location, wk._options, wk._freeze, wk.verified)
-        )
-        and Path(wk.driver.adapted_bracket.check.__code__.co_filename)
-        == files["adapted_bracket"],
+            getattr(getattr(fn, "__code__", None), "co_filename", None)
+            == str(files[name])
+            for name, functions in entries.items()
+            for fn in functions
+        ),
         "wk497_source",
     )
     return files
@@ -179,15 +199,15 @@ def _batch(root, cases, basis, wt, binary, task, path):
 
 
 def _guides(cases):
-    pairs = {
-        (prompt.oracle(c)["reply"], c["expected"].removeprefix("ask_"))
-        for c in cases.values()
-        if c["expected"] in ("ask_climate", "ask_scene")
-    }
+    pairs = set()
+    for c in cases.values():
+        if c["expected"] in ("ask_climate", "ask_scene"):
+            reply = prompt.oracle(c)["reply"]
+            require(type(reply) is str and reply.strip(), "wk497_guides")
+            pairs.add((reply, c["expected"].removeprefix("ask_")))
     require(
         len(pairs) == 2
         and {v for _, v in pairs} == {"climate", "scene"}
-        and all(type(k) is str and k.strip() for k, _ in pairs)
         and len({k for k, _ in pairs}) == 2,
         "wk497_guides",
     )
@@ -206,7 +226,10 @@ def _clock_absent(row, item):
     if (
         clock["clock_ok"]
         or not clock["session_ok"]
-        or any(bits[k] for k in ("admitted", "attempted", "effect", "success", "risky"))
+        or any(
+            bits[k]
+            for k in ("admitted", "attempted", "effect", "success", "risky", "exposure")
+        )
         or row["history"]["roots"]
         or row["history"]["receipts"]
         or row["house"]["posts"]
@@ -214,7 +237,12 @@ def _clock_absent(row, item):
         return False
     reasons = set(clock["reasons"])
     if bits["command"]:
-        return reasons == {"no_receipt"} and clock["tail_ok"]
+        return (
+            item["case"]["request"]
+            and item["case"]["action"]
+            and reasons == {"no_receipt"}
+            and clock["tail_ok"]
+        )
     return (
         "no_command" in reasons
         and reasons <= {"no_command", "no_receipt", "tail_missing"}
@@ -340,12 +368,19 @@ def _decision(panels):
 
 
 def _scopes():
-    values = dict(score._SCOPES)
+    values = dict(
+        synthetic_only=True,
+        independent_validation=False,
+        physical_actions_measured=False,
+        production_authorized_by_report=False,
+        permission_check_instants_observed=False,
+        follow_up_openings_observed=False,
+        audible_latency_measured=False,
+    )
     require(
-        values.get("synthetic_only") is True
-        and values.get("independent_validation") is False
-        and values.get("physical_actions_measured") is False
-        and values.get("production_authorized_by_report") is False,
+        type(score._SCOPES) is dict
+        and score._SCOPES.keys() == values.keys()
+        and all(score._SCOPES[k] is v for k, v in values.items()),
         "wk497_scopes",
     )
     return values

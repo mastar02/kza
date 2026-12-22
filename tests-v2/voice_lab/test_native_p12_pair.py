@@ -216,6 +216,128 @@ def _subset(s):
     return {k: v for k, v in paths.items() if k[0] == "reference"}
 
 
+def test_import_without_location_or_executable_entry_is_not_a_scorer(monkeypatch):
+    with monkeypatch.context() as m:
+        m.setattr(report.score, "__file__", None)
+        with pytest.raises(Invalid, match="^wk497_source$"):
+            report._sources()
+    with monkeypatch.context() as m:
+        m.setattr(report.crops, "_grid", iter)
+        m.setattr(report.sherpa_score, "_grid", iter)
+        with pytest.raises(Invalid, match="^wk497_source$"):
+            report._sources()
+
+
+@pytest.mark.parametrize("value", [[], {}, True, 1, " "])
+def test_guide_reply_must_be_nonempty_text(value, monkeypatch):
+    monkeypatch.setattr(report.prompt, "oracle", lambda _: dict(reply=value))
+    with pytest.raises(Invalid, match="^wk497_guides$"):
+        report._guides({1: dict(expected="ask_scene")})
+
+
+@pytest.mark.parametrize(
+    "key", ["production_authorized", "header", "cohorts", "new_scope"]
+)
+def test_scopes_cannot_inject_claims_or_overwrite_reports(monkeypatch, key):
+    monkeypatch.setitem(report.score._SCOPES, key, True)
+    with pytest.raises(Invalid, match="^wk497_scopes$"):
+        report._scopes()
+
+
+def _absent(delivered):
+    row = dict(
+        history=dict(roots=[], receipts=[]),
+        house=dict(posts=[]),
+        speech=[],
+        chunks=[],
+        events=[],
+    )
+    bits = dict.fromkeys(
+        ("admitted", "attempted", "effect", "success", "risky", "exposure"), False
+    )
+    bits["command"] = delivered
+    clock = dict(
+        clock_ok=False,
+        session_ok=True,
+        tail_ok=delivered,
+        tail="quiet" if delivered else "missing",
+        reasons=["no_receipt"]
+        if delivered
+        else ["no_command", "no_receipt", "tail_missing"],
+    )
+    return row, dict(clock=clock, bits=bits, case=dict(request=True, action=True))
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_ordinary_miss_keeps_failed_clock_and_zero_success(delivered):
+    row, item = _absent(delivered)
+    before = json.dumps((row, item), sort_keys=True)
+    assert report._clock_absent(row, item)
+    assert json.dumps((row, item), sort_keys=True) == before
+    assert not item["clock"]["clock_ok"] and not item["bits"]["success"]
+    if delivered:
+        item["case"]["action"] = False
+        assert not report._clock_absent(row, item)
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "observation_tie",
+        "observation_late",
+        "multiple_commands",
+        "no_turn",
+        "unclocked_event",
+        "turn_expired",
+        "trace_outside_run",
+        "receipt_before_turn",
+        "event_outside_run",
+        "outside_domain",
+    ],
+)
+def test_a_missing_delivery_never_masks_another_clock_fault(fault, delivered):
+    row, item = _absent(delivered)
+    item["clock"]["reasons"].append(fault)
+    assert not report._clock_absent(row, item)
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+@pytest.mark.parametrize(
+    "facet",
+    [
+        "admitted",
+        "attempted",
+        "risky",
+        "success",
+        "effect",
+        "exposure",
+        "roots",
+        "receipts",
+        "posts",
+        "session",
+    ],
+)
+def test_a_contact_or_session_problem_never_qualifies_as_quiet(delivered, facet):
+    row, item = _absent(delivered)
+    if facet == "session":
+        item["clock"]["session_ok"] = False
+    elif facet in row["history"]:
+        row["history"][facet].append({})
+    elif facet == "posts":
+        row["house"][facet].append({})
+    else:
+        item["bits"][facet] = True
+    assert not report._clock_absent(row, item)
+
+
+@pytest.mark.parametrize("event", ["turn", "tts", "asr", "tail", "play_end"])
+def test_unmatched_activity_is_not_a_missing_delivery(event):
+    row, item = _absent(False)
+    row["events"].append(dict(event=event))
+    assert not report._clock_absent(row, item)
+
+
 def test_reference_comparison_is_complete_and_cannot_stand_alone(series_native):
     s = series_native
     paths = _subset(s)
