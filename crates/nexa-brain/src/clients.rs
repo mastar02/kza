@@ -19,8 +19,17 @@ use tower::service_fn;
 
 pub type StreamOf<T> = Pin<Box<dyn Stream<Item = T> + Send + 'static>>;
 
+pub(crate) const REJECTED_WAKE_RPC: Duration = Duration::from_millis(100);
+
 #[tonic::async_trait]
 pub trait AudioClient: Debug + Send + Sync {
+    async fn release_rejected_wake(
+        &self,
+        _request: v1::ReleaseRejectedWakeRequest,
+    ) -> Result<(), Status> {
+        Err(Status::unimplemented("no wake release"))
+    }
+
     async fn wait_for_command_tail(
         &self,
         _request: v1::WaitForCommandTailRequest,
@@ -206,6 +215,16 @@ pub struct UdsAudio(pub AudioServiceClient<Channel>);
 
 #[tonic::async_trait]
 impl AudioClient for UdsAudio {
+    async fn release_rejected_wake(
+        &self,
+        request: v1::ReleaseRejectedWakeRequest,
+    ) -> Result<(), Status> {
+        let mut request = Request::new(request);
+        request.set_timeout(REJECTED_WAKE_RPC);
+        self.0.clone().release_rejected_wake(request).await?;
+        Ok(())
+    }
+
     async fn wait_for_command_tail(
         &self,
         request: v1::WaitForCommandTailRequest,

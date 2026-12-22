@@ -281,7 +281,7 @@ async fn prepare(
     generation: u64,
 ) -> Result<Preparation, BrainError> {
     let mut events = brain.events.subscribe();
-    let prepared = brain.prepare_voice(u, generation).await?;
+    let prepared = brain.prepare_voice(u, generation).await?.continue_value();
     assert_eq!(script.reads.load(Ordering::Relaxed), 1);
     assert_eq!(events.try_recv()?.kind(), LiveEventKind::Wake);
     let turn = events.try_recv()?;
@@ -575,5 +575,66 @@ async fn legacy_primary_rival_is_not_rescued_by_confidence_or_a_second_reader()
         }
     }
     assert!(exposed.is_empty(), "{exposed:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn af509_release_is_fresh_and_scoped_to_the_same_subscription() -> Result<(), BrainError> {
+    for scenario in [
+        "fresh",
+        "expired",
+        "future",
+        "zero",
+        "disconnected",
+        "rehearsal",
+        "secondary",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let script = Arc::new(Script {
+            text: "Apagá la luz",
+            tail: Tail::Quiet,
+            reads: AtomicUsize::new(0),
+            checks: AtomicUsize::new(0),
+        });
+        let mut u = capture(script.text, Context::Clear);
+        match scenario {
+            "fresh" => u.captured_at_unix_ms = NOW - RECOVERY_MAX_AGE_MS + 1,
+            "expired" => u.captured_at_unix_ms = NOW - RECOVERY_MAX_AGE_MS,
+            "future" => u.captured_at_unix_ms = NOW + 1,
+            "zero" => u.captured_at_unix_ms = 0,
+            "secondary" => u.kind = UtteranceKind::MultiRateWake.into(),
+            _ => {}
+        }
+        u.audio_start_bound_unix_ms = u.captured_at_unix_ms.saturating_sub(1280);
+        let brain = fresh_brain_with(&dir, script.clone(), Context::Clear, false, &u, |config| {
+            config.core.audio.voice_evaluation_only = scenario == "rehearsal";
+            if scenario == "secondary" {
+                config.core.audio.parakeet_model.clear();
+                config.core.audio.multi_rate_wake = Some(nexa_config::MultiRateWake {
+                    room_id: ROOM.into(),
+                    verifier_model: "stt/verifier".into(),
+                });
+            }
+        })
+        .await?;
+        let generation = brain.active.followups.generation();
+        if scenario == "disconnected" {
+            brain.active.followups.disconnect();
+        }
+        let result = brain.prepare_voice(&u, generation).await?;
+        assert_eq!(
+            script.reads.load(Ordering::Relaxed),
+            usize::from(scenario != "rehearsal")
+        );
+        assert_eq!(script.checks.load(Ordering::Relaxed), 0);
+        let ControlFlow::Break(rejected) = result else {
+            panic!("unexpected admission for {scenario}");
+        };
+        assert_eq!(
+            matches!(rejected, VoiceDrop::ReleaseWake(_)),
+            scenario == "fresh",
+            "{scenario}"
+        );
+    }
     Ok(())
 }

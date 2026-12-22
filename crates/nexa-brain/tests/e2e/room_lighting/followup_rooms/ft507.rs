@@ -2,6 +2,9 @@
 //! scripted STT isolate Brain. Crossed links are synthetic guard probes.
 use super::*;
 
+#[path = "ft507/af509.rs"]
+mod af509;
+
 const DESK: usize = 2;
 const FIRST: &str = "denied";
 const NEXT: &str = "independent";
