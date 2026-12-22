@@ -5,8 +5,9 @@ Check the original alphabet before NFC to exclude symbols with ASCII
 canonical equivalents. Common decomposed accents, tilde and diaeresis must
 compose into Spanish letters. A comma separates words even without a space.
 A single period, question mark or exclamation mark may end the phrase.
-An optional inverted sign must start a word after a space or comma, or open
-the phrase, and match its closing sign. Quotes and ellipses abstain.
+ASCII spaces next to punctuation are immaterial. One inverted sign may
+open the phrase, or the clause after the vocative and optional courtesy.
+It must match its closing sign. Quotes and ellipses abstain.
 
 The VD54-W literal and measure.words have distinct purposes. Two valid
 nonempty word sequences can match without either proposing a switch.
@@ -35,6 +36,13 @@ def _read(text):
         or surface.count("¿") + surface.count("¡") > 1
         or ("¿" in surface and not surface.endswith("?"))
         or ("¡" in surface and not surface.endswith("!"))
+    ):
+        return None, []
+    opening = max(surface.find("¿"), surface.find("¡"))
+    if opening > 0 and measure.words(surface[:opening]) not in (
+        ["nexa"],
+        ["nexa", "porfa"],
+        ["nexa", "por", "favor"],
     ):
         return None, []
     tokens = measure.words(surface)
