@@ -301,6 +301,16 @@ async fn live_synthetic_voice_design() -> Result {
     acquire(Trial::VoiceDesign).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "FJ620, sealed IN614 synthetic waves and temporary ASR only"]
+async fn live_synthetic_switch() -> Result {
+    // The late-prefix comparison disables quiet context for Prefix::Original.
+    if cfg!(feature = "journey-late-prefix") {
+        return Err("IN614 requires ordinary quiet context".into());
+    }
+    acquire(Trial::Switch).await
+}
+
 #[test]
 #[ignore = "FT69-O: fixed BA1 synthetic command clips and CPU Parakeet only"]
 fn synthetic_primary_verifier() -> Result {

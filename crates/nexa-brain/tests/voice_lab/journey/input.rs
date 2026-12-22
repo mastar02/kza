@@ -1,6 +1,6 @@
-//! The ignored test selects either the three BA1 banks or VD54.
+//! The ignored test selects the BA1 banks, VD54 or IN614.
 //! The schedule cannot change the bank, prefix or receipt schema.
-//! Read the authenticated bytes once. Text and intent remain in the scorer.
+//! Only authenticated waves enter capture. Text and intent remain in the scorer.
 use super::{
     Result,
     array::{Prefix, Waves},
@@ -19,18 +19,21 @@ use std::{
 
 #[path = "input/design.rs"]
 mod design;
+#[path = "input/switch.rs"]
+mod switch;
 
 #[derive(Clone, Copy)]
 pub(super) enum Trial {
     Ba1(Prefix),
     VoiceDesign,
+    Switch,
 }
 
 impl Trial {
     pub(super) fn prefix(self) -> Prefix {
         match self {
             Self::Ba1(prefix) => prefix,
-            Self::VoiceDesign => Prefix::Original,
+            Self::VoiceDesign | Self::Switch => Prefix::Original,
         }
     }
 
@@ -38,13 +41,14 @@ impl Trial {
         match self {
             Self::Ba1(_) => rig,
             Self::VoiceDesign => "nexa-synthetic-journey-vd54-r1",
+            Self::Switch => "nexa-synthetic-journey-in614-r1",
         }
     }
 
     fn file(self, path: &Path, pin: &str) -> Result<Vec<u8>> {
         match self {
             Self::Ba1(_) => bytes(path, pin),
-            Self::VoiceDesign => design::bytes(path, pin),
+            Self::VoiceDesign | Self::Switch => design::bytes(path, pin),
         }
     }
 }
@@ -101,7 +105,7 @@ fn private(path: &Path, trial: Trial) -> Result {
         || path.canonicalize()? != path
         || mode.uid() != uid()
         || mode.mode() & 0o777 != 0o700
-        || (matches!(trial, Trial::VoiceDesign) && mode.mode() & 0o7000 != 0)
+        || (matches!(trial, Trial::VoiceDesign | Trial::Switch) && mode.mode() & 0o7000 != 0)
     {
         return Err("expected a private laboratory directory".into());
     }
@@ -297,6 +301,7 @@ impl Source {
         let (rows, bank) = match trial {
             Trial::Ba1(_) => (schedule(&raw)?, ba1(&root)?),
             Trial::VoiceDesign => (design::schedule(&raw)?, design::bank(&root)?),
+            Trial::Switch => (switch::schedule(&raw)?, switch::bank(&root)?),
         };
         ensure_membership(&rows, &bank)?;
         Ok(Self {
@@ -334,6 +339,7 @@ impl Source {
         let dir = match self.trial {
             Trial::Ba1(_) => self.root.join(split),
             Trial::VoiceDesign => design::directory(&self.root)?,
+            Trial::Switch => switch::directory(&self.root)?,
         };
         let raw = self
             .trial
