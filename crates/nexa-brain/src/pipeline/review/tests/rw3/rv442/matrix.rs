@@ -5,17 +5,20 @@ use super::*;
 #[derive(Clone, Copy)]
 enum Alternative {
     Credit,
+    Wait,
 }
 
 impl Alternative {
     fn label(self) -> &'static str {
         match self {
             Self::Credit => "credit",
+            Self::Wait => "wait",
         }
     }
     async fn run<T>(self, f: impl std::future::Future<Output = T>) -> T {
         match self {
             Self::Credit => credit(f).await,
+            Self::Wait => rv443::run(f).await,
         }
     }
 }
@@ -64,7 +67,7 @@ fn emit(alt: Alternative, key: Value, a: &Run, b: &Run) {
         assert_eq!(n, a.clips.len() as u64);
     }
     let before = totals(a, false);
-    let after = totals(b, true);
+    let after = totals(b, matches!(alt, Alternative::Credit));
     let nx = |v: &Value| v.as_u64().unwrap();
     assert_eq!(
         nx(&before["completed"]) + nx(&cpu["gained"]),
@@ -169,4 +172,16 @@ async fn rv442_focus_credit() -> Result<(), BrainError> {
 #[ignore = "RV442 synthetic capacity grid"]
 async fn rv442_capacity_credit() -> Result<(), BrainError> {
     capacity(Alternative::Credit).await
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "RV443 synthetic pulses and rivals"]
+async fn rv442_focus_wait() -> Result<(), BrainError> {
+    focused(Alternative::Wait).await
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "RV443 synthetic capacity grid"]
+async fn rv442_capacity_wait() -> Result<(), BrainError> {
+    capacity(Alternative::Wait).await
 }
