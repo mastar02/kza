@@ -18,9 +18,11 @@ pub(super) fn tone(shifted: bool) -> [f32; FRAME_SAMPLES] {
     })
 }
 
-// Mirror hw/onnx/wake.rs::wake_score. Equality across the entire block
-// covers the 480-sample overlap whenever the session continues.
-// Recovery clears that history, so it need not match across a reset.
+// Emulate only the clamp, scaling and truncation of fresh samples in
+// OpenWakeWord::wake_score. Block equality includes the 480 samples
+// carried into the next input within a continuous session. This double
+// cannot detect adapter drift or establish equal ONNX features or scores,
+// especially after recovery resets the overlap and detector history.
 fn mel_sample(sample: f32) -> u32 {
     (sample.clamp(-1., 1.) * 32_767.).trunc().to_bits()
 }
@@ -74,7 +76,7 @@ async fn exercise(moving: bool) {
             runs: runs.clone(),
         },
     );
-    let events = &rig.events;
+    let events = Arc::clone(&rig.events);
     let mut sent = 0;
     // (total frames, cumulative frozen frames for the fixed block). The
     // preflight at frame 75 cannot cause a reboot until another match.
@@ -101,11 +103,12 @@ async fn exercise(moving: bool) {
             "frame {through}"
         );
 
-        // Wait for the simulated pin reply and, on confirmation, for
-        // the next owner. Never enqueue audio into a retiring session.
+        // Wait for the simulated pin reply and, on confirmation, the reboot
+        // and next owner. Never enqueue audio into a retiring session.
         let checks = faults.div_ceil(2);
         let reboots = faults / 2;
         while events.checks.load(Ordering::Relaxed) < checks
+            || events.reboots.load(Ordering::Relaxed) < reboots
             || events.starts.load(Ordering::Relaxed) < reboots + 1
         {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -127,6 +130,14 @@ async fn exercise(moving: bool) {
             .contains(&format!("capture_repeated_runs={recoveries};"))
     );
     rig.stop().await;
+    // Both workers have joined. Include any late checks or attempts, even
+    // a rejected attempt that would not increment the reboot count.
+    let reboots = recoveries as usize;
+    assert_eq!(events.checks.load(Ordering::Relaxed), reboots);
+    assert_eq!(events.attempts.lock().unwrap().len(), reboots);
+    assert_eq!(events.reboots.load(Ordering::Relaxed), reboots);
+    assert_eq!(events.starts.load(Ordering::Relaxed), reboots + 1);
+    assert_eq!(events.stops.load(Ordering::Relaxed), reboots + 1);
     // The confirming frame counts for capture health but leaves the old
     // session before inference. A new session resets the model clock.
     let expected: &[usize] = if moving { &[160] } else { &[75, 75, 8] };
