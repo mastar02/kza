@@ -5,6 +5,8 @@ use std::sync::atomic::AtomicBool;
 
 #[path = "watchdog/held_read.rs"]
 mod held_read;
+#[path = "watchdog/twins.rs"]
+mod twins;
 
 #[derive(Default)]
 pub(super) struct Events {
@@ -96,12 +98,14 @@ enum Wave {
     Repeated,
     Quiet,
     Clipping,
+    TwinTone(bool),
 }
 
 impl Wave {
     fn frame(self, i: usize) -> [f32; FRAME_SAMPLES] {
         let mut block = match self {
             Self::Dc(value) | Self::Fragment(value, _) => return [value; FRAME_SAMPLES],
+            Self::TwinTone(shifted) => return twins::tone(shifted),
             Self::Repeated => return std::array::from_fn(|j| (j % 13) as f32 * 0.001 - 0.006),
             Self::Quiet => [0.; FRAME_SAMPLES],
             Self::Clipping => std::array::from_fn(|j| if j % 17 < 9 { 0.999 } else { -1. }),
