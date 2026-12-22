@@ -195,3 +195,49 @@ async fn a_replacement_cannot_generate_an_acknowledgement_or_a_tool_offer() -> R
     assert!(escaped.is_empty(), "model reached for {escaped:?}");
     Ok(())
 }
+
+// FT252. The same disputed room can be repeated with a masculine article.
+// A free-text answer can claim success without ever offering a tool.
+const ROOM_QUESTION: &str = "Nexa, apagá la luz. Digo, ¿el living?";
+
+#[tokio::test]
+async fn room_question_controls_keep_the_existing_repair_and_rejections() -> Result {
+    let feminine = "Nexa, apagá la luz. Perdón, ¿la del living?";
+    for private in [false, true] {
+        assert!(!reached_model(feminine, Shadow(feminine), Answer::Free, private).await?);
+        assert!(!reached_model(ROOM_QUESTION, Secondary, Answer::Free, private).await?);
+    }
+    assert_eq!(
+        trial(
+            "unaddressed",
+            LightOff,
+            "Digo, ¿el living?",
+            OtherText,
+            true
+        )
+        .await?,
+        Silent
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_masculine_room_question_cannot_generate_a_false_acknowledgement() -> Result {
+    let mut escaped = Vec::new();
+    for (label, question) in [
+        ("room", ROOM_QUESTION),
+        ("object", "Nexa, apagá la luz. Perdón, ¿el del living?"),
+        ("switch", "Nexa, apagá el escritorio. Perdón, ¿el living?"),
+    ] {
+        for private in [false, true] {
+            for (heard, input) in [("single", Direct), ("both", Shadow(question))] {
+                eprintln!("FT252 correction={label} readings={heard}");
+                if reached_model(question, input, Answer::Free, private).await? {
+                    escaped.push((label, heard, private));
+                }
+            }
+        }
+    }
+    assert!(escaped.is_empty(), "model reached for {escaped:?}");
+    Ok(())
+}
