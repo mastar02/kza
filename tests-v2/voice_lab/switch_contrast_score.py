@@ -5,7 +5,8 @@ Only hypotheses enter _choices. A missing publication has no lexical
 observation. Turbo is historical, never a second replicated run. Other
 readers expose the two word-error numerators and their shared measured
 reference_words denominator. An irregular witness invalidates all its
-measurements, including abstentions. No alternate witness is substituted.
+measurements, including abstentions and drift, for itself and its pairs.
+The primary and other witness retain their own observations.
 
 Method counts are positions, never a sum of orders. Proposed and risks
 use either pass. Control exposure is the broad WK314 cue in every reader
@@ -155,8 +156,8 @@ def _reader(reference, observations, control, valid):
         measured=valid,
         unverified=not valid,
         reference_words=len(reference.words) if valid else 0,
-        raw_drift=observations[0].raw != observations[-1].raw,
-        word_drift=observations[0].words != observations[-1].words,
+        raw_drift=valid and observations[0].raw != observations[-1].raw,
+        word_drift=valid and observations[0].words != observations[-1].words,
     )
     prefixes = ("",) if len(observations) == 1 else ("forward_", "reverse_")
     for prefix, h in zip(prefixes, observations, strict=True):
@@ -208,7 +209,7 @@ def _method(row, ref, name, decisions, texts, diagnostics):
         proposed=any_yes,
         abstained=valid and not any_yes,
         stable_proposal=stable,
-        raw_drift=any(texts[k][0].raw != texts[k][-1].raw for k in readers),
+        raw_drift=valid and any(texts[k][0].raw != texts[k][-1].raw for k in readers),
         decision_drift=valid and picks[0] != picks[-1],
         control_exposure=valid
         and control
