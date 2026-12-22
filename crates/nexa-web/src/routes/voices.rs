@@ -337,6 +337,7 @@ const PRIVATE_KEYS: &[&str] = &[
     "literal_probe",
     "read_coverage",
     "phase_contrast",
+    "onset_contrast",
     "second",
     "third",
     "command_origin",
@@ -520,6 +521,7 @@ fn signal_windows_never_enters_an_ordinary_capture_query() {
         "literal_probe",
         "read_coverage",
         "phase_contrast",
+        "onset_contrast",
         "second",
         "third",
         "command_origin",
@@ -552,7 +554,13 @@ fn signal_windows_never_enters_an_ordinary_capture_query() {
 
 #[test]
 fn public_capture_metadata_rejects_read_keys_but_leaves_ordinary_values_alone() {
-    for key in ["read_coverage", "second", "third", "phase_contrast"] {
+    for key in [
+        "read_coverage",
+        "second",
+        "third",
+        "phase_contrast",
+        "onset_contrast",
+    ] {
         let mut doc = json!({"rows":[{"label":key, "metadata":[{"diagnostic":"done"}]}]});
         assert_eq!(
             non_private_voice_projection(doc.to_string()).ok(),
@@ -587,6 +595,7 @@ fn only_private_capture_pages_can_project_signal_levels() {
         "literal_probe",
         "read_coverage",
         "phase_contrast",
+        "onset_contrast",
         "second",
         "third",
         "command_origin",

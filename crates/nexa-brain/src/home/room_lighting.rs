@@ -101,6 +101,23 @@ impl Brain {
             .any(|&(_, place)| names_location(phrase, place))
     }
 
+    /// A room can be the whole correction ("¿el living?") or qualify
+    /// a repeated object ("¿la del living?"). Only veto a generated
+    /// answer here. Do not resolve a room or grant an action.
+    pub(crate) fn questions_light_destination(phrase: &str) -> bool {
+        hints::LOCATIONS.iter().any(|&(_, place)| {
+            phrase == place
+                || names_location(phrase, place)
+                || ["el ", "los ", "la ", "las ", "la luz ", "las luces "]
+                    .into_iter()
+                    .any(|noun| {
+                        phrase
+                            .strip_prefix(noun)
+                            .is_some_and(|tail| names_location(tail, place))
+                    })
+        })
+    }
+
     /// Permit a single closing courtesy or immediate-time qualifier on a
     /// primary, room-local imperative. Never remove them in a proposal from
     /// the model, a follow-up, a second room or a partially heard command.

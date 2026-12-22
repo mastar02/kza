@@ -1285,16 +1285,21 @@ impl Archive {
         })
     }
 
-    pub(super) fn phase_page(
+    pub(super) fn contrast_page(
         &self,
         room: usize,
         room_id: &str,
         before: u64,
         now: u64,
+        onset_only: bool,
     ) -> Option<Value> {
         self.measurements(room, room_id, before, now, |row, kind, item| {
             row.add_acoustic(kind, item, true)?;
-            item["phase_contrast"] = json!(signal_trials::phase_contrast(row));
+            if onset_only {
+                item["onset_contrast"] = json!(signal_trials::onset_contrast(row));
+            } else {
+                item["phase_contrast"] = json!(signal_trials::phase_contrast(row));
+            }
             Some(())
         })
     }

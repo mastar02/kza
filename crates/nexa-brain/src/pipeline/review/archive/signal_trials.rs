@@ -17,7 +17,7 @@ use super::{
     signal_dsp::{self, Profile},
     signal_levels::{
         Levels, PairMeasurement,
-        phase::{Accumulator, contrast::Contrast},
+        phase::{Accumulator, contrast::Measurement},
     },
 };
 use nexa_proto::v1::{
@@ -48,7 +48,7 @@ struct View {
     replay: Option<Replay>,
     levels: Option<Levels>,
     voice: Option<Activity>,
-    contrast: Option<Contrast>,
+    contrast: Option<Measurement>,
 }
 
 impl View {
@@ -163,7 +163,7 @@ pub(in crate::pipeline::review) struct TrialPower {
 }
 
 impl TrialPower {
-    fn reduce(self, t: Ticket, view: &View, neutral: Option<(u32, u8, u8)>) -> Option<Contrast> {
+    fn reduce(self, t: Ticket, view: &View, neutral: Option<(u32, u8, u8)>) -> Option<Measurement> {
         if (self.id, self.slot, self.attempt) != (t.id, t.slot, t.attempt) {
             return None;
         }
@@ -178,7 +178,7 @@ impl TrialPower {
         if self.samples != samples || view.levels?.samples != samples {
             return None;
         }
-        Contrast::from_phases(self.frames.finish(first, last)?)
+        Measurement::from_phases(self.frames.finish(first, last)?)
     }
 }
 
@@ -543,7 +543,16 @@ pub(super) fn acoustic_coverage(row: &Segment) -> Option<([Coverage; 4], bool)> 
 pub(super) fn phase_contrast(row: &Segment) -> [Option<[&'static str; 2]>; 4] {
     std::array::from_fn(|slot| {
         let view = row.signals.as_ref()?.views[slot].as_ref()?;
-        Some(view.contrast?.labels())
+        view.contrast?.pair()
+    })
+}
+
+/// The same neutral reference, including when the recording ends during
+/// speech. This projection contains no measure of the trailing region.
+pub(super) fn onset_contrast(row: &Segment) -> [Option<&'static str>; 4] {
+    std::array::from_fn(|slot| {
+        let view = row.signals.as_ref()?.views[slot].as_ref()?;
+        Some(view.contrast?.onset())
     })
 }
 

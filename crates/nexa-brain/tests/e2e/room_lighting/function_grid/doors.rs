@@ -40,6 +40,15 @@ const REQUESTS: [(Goal, &str, &str); 12] = [
     (AskScene, "activá una escena.", "activa una escena"),
 ];
 
+#[derive(Clone, Copy)]
+struct Evidence {
+    wake: f32,
+    logprob: f32,
+    silence: f32,
+    uncontested: bool,
+    ambiguous: bool,
+}
+
 async fn measure(
     label: &str,
     goal: Goal,
@@ -47,6 +56,24 @@ async fn measure(
     first: &str,
     second: Option<&str>,
     wake: f32,
+) -> Result<Outcome> {
+    let evidence = Evidence {
+        wake,
+        logprob: -0.10,
+        silence: 0.01,
+        uncontested: true,
+        ambiguous: false,
+    };
+    measure_with(label, goal, room, first, second, evidence).await
+}
+
+async fn measure_with(
+    label: &str,
+    goal: Goal,
+    room: &str,
+    first: &str,
+    second: Option<&str>,
+    evidence: Evidence,
 ) -> Result<Outcome> {
     let (mut h, ha, state) = house::setup_with(goal, |cfg| {
         cfg.core.audio.multi_rate_wake = Some(nexa_config::MultiRateWake {
@@ -68,10 +95,11 @@ async fn measure(
             utterance_id: ID.into(),
             room_id: room.into(),
             kind: kind.into(),
-            wake_score: wake,
+            wake_score: evidence.wake,
             rms: 0.08,
             capture_epoch: 7,
-            uncontested_wake: true,
+            uncontested_wake: evidence.uncontested,
+            ambiguous_source: evidence.ambiguous,
             parakeet_shadow_text: second.unwrap_or_default().into(),
             parakeet_latency_ms: if second.is_some() { 80 } else { 0 },
             ..Default::default()
@@ -79,8 +107,8 @@ async fn measure(
         32_000,
         vec![v1::TranscribeResponse {
             text: first.into(),
-            avg_logprob: -0.10,
-            no_speech_prob: 0.01,
+            avg_logprob: evidence.logprob,
+            no_speech_prob: evidence.silence,
             compression_ratio: 1.1,
             ..Default::default()
         }],
@@ -368,3 +396,6 @@ async fn observe_desk_and_rgb_boundaries_without_promoting_a_repeat() -> Result 
 
 #[path = "vf106.rs"]
 mod vf106;
+
+#[path = "vf258.rs"]
+mod vf258;
