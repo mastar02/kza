@@ -7,6 +7,7 @@ use super::{BAD_UPSTREAM, Result, Value, json};
 use crate::routes::voices::projection;
 
 mod coverage;
+mod onset;
 mod phase;
 
 fn origin_page(doc: Value) -> Result<Value> {
@@ -212,6 +213,7 @@ fn acoustic_is_disjoint_from_every_text_page_and_omits_room_and_time() {
         Panel::CommandOrigin,
         Panel::ReadCoverage,
         Panel::PhaseContrast,
+        Panel::OnsetContrast,
     ] {
         let mut valid = doc.clone();
         if panel != Panel::AcousticOnly {
@@ -222,6 +224,9 @@ fn acoustic_is_disjoint_from_every_text_page_and_omits_room_and_time() {
         }
         if panel == Panel::PhaseContrast {
             valid["rows"][0]["phase_contrast"] = json!([null, null, null, null]);
+        }
+        if panel == Panel::OnsetContrast {
+            valid["rows"][0]["onset_contrast"] = json!([null, null, null, null]);
         }
         assert!(page_for_panel(valid.clone(), "fixture", 0, 80, panel).is_ok());
         if panel == Panel::ReadCoverage {
@@ -590,15 +595,23 @@ fn no_acoustic_metadata_even_nested_in_an_older_panel_envelope() {
             bad.pointer_mut(path).unwrap()["read_coverage"] =
                 json!({"second":"done","third":"done"});
             assert!(!read(json!({"rows":[bad]})));
-            let mut bad = text_row.clone();
-            bad.pointer_mut(path).unwrap()["phase_contrast"] = Value::Null;
-            assert!(!read(json!({"rows":[bad]})));
+            for key in ["phase_contrast", "onset_contrast"] {
+                let mut bad = text_row.clone();
+                bad.pointer_mut(path).unwrap()[key] = Value::Null;
+                assert!(!read(json!({"rows":[bad]})));
+            }
         }
         // The envelope accepts generic metadata. A single nested key
         // changes the result, even when the page has no rows.
         let mut doc = json!({"rows":[], "info":[{"nested":[{"diagnostic":"done"}]}]});
         assert!(read(doc.clone()));
-        for name in ["read_coverage", "second", "third", "phase_contrast"] {
+        for name in [
+            "read_coverage",
+            "second",
+            "third",
+            "phase_contrast",
+            "onset_contrast",
+        ] {
             doc["info"][0]["nested"][0] = json!({(name):"done"});
             assert_bad_upstream(page_for_panel(doc.clone(), "fixture", 0, 80, panel));
         }
@@ -606,6 +619,7 @@ fn no_acoustic_metadata_even_nested_in_an_older_panel_envelope() {
         for name in [
             "read_coverage",
             "phase_contrast",
+            "onset_contrast",
             "command_origin",
             "acoustic_only",
             "channel_contrast",
