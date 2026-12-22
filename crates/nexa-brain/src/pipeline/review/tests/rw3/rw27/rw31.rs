@@ -576,9 +576,10 @@ mod rv552 {
         }
 
         // check_peer closes its temporary connection before reading Hello.
+        // The caller supplies a running timer or the frozen-clock watchdog.
         async fn peer_checked(&self) -> Result<(), BrainError> {
-            let (mut peer, _) = timeout(LIMIT, self.audio.accept()).await??;
-            assert_eq!(timeout(LIMIT, peer.read(&mut [0u8])).await??, 0);
+            let (mut peer, _) = self.audio.accept().await?;
+            assert_eq!(peer.read(&mut [0u8]).await?, 0);
             Ok(())
         }
 
@@ -727,18 +728,28 @@ mod rv552 {
         }
 
         let (release, held) = std::sync::mpsc::channel();
-        let mut watchdog = tokio::task::spawn_blocking(move || held.recv_timeout(2 * LIMIT));
+        let mut watchdog = tokio::task::spawn_blocking(move || {
+            held.recv_timeout(2 * LIMIT)
+                .map_err(|e| format!("frozen RPC watchdog: {e}"))
+        });
         tokio::time::pause();
         let resume = Resume;
         let result = tokio::select! {
             biased;
-            _ = &mut watchdog => return Err("stalled RPC with frozen clock".into()),
             result = run => result,
+            joined = &mut watchdog => {
+                joined??;
+                unreachable!("watchdog released before RPC completion");
+            }
         };
         drop(resume);
-        release.send(())?;
-        watchdog.await??;
-        result
+        // A timeout or join failure can race the release. Join in either
+        // case, but preserve the RPC's own error if both failed.
+        let _ = release.send(());
+        let joined = watchdog.await;
+        let value = result?;
+        joined??;
+        Ok(value)
     }
 
     #[tokio::test]
@@ -764,10 +775,10 @@ mod rv552 {
             // socket and polls the Hello in one turn, without yielding in between.
             lab.peer_checked().await?;
             if send_hello {
-                timeout(LIMIT, lab.ambient.lookup.notified()).await?;
+                lab.ambient.lookup.notified().await;
             }
             assert!(lab.brain.review.pair_available());
-            lab.refused().await?;
+            unavailable(Peer::connect(channel(&lab.path)).await);
             // Both paths verified the listener. Only the first may negotiate.
             lab.peer_checked().await?;
             assert!(lab.ambient.lookup.notified().now_or_never().is_none());
@@ -811,13 +822,13 @@ mod rv552 {
         std::fs::rename(&parked, &audio)?;
         let mut live = timeout(LIMIT, Peer::connect(channel(&lab.path))).await??;
         let grant = live.grant().await?;
-        lab.peer_checked().await?;
+        timeout(LIMIT, lab.peer_checked()).await??;
         std::fs::rename(&audio, &parked)?;
         lab.refused().await?;
         assert!(!lab.brain.review.pair_available());
         std::fs::rename(&parked, &audio)?;
         lab.refused().await?;
-        lab.peer_checked().await?;
+        timeout(LIMIT, lab.peer_checked()).await??;
         live.renew(&grant).await?;
         drop(live);
         lab.close().await
@@ -953,13 +964,23 @@ mod rv552 {
         let mut live = Box::pin(rpc(service.clone(), true));
         assert!(futures_util::poll!(&mut live).is_pending());
         let (_live, _) = timeout(LIMIT, lab.audio.accept()).await??;
+        let assert_checks_full = || {
+            unavailable(
+                rpc(service.clone(), true)
+                    .now_or_never()
+                    .expect("third listener check not rejected immediately"),
+            );
+            assert!(lab.audio.accept().now_or_never().is_none());
+        };
+        assert_checks_full();
         drop(leaving);
         assert_eq!(timeout(LIMIT, old.read(&mut [0])).await??, 0);
 
         // Refill the vacated check without driving it to completion.
-        let mut replacement = Box::pin(rpc(service, true));
+        let mut replacement = Box::pin(rpc(service.clone(), true));
         assert!(futures_util::poll!(&mut replacement).is_pending());
         let (other, _) = timeout(LIMIT, lab.audio.accept()).await??;
+        assert_checks_full();
         assert!(lab.ambient.lookup.notified().now_or_never().is_none());
         let mut peer = timeout(LIMIT, live).await??;
         let grant = peer.grant().await?;
@@ -993,7 +1014,7 @@ mod rv552 {
                 // Hold the old future even after revocation. Its drop guards have
                 // not run and must still exclude a second physical greeting.
                 lab.rearm().await?;
-                unavailable(timeout(LIMIT, rpc(service.clone(), true)).await?);
+                unavailable(rpc(service.clone(), true).await);
                 assert!(lab.ambient.lookup.notified().now_or_never().is_none());
                 let old = pending
                     .now_or_never()
@@ -1024,7 +1045,7 @@ mod rv552 {
                 tokio::select! {
                     biased;
                     _ = &mut waiting => panic!("greeting unexpectedly finished"),
-                    result = lab.peer_checked() => result?,
+                    result = timeout(LIMIT, lab.peer_checked()) => result??,
                 }
                 assert_eq!(
                     lab.ambient.lookup.notified().now_or_never().is_some(),
@@ -1062,7 +1083,7 @@ mod rv552 {
                 assert!(futures_util::poll!(&mut waiting).is_pending());
                 // Allow for Tokio's millisecond timer wheel rounding up.
                 advance(Duration::from_millis(3)).await;
-                unavailable(waiting.await);
+                unavailable(waiting.now_or_never().expect("RPC pending at +1002 ms"));
                 assert_eq!(start.elapsed(), Duration::from_millis(1_002));
                 Ok(())
             })
