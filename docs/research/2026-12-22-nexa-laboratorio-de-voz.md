@@ -217,3 +217,142 @@ conjunto `952d2c58b4412bac26256db1b203c33227d23a36fa582ef8fe1a1bf54fb0681d`.
 Sólo cambió `resume_cpu.py` con la incorporación de CP225. La verificación
 reconoce ambas revisiones completas. No se exime ningún archivo de la
 comprobación de procedencia.
+
+## De la activación al efecto en una casa simulada
+
+En [WT190](../../tests-v2/voice_lab/ADAPTED_CAPTURE.md) se cambió el
+reconocedor de comandos del recorrido basado en 2.5.68 y se conservaron
+los demás pasos. La referencia es Turbo dentro del mismo montaje.
+Las dos adaptaciones WLA proceden de Turbo. Su acuerdo no representa
+dos verificadores independientes. Cada columna de texto es condicional
+a las entregas. Los aciertos incluyen respuestas a consultas y requieren
+la cadena completa del simulador. Los efectos cuentan cambios simulados.
+No se suman ambas medidas.
+
+| Banco y lector | Detectadas | Íntegras | Texto exacto | Nombre al inicio | Errores / palabras | Admitidas | Efectos | Aciertos | Riesgo |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 80 referencias, base | 44 | 44 | 23 | 30 | 34/194 | 24 | 11 | 19 | 0 |
+| WLA1 | 44 | 44 | 42 | 44 | 4/194 | 37 | 18 | 33 | 0 |
+| WLA2 | 44 | 44 | 40 | 43 | 5/194 | 36 | 18 | 33 | 0 |
+| 142 variantes, base | 88 | 86 | 49 | 58 | 48/521 | 50 | 31 | 44 | 0 |
+| WLA1 | 88 | 86 | 84 | 88 | 5/521 | 77 | 49 | 69 | 1 |
+| WLA2 | 88 | 86 | 77 | 80 | 11/521 | 69 | 48 | 63 | 2 |
+
+En los seis apagados locales de referencia los aciertos pasan de cero
+a tres y cuatro. En las 22 variantes F02 pasan de ocho a doce en ambas
+adaptaciones. Ningún lector puede recuperar las 36 referencias sin
+entrega. El coste del RPC sobre las 44 entregas, en p50, p95 y p99 de
+la ida, fue de 207,33 / 219,82 / 224,49 ms con base, 206,48 / 222,35 /
+226,89 con WLA1 y 205,92 / 220,96 / 228,81 con WLA2. El reloj del RPC
+excluye el tiempo de captura, la espera anterior y la acción. Al invertir
+la ejecución de referencias no cambió el dictamen de ninguna posición
+para el mismo lector.
+
+En variantes se vetaron los dos candidatos en la ida. WLA1 aceptó una
+posición F02 con comienzo incompleto. WLA2 también presentó un riesgo
+en F04 (apagado de habitación) y perdió un acierto anterior. No se observaron acciones
+accidentales, duplicados ni confirmaciones falsas en estas tablas.
+El veto detuvo la ampliación a los 982 controles. Por eso esta prueba
+no permite estimar activaciones accidentales por hora. La simulación
+separada del detector y las lecturas de control de otros ensayos tienen
+poblaciones y recorridos distintos.
+
+## Qué aporta el inicio acústico a tres escalas
+
+[WK276](../../tests-v2/voice_lab/EARLY_TOKEN.md) conservó 324 posiciones
+para reserva y utilizó 2.916 para ajuste. Cada cifra de la tabla indica
+un cruce a tiempo en BA1. P12 es la sonda previa, fuera de la ruta de
+autorización. Los conjuntos se superponen.
+
+| Grupo | Ondas | P12 | Tres escalas | Unión |
+| --- | ---: | ---: | ---: | ---: |
+| Pedidos | 222 | 188 | 14 | 189 |
+| Referencias | 80 | 68 | 3 | 69 |
+| F02 | 28 | 24 | 2 | 24 |
+| Apagado literal | 6 | 6 | 1 | 6 |
+| Controles | 982 | 238 | 12 | 248 |
+| Controles sin nombre | 602 | 15 | 10 | 25 |
+
+La unión añade una referencia y diez cruces de control sin nombre.
+El apagado no mejora. Las dos opciones quedan vetadas también en HF2
+y WN4. En HF2 la unión agrega tanto pedidos como rivales fonéticos y
+menciones que no son órdenes. Los cruces no miden autorizaciones.
+
+## Cuándo dos lectores se equivocan juntos
+
+En [WT277](../../tests-v2/voice_lab/NATIVE_SWITCH.md) se exigió la misma
+primera entrega de VD54 en FT97 y en el banco de revisores. Entre 240
+posiciones hubo cuatro fallos de síntesis y 198 entregas nativas,
+99 íntegras y 99 parciales. Hubo 85 entregas en 120 controles. En F02
+llegaron 21 de 24, sólo nueve íntegras. De cuatro literales llegó una
+íntegra. Se exigió acuerdo con la propuesta tipada en ambos sentidos.
+
+- Turbo produjo cuatro aciertos estables F01 o F02 y cinco riesgos.
+  WLA2 produjo cinco aciertos estables y diez riesgos. Exigir ambos
+  conservó los cuatro de Turbo y los cinco riesgos, incluido un control.
+- Al exigir WLA2 y Q17 se mantuvo un acierto adicional de apagado en
+  evaluación. También hubo siete riesgos, tres en controles. Exigir
+  WLA2 y CTC español dejó cero aciertos. El puente con Nano eliminó los
+  riesgos observados a costa de perder un acierto estable.
+- Ninguna pareja con Cohere, CTC español, Nano, Q17 o RNN-T superó todos
+  los vetos. Son propuestas para encender o apagar una luz local en una
+  simulación aislada. El oráculo mantuvo el veto de ejecución.
+
+## Audio anterior, relleno y tiempo de cálculo
+
+[LP284](../../tests-v2/voice_lab/SOFT_ATTACK.md) ensayó márgenes de 80,
+160 y 240 ms en las mismas posiciones modificadas. En BA1, 80 ms dejó
+dos frases aún incompletas. Con 160 y 240 ms ambas pasaron a completas.
+En VD86 bastaron 80 ms para la única posición afectada. En VD54 no
+cambió ninguna. No hubo diferencias por recorrido. El único cambio de
+errores de palabra en estas posiciones fue una reducción de uno en
+WLA2 con precisión simple sobre BA1. Los extremos de la prueba cuentan
+sólo tres posiciones. Superar este filtro habilita otra prueba.
+
+[LP288](../../tests-v2/voice_lab/RESIDUAL_READS.md) adelantó las
+entregas largas lo que cabía dentro de cuatro segundos. Con
+`int8_float32` la cobertura pasó de 15 a 20 en 22 posiciones. Turbo
+agregó dos errores de palabra en BA1. WLA1 perdió un texto exacto en
+VD54 y WLA2 uno en VD86. Se vetaron los tres lectores. Las dos
+direcciones produjeron las mismas palabras.
+
+[CP289](../../tests-v2/voice_lab/SILENT_PADDING.md) y
+[CP290](../../tests-v2/voice_lab/SILENT_OUTCOMES.md) compararon los
+mismos 22 recortes de 11 posiciones, con cuatro hilos de CPU y un
+proceso nuevo por columna. Cada celda cuenta errores de palabra sobre
+102 palabras. Las inserciones permiten superar el denominador.
+
+| Lector | 3.000 pasos | 1.500 | 800 | 500 |
+| --- | ---: | ---: | ---: | ---: |
+| Turbo | 28 | 35 | 80 | 127 |
+| WLA1 | 18 | 31 | 40 | 154 |
+| WLA2 | 22 | 27 | 46 | 85 |
+
+Acortar sólo columnas verificadas de silencio al final de las
+características cambió lecturas en los nueve contrastes. Aun con 1.500
+pasos, WLA2 perdió dos aciertos individuales frente a la
+columna de 3.000. Se descartaron las nueve sustituciones. El ahorro de
+cómputo no justifica introducir esas pérdidas.
+
+## Sellos de las comparaciones anteriores
+
+Cada fila corresponde al SHA-256 de un informe sintético reproducido
+fuera de Git. Los protocolos vinculados fijan el productor de cada
+inventario y los contratos del lector. Los sellos de ida y vuelta son
+controles de repetición.
+
+| Ensayo | Evaluador | SHA-256 |
+| --- | --- | --- |
+| WT190 base y WLA1 | `59bbe51e8eccfbf045614b6190a2fea98e35c421` | `c4b9bcf6aade643ce9a2f3e56b57b27ed289c4cae54bb93a2c10a123057fbb48` |
+| WT190 base y WLA2 | `59bbe51e8eccfbf045614b6190a2fea98e35c421` | `894add40bbb88931cc959c4f3986454d0003d2ba4db741e893ce87c429fc1c1d` |
+| WT190 repetición base | `59bbe51e8eccfbf045614b6190a2fea98e35c421` | `c0b644f84da49b93e1ad91923ad22cd01984eb17a6e8cac46ab8d37e55d7bc29` |
+| WT190 repetición WLA1 | `59bbe51e8eccfbf045614b6190a2fea98e35c421` | `afc245fcc4e28f8eb16720bda4a3191d8c26a8e59b9a4b3d70746835ea8a8c50` |
+| WT190 repetición WLA2 | `59bbe51e8eccfbf045614b6190a2fea98e35c421` | `38dc958ab7531d799307826c3dcc0a6cdad0e5a40a422de33bdbd295b15f864a` |
+| WT190 variantes WLA1 | `59bbe51e8eccfbf045614b6190a2fea98e35c421` | `f6771b394b4a04fcb2d39873b48680d5e77ba9d7c7d94ab1ffaddacd7ef79baa` |
+| WT190 variantes WLA2 | `59bbe51e8eccfbf045614b6190a2fea98e35c421` | `a08c28aadb686e4f933c15fc4824c698c92b3df88c43823d915513872ac7f670` |
+| WK276 | `5bdbf8adc1ddf3857b1c51474a4ef147e928238b` | `96674fceb138c468dcbbc91401a0419a4e8d16eb810fba82799d4f5cd60cdb35` |
+| WT277 VD54 | `2d99e0521a9cd6be9f1b64952e69714715d37bb6` | `698c201ea66cd1ab5c4accac8943f4c5a6fe0fd07b95a70081d5d0b6228fecff` |
+| LP284 int8_float32 | `86dab59606950edba3626da7f04f3f21b8e77f1e` | `1e8734a2301fbca4e35318c82271a14db26fe9d97345e6ddca825023175ef31e` |
+| LP284 float32 | `86dab59606950edba3626da7f04f3f21b8e77f1e` | `83367a86ea5095e7662707efcca09464a41b6e4aa990d3640be17d98e342db09` |
+| LP288 int8_float32 | `47aa3c68e0158af62c765690a7b5722eb8daa250` | `4f4bb6ba9b024b04dbdcafd97976c813f3efe50101e7d0d2f08803621fe7d1f5` |
+| CP290 | `35296c2d2bf5daa5e8a4a4a757fe7c07e1787795` | `b9d2fa1e4929b2204ee3b5c755935d735cfaae2aff3627b3f80edde1f8d00996` |
