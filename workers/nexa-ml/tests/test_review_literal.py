@@ -1,6 +1,7 @@
 """Synthetic checks for WN10-J setup and the independent review deadline."""
 
 import asyncio
+import logging
 import threading
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -40,9 +41,20 @@ async def lane(fakes, ort, observe=lambda *_: None):
         await handle.wait_closed()
 
 
+def _check_log(caplog, reason):
+    expected = []
+    if reason is not None:
+        message = f"Private review auxiliary model preparation failed reason={reason} reader=literal"
+        expected.append(("nexa_ml.review", logging.WARNING, message))
+    assert caplog.record_tuples == expected
+    assert not any(r.exc_info or r.stack_info for r in caplog.records)
+    assert "synthetic-sensitive" not in caplog.text
+
+
 async def test_corrupt_resource_has_bounded_retries_and_closed_diagnostic(
     ort, fakes, monkeypatch, clock, caplog
 ):
+    caplog.set_level(logging.DEBUG, logger="nexa_ml")
     calls = []
     load = literal_probe._open
 
@@ -61,8 +73,7 @@ async def test_corrupt_resource_has_bounded_retries_and_closed_diagnostic(
             assert q.rates == replay.RATES and v.text == "review hola mundo"
             assert (q.literal is not None) == (gap == 1) == probe.ready
             assert len(calls) == 1 + int(gap == 1)
-    assert caplog.text.count("auxiliary model preparation failed reason=unavailable") == 1
-    assert "synthetic-sensitive" not in caplog.text
+        _check_log(caplog, "unavailable")
 
 
 def test_only_explicit_preparation_can_create_an_engine(ort):
@@ -144,6 +155,7 @@ async def test_weights_then_review_then_verified_rates_single_worker(n, ort, fak
 
 @pytest.mark.parametrize("phase", ["late", "corrupt", "exception", "rejected_rate"])
 async def test_setup_or_rate_failure_preserves_required_reads(phase, ort, fakes, monkeypatch, clock, caplog):
+    caplog.set_level(logging.DEBUG, logger="nexa_ml")
     original = literal_probe._open
 
     def load(root, stop):
@@ -173,11 +185,13 @@ async def test_setup_or_rate_failure_preserves_required_reads(phase, ort, fakes,
             assert probe.ready
             await replay.transcribe(worker, fixture.signal(), q)
             assert q.literal and len(ort.loads) == 1 and len(ort.calls) == 1
-    assert "synthetic-sensitive" not in caplog.text
+        reason = "late" if phase == "late" else "unavailable"
+        _check_log(caplog, None if phase == "rejected_rate" else reason)
 
 
 @pytest.mark.parametrize("phase", ["cancel", "revoke", "close"])
-async def test_cancelled_setup_only_holds_model_and_closed_lane(phase, ort, fakes, monkeypatch):
+async def test_cancelled_setup_only_holds_model_and_closed_lane(phase, ort, fakes, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING)
     entered = asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
@@ -215,3 +229,4 @@ async def test_cancelled_setup_only_holds_model_and_closed_lane(phase, ort, fake
     assert checks == [True] and not fakes.review.models[0].calls and not ort.calls
     assert not worker._permit.locked()
     assert q.result is q.rates is q.literal is None
+    assert not caplog.records

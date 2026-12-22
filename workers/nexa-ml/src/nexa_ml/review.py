@@ -288,7 +288,10 @@ class ReviewWhisper:
             if not probe.ready:
                 budget.retry_at = time.monotonic() + _ASSET_RETRY_S
             reason = "late" if time.monotonic() >= deadline else "unavailable"
-            logger.warning("Private review auxiliary model preparation failed reason=%s", reason)
+            reader = "literal" if budget is self._literal_load else "spanish"
+            logger.warning(
+                "Private review auxiliary model preparation failed reason=%s reader=%s", reason, reader
+            )
         return False
 
     def _check_active(self, work: _Operation, replay: ReplayRequest | None) -> None:

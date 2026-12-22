@@ -12,6 +12,7 @@ import test_review_spanish as bundle
 import test_review_spanish_lane as replay
 
 from nexa_ml import review_spanish as spanish
+from nexa_ml.trial_voice import Activity
 
 clock = replay.clock
 lane = replay.lane
@@ -67,7 +68,7 @@ def _check_output(cold, reason=None):
     assert cold.output.readouterr() == ("", "")
     expected = []
     if reason is not None:
-        message = f"Private review auxiliary model preparation failed reason={reason}"
+        message = f"Private review auxiliary model preparation failed reason={reason} reader=spanish"
         expected.append(("nexa_ml.review", logging.WARNING, message))
     assert cold.log.record_tuples == expected
     assert not any(r.exc_info or r.stack_info for r in cold.log.records)
@@ -79,7 +80,8 @@ async def _read(cold, request, *, paired=False, reason=None):
     ref, before = weakref.ref(audio), audio.tobytes()
     result = await replay.native.transcribe(cold.worker, audio, request)
     # The optional reader must not contribute text to the ordinary transcription.
-    assert result.text == "review hola mundo" or (request.revoked.is_set() and not result.text)
+    assert result.text == "review hola mundo"
+    assert request.voice is None
     assert audio.tobytes() == before
     del audio
     # A completed Future can wake the loop before the thread drops its work item.
@@ -218,12 +220,18 @@ async def test_revocation_in_constructor_stops_loading_and_clears_results(cold, 
 async def _denied(cold):
     events, loaded = list(cold.events.order), list(cold.ort.loaded)
     request = replay.grant()
+    request.voice = Activity(4, 1, 1, 1)  # A previous observation must be cleared even on denial.
     request.revoked.set()
+    audio = replay.signal()
+    ref = weakref.ref(audio)
     with pytest.raises(replay.SlotUnavailableError):
-        await replay.native.transcribe(cold.worker, replay.signal(), request)
+        await replay.native.transcribe(cold.worker, audio, request)
+    del audio
+    gc.collect()
+    assert ref() is None
     assert request.status == "cancelled" and not cold.comparisons and not cold.views
     assert cold.events.order == events and cold.ort.loaded == loaded
-    assert request.result is request.rates is request.literal is request.spanish_pair is None
+    assert request.result is request.rates is request.literal is request.spanish_pair is request.voice is None
     assert not cold.worker._permit.locked()
     _check_output(cold)
 
