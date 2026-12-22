@@ -106,9 +106,11 @@ def _open(root: Path, stop: _Stop) -> Network:
         if ort.__version__ != "1.32.0":
             raise ValueError
         ort.disable_telemetry_events()
+        # Open the slowest session last. If its native constructor returns
+        # late, only the complete validated network can serve a future grant.
         sessions = {
-            name: _session(ort, name, _verified(parent, f"{name}.int8.onnx", pin, stop), stop)
-            for name, pin in _MODELS.items()
+            name: _session(ort, name, _verified(parent, f"{name}.int8.onnx", _MODELS[name], stop), stop)
+            for name in ("decoder", "joiner", "encoder")
         }
     return Network(words=words, **sessions)
 
