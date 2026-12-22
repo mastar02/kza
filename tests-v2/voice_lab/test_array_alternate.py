@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -280,27 +281,40 @@ def test_cut_before_threshold_and_tied_peaks_never_choose_a_peer():
 
 @pytest.fixture
 def bound(tmp_path, monkeypatch):
-    root = tmp_path.resolve()
-    root.chmod(0o700)
+    root = tmp_path.resolve() / "bank"
+    root.mkdir(mode=0o700)
+    checkout = tmp_path.resolve() / "checkout"
+    monkeypatch.setattr(lab.exp, "ROOT", checkout)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     grid = _grid()
     rows, raw = _data(grid, monkeypatch)
     cases = _cases()
-    binary = root / "native"
+    binary = checkout / "target/release/deps/array_lab-0123456789abcdef"
+    binary.parent.mkdir(parents=True)
     binary.write_bytes(b"synthetic")
+    binary.chmod(0o755)
     header = dict(schema="test", **lab.FLAGS)
     monkeypatch.setattr(lab, "_scope", lambda _: (header, cases))
     monkeypatch.setattr(lab, "plan", lambda _: grid)
     calls = []
 
-    def acquire(base, out, plan, path):
-        assert root == base and binary == path and grid == plan
+    def invoke(argv, env):
+        assert argv == [
+            str(binary),
+            "--ignored",
+            "--exact",
+            lab.NATIVE,
+            "--test-threads=1",
+        ]
+        assert env["CUDA_VISIBLE_DEVICES"] == ""
+        assert env["NEXA_ARRAY_BANK"] == str(root / "tune")
+        assert lab.store.locked(Path(env["NEXA_ARRAY_PLAN"])) == encode(grid)
         calls.append(1)
-        for name, body in zip(
-            lab.ARTIFACTS, (encode(grid), raw, b"".join(map(encode, rows))), strict=True
-        ):
-            lab.store.publish(out / name, body)
+        lab.store.publish(Path(env["NEXA_ARRAY_TRACES"]), raw)
+        lab.store.publish(Path(env["NEXA_ARRAY_RESULTS"]), b"".join(map(encode, rows)))
+        return 0
 
-    monkeypatch.setattr(lab, "_acquire", acquire)
+    monkeypatch.setattr(lab.exp, "invoke", invoke)
     return root, binary, sha(binary.read_bytes()), calls
 
 
@@ -308,7 +322,9 @@ def test_replay_without_native_or_decoder(bound, monkeypatch):
     root, path, key, calls = bound
     pin = lab.run(root, path, key)
     guard = root / lab.OUTPUT / "summary.json"
+    # Same synthetic source header and output bytes as before AR227.
     assert sha(guard.read_bytes()) == pin
+    assert pin == "aaba1c85c65e07712380833a283d600572ade1f38106002b2f8a8376f5fa0dff"
     with pytest.raises(Invalid):
         lab.run(root, path, key)
     path.unlink()
@@ -360,3 +376,279 @@ def test_do_not_run_substituted_executable_or_disclose_errors(
     monkeypatch.setattr(lab, "verified", bad)
     assert lab.main([str(root), "--verify", key]) == 1
     assert capsys.readouterr() == ("", "ar226_invalid\n")
+
+
+def test_private_root_before_any_inventory_or_read(bound, monkeypatch):
+    root, path, key, _ = bound
+    pin = lab.run(root, path, key)
+    root.chmod(0o755)
+
+    def forbidden(*_):
+        pytest.fail("unvalidated root reached the receipt")
+
+    monkeypatch.setattr(lab.bank, "_snapshot", forbidden)
+    monkeypatch.setattr(lab.store, "locked", forbidden)
+    with pytest.raises(Invalid, match="^ac7_private$"):
+        lab.verified(root, pin)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [None, [], "runner", {}, {"runner": 1}, {"runner": None}, {"runner": "G" * 64}],
+)
+def test_malformed_header_stops_before_reconstruction(bound, monkeypatch, header):
+    root, path, key, _ = bound
+    lab.run(root, path, key)
+    bad = encode(header)
+    (root / lab.OUTPUT / "summary.json").write_bytes(bad)
+    monkeypatch.setattr(lab, "_scope", lambda _: pytest.fail("scope reached"))
+    with pytest.raises(Invalid, match="^ar226_header$"):
+        lab.verified(root, sha(bad))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "parent_link",
+        "link",
+        "fifo",
+        "folder",
+        "wrong_path",
+        "outside",
+        "relative",
+        "group_write",
+        "setuid",
+        "no_exec",
+        "cuda",
+    ],
+)
+def test_runner_precedes_stamping_hashing_and_launch(bound, monkeypatch, bad):
+    root, path, key, calls = bound
+    if bad == "parent_link":
+        moved = path.parent.rename(path.parent.with_name("elsewhere"))
+        path.parent.symlink_to(moved, target_is_directory=True)
+    elif bad == "link":
+        path.symlink_to(path.rename(path.with_name("real")))
+    elif bad in ("fifo", "folder"):
+        path.unlink()
+        if bad == "fifo":
+            os.mkfifo(path, 0o700)
+        else:
+            path.mkdir()
+    elif bad == "wrong_path":
+        path = path.rename(path.with_name("array_lab-invalid"))
+    elif bad == "outside":
+        path = path.rename(root / path.name)
+    elif bad == "relative":
+        path = path.relative_to(lab.exp.ROOT)
+    elif bad == "cuda":
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    else:
+        path.chmod({"group_write": 0o775, "setuid": 0o4755, "no_exec": 0o600}[bad])
+
+    def forbidden(*_):
+        pytest.fail("invalid runner reached stamp or digest")
+
+    # Also block the old helpers so a regression cannot open the FIFO.
+    monkeypatch.setattr(lab.exp, "stamps", forbidden)
+    monkeypatch.setattr(lab.exp, "digest", forbidden)
+    monkeypatch.setattr(lab, "_stamp", forbidden)
+    monkeypatch.setattr(lab, "_digest", forbidden)
+    with pytest.raises(Invalid, match="^ar226_runner$"):
+        lab.run(root, path, key)
+    assert not calls and not (root / lab.OUTPUT).exists()
+
+
+@pytest.mark.parametrize("step", ["scope", "plan"])
+def test_replacement_before_launch_never_runs(bound, monkeypatch, step):
+    root, path, key, calls = bound
+    module, method = (lab, "_scope") if step == "scope" else (lab.store, "publish")
+    original = getattr(module, method)
+
+    def swap(*args):
+        result = original(*args)
+        path.unlink()
+        path.write_bytes(b"changed")
+        path.chmod(0o755)
+        return result
+
+    monkeypatch.setattr(module, method, swap)
+    with pytest.raises(Invalid, match="^ar226_drift$"):
+        lab.run(root, path, key)
+    assert not calls and not (root / lab.OUTPUT).exists()
+
+
+def test_cargo_build_and_deps_can_share_the_same_regular_executable(bound):
+    _, path, _, _ = bound
+    alt = (
+        lab.exp.ROOT
+        / "target/release/build/nexa-audiod/1234567890abcdef/out"
+        / path.name
+    )
+    alt.parent.mkdir(parents=True)
+    alt.hardlink_to(path)
+    assert lab._runner(alt) == lab._runner(path)
+
+
+def test_fifo_swap_at_open_is_nonblocking_and_never_hashed(bound, monkeypatch):
+    root, path, key, calls = bound
+    original = os.open
+
+    def replaced(file, flags):
+        assert file == path and flags & os.O_NOFOLLOW and flags & os.O_NONBLOCK
+        path.unlink()
+        os.mkfifo(path, 0o700)
+        return original(file, flags)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", replaced)
+        m.setattr(lab.hashlib, "file_digest", lambda *_: pytest.fail("read FIFO"))
+        with pytest.raises(Invalid, match="^ar226_drift$"):
+            lab.run(root, path, key)
+    assert not calls and not (root / lab.OUTPUT).exists()
+
+
+def test_runner_rechecked_after_native_before_publishing(bound, monkeypatch):
+    root, path, key, calls = bound
+    invoke = lab.exp.invoke
+
+    def changed(argv, env):
+        result = invoke(argv, env)
+        path.write_bytes(b"modified!")
+        return result
+
+    monkeypatch.setattr(lab.exp, "invoke", changed)
+    with pytest.raises(Invalid, match="^ar226_drift$"):
+        lab.run(root, path, key)
+    assert calls == [1] and not (root / lab.OUTPUT).exists()
+
+
+@pytest.mark.parametrize(
+    "start,n,covered,witness",
+    [
+        (21 * F, 12 * F, [False, True, False, True], 0),
+        (21 * F, 12 * F - 640, [False] * 4, 0),
+        (16 * F, 112000, [True] * 4, 0),
+        (103 * F, 640, [False] * 4, None),
+    ],
+)
+def test_event_uses_simultaneous_cuts_and_only_complete_witness_frames(
+    start, n, covered, witness
+):
+    s = _row(0, 1)
+    x = np.arange(s["samples"], dtype="<f4") / np.float32(2**21)
+    mixes = [x + np.float32(r / 8) for r in range(4)]
+    for mix in mixes:
+        mix.flags.writeable = False
+    keys = [sha(m[start : start + n].tobytes()) for m in mixes]
+    raw = dict(
+        room="living",
+        start=start,
+        samples=n,
+        clipped=True,
+        solo=False,
+        ambiguous=False,
+        recovered=False,
+        sha256=keys[1],
+        peers=keys,
+    )
+    scores = [[0.0] * 104 for _ in range(4)]
+    scores[0][start // F] = lab.engine.binder.THRESHOLD
+    scores[1][start // F] = 1.0  # Winner excluded from witness selection.
+    scores[2][start // F - 1] = scores[3][(start + n) // F] = 1.0
+    pcm = {}
+    event = lab._event(s, "clear", raw, mixes, scores, pcm)
+    assert event["winner"] == 1 and event["clipped"]
+    assert event["covered"] == covered and event["witness"] == witness
+    assert list(pcm) == keys
+    for crop, mix in zip(pcm.values(), mixes, strict=True):
+        assert crop.tobytes() == mix[start : start + n].tobytes()
+
+
+def test_counts_keep_misses_and_controls_and_compare_only_first_winners():
+    cases = _cases()
+    first = dict(
+        ambiguous=False,
+        recovered=False,
+        winner=2,
+        clipped=True,
+        witness=0,
+        covered=[True, True, False, True],
+    )
+    second = dict(first, winner=0, clipped=False, witness=None)
+    slots = []
+
+    def pair(number, profile, forward, reverse):
+        for order, events in (("forward", forward), ("reverse", reverse)):
+            slots.append(
+                dict(
+                    id=f"tune-0-{number:03}-0",
+                    profile=profile,
+                    order=order,
+                    events=events,
+                    detected=[bool(events), False, bool(events), False],
+                )
+            )
+
+    pair(1, "gain", [first, second], [second])
+    pair(2, "clear", [], [])
+    pair(17, "tie", [second], [])
+    pair(56, "impact", [dict(first, recovered=True)], [dict(first, ambiguous=True)])
+    result = lab._counts(cases, slots)
+    a, b = (result["by_order"][order] for order in lab.ORDERS)
+    assert a["request"]["all"] == dict(
+        cases=2,
+        detected=1,
+        multiple_detected=1,
+        published=1,
+        duplicate=1,
+        publications=2,
+        ambiguous=0,
+        clipped=1,
+        full=0,
+        witness=1,
+        recovered=0,
+        winner_source=0,
+        clear_source=0,
+        clear_rival=1,
+        clear_tie=0,
+    )
+    assert a["literal_off"]["all"] == a["request"]["gain"]
+    assert a["literal_off"]["all"]["cases"] == 1
+    assert (
+        b["literal_off"]["all"]["full"] == b["literal_off"]["all"]["clear_source"] == 1
+    )
+    assert a["without_name"]["all"]["clear_tie"] == 1
+    assert a["control"]["all"]["winner_source"] == 0
+    assert a["negated"]["all"]["recovered"] == b["negated"]["all"]["ambiguous"] == 1
+    for groups in (a, b):
+        assert groups["control"]["all"]["clear_rival"] == 0
+    assert result["changed"]["request"]["all"] == dict(
+        cases=2, detection=0, published=0, events=1, first_room=1
+    )
+    assert result["changed"]["control"]["all"] == dict(
+        cases=2, detection=1, published=1, events=2, first_room=0
+    )
+    with pytest.raises(Invalid, match="^ar226_direction$"):
+        lab._counts(cases, slots[::-1])
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        dict(start=False),
+        dict(samples=640.0),
+        dict(samples=0),
+        dict(start=104 * F, samples=640),
+        dict(peers=["1" * 64] * 3),
+        dict(clipped=1),
+        dict(sha256="f" * 64),
+    ],
+)
+def test_event_rejects_invalid_interval_or_alias_before_any_cut(data, update):
+    grid, rows, _ = data
+    raw = dict(rows[0]["observed"]["publications"][0], **update)
+    pcm = {}
+    with pytest.raises(Invalid, match="^ar226_publication$"):
+        lab._event(grid["samples"][0], "clear", raw, (), (), pcm)
+    assert not pcm

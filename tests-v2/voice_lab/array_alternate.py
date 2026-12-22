@@ -6,9 +6,11 @@ A later reader reconstructs the ordered PCM map from the same evidence.
 """
 
 from collections import Counter
+import hashlib
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 
 import array_lab as lab
@@ -356,20 +358,53 @@ def _counts(cases, slots):
     return dict(by_order=by_order, changed=differences)
 
 
-def _acquire(root, out, grid, binary):
-    config, trace, observed = [out / f for f in ARTIFACTS]
-    store.publish(config, encode(grid))
+def _stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _runner(binary):
     require(
-        binary.is_absolute()
-        and binary.resolve(strict=True) == binary
+        isinstance(binary, Path)
+        and binary.is_absolute()
+        and binary.is_relative_to(exp.ROOT)
         and re.fullmatch(
             r"target/release/(?:deps|build/nexa-audiod/[0-9a-f]{16}/out)/array_lab-[a-f0-9]{16}",
             binary.relative_to(exp.ROOT).as_posix(),
         )
-        and os.access(binary, os.X_OK)
         and os.environ.get("CUDA_VISIBLE_DEVICES") == "",
         "ar226_runner",
     )
+    try:
+        require(binary.resolve(strict=True) == binary, "ar226_runner")
+        info = binary.lstat()
+    except (OSError, RuntimeError):
+        raise exp.Invalid("ar226_runner") from None
+    require(
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.getuid()
+        and not info.st_mode & 0o6022
+        and os.access(binary, os.X_OK),
+        "ar226_runner",
+    )
+    return _stamp(info)
+
+
+def _digest(binary, stamp):
+    # A FIFO or symlink substituted after the path check must not block us
+    # or redirect the read. Bind the open descriptor before reading bytes.
+    with os.fdopen(
+        os.open(binary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+    ) as f:
+        info = os.fstat(f.fileno())
+        require(stat.S_ISREG(info.st_mode) and _stamp(info) == stamp, "ar226_drift")
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    require(_runner(binary) == stamp, "ar226_drift")
+    return digest
+
+
+def _acquire(root, out, grid, binary, stamp):
+    config, trace, observed = [out / f for f in ARTIFACTS]
+    store.publish(config, encode(grid))
     env = {k: os.environ[k] for k in ("HOME", "PATH") if k in os.environ}
     env["RUST_BACKTRACE"] = "0"
     env.update(
@@ -383,6 +418,7 @@ def _acquire(root, out, grid, binary):
         NEXA_ARRAY_RESULTS=str(observed),
         ORT_DYLIB_PATH=str(root / "assets/lib/libonnxruntime.so"),
     )
+    require(_runner(binary) == stamp, "ar226_drift")
     require(
         exp.invoke(
             [str(binary), "--ignored", "--exact", NATIVE, "--test-threads=1"], env
@@ -414,12 +450,19 @@ def _inspect(root, out, header, cases, binary):
 
 def verified(root, pin):
     bank._pin(pin)
+    store.private(root, folder=True)
     out = root / OUTPUT
     before = bank._snapshot(out)
     require(set(before[1]) == set(ARTIFACTS) | {"summary.json"}, "ar226_files")
     ref = store.locked(out / "summary.json", pin)
-    reader = store.record(ref, "ar226_header")["runner"]
-    bank._pin(reader)
+    header = store.record(ref, "ar226_header")
+    require(
+        type(header) is dict
+        and type(header.get("runner")) is str
+        and engine.SHA.fullmatch(header["runner"]),
+        "ar226_header",
+    )
+    reader = header["runner"]
     state, cases = _scope(root)
     raw, slots, pcm = _inspect(root, out, state, cases, reader)
     require(
@@ -431,20 +474,20 @@ def verified(root, pin):
 
 def run(root, binary, pin):
     bank._pin(pin)
-    stamp = exp.stamps(dict(native=binary))
-    require(exp.digest(binary) == pin, "ar226_native_pin")
+    stamp = _runner(binary)
+    require(_digest(binary, stamp) == pin, "ar226_native_pin")
     state, cases = _scope(root)
     out = root / OUTPUT
     with store.pending(root, out) as temp:
-        _acquire(root, temp, plan(cases), binary)
+        _acquire(root, temp, plan(cases), binary, stamp)
         before = bank._snapshot(temp)
         require(set(before[1]) == set(ARTIFACTS), "ar226_inventory")
         raw, _, _ = _inspect(root, temp, state, cases, pin)
         require(
             bank._snapshot(temp) == before
             and _scope(root) == (state, cases)
-            and exp.stamps(dict(native=binary)) == stamp
-            and exp.digest(binary) == pin,
+            and _runner(binary) == stamp
+            and _digest(binary, stamp) == pin,
             "ar226_drift",
         )
         store.publish(temp / "summary.json", raw)
