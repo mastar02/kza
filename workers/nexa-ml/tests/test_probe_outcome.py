@@ -1,8 +1,10 @@
 """RV385. Auxiliary outcomes on a synthetic, serial review lane without RPCs."""
 
 import asyncio
+import logging
 import threading
 from dataclasses import fields
+from unittest.mock import Mock
 
 import pytest
 import test_review_spanish_lane as lab
@@ -14,6 +16,48 @@ from nexa_ml.server import _write_replay
 
 lane = lab.lane
 clock = lab.clock
+_WARNING = "Private review auxiliary model preparation failed reason=%s reader=%s"
+_LOADS = {"load_literal": "literal", "prepare": "spanish"}
+_STANDARD = vars(logging.LogRecord("", 0, "", 0, "", (), None)).keys() | {"message", "asctime"}
+
+
+@pytest.fixture
+def probe_logs(caplog):
+    caplog.set_level(logging.DEBUG, logger="nexa_ml")
+    return caplog
+
+
+def check_warning(logs, phase, reason):
+    records = [r for r in logs.records if r.name == "nexa_ml" or r.name.startswith("nexa_ml.")]
+    if phase not in _LOADS:
+        assert not records
+        return
+    assert len(records) == 1
+    record = records[0]
+    assert record.name == review.__name__ and record.levelno == logging.WARNING
+    assert type(record.msg) is str and record.msg == _WARNING
+    assert type(record.args) is tuple and record.args == (reason, _LOADS[phase])
+    assert all(type(value) is str for value in record.args)
+    assert vars(record).keys() <= _STANDARD
+    assert record.exc_info is record.exc_text is record.stack_info is None
+
+
+def test_warning_check_requires_emission_and_closed_arguments(probe_logs):
+    with pytest.raises(AssertionError):
+        check_warning(probe_logs, "prepare", "late")
+    review.logger.warning(_WARNING, "late", "spanish")
+    check_warning(probe_logs, "prepare", "late")
+    (record,) = [r for r in probe_logs.records if r.name == review.__name__]
+    record.hidden = "synthetic-private"
+    with pytest.raises(AssertionError):
+        check_warning(probe_logs, "prepare", "late")
+    del record.hidden
+    message = record.getMessage()
+    record.msg = "%(public)s"
+    record.args = {"public": message, "other": "synthetic-private"}
+    assert record.getMessage() == message
+    with pytest.raises(AssertionError):
+        check_warning(probe_logs, "prepare", "late")
 
 
 def stages(q):
@@ -66,7 +110,7 @@ async def test_identical_success_status_and_duration_hide_two_distinct_absences(
         ("compare", "finished", "unavailable"),
     ],
 )
-async def test_failure_is_local_and_never_retried_in_place(lane, clock, phase, literal, spanish, caplog):
+async def test_failure_is_local_and_never_retried_in_place(lane, clock, phase, literal, spanish, probe_logs):
     worker, events = lane
     events.hooks[phase] = lab.failure
     q = lab.grant()
@@ -77,16 +121,17 @@ async def test_failure_is_local_and_never_retried_in_place(lane, clock, phase, l
         await lab.native.transcribe(worker, lab.signal(), q)
         assert events.order.count(phase) == 1  # Same 60 s backoff.
         assert stages(q) == (literal, spanish)
-    assert "synthetic-private" not in caplog.text
+    check_warning(probe_logs, phase, "unavailable")
 
 
 @pytest.mark.parametrize("phase", ["load_literal", "prepare", "literal", "compare"])
-async def test_late_setup_or_read_does_not_count_as_completion(lane, clock, phase):
+async def test_late_setup_or_read_does_not_count_as_completion(lane, clock, phase, probe_logs):
     worker, events = lane
     events.hooks[phase] = lambda: setattr(clock, "now", clock.now + 1.75)
     q = lab.grant()
     await lab.native.transcribe(worker, lab.signal(), q)
     assert q.status == "ok" and events.order.count(phase) == 1
+    check_warning(probe_logs, phase, "late")
     if phase in ("load_literal", "literal"):
         assert stages(q) == ("late", "finished" if phase == "load_literal" else "skipped")
         assert q.literal is None
@@ -175,7 +220,9 @@ async def test_neither_pending_nor_revoked_stages_can_be_consumed(lane, clock, a
 @pytest.mark.parametrize(
     "phase,warm", [("literal", False), ("literal", True), ("prepare", False), ("compare", True)]
 )
-async def test_async_timeout_is_late_and_busy_lane_never_queues_a_sibling(lane, clock, phase, warm, caplog):
+async def test_async_timeout_is_late_and_busy_lane_never_queues_a_sibling(
+    lane, clock, phase, warm, probe_logs
+):
     worker, events = lane
     events.reader.ready = warm
     loop = asyncio.get_running_loop()
@@ -191,14 +238,14 @@ async def test_async_timeout_is_late_and_busy_lane_never_queues_a_sibling(lane, 
     try:
         await asyncio.wait_for(entered.wait(), GATE_TIMEOUT_S)
         # Expire the real asyncio timeout independently of our fake monotonic clock.
-        clock.handles[-1].reschedule(loop.time())
+        frozen = clock.now
+        timer = clock.handles[-1]
+        timer.reschedule(loop.time())
         await asyncio.wait_for(task, GATE_TIMEOUT_S / 2)
         assert q.status == "ok" and worker._permit.locked() and events.order[-1] == phase
         assert stages(q) == (("late", "unavailable") if phase == "literal" else ("finished", "late"))
-        if phase == "prepare":
-            assert caplog.messages == [
-                "Private review auxiliary model preparation failed reason=late reader=spanish"
-            ]
+        assert timer.expired() and clock.now == frozen
+        check_warning(probe_logs, phase, "late")
         assert q.spanish_pair is None
     finally:
         release.set()
@@ -208,7 +255,7 @@ async def test_async_timeout_is_late_and_busy_lane_never_queues_a_sibling(lane, 
 
 
 @pytest.mark.parametrize("phase", ["prepare", "compare"])
-async def test_native_timeout_error_before_the_budget_is_unavailable(lane, clock, phase, caplog):
+async def test_native_timeout_error_before_the_budget_is_unavailable(lane, clock, phase, probe_logs):
     worker, events = lane
 
     def fail():
@@ -219,29 +266,30 @@ async def test_native_timeout_error_before_the_budget_is_unavailable(lane, clock
     await lab.native.transcribe(worker, lab.signal(), q)
     assert stages(q) == ("finished", "unavailable")
     assert events.order.count(phase) == 1
-    if phase == "prepare":
-        assert caplog.messages == [
-            "Private review auxiliary model preparation failed reason=unavailable reader=spanish"
-        ]
+    check_warning(probe_logs, phase, "unavailable")
 
 
 @pytest.mark.parametrize("phase", ["load_literal", "prepare"])
-async def test_failed_auxiliary_warning_cannot_discard_ordinary_read(lane, clock, monkeypatch, phase):
+@pytest.mark.parametrize("reason", ["unavailable", "late"])
+async def test_failed_auxiliary_warning_cannot_discard_ordinary_read(lane, clock, monkeypatch, phase, reason):
     worker, events = lane
-
-    def fail(*_):
-        raise OSError
-
-    events.hooks[phase] = fail
-    monkeypatch.setattr(review.logger, "warning", fail)
+    if reason == "late":
+        events.hooks[phase] = lambda: setattr(clock, "now", clock.now + 1.75)
+    else:
+        events.hooks[phase] = lab.failure
+    # Model a sink that propagates an exception to the logging caller.
+    sink = Mock(side_effect=OSError("synthetic-private"))
+    monkeypatch.setattr(review.logger, "warning", sink)
     q = lab.grant()
-    await lab.native.transcribe(worker, lab.signal(), q)
+    result = await lab.native.transcribe(worker, lab.signal(), q)
+    sink.assert_called_once_with(_WARNING, reason, _LOADS[phase])
+    assert events.order.count(phase) == 1 and result.text == "review hola mundo"
     assert q.status == "ok" and q.result == lab.native.BASE and q.rates == lab.native.RATES
     if phase == "prepare":
-        assert stages(q) == ("finished", "unavailable")
+        assert stages(q) == ("finished", reason)
         assert q.literal == lab.LITERAL and q.spanish_pair is None
     else:
-        assert stages(q) == ("unavailable", "finished")
+        assert stages(q) == (reason, "finished")
         assert q.literal is None and q.spanish_pair == lab.PAIR
 
 
