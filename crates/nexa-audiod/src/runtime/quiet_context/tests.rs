@@ -2,6 +2,7 @@ use super::*;
 
 mod edge;
 mod late_window;
+mod soft;
 mod tickets;
 
 const FRAME: usize = FRAME_SAMPLES;
