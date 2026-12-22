@@ -29,6 +29,26 @@ async fn an_address_to_another_assistant_does_not_send_even_one_part() -> Result
             (timer, timer),
             (lamps, lamps),
             (LOCAL, quoted),
+            (quoted, LOCAL),
+            ("Nexa, me podés «decir qué temperatura hace»", ""),
+            ("Nexa, ¿qué hora es?", "Nexa, me podés «decir qué hora es»"),
+            (
+                "Nexa, leeme la lista de compras",
+                "Nexa, me podés «leer la lista de compras»",
+            ),
+            ("Nexa, leeme la lista de compras, casa, por favor", ""),
+            (
+                "Nexa, leeme la lista de compras",
+                "Nexa, podés por «leeme la lista de compras»",
+            ),
+            (
+                "Nexa, leeme la lista de compras",
+                "Nexa, querés «leer la lista de compras»",
+            ),
+            (
+                "Nexa, leeme la lista de compras",
+                "Nexa, me podés, casa, leer la lista de compras",
+            ),
         ]
         .into_iter()
         .enumerate()
