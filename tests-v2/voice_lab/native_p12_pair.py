@@ -194,6 +194,40 @@ def _guides(cases):
     return dict(pairs)
 
 
+def _clock_absent(row, item):
+    """A missing command has no latency. Keep its original FJ2 failure.
+
+    This does not repair clock_ok or award credit. Suppress only the
+    comparison-wide clock veto for an otherwise quiet missing delivery, or
+    the lack of a reference receipt after a rejected request. Ties, late
+    observations and all other clock or session failures still veto.
+    """
+    clock, bits = item["clock"], item["bits"]
+    if (
+        clock["clock_ok"]
+        or not clock["session_ok"]
+        or any(bits[k] for k in ("admitted", "attempted", "effect", "success", "risky"))
+        or row["history"]["roots"]
+        or row["history"]["receipts"]
+        or row["house"]["posts"]
+    ):
+        return False
+    reasons = set(clock["reasons"])
+    if bits["command"]:
+        return reasons == {"no_receipt"} and clock["tail_ok"]
+    return (
+        "no_command" in reasons
+        and reasons <= {"no_command", "no_receipt", "tail_missing"}
+        and clock["tail"] in ("not_required", "missing")
+        and not row["speech"]
+        and not row["chunks"]
+        and not any(
+            e["event"] in ("turn", "tts", "asr", "tail", "play_end")
+            for e in row["events"]
+        )
+    )
+
+
 def _traversal(cases, cohort, order, batches):
     rows, items, acquisitions = [], [], []
     for page, analysis, record in batches:
@@ -209,7 +243,14 @@ def _traversal(cases, cohort, order, batches):
     )
     guides = _guides(cases)
     readings = {}
-    audit = dict(uncertified=0, withheld=0, added_risk=0, clock_invalid=0)
+    audit = dict(
+        uncertified=0,
+        withheld=0,
+        added_risk=0,
+        clock_invalid=0,
+        no_delivery=0,
+        no_reference_receipt=0,
+    )
     for i, (key, row, item) in enumerate(zip(keys, rows, items, strict=True)):
         reading = pj._reading(cases[key], row, item, guides)
         bracket = wk.driver.adapted_bracket.check(row)
@@ -221,7 +262,13 @@ def _traversal(cases, cohort, order, batches):
         audit["added_risk"] += int(
             not item["bits"]["risky"] and checked["bits"]["risky"]
         )
-        audit["clock_invalid"] += int(not checked["clock"]["clock_ok"])
+        if _clock_absent(row, checked):
+            key_missing = (
+                "no_reference_receipt" if checked["bits"]["command"] else "no_delivery"
+            )
+            audit[key_missing] += 1
+        else:
+            audit["clock_invalid"] += int(not checked["clock"]["clock_ok"])
         items[i] = checked
     counts, bits = score.summarize(cases, items)
     require(encode(reasons._bits(readings)) == encode(bits), "wk497_bits")
