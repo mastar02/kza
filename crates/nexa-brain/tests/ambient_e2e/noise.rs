@@ -2,6 +2,7 @@
 use super::*;
 use nexa_brain::control::Control;
 use nexa_household::Clock;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use v1::brain_control_service_server::BrainControlService;
 
@@ -24,11 +25,9 @@ impl Clock for Probe {
 }
 
 impl Probe {
-    fn unexpected<T>(&self) -> RpcResult<T> {
+    fn unexpected(&self) -> Status {
         self.unexpected.fetch_add(1, Relaxed);
-        Err(Status::failed_precondition(
-            "unexpected ambient side effect",
-        ))
+        Status::failed_precondition("unexpected ambient side effect")
     }
 }
 
@@ -42,25 +41,25 @@ impl MemoryClient for Probe {
     }
 
     async fn query(&self, _: v1::QueryMemoryRequest) -> RpcResult<v1::QueryMemoryResponse> {
-        self.unexpected()
+        Err(self.unexpected())
     }
 
     async fn observe_voice(
         &self,
         _: v1::RecordVoiceObservationRequest,
     ) -> RpcResult<v1::VoiceObservationReceipt> {
-        self.unexpected()
+        Err(self.unexpected())
     }
 
     async fn identify_voice(
         &self,
         _: v1::IdentifyVoiceRequest,
     ) -> RpcResult<v1::IdentifyVoiceResponse> {
-        self.unexpected()
+        Err(self.unexpected())
     }
 
     async fn store_fact(&self, _: v1::StoreFactRequest) -> RpcResult<v1::MemoryFact> {
-        self.unexpected()
+        Err(self.unexpected())
     }
 }
 
@@ -86,17 +85,47 @@ async fn status(control: &Control) -> Result<v1::CommandReviewStatus> {
         .into_inner())
 }
 
-fn files(root: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut result = Vec::new();
+async fn counters(
+    control: &Control,
+    window: &v1::CommandReviewStatus,
+    segments: u32,
+    unverified: u32,
+) -> Result {
+    let current = status(control).await?;
+    assert!(current.revision == window.revision);
+    assert_eq!(current.enabled, window.enabled);
+    assert_eq!(current.private_mode, window.private_mode);
+    assert!(!current.persistence_failed);
+    // Ambient speech contributes to saved_segments. The separate clip
+    // vault (retained) and the command rows must both remain empty.
+    assert_eq!(current.saved_segments, segments);
+    assert_eq!(current.saved_requests, 0);
+    assert_eq!(current.retained, 0);
+    assert_eq!(current.archive_skipped, unverified);
+    assert_eq!(current.archive_unverified, unverified);
+    Ok(())
+}
+
+fn files(root: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut result = BTreeMap::new();
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            result.extend(files(&entry.path())?);
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_dir() {
+            result.extend(files(&path)?);
         } else {
-            result.push(entry.path());
+            assert!(kind.is_file());
+            // Track the SQLite shared-memory index by name only. Its
+            // mmap contents can change without a persistent write.
+            let bytes = if path.ends_with("data/household/household.db-shm") {
+                Vec::new()
+            } else {
+                std::fs::read(&path)?
+            };
+            result.insert(path, bytes);
         }
     }
-    result.sort();
     Ok(result)
 }
 
@@ -161,7 +190,8 @@ impl Fixture {
         assert_eq!(fields["room_id"], "living");
         assert_eq!(fields["utterance_id"], id);
         assert_eq!(fields["status"], status, "{case}");
-        assert!(fields.contains_key("queue_ms") && fields.contains_key("latency_ms"));
+        assert!(fields["queue_ms"].is_u64(), "{case}");
+        assert!(fields["latency_ms"].is_u64(), "{case}");
         assert_eq!(
             fields.get("noise_reason"),
             reason.map(Value::from).as_ref(),
@@ -181,6 +211,34 @@ impl Fixture {
             self.calls.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+        assert_eq!(self.probe.unexpected.load(Relaxed), 0);
+        Ok(())
+    }
+
+    async fn filtered_noise(
+        &mut self,
+        control: &Control,
+        window: &v1::CommandReviewStatus,
+        root: &Path,
+    ) -> Result {
+        let initial = files(root)?;
+        for reason in [
+            "invalid_capture",
+            "invalid_scores",
+            "empty",
+            "no_speech",
+            "low_logprob",
+            "compression",
+        ] {
+            self.check(
+                reason,
+                "filtered_noise",
+                window.private_mode.then_some(reason),
+            )
+            .await?;
+            counters(control, window, 0, 0).await?;
+            assert!(files(root)? == initial, "files changed for {reason}");
+        }
         Ok(())
     }
 }
@@ -216,6 +274,7 @@ async fn exercise(evaluation: bool) -> Result {
     let control = Control(brain.clone());
     let prior = status(&control).await?;
     assert!(!prior.private_mode && !prior.enabled);
+    assert_eq!(prior.voice_evaluation_only, Some(evaluation));
     let worker = tokio::spawn(brain.clone().run_voice());
     let mut f = Fixture {
         reply,
@@ -225,7 +284,8 @@ async fn exercise(evaluation: bool) -> Result {
         calls,
     };
     if !evaluation {
-        f.check("no_speech", "filtered_noise", None).await?;
+        // Evaluation without a consent window never enqueues the capture.
+        f.filtered_noise(&control, &prior, dir.path()).await?;
     }
     let active = control
         .set_command_review(Request::new(v1::SetCommandReviewRequest {
@@ -238,45 +298,18 @@ async fn exercise(evaluation: bool) -> Result {
         .await?
         .into_inner();
     assert!(active.private_mode && active.enabled && !active.persistence_failed);
-    let initial = files(dir.path())?;
-    for reason in [
-        "invalid_capture",
-        "invalid_scores",
-        "empty",
-        "no_speech",
-        "low_logprob",
-        "compression",
-    ] {
-        f.check(reason, "filtered_noise", Some(reason)).await?;
-    }
-    let rejected = status(&control).await?;
-    assert_eq!(rejected.revision, active.revision);
-    assert_eq!(
-        (
-            rejected.saved_segments,
-            rejected.saved_requests,
-            rejected.retained,
-            rejected.archive_skipped
-        ),
-        (0, 0, 0, 0)
-    );
-    assert!(files(dir.path())? == initial);
+    f.filtered_noise(&control, &active, dir.path()).await?;
     f.check("unverified", "review_skipped", None).await?;
+    counters(&control, &active, 0, 1).await?;
     // Four stable, high-voice clips cross the media-streak threshold without HA.
-    for _ in 0..3 {
+    for saved in 1..=3 {
         f.check("static", "observed", None).await?;
+        counters(&control, &active, saved, 1).await?;
     }
     f.check("static", "filtered_media_tv", None).await?;
+    counters(&control, &active, 3, 1).await?;
     f.check("pause", "paused", None).await?;
-    let saved = status(&control).await?;
-    assert_eq!(
-        (
-            saved.saved_segments,
-            saved.saved_requests,
-            saved.archive_skipped
-        ),
-        (3, 0, 1)
-    );
+    counters(&control, &active, 3, 1).await?;
     let health = control
         .get_health(Request::new(v1::Empty {}))
         .await?
