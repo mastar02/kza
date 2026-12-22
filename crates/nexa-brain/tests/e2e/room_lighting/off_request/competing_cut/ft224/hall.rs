@@ -100,41 +100,28 @@ async fn clear_named_hall_and_mirrored_desk_winners_switch_only_their_own_lamp()
         let (room, group, member) = PAIRS[target];
         let (mut h, ha, lights) = both_lit().await?;
         let mut events = room_events(&mut h).await?;
-        competing_turn(&mut h, &mut events, gain, room, false, VOSEO).await?;
-        reply_in(&mut h, room, reply).await?;
-        let actions = receipts(&mut h).await?;
-        assert_eq!(actions.len(), 1);
-        let receipt = &actions[0];
-        assert_eq!(receipt.entity_id, group);
-        assert_eq!(receipt.operation, "turn_off");
-        assert_eq!(receipt.status, "confirmed");
-        assert_eq!(receipt.effects.len(), 1);
-        let effect = &receipt.effects[0];
-        assert_eq!(effect.entity_id, member);
-        assert_eq!(effect.operation, "turn_off");
-        assert_eq!(effect.status, "confirmed");
-        stop_without_more_audio(h, events, 1).await?;
+        let id = competing_turn(&mut h, &mut events, gain, room, false, VOSEO).await?;
+        reply_in(&mut h, &mut events, &id, room, reply).await?;
+        finish(h, events, &ha, 1, &[("turn_off", group, member)]).await?;
         assert!(!lights[target].load(Ordering::SeqCst));
         assert!(lights[1 - target].load(Ordering::SeqCst));
-        assert_eq!(sent(&ha).await, ["light/turn_off"]);
-        let calls = ha.received_requests().await.ok_or("missing mock history")?;
-        let post = calls
-            .iter()
-            .find(|r| r.method.as_str() == "POST")
-            .ok_or("no light POST")?;
-        assert_eq!(post.body_json::<Value>()?, json!({"entity_id": member}));
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn unnamed_tie_stays_silent_even_when_either_lamp_could_be_switched() -> Result {
-    let (mut h, ha, lights) = both_lit().await?;
-    let mut events = room_events(&mut h).await?;
-    competing_turn(&mut h, &mut events, 1., "hall", true, UNNAMED).await?;
-    assert!(receipts(&mut h).await?.is_empty());
-    stop_without_more_audio(h, events, 0).await?;
-    assert!(lights.iter().all(|l| l.load(Ordering::SeqCst)));
-    assert!(sent(&ha).await.is_empty());
+async fn unnamed_clear_and_tied_winners_stay_silent_even_with_both_lamps_permitted() -> Result {
+    for (gain, winner, ambiguous) in [
+        (2., "hall", false),
+        (0.25, "escritorio", false),
+        (1., "hall", true),
+        (91. / 128., "escritorio", true),
+    ] {
+        let (mut h, ha, lights) = both_lit().await?;
+        let mut events = room_events(&mut h).await?;
+        competing_turn(&mut h, &mut events, gain, winner, ambiguous, UNNAMED).await?;
+        finish(h, events, &ha, 0, &[]).await?;
+        assert!(lights.iter().all(|l| l.load(Ordering::SeqCst)));
+    }
     Ok(())
 }

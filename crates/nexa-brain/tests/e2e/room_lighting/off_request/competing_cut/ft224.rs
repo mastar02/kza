@@ -9,6 +9,37 @@ use nexa_audiod::arbiter::ArbitrationOutcome;
 use std::time::Instant;
 
 const UNNAMED: &str = "Apagá la luz";
+const ASK_ROOM: &str = "Repetí mi nombre y el pedido con la habitación.";
+const SEED: (&str, &str, &str) = ("turn_on", LIGHT, LAMP);
+const DESK_OFF: (&str, &str, &str) = ("turn_off", LIGHT, LAMP);
+
+async fn decision(events: &mut Events, id: &str, room: &str, redact: bool) -> Result<Value> {
+    let wake = event(events, Event::Wake, id).await?;
+    assert_eq!(wake.room_id, room);
+    assert_eq!(
+        serde_json::from_str::<Value>(&wake.payload_json)?,
+        json!({"event":"acoustic_wake"})
+    );
+    let msg = event(events, Event::Turn, id).await?;
+    assert_eq!(msg.room_id, room);
+    let row: Value = serde_json::from_str(&msg.payload_json)?;
+    assert_eq!(row["kind"], Kind::Command.as_str_name());
+    assert_eq!(row["path"], "PATH_TYPE_FAST_DOMOTICS");
+    // ConversationsRead can see ordinary admitted commands. Rejected wakes
+    // and requests for a room must hide both forms of the utterance.
+    if redact {
+        // Check the closed payload after deserialization, including the actual
+        // gate. A new field with a second copy of the text must fail too.
+        assert_eq!(row.as_object().ok_or("missing decision")?.len(), 10);
+        for key in ["transcript", "normalized", "multi_rate_gate"] {
+            assert!(row.get(key).is_some_and(Value::is_null));
+        }
+        assert!(row["avg_logprob"].is_number() && row["compression_ratio"].is_number());
+        let gate = (row["admitted"] == false).then_some("missing_initial_name");
+        assert_eq!(row.get("wake_gate"), Some(&json!(gate)));
+    }
+    Ok(row)
+}
 
 async fn competing_turn(
     h: &mut Harness,
@@ -17,7 +48,7 @@ async fn competing_turn(
     winner: &str,
     ambiguous: bool,
     text: &str,
-) -> Result<Value> {
+) -> Result<String> {
     // Same floor and trigger. Both claims are active before either
     // endpoint closes. Only the sustained speech level differs.
     let level = |room: &str, i| {
@@ -43,15 +74,14 @@ async fn competing_turn(
     let id = clip.utterance_id.clone();
     let request = wait(&clip);
     submit(h, clip, tail, text).await?;
-    let event = event(events, Event::Turn, &id).await?;
-    assert_eq!(event.room_id, winner);
-    let row: Value = serde_json::from_str(&event.payload_json)?;
-    assert_eq!(row["kind"], Kind::Command.as_str_name());
-    assert_eq!(row["path"], "PATH_TYPE_FAST_DOMOTICS");
+    let row = decision(events, &id, winner, text == UNNAMED || ambiguous).await?;
     assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
     let tails = h.tail.requests.lock().await;
     if text == VOSEO {
         assert_eq!(row["admitted"], true);
+        if ambiguous {
+            assert_eq!(row["reason"], "ask_explicit_room");
+        }
         assert_eq!(*tails, [request]);
     } else {
         assert_eq!(text, UNNAMED);
@@ -59,14 +89,31 @@ async fn competing_turn(
         assert_eq!(row["reason"], "unverified_wake");
         assert!(tails.is_empty());
     }
-    Ok(row)
+    Ok(id)
 }
 
-async fn reply_in(h: &mut Harness, room: &str, expected: &str) -> Result {
+async fn reply_in(
+    h: &mut Harness,
+    events: &mut Events,
+    id: &str,
+    room: &str,
+    expected: &str,
+) -> Result {
     assert_eq!(receive(&mut h.spoken).await?, expected);
     let frames = h.playback().await?;
     let zone = format!("zone_{room}");
     assert!(!frames.is_empty() && frames.iter().all(|f| f.zone_id == zone));
+    // Only the fixed room clarification can be relayed as a live notice.
+    for status in ["started", "completed"] {
+        let tts = event(events, Event::Tts, id).await?;
+        assert_eq!(tts.room_id, room);
+        let payload = if expected == ASK_ROOM {
+            json!({"status":status, "text":ASK_ROOM})
+        } else {
+            json!({"status":status})
+        };
+        assert_eq!(serde_json::from_str::<Value>(&tts.payload_json)?, payload);
+    }
     Ok(())
 }
 
@@ -81,7 +128,46 @@ async fn receipts(h: &mut Harness) -> Result<Vec<v1::HomeActionReceipt>> {
         .receipts)
 }
 
-async fn stop_without_more_audio(mut h: Harness, events: Events, expected_tails: usize) -> Result {
+async fn finish(
+    mut h: Harness,
+    events: Events,
+    ha: &MockServer,
+    expected_tails: usize,
+    // In service-call order, including the panel seed when present.
+    expected: &[(&str, &str, &str)],
+) -> Result {
+    let actions = receipts(&mut h).await?;
+    assert_eq!(actions.len(), expected.len());
+    for &(operation, group, member) in expected {
+        let receipt = actions
+            .iter()
+            .find(|r| r.operation == operation)
+            .ok_or("missing light receipt")?;
+        if operation == "turn_on" {
+            assert_eq!(receipt.request_id, "seed");
+        } else {
+            assert!(receipt.request_id.starts_with("voice-"));
+        }
+        assert_eq!(receipt.entity_id, group);
+        assert_eq!(receipt.status, "confirmed");
+        assert_eq!(receipt.effects.len(), 1);
+        let effect = &receipt.effects[0];
+        assert_eq!(effect.entity_id, member);
+        assert_eq!(effect.operation, operation);
+        assert_eq!(effect.status, "confirmed");
+    }
+    // The HA double also records both model proxies.
+    assert_eq!(
+        h.config.core.llm.fast_router_url,
+        format!("{}/fast/v1", ha.uri())
+    );
+    assert_eq!(
+        h.config.core.llm.cloud_gateway_url,
+        format!("{}/cloud/v1", ha.uri())
+    );
+    let identity = h.identity_queries.clone();
+    let mut queries = std::mem::replace(&mut h.queries, mpsc::unbounded_channel().1);
+    let mut modes = std::mem::replace(&mut h.modes, mpsc::unbounded_channel().1);
     // TailScript appends every request. Check again after shutdown in case
     // a second request arrived after the initial decision.
     let requests = h.tail.requests.clone();
@@ -91,6 +177,39 @@ async fn stop_without_more_audio(mut h: Harness, events: Events, expected_tails:
     h.stop().await?;
     assert_eq!(requests.lock().await.len(), expected_tails);
     assert!(spoken.try_recv().is_err() && played.try_recv().is_err());
+    assert!(queries.try_recv().is_err() && modes.try_recv().is_err());
+    assert_eq!(identity.load(Ordering::SeqCst), 0);
+
+    let calls = ha.received_requests().await.ok_or("missing mock history")?;
+    assert!(
+        calls
+            .iter()
+            .any(|r| r.method.as_str() == "GET" && r.url.path() == "/api/states")
+    );
+    let mut writes = expected.iter();
+    for call in &calls {
+        let path = call.url.path();
+        assert!(call.url.query().is_none());
+        match call.method.as_str() {
+            "GET" => {
+                assert!(call.body.is_empty());
+                assert!(
+                    matches!(path, "/api/config" | "/api/states" | "/api/websocket")
+                        || path
+                            .strip_prefix("/api/states/")
+                            .is_some_and(|id| expected.iter().any(|&(_, _, member)| member == id)),
+                    "unexpected GET {path}"
+                );
+            }
+            "POST" => {
+                let &(op, _, member) = writes.next().ok_or("unexpected service or model POST")?;
+                assert_eq!(path, format!("/api/services/light/{op}"));
+                assert_eq!(call.body_json::<Value>()?, json!({"entity_id":member}));
+            }
+            _ => panic!("unexpected mock method"),
+        }
+    }
+    assert!(writes.next().is_none());
     Ok(())
 }
 
@@ -108,18 +227,20 @@ async fn desk_only_fixture_distinguishes_wake_rejection_from_an_unavailable_hall
         (2., "hall", false, VOSEO),
     ] {
         let (mut h, ha, mut events) = lit_desk().await?;
-        let row = competing_turn(&mut h, &mut events, hall_gain, winner, ambiguous, text).await?;
+        let id = competing_turn(&mut h, &mut events, hall_gain, winner, ambiguous, text).await?;
         if text == VOSEO {
             if ambiguous {
-                assert_eq!(row["reason"], "ask_explicit_room");
+                reply_in(&mut h, &mut events, &id, winner, ASK_ROOM).await?;
+            } else if winner == "escritorio" {
                 reply_in(
                     &mut h,
+                    &mut events,
+                    &id,
                     winner,
-                    "Repetí mi nombre y el pedido con la habitación.",
+                    "Luz apagada en el escritorio.",
                 )
                 .await?;
-            } else if winner == "escritorio" {
-                confirmed_off(h, ha, events, row).await?;
+                finish(h, events, &ha, 1, &[SEED, DESK_OFF]).await?;
                 continue;
             } else {
                 // The request was admitted. No permitted hall light exists
@@ -136,15 +257,10 @@ async fn desk_only_fixture_distinguishes_wake_rejection_from_an_unavailable_hall
                 for target in ["light.hall", "light.grupo_hall"] {
                     assert!(!h.config.ha_controls.allows(target, "turn_off"));
                 }
-                reply_in(&mut h, winner, "No pude enviar la orden.").await?;
+                reply_in(&mut h, &mut events, &id, winner, "No pude enviar la orden.").await?;
             }
         }
-        let actions = receipts(&mut h).await?;
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].request_id, "seed");
-        assert_eq!(actions[0].entity_id, LIGHT);
-        stop_without_more_audio(h, events, usize::from(text == VOSEO)).await?;
-        assert_eq!(sent(&ha).await, ["light/turn_on"]);
+        finish(h, events, &ha, usize::from(text == VOSEO), &[SEED]).await?;
     }
     Ok(())
 }
@@ -185,7 +301,7 @@ async fn denied_capture_consumes_its_id_but_not_the_next_rooms_request() -> Resu
     let (mut h, ha, mut events) = lit_desk().await?;
     h.capture_from("hall", "first", UNNAMED, Kind::Command, 0.90, "")
         .await?;
-    let first = turn(&mut events, "first").await?;
+    let first = decision(&mut events, "first", "hall", true).await?;
     assert_eq!(first["admitted"], false);
     assert_eq!(first["reason"], "unverified_wake");
     assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
@@ -205,7 +321,8 @@ async fn denied_capture_consumes_its_id_but_not_the_next_rooms_request() -> Resu
         .await?;
     next.utterance_id = "fresh".into();
     h.capture.send(Ok(next.clone())).await?;
-    let row = turn(&mut events, "fresh").await?;
+    let row = decision(&mut events, "fresh", "escritorio", false).await?;
+    assert_eq!(row["admitted"], true);
     let health = h.client.get_health(v1::Empty {}).await?.into_inner();
     assert!(
         health
@@ -215,5 +332,13 @@ async fn denied_capture_consumes_its_id_but_not_the_next_rooms_request() -> Resu
     );
     assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
     assert_eq!(*h.tail.requests.lock().await, [wait(&next)]);
-    confirmed_off(h, ha, events, row).await
+    reply_in(
+        &mut h,
+        &mut events,
+        "fresh",
+        "escritorio",
+        "Luz apagada en el escritorio.",
+    )
+    .await?;
+    finish(h, events, &ha, 1, &[SEED, DESK_OFF]).await
 }
