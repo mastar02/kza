@@ -2,6 +2,7 @@
 //! targets on before every trial so a spurious OFF cannot be a no-op.
 //! The scripted reads and tail start at Brain's boundary, after capture.
 use super::*;
+use tokio::sync::mpsc;
 use v1::CommandTailState as Tail;
 
 const ID: &str = "matched";
@@ -18,6 +19,17 @@ enum Outcome {
     Silent(&'static str),
 }
 
+// Both fields are present in the Turn event, including silent vetoes.
+// Do not print a payload or a field value if its redaction regresses.
+fn redacted(row: &Value) {
+    for key in ["transcript", "normalized"] {
+        assert!(
+            matches!(row.get(key), Some(Value::Null)),
+            "expected null {key}"
+        );
+    }
+}
+
 async fn trial(text: &str, score: f32, tail: Tail, expected: Outcome) -> Result {
     let (mut h, ha) = setup_fixture(Mode::Healthy, true, 60, true).await?;
     private_review::private_mode(&mut h, true).await?;
@@ -26,6 +38,7 @@ async fn trial(text: &str, score: f32, tail: Tail, expected: Outcome) -> Result 
         .execute_home_action(panel("seed", "turn_on"))
         .await?
         .into_inner();
+    assert_eq!(seed.request_id, "seed");
     assert_eq!(seed.status, "confirmed");
     let mut events = room_events(&mut h).await?;
     h.tail.answer(ID, tail).await;
@@ -47,45 +60,58 @@ async fn trial(text: &str, score: f32, tail: Tail, expected: Outcome) -> Result 
         }],
     )
     .await?;
-    let row = turn(&mut events, ID).await?;
-    assert_eq!(row["multi_rate_gate"], "matched", "{row}");
-    assert_eq!(
-        row["admitted"],
-        !matches!(expected, Outcome::Silent(_)),
-        "{row}"
-    );
-    assert_eq!(
-        row["reason"],
-        match expected {
-            Outcome::Lamp | Outcome::Room => "verified_multi_rate_wake",
-            Outcome::Ask => "ask_explicit_room",
-            Outcome::Answer => "verified_multi_rate_query",
-            Outcome::Silent(reason) => reason,
-        },
-        "{row}"
-    );
+    let admission = event(&mut events, Event::Turn, ID).await?;
+    assert_eq!(admission.room_id, "escritorio");
+    let row: Value = serde_json::from_str(&admission.payload_json)?;
+    redacted(&row);
+    assert!(row["kind"] == Kind::MultiRateWake.as_str_name());
+    assert!(row["multi_rate_gate"] == "matched");
+    let admitted = !matches!(expected, Outcome::Silent(_));
+    assert!(row["admitted"] == admitted);
+    let reason = match expected {
+        Outcome::Lamp | Outcome::Room => "verified_multi_rate_wake",
+        Outcome::Ask => "ask_explicit_room",
+        Outcome::Answer => "verified_multi_rate_query",
+        Outcome::Silent(reason) => reason,
+    };
+    assert!(row["reason"] == reason);
     let path = if text == CLOCK {
         "PATH_TYPE_FAST_TIME"
     } else {
         "PATH_TYPE_FAST_DOMOTICS"
     };
-    assert_eq!(row["path"], path);
-    assert!(row["transcript"].is_null() && row["normalized"].is_null());
-    if row["admitted"] == true {
-        let reply = receive(&mut h.spoken).await?;
-        assert_eq!(
-            reply,
-            match expected {
-                Outcome::Lamp => "Luz apagada en el escritorio.",
-                Outcome::Room => "Cosmos detenido y luces apagadas en el escritorio.",
-                Outcome::Ask => "Repetí mi nombre y el pedido con la habitación.",
-                Outcome::Answer if text == CLOCK => "Son las 5:00.",
-                Outcome::Answer => "La luz está encendida.",
-                Outcome::Silent(_) => unreachable!(),
-            }
+    assert!(row["path"] == path);
+    if admitted {
+        let answer = match expected {
+            Outcome::Lamp => "Luz apagada en el escritorio.",
+            Outcome::Room => "Cosmos detenido y luces apagadas en el escritorio.",
+            Outcome::Ask => "Repetí mi nombre y el pedido con la habitación.",
+            Outcome::Answer if text == CLOCK => "Son las 5:00.",
+            Outcome::Answer => "La luz está encendida.",
+            Outcome::Silent(_) => unreachable!(),
+        };
+        assert!(receive(&mut h.spoken).await? == answer);
+        assert!(
+            h.playback()
+                .await?
+                .iter()
+                .all(|c| c.zone_id == "zone_escritorio")
         );
-        h.playback().await?;
+        // A final chunk alone does not prove that playback completed.
+        for status in ["started", "completed"] {
+            let tts = event(&mut events, Event::Tts, ID).await?;
+            assert!(serde_json::from_str::<Value>(&tts.payload_json)?["status"] == status);
+        }
     }
+    let turns = h
+        .client
+        .list_conversations(v1::ListConversationsRequest {
+            actor: Some(actor(Role::Operator, &[P::ConversationsRead])),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let retained: Vec<Value> = serde_json::from_str(&turns.payload_json)?;
     let mut history = h
         .client
         .list_ha_actions(v1::ListHaActionsRequest {
@@ -95,6 +121,8 @@ async fn trial(text: &str, score: f32, tail: Tail, expected: Outcome) -> Result 
         .await?
         .into_inner()
         .receipts;
+    assert_eq!(history.iter().filter(|r| r.request_id == "seed").count(), 1);
+    assert!(history.contains(&seed));
     history.retain(|receipt| receipt.request_id != "seed");
     let mut paths = vec!["light/turn_on", "switch/turn_on"];
     let target: Option<(&str, &[&str])> = match expected {
@@ -109,7 +137,19 @@ async fn trial(text: &str, score: f32, tail: Tail, expected: Outcome) -> Result 
         _ => None,
     };
     assert_eq!(history.len(), usize::from(target.is_some()));
+    // Private queries and room prompts do not leave a conversation row.
+    assert_eq!(retained.len(), history.len());
     if let Some((id, leaves)) = target {
+        assert!(retained[0]["conversation_id"] == ID);
+        assert!(retained[0]["room_id"] == "escritorio");
+        let routing = &retained[0]["routing"];
+        redacted(routing);
+        assert!(routing["executed_entity"] == id);
+        assert!(routing["executed_operation"] == "turn_off");
+        assert!(routing["executed_status"] == "confirmed");
+        assert!(routing["playback_status"] == "completed");
+        // The dispatcher allocates a separate ID per submission.
+        assert!(history[0].request_id.starts_with("voice-"));
         assert_eq!(history[0].entity_id, id);
         assert_eq!(history[0].operation, "turn_off");
         assert_eq!(history[0].status, "confirmed");
@@ -121,10 +161,11 @@ async fn trial(text: &str, score: f32, tail: Tail, expected: Outcome) -> Result 
         }
     }
     let tails = h.tail.requests.clone();
-    let mut spoken = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
+    let mut spoken = std::mem::replace(&mut h.spoken, mpsc::unbounded_channel().1);
+    let mut played = std::mem::replace(&mut h.played, mpsc::unbounded_channel().1);
     drop(events);
     h.stop().await?;
-    assert!(spoken.try_recv().is_err());
+    assert!(spoken.try_recv().is_err() && played.try_recv().is_err());
     assert_eq!(sent(&ha).await, paths);
     let requests = tails.lock().await;
     assert_eq!(
@@ -155,8 +196,9 @@ async fn a_matched_switch_or_room_prompt_still_needs_quiet_but_a_read_does_not()
         (Tail::Unspecified, "speech_tail_unavailable"),
     ] {
         trial(VOSEO, 0.55, tail, Outcome::Silent(reason)).await?;
-        for text in [VOSEO, DESK] {
-            trial(text, 0.60, tail, Outcome::Silent(reason)).await?;
+        trial(VOSEO, 0.60, tail, Outcome::Silent(reason)).await?;
+        for score in [0.55, 0.60_f32.next_down(), 0.60] {
+            trial(DESK, score, tail, Outcome::Silent(reason)).await?;
         }
         for text in [CLOCK, STATE] {
             trial(text, 0.60, tail, Outcome::Answer).await?;
