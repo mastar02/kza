@@ -239,7 +239,8 @@ def _replay(root, folder, pin, wt, binary, engine, options):
     return cases, *result
 
 
-async def _measure(root, binary, order, engine):
+async def _measure(root, binary, order, engine, *, subordinate=False):
+    require(type(subordinate) is bool, "wt136_mode")
     # The private UDS guard accepts only this runtime shape. Persistent
     # results have their own WT136 namespace and schema.
     with tempfile.TemporaryDirectory(prefix="fj1-", dir="/tmp") as tmp:
@@ -249,7 +250,10 @@ async def _measure(root, binary, order, engine):
         async with command.serve(root, runtime, engine) as service:
             storage.publish(runtime / "input.json", data)
             env = src.environment(root, runtime, sha(data))
-            perf = await run.native(binary, runtime, env, len(order), test=src.TEST)
+            if subordinate:
+                perf = await run.subordinate(binary, runtime, env, len(order))
+            else:
+                perf = await run.native(binary, runtime, env, len(order), test=src.TEST)
             async with asyncio.timeout(20):
                 while True:
                     calls = service.snapshot()
