@@ -183,6 +183,8 @@ def test_end_has_its_own_exclusive_uint64_limit():
     [
         (0, dict(start=-1)),
         (0, dict(start=False)),
+        # True would end after 1 s, so even the duration guard rejects it.
+        # 120.0 has a valid duration and isolates the exact integer type.
         (0, dict(end=True)),
         (0, dict(end=120.0)),
         (0, dict(end=119)),
@@ -314,20 +316,30 @@ def test_watch_requires_matching_tags_and_callable_parser():
 def test_watch_must_round_trip_the_exact_counts():
     rows = series()
 
-    def shifted(*args):
-        decoded = watch._raw_pair_counts(*args)
-        return dict(decoded, raw_peer_strong=decoded["raw_peer_strong"] + 1)
+    calls = []
+    delta = 0
 
-    # Both values are feasible. Only equality with the input fails.
+    def shifted(*args, **kwargs):
+        decoded = watch._raw_pair_counts(*args, **kwargs)
+        result = dict(decoded, raw_peer_strong=decoded["raw_peer_strong"] + delta)
+        calls.append((decoded, result))
+        return result
+
+    # The same wrapper and call signature must first pass all five trials.
+    proxy = SimpleNamespace(_RAW_PAIRS=watch._RAW_PAIRS, _raw_pair_counts=shifted)
+    assert summarize(proxy, rows) == summarize(watch, rows)
+    assert len(calls) == len(rows)
+    calls.clear()
+
+    # Both values are feasible. Only equality with the first input fails.
     shifted_rows = deepcopy(rows)
-    for row in shifted_rows:
-        row["result"]["counts"]["raw_peer_strong"] += 1
+    shifted_rows[0]["result"]["counts"]["raw_peer_strong"] += 1
     summarize(watch, shifted_rows)
-    inconsistent = SimpleNamespace(
-        _RAW_PAIRS=watch._RAW_PAIRS, _raw_pair_counts=shifted
-    )
+    delta = 1
     with pytest.raises(ValueError, match="^hf473_invalid$"):
-        summarize(inconsistent, rows)
+        summarize(proxy, rows)
+    raw = {k: v for k, v in rows[0]["result"]["counts"].items() if k.startswith("raw_")}
+    assert calls == [(raw, dict(raw, raw_peer_strong=raw["raw_peer_strong"] + 1))]
 
 
 def test_subblocks_cannot_use_the_same_nonfloor_peer_frame_twice():
