@@ -1,8 +1,8 @@
-"""HF205-V. Exercise the real HF6 reader against physical LP180/LP203 trees.
+"""Exercise the real HF6 reader against physical LP180, LP203 and HF287 trees.
 
-Only path names come from the historical fixture. No Git or digest overrides
-are used at test time. Reader modules travel with the tree but are not part
-of the two producer inventory hashes.
+Historical fixtures supply paths and a pinned inventory hash. No Git or
+digest overrides are used at test time. Reader modules travel with the
+tree but are not part of the producer inventory hashes.
 """
 
 from itertools import product
@@ -22,6 +22,10 @@ _TESTS = _QUIET + "/tests.rs"
 _EDGE = _QUIET + "/edge.rs"
 _TEST_EDGE = _QUIET + "/tests/edge.rs"
 _CHANGED = (_MODULE, _TESTS, _EDGE, _TEST_EDGE)
+_REPETITION = "crates/nexa-audiod/src/signal_watchdog/repetition.rs"
+_SOFT_TEST = _QUIET + "/tests/soft.rs"
+_SOFT = (_MODULE, _TESTS, _EDGE, _SOFT_TEST, _REPETITION)
+_HF287 = history.GIT_INVENTORIES[history.HF287]
 _RUNNERS = {
     "tests-v2/voice_lab/" + name
     for name in (
@@ -40,16 +44,68 @@ def _inventory(files):
 
 
 @pytest.fixture(scope="module")
-def sources():
+def latest():
     extra = next(paths for ref, _, paths in history._references() if ref == "8831af4c")
     keys = {history._key(k) for k in (*history.CORE, *extra, *history.HF5_DOCUMENTS)}
     assert len(keys) == 87 and not keys.intersection({_EDGE, _TEST_EDGE})
-    keys.update((_EDGE, _TEST_EDGE))
+    keys.update((_EDGE, _TEST_EDGE, _SOFT_TEST))
     files = {}
     for key in keys | _RUNNERS:
         path = study.exp.ROOT / key
         assert path.is_file() and not path.is_symlink()
         files[key] = path.read_bytes()
+    assert len(files) == 90 + len(_RUNNERS)
+    assert _inventory({k: sha(v) for k, v in files.items()}) == _HF287
+    return files
+
+
+def _before_repetition(raw):
+    # Undo only the changed hunks of HF281-C. The complete trees on both
+    # sides are pinned, including every unchanged line of this source.
+    lines = raw.splitlines(keepends=True)
+    lines[55:97] = [
+        b"""        let lag = self.recent[..self.used]
+            .iter()
+            .position(|&previous| previous == tag)
+            .map_or(0, |index| index + 1);
+        self.recent.copy_within(..MAX_PERIOD - 1, 1);
+        self.recent[0] = tag;
+        self.used = (self.used + 1).min(MAX_PERIOD);
+
+        if self.period != lag {
+            self.period = lag;
+            self.matches = 0;
+            self.tonal = false;
+        }
+        if lag < 2 || self.matches >= RUN_FRAMES {
+            return;
+        }
+        self.matches += 1;
+        // Only inspect tone likeness in the final cycle of an otherwise
+        // matching six seconds. Hold the result until the lag changes.
+        if self.matches > RUN_FRAMES - lag && !self.tonal {
+            self.tonal = near_periodic(frame);
+        }
+        if self.matches == RUN_FRAMES && !self.tonal {
+            tracing::debug!(period_frames = lag, "short periodic frame repetition");
+        }
+"""
+    ]
+    lines[33:42] = [b"    used: usize,\n    period: usize,\n    matches: usize,\n"]
+    del lines[8]
+    return b"".join(lines)
+
+
+@pytest.fixture(scope="module")
+def sources(latest):
+    files = latest.copy()
+    del files[_SOFT_TEST]
+    files[_MODULE] = files[_MODULE].replace(b" || self.soft_onset(first, frames)", b"")
+    files[_TESTS] = files[_TESTS].replace(b"mod soft;\n", b"")
+    lines = files[_EDGE].splitlines(keepends=True)
+    del lines[13:73]
+    files[_EDGE] = b"".join(lines).replace(b"FRAME_SAMPLES == WINDOW * 4 && ", b"")
+    files[_REPETITION] = _before_repetition(files[_REPETITION])
     assert len(files) == 89 + len(_RUNNERS)
     assert _inventory({k: sha(v) for k, v in files.items()}) == _LP203
     return files
@@ -123,6 +179,10 @@ def test_only_two_complete_edge_inventories(tree, sources, bits):
 @pytest.mark.parametrize("key", _CHANGED)
 @pytest.mark.parametrize("fault", ["byte", "link", "dangling"])
 def test_edge_rejects_substitutions(tree, sources, key, fault):
+    _reject_substitution(tree, sources, key, fault)
+
+
+def _reject_substitution(tree, sources, key, fault):
     path = tree / key
     if fault == "byte":
         path.write_bytes(sources[key] + b"\n")
@@ -163,3 +223,28 @@ def test_prior_edge_tests_cannot_stand_in_for_the_final_contrast(tree, sources):
     (tree / _TEST_EDGE).write_bytes(old)
     with pytest.raises(Invalid, match="^hf6_raw$"):
         study._source()
+
+
+@pytest.mark.parametrize("bits", ["".join(b) for b in product("01", repeat=5)])
+def test_only_complete_soft_onset_and_watchdog_trees(tree, sources, latest, bits):
+    expected = {k: sha(v) for k, v in sources.items()}
+    for key, bit in zip(_SOFT, bits, strict=True):
+        if bit == "1":
+            (tree / key).write_bytes(latest[key])
+            expected[key] = sha(latest[key])
+    # Both standalone branches and every other partial combination fail.
+    if bits in ("00000", "11111"):
+        assert _inventory(expected) == (_LP203 if bits == "00000" else _HF287)
+        assert study._source()["hf6"] == expected
+    else:
+        with pytest.raises(Invalid, match="^hf6_raw$"):
+            study._source()
+
+
+@pytest.mark.parametrize("key", _SOFT)
+@pytest.mark.parametrize("fault", ["byte", "link", "dangling"])
+def test_soft_and_watchdog_reject_substitutions(tree, latest, key, fault):
+    for name in _SOFT:
+        (tree / name).write_bytes(latest[name])
+    assert _inventory(study._source()["hf6"]) == _HF287
+    _reject_substitution(tree, latest, key, fault)

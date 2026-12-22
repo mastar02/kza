@@ -204,6 +204,9 @@ LP180_INVENTORY = "5f3d4c3786c91c62a31d9d0b282b872e8f5a6bd34802962ddc912da782d0a
 # 3182fd95 retains runtime.rs. Only the full onset module and its exact
 # tests, including both parent files, distinguish this tree from LP180.
 LP203_INVENTORY = "32eb7da364cb24b086959f9b1ca38b10333ebcb74895de15003dd406319e61e3"
+# f9b8fcf2. Bind LP285's soft onset and tests to the exact HF281-C
+# repetition detector. HF6 neither runs these paths nor binds room_pipeline.
+HF287_INVENTORY = "ef5c322dadfc99a6e981f1e264ec96cb35f63d1a2081fd485125f7e0a857d8c4"
 JOINT_RUNTIMES = (HF168_RUNTIME, LP180_RUNTIME)
 AFTER_HF65 = {
     HF76_RUNTIME: (HF76_INVENTORY,),
@@ -214,7 +217,7 @@ AFTER_HF65 = {
     LP150_RUNTIME: (LP150_INVENTORY,),
     HF160_RUNTIME: (HF160_INVENTORY,),
     HF168_RUNTIME: (HF168_INVENTORY,),
-    LP180_RUNTIME: (LP180_INVENTORY, LP203_INVENTORY),
+    LP180_RUNTIME: (LP180_INVENTORY, LP203_INVENTORY, HF287_INVENTORY),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -337,6 +340,8 @@ def _bind_quiet(base, baseline):
         expected = {tickets, tests / "rise.rs", tests / "late_window.rs"}
         if with_edge:
             expected.add(tests / "edge.rs")
+            if tests / "soft.rs" in children:
+                expected.add(tests / "soft.rs")
         require(children == expected, "hf6_raw")
     else:
         require(children in ({tickets}, {tickets, tests / "rise.rs"}), "hf6_raw")
@@ -398,6 +403,7 @@ def _bind_joint(base, baseline):
 
 
 def _bind_capped(base, baseline, after_cut, *, hf65):
+    require(not (base / "signal_watchdog").is_symlink(), "hf6_raw")
     paths = [base / name for name in TURN_INPUTS]
     paths.extend(exp.ROOT / name for name in TURN_WIRE)
     added = [base / name for name in AFTER_CUT_ONLY]
