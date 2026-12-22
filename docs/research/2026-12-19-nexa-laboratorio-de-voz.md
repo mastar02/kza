@@ -1298,3 +1298,91 @@ de las versiones se encuentra en los lectores de `tests-v2/voice_lab`.
 | BA1 2.5.52 y 2.5.68 variantes | `273ccce5bfdd9d0354c06cf3ed7164b0951dd2fd6582c18bdbfe297fd832e12f` |
 | VD54-R 2.5.52 y 2.5.66 | `e38f3d3ee2754043088233cde729634b6f79ddacc37a096c68d9b9a1c2dc1802` |
 | VD54-R 2.5.52 y 2.5.68 | `13062d3e4b08ade88f5d2457cc6e1e76187fea00f377ca0359383e93cd9bc76b` |
+
+## Candidatas 2.5.69 a 2.5.71
+
+Cierre de la primera serie el 22 de diciembre de 2026 UTC. Las tres
+son candidatas de laboratorio. La versión instalada al cierre de esta
+serie seguía siendo la 2.5.52. Todos los ejemplos y todas las entradas
+acústicas de los cuadros de esta sección son sintéticos.
+
+### Cambios y límites
+
+- En la 2.5.69, una entrega secundaria muy reciente aún impide tomar su
+  voz como comienzo de otra orden. Se puede recuperar el contexto cuando
+  sale de toda la ventana de protección. Para revisión privada, el
+  contraste compara niveles sobre un mismo intervalo de referencia. La
+  medición guarda categorías y borra las potencias intermedias. La falta
+  de cuadros antes o después de la voz puede impedir la comparación.
+- En la 2.5.70, la vía de varias velocidades admite la coma sin espacio
+  tras el nombre en un pedido local de luz si están las dos lecturas
+  exigidas. Se preservan los vetos de continuidad y de destinatario.
+  Un fallo terminal del texto de una variante deja de aplazar otras filas
+  aptas. Una respuesta mal formada o de motor no identificado mantiene
+  su propia clasificación aunque esté vacía.
+- En la 2.5.71 se ensayó un adelanto de tres cuadros de 80 ms en los
+  comienzos de voz con confirmación demorada. Se descartó la primera
+  propuesta de LP198 porque aceptaba un hueco de energía. LP199 exige
+  continuidad de la subida hasta la confirmación y conserva los límites
+  de duración, origen y consentimiento.
+
+### Recorte y exposición
+
+LP199 usa el mismo banco para la recogida con y sin la regla. En las
+2.968 ondas disponibles, la primera entrega cambió de inicio en 33
+posiciones. Los pedidos que llegaron a la captura siguieron siendo los
+mismos. La tabla cuenta la primera entrega que abarca la referencia
+completa sin la marca de voz precedente recortada, una definición más
+estricta que la sola cobertura de la referencia.
+
+| Banco | Pedidos con audio | Detectados | Entregados | Completos 70 → 71 | Controles con audio | Controles completos 70 → 71 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| VD54 | 118 | 113 | 113 | 85 → 91 | 118 | 54 → 58 |
+| BA1 | 222 | 132 | 132 | 130 → 130 | 982 | 135 → 136 |
+| VD86 | 768 | 569 | 567 | 395 → 411 | 760 | 154 → 155 |
+
+Se ganan 22 pedidos completos. También quedan completos seis controles
+adicionales. Las cuatro posiciones de riesgo de VD54 de la prueba
+anterior (160, 161, 167 y 170) recuperan el comienzo. Esto no confirma
+el efecto ni el acierto del reconocimiento sobre el nuevo corte.
+El apagado literal sigue con 4/4, 4/6 y 14/24 entregas completas sin
+marca, respectivamente. En la comparación con el registro histórico
+hubo una discrepancia en un control de BA1 y tres en VD86 (un pedido y
+dos controles). Se toman como referencia los recorridos pareados de
+esta serie.
+
+En el ensayo adicional de LP200 se leyeron sólo las 33 posiciones
+modificadas, antes y después, con Turbo y dos adaptaciones de éste.
+Se repitió la secuencia al revés sobre las mismas 66 ondas por modelo,
+en CPU con un hilo. Las dos precisiones, `int8_float32` y `float32`,
+repitieron las lecturas dentro de cada una. La inversión de orden no
+es un segundo conjunto de validación. En VD54, por ejemplo, WLA2 pasó
+de cero a tres errores de palabra y de seis a cinco aciertos de nombre,
+intención y valores en ambas precisiones. El adelanto sigue bajo veto
+para promoción general.
+
+### Verificación y trazabilidad
+
+| Candidata | Fuente ensayada en Linux | Rust ejecutadas / omitidas | Python general | Python de voz | Vitest |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2.5.69 | `ceef3d6684638a9a30cb1deea6dbc9de92d57c40` | 3125 / 63 | 30106 | 29529 | 473 |
+| 2.5.70 | `25fca73a12c2d0d76299cf3aa0d5e768a6b2fafe` | 3147 / 63 | 30106 | 29529 | 473 |
+| 2.5.71 | `b132b9caba76109f492f45c3bc67fd2222e717e9` | 3176 / 63 | 30444 | 29867 | 473 |
+
+Todas las pruebas ejecutadas en estas tandas pasaron. Cada grupo Python
+tuvo 68 omisiones y dos advertencias. Los grupos se superponen. Svelte
+informó cero errores y avisos. Las huellas corresponden a binarios
+de ensayo y resúmenes. Los identificadores de revisión del producto
+pueden preceder al ajuste del lector de pruebas.
+
+| Evidencia | SHA-256 |
+| --- | --- |
+| Casa simulada 69 | `152c40b24137285ddf6d45a240da81afdae9b222e39a60e0d9601b5f7592fcb8` |
+| Casa simulada 70 | `a4fc73066085ce9891f7e7d8d8cf653658b982e5f32576fe9df4eb915593e961` |
+| Casa simulada 71 | `d8e267a9a992c730f52335bf85382e388c2e6670a0aeb01c241590385f0279c6` |
+| LP199 VD54 | `9bc565df99bf63120f77840f387b0872be7e5f545ab563b2efe31e7055eae487` |
+| LP199 BA1 | `369a2e3b11d2fa815899860c9ef7300d1027c2144395b47861ab50e18c73c2b1` |
+| LP199 VD86 | `1a9cda0d8c577d4c3d7b5a091cf030b71de8dc7073d2629642965284461559` |
+| LP200 inventario ordenado | `33daf3491272a003ebac95e46d0009085e5548a5612a2ed6082393f9d20dfabf` |
+| LP200 int8_float32 | `58d5c2a40919e61b72f87e03890ccebfa07bc58697162e83d003efc8d9ce5e4d` |
+| LP200 float32 | `676ced9c0823ede5687f0fa3177c028cff8cef9bafec7435af414b86498891a5` |
