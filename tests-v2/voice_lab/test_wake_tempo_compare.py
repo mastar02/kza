@@ -260,18 +260,43 @@ def test_exact_wire_keys_order_and_inclusive_line_limit():
         w._row(line + b" ", case)
 
 
+@pytest.mark.parametrize("side", ["forward", "reverse", "both"])
 @pytest.mark.parametrize(
     "change",
     [
-        lambda f, b: (bytearray(f), b),
-        lambda f, b: (f, b.replace(b"\n", b"\r\n", 1)),
-        lambda f, b: (f.partition(b"\n")[2], b),
-        lambda f, b: (f, b.rjust((10 << 20) + 1)),
+        pytest.param(bytearray, id="wrong-type"),
+        pytest.param(lambda data: b"", id="empty"),
+        # Keep the number of LFs correct to isolate the final delimiter.
+        pytest.param(lambda data: data + b" ", id="no-final-lf"),
+        pytest.param(lambda data: data.replace(b"\n", b"\r\n"), id="crlf"),
+        pytest.param(lambda data: data.partition(b"\n")[2], id="missing-line"),
+        pytest.param(lambda data: data.rjust((10 << 20) + 1), id="oversized"),
     ],
 )
-def test_either_series_must_match_the_envelope_before_repeat(change):
+def test_either_series_must_match_the_envelope_before_repeat(side, change):
+    def corrupt(f, b):
+        return (
+            f if side == "reverse" else change(f),
+            b if side == "forward" else change(b),
+        )
+
     with pytest.raises(Invalid, match="^wa581_series$"):
-        _report(_trial(), mutate=change)
+        _report(_trial(), mutate=corrupt)
+
+
+@pytest.mark.parametrize(
+    "size,reason", [(10 << 20, "wa581_line"), ((10 << 20) + 1, "wa581_series")]
+)
+def test_series_limit_precedes_independent_line_limit(size, reason):
+    # Even 1204 lines of 8192 bytes plus LF fit below 10 MiB. At the
+    # inclusive series limit the matching traversal must reach the line guard.
+    def pad(f, b):
+        prefix = b" " * (size - len(f))
+        head, last = b[:-1].rsplit(b"\n", 1)
+        return prefix + f, head + b"\n" + prefix + last + b"\n"
+
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        _report(_trial(), mutate=pad)
 
 
 def test_literal_is_presence_but_the_two_overall_advantages_are_strict():
@@ -307,6 +332,7 @@ def test_published_waves_are_diagnostic_only_even_with_multiple_publications():
     trial = _trial()
     cases, _, _, waves, requests, controls = trial
     published = {}
+    assert controls["fields"] == requests["fields"] == w.study._METERS
     publication = requests["fields"].index("published")
     for wave in waves:
         case = cases[wave["id"]]
