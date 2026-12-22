@@ -13,6 +13,7 @@ from experiment import Invalid
 from hybrid_run import encode, sha
 import peer_phase as study
 import test_peer_phase as history
+from test_peer_phase_ambient import previous
 
 _LP180 = "5f3d4c3786c91c62a31d9d0b282b872e8f5a6bd34802962ddc912da782d0aaa5"
 _LP203 = "32eb7da364cb24b086959f9b1ca38b10333ebcb74895de15003dd406319e61e3"
@@ -54,6 +55,9 @@ def latest():
         path = study.exp.ROOT / key
         assert path.is_file() and not path.is_symlink()
         files[key] = path.read_bytes()
+    for name in history.BEFORE_AM1:
+        key = history._key(name)
+        files[key] = previous(name, files[key])
     assert len(files) == 90 + len(_RUNNERS)
     assert _inventory({k: sha(v) for k, v in files.items()}) == _HF287
     return files
