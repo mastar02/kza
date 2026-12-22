@@ -19,6 +19,7 @@ use tonic::{Streaming, transport::server::UdsConnectInfo};
 pub(super) struct Ingress {
     brain: Arc<Brain>,
     audio: PathBuf,
+    greeting: Semaphore,
     capacity: Arc<Semaphore>,
 }
 
@@ -26,7 +27,10 @@ pub(super) fn server(brain: Arc<Brain>, audio: PathBuf) -> ReviewIngressServer<I
     ReviewIngressServer::new(Ingress {
         brain,
         audio,
-        capacity: Arc::new(Semaphore::new(1)),
+        // One negotiation at a time. Reserve room for a single stalled
+        // predecessor, never an unbounded sequence of revoked exchanges.
+        greeting: Semaphore::new(1),
+        capacity: Arc::new(Semaphore::new(2)),
     })
     .max_decoding_message_size(224 * 1024)
     .max_encoding_message_size(2048)
@@ -71,32 +75,47 @@ impl ReviewIngress for Ingress {
         &self,
         request: Request<Streaming<ReviewFrame>>,
     ) -> Result<Response<Self::ExchangeStream>, Status> {
+        let pid = peer_pid(&request)?;
         let brain = Arc::clone(&self.brain);
-        if !brain.config.core.memory.ambient_enabled || !brain.review.pair_available() {
+        // Bind to the window before the first yield. Authenticate the
+        // listener before returning a readiness error or taking any seat.
+        let pending = brain.review.begin_pair();
+        check_peer(pid, &self.audio).await?;
+        if !brain.config.core.memory.ambient_enabled {
             return Err(unavailable());
         }
-        check_peer(peer_pid(&request)?, &self.audio).await?;
+        // A competing handshake could have finished during check_peer.
+        // Recheck under the greeting guard, before waiting on this client.
+        let _greeting = self.greeting.try_acquire().map_err(|_| unavailable())?;
+        let pending = pending.filter(|p| p.available()).ok_or_else(unavailable)?;
         let permit = Arc::clone(&self.capacity)
             .try_acquire_owned()
             .map_err(|_| unavailable())?;
         let mut input = request.into_inner();
-        let Some(Frame::Hello(hello)) = timeout(Duration::from_secs(1), input.message())
-            .await
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?
-            .and_then(|f| f.body)
-        else {
-            return Err(unavailable());
-        };
-        let epoch = hello.capture_epoch.ok_or_else(unavailable)?;
-        let ambient = brain.ambient_control().await.map_err(|_| unavailable())?;
-        let mut session = brain
-            .review
-            .pair_session(epoch, brain.now(), ambient)
-            .ok_or_else(unavailable)?
-            .with_cap_levels(hello.cap_levels);
-        let revoked = session.cancelled.clone();
         let stop = brain.shutdown_token();
+        let (epoch, cap_levels, ambient) = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err(unavailable()),
+            _ = pending.cancelled() => return Err(unavailable()),
+            result = async {
+                let Some(Frame::Hello(hello)) = timeout(Duration::from_secs(1), input.message())
+                    .await
+                    .map_err(|_| unavailable())?
+                    .map_err(|_| unavailable())?
+                    .and_then(|f| f.body)
+                else {
+                    return Err(unavailable());
+                };
+                let epoch = hello.capture_epoch.ok_or_else(unavailable)?;
+                let ambient = brain.ambient_control().await.map_err(|_| unavailable())?;
+                Ok((epoch, hello.cap_levels, ambient))
+            } => result?,
+        };
+        let mut session = pending
+            .finish(epoch, brain.now(), ambient)
+            .ok_or_else(unavailable)?
+            .with_cap_levels(cap_levels);
+        let revoked = session.cancelled.clone();
         let output = async_stream::stream! {
             let _permit=permit;
             let mut renewal=tokio::time::interval(Duration::from_secs(1));
