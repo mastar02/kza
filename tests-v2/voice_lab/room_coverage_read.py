@@ -1,4 +1,4 @@
-"""HF216. Compare availability of successive private projections, without PCM.
+"""HF216/HF217. Compare availability of successive private projections, without PCM.
 
 Same public checks, private RPC budget and per-call permission checks as
 room_pair_read. Replace its 480 HF12 polls with 96 five-probe brackets:
@@ -67,10 +67,7 @@ class _Room:
         self.alignment = voice.Alignment()
         self.probes = {m: dict(present=0, missing=0) for m in _FLAGS}
         self.batches = {m: dict.fromkeys(_STATUS, 0) for m in _CENTERS}
-        self.brackets = {
-            m: dict(n=0, with_gap=0, observed=0, voice=0)
-            for m in ("both", "one", "none")
-        }
+        self.brackets = dict(n=0, with_gap=0)
         self.pc2_progress = {
             group: dict(same=0, advanced=0, decreased=0)
             for group in ("successive", "after_missing")
@@ -78,7 +75,7 @@ class _Room:
         self.anchor = None
         self.absent = False
         self.window = []
-        self.previous = self.start = None
+        self.previous = None
         self.gap = False
 
     def public(self, level):
@@ -86,6 +83,14 @@ class _Room:
         if self.window and level[0] - self.previous > 1:
             self.gap = True
         self.previous = level[0]
+        # This poll follows the closing RPC. Waiting for it covers delays
+        # at either edge without taking an extra sample or counting a gap
+        # between brackets. No per-bracket activity, even for singletons.
+        if len(self.window) == 5:
+            self.brackets["n"] += 1
+            self.brackets["with_gap"] += int(self.gap)
+            self.window.clear()
+            self.gap = False
 
     def _progress(self, n):
         # An advance across two visible polls need not be a single block.
@@ -101,39 +106,28 @@ class _Room:
             self.pc2_progress[key][outcome] += 1
         self.anchor, self.absent = n, False
 
-    def private(self, watch, level, block, mode, center):
+    def private(self, watch, block, mode, center):
         n = None
         if block is not None:
+            # watch.coverage_snapshot already checked the exact negotiated
+            # wire and counts. Require PC2 to share the HF comparison domain
+            # of _floor_counts (six hours at 12.5 frames/s, upper exclusive).
+            study._require(type(block) is dict)
             if mode == "hf12":
                 monitor.check(watch, block, True)
-            study._require(type(block) is dict)
             n = block.get("measured_frames")
             study._require(
-                type(n) is int and 0 < n < 270000 and n % monitor.FRAMES == 0
+                type(n) is int and 0 < n < 270_000 and n % monitor.FRAMES == 0
             )
         self.probes[mode]["missing" if n is None else "present"] += 1
         if mode == "pc2":
             self._progress(n)
-        # Keep only five optional positions. The two public counter polls
-        # just before the bookend RPCs describe their intervening public flow.
-        if not self.window:
-            self.start = voice._poll(*level).cells
         self.window.append(n)
         if len(self.window) == 5:
             self.batches[center][_status(*self.window)] += 1
-            present = int(self.window[0] is not None) + int(n is not None)
-            bracket = self.brackets[("none", "one", "both")[present]]
-            last = voice._poll(*level).cells
-            bracket["n"] += 1
-            bracket["with_gap"] += int(self.gap)
-            bracket["observed"] += sum(last) - sum(self.start)
-            bracket["voice"] += sum(last[::2]) - sum(self.start[::2])
-            self.window.clear()
-            self.start = None
-            self.gap = False
 
     def report(self):
-        study._require(not self.window and self.start is None)
+        study._require(not self.window and self.brackets["n"] == 96)
         counters = self.alignment.report()
         return dict(
             public={k: counters[k] for k in _PUBLIC},
@@ -148,9 +142,11 @@ def measure(watch, channel, allowed, *, now=time.monotonic_ns, wait=time.sleep):
     """Return per-room counters. Missing all rooms aborts the run.
 
     probes counts every private poll. batches partitions each center's
-    comparisons. brackets groups public deltas by how many HF12 endpoints
-    were present, even for excluded comparisons. pc2_progress compares
-    successive visible anchors separately across and outside PC2 gaps.
+    comparisons. brackets counts all groups of five, even excluded ones.
+    with_gap counts groups containing a public frame jump (>1) between
+    the poll before their first RPC and the first poll after their last.
+    public covers the full run, including gaps between groups. pc2_progress
+    compares visible anchors separately across and outside PC2 gaps.
     """
     study._require(
         voice.POLLS == 2400
@@ -182,7 +178,7 @@ def measure(watch, channel, allowed, *, now=time.monotonic_ns, wait=time.sleep):
             and any(row is not None for row in rows.values())
         )
         for room, state in rooms.items():
-            state.private(watch, levels[room], rows[room], mode, center)
+            state.private(watch, rows[room], mode, center)
 
     try:
         study._collect(watch, channel, allowed, now, wait, voice=True, accept=accept)
@@ -196,6 +192,10 @@ def measure(watch, channel, allowed, *, now=time.monotonic_ns, wait=time.sleep):
         failure = OSError("room_energy_transport")
     except Exception:
         failure = RuntimeError("room_energy_unavailable")
+    except BaseException as stop:
+        # Propagate cancellation/exit unchanged, without retaining decoded
+        # rows and levels via the interrupted callbacks' traceback.
+        failure = stop.with_traceback(None)
     finally:
         del result, accept
         rooms.clear()

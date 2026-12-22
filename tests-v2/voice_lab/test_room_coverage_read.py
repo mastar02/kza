@@ -1,5 +1,6 @@
 """HF216. In-memory wires and independent scripted clocks, never a service."""
 
+from asyncio import CancelledError
 import json
 
 import pytest
@@ -20,7 +21,8 @@ def _projection(mode, frames):
     base = _field(1, frames)
     if mode == "pc2":
         return base + _field(11, b"")
-    tags = {14: _children(4), 15: _children(3, _children(3))}
+    # A valid private subblock count must not become a public statistic.
+    tags = {12: _field(7, 2997), 14: _children(4), 15: _children(3, _children(3))}
     floor = _field(1, frames)
     for tag in range(8, 8 + _MODES.index(mode)):
         floor += _field(tag, tags.get(tag, b""))
@@ -31,6 +33,7 @@ class Matrix(Pair):
     def __init__(self):
         super().__init__()
         self.route = lambda _room, _i, _mode: 750
+        self.project = _projection
 
     def unary_unary(self, name):
         public = Dense.unary_unary(self, name)
@@ -49,7 +52,7 @@ class Matrix(Pair):
             result = bytearray()
             for room in ("hall", "living", "cocina", "escritorio"):
                 frames = self.route(room, i, mode)
-                block = None if frames is None else _projection(mode, frames)
+                block = None if frames is None else self.project(mode, frames)
                 n, age = divmod(self.elapsed(), 80)
                 result += _mic(0, room, {6: 1280 + n, 10: age, 18: block})
             return bytes(result)
@@ -106,7 +109,7 @@ def test_actual_watch_decodes_each_projection_with_same_budget_and_public_flow()
         assert room["public"]["gaps"] == 0 and room["public"]["span_frames"] == 1649
         assert sum(sum(v.values()) for v in room["probes"].values()) == 480
         assert sum(sum(v.values()) for v in room["batches"].values()) == 96
-        assert sum(v["n"] for v in room["brackets"].values()) == 96
+        assert room["brackets"] == dict(n=96, with_gap=0)
     assert out["escritorio"]["probes"]["pc2"] == dict(present=192, missing=0)
     assert out["escritorio"]["probes"]["hf12"] == dict(present=203, missing=0)
     for i, mode in enumerate(_MODES):
@@ -119,12 +122,24 @@ def test_actual_watch_decodes_each_projection_with_same_budget_and_public_flow()
     assert sum(v["missing_anchor"] for v in hall["batches"].values()) == 19
     assert hall["pc2_progress"]["successive"] == dict(same=153, advanced=0, decreased=0)
     assert not any(hall["pc2_progress"]["after_missing"].values())
-    assert hall["brackets"]["none"]["n"] == 19
-    assert hall["brackets"]["none"]["voice"] > 0
-    assert hall["brackets"]["one"]["n"] == 1
-    assert hall["brackets"]["both"]["n"] == 76
+    # One bracket with a single endpoint must not disclose that interval's
+    # voice activity. Only the full-run public count reaches the result.
+    assert hall["public"] == dict(
+        span_frames=1649,
+        observations=1649,
+        voice_observations=825,
+        gaps=0,
+        gap_frames=0,
+    )
+    assert (
+        watch.coverage_block(_projection("hf12", 750), raw_pairs=True)[
+            "raw_live_varying"
+        ]
+        == 2997
+    )
     encoded = json.dumps(out)
     for field in (
+        "2997",
         "measured_frames",
         "raw_",
         "starts",
@@ -154,7 +169,7 @@ def test_real_wire_distinguishes_block_transition_and_missing_version_from_publi
     )
     assert out["hall"]["batches"]["hf4"]["transition"] == 1
     assert out["hall"]["batches"]["hf4"]["both"] == 10
-    assert out["hall"]["brackets"]["both"]["with_gap"] == 1
+    assert out["hall"]["brackets"] == dict(n=96, with_gap=1)
     assert out["cocina"]["public"]["gaps"] == 1
     assert out["cocina"]["batches"]["hf4"]["hf12_only"] == 11
     assert out["living"]["batches"]["hf4"]["both"] == 11
@@ -230,11 +245,13 @@ def test_pc2_after_unobserved_period_distinguishes_progress_from_old_position():
     wire = Matrix()
 
     def route(room, i, _mode):
-        if room != "escritorio" and 32 <= i < 128:
+        if room == "escritorio":
+            return 1500 if i < 32 else 750
+        if 32 <= i < 128:
             return None
         if i < 32:
             return 1500
-        return dict(hall=1500, cocina=2250, living=750, escritorio=1500)[room]
+        return dict(hall=1500, cocina=2250, living=750)[room]
 
     wire.route = route
     result = wire.run()
@@ -250,7 +267,9 @@ def test_pc2_after_unobserved_period_distinguishes_progress_from_old_position():
             == 1
         )
         assert result[room]["public"]["gaps"] == 0
-    assert sum(result["escritorio"]["pc2_progress"]["after_missing"].values()) == 0
+    progress = result["escritorio"]["pc2_progress"]
+    assert sum(progress["after_missing"].values()) == 0
+    assert progress["successive"] == dict(same=190, advanced=0, decreased=1)
 
 
 def test_exception_during_final_guard_discards_the_entire_aggregate():
@@ -264,3 +283,133 @@ def test_exception_during_final_guard_discards_the_entire_aggregate():
     wire.guard = guard
     _opaque(wire, RuntimeError, "room_energy_unavailable")
     assert len(wire.probes) == 480 and wire.sent == 2400
+
+
+@pytest.mark.parametrize(
+    "delays,affected", [([0], 1), ([4], 1), ([479], 1), ([0, 1, 2, 3, 4, 479], 2)]
+)
+def test_both_private_edges_are_inside_and_each_bracket_counts_at_most_once(
+    delays, affected
+):
+    wire = Matrix()
+    wire.delays = dict.fromkeys(delays, 160)
+    out = wire.run()
+    assert (wire.sent, len(wire.probes), wire.checked) == (2400, 480, 5763)
+    for room in out.values():
+        assert room["brackets"] == dict(n=96, with_gap=affected)
+        assert room["public"]["gaps"] == len(delays)
+
+
+def test_delay_between_brackets_only_counts_towards_the_public_total():
+    wire = Matrix()
+
+    def wait(amount):
+        Pair.wait(wire, amount)
+        if wire.sent == 22:  # Public poll 22 already closed the first bracket.
+            wire.delay += 160
+            wire.time += 160_000_000
+
+    wire.wait = wait
+    for room in wire.run().values():
+        assert room["public"]["gaps"] == 1
+        assert room["brackets"] == dict(n=96, with_gap=0)
+
+
+@pytest.mark.parametrize("mode", ("pc2", *_MODES))
+def test_wrong_projection_on_actual_wire_is_invalid_for_every_version(mode):
+    wire = Matrix()
+    versions = ("pc2", *_MODES)
+    other = versions[(versions.index(mode) + 1) % len(versions)]
+    wire.project = lambda m, n: _projection(other if mode == m else m, n)
+    _opaque(wire, ValueError, "room_energy_invalid")
+
+
+@pytest.mark.parametrize("mode", ("pc2", *_MODES))
+def test_invalid_block_multiple_for_every_version(mode):
+    wire = Matrix()
+    wire.route = lambda room, _i, m: 751 if room == "hall" and m == mode else 750
+    _opaque(wire, ValueError, "room_energy_invalid")
+
+
+@pytest.mark.parametrize("bad", [0, -750, 270000, True, None, "750", 750.0])
+def test_pc2_obeys_the_same_strict_horizon_and_types_as_the_hf_views(monkeypatch, bad):
+    get = watch.coverage_snapshot
+
+    def corrupt(channel, **kwargs):
+        rows = get(channel, **kwargs)
+        if kwargs.get("starts"):
+            if bad is None:
+                del rows["hall"]["measured_frames"]
+            else:
+                rows["hall"]["measured_frames"] = bad
+        return rows
+
+    monkeypatch.setattr(watch, "coverage_snapshot", corrupt)
+    wire = Matrix()
+    _opaque(wire, ValueError, "room_energy_invalid")
+    assert len(wire.probes) == 2
+
+
+@pytest.mark.parametrize(
+    "mutation", ("non_dict", "missing", "extra", "wrong_block", "empty")
+)
+def test_bad_decoded_room_table_fails_before_counting(monkeypatch, mutation):
+    get = watch.coverage_snapshot
+
+    def corrupt(channel, **kwargs):
+        rows = get(channel, **kwargs)
+        if mutation == "non_dict":
+            return list(rows.values())
+        if mutation == "missing":
+            del rows["hall"]
+        if mutation == "extra":
+            rows["extra"] = None
+        if mutation == "wrong_block":
+            rows["hall"] = []
+        if mutation == "empty":
+            return dict.fromkeys(rows)
+        return rows
+
+    monkeypatch.setattr(watch, "coverage_snapshot", corrupt)
+    wire = Matrix()
+    _opaque(wire, ValueError, "room_energy_invalid")
+    assert len(wire.probes) == 1
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), CancelledError(), SystemExit(4)])
+def test_cancellation_survives_without_retaining_decoded_private_rows(exc):
+    wire = Matrix()
+
+    def guard():
+        if wire.checked == 4:  # First post-private permission check.
+            raise exc
+        return Pair.guard(wire)
+
+    wire.guard = guard
+    with pytest.raises(type(exc)) as caught:
+        wire.run()
+    assert caught.value is exc and len(wire.probes) == 1
+    tb = exc.__traceback__
+    while tb:
+        if tb.tb_frame.f_globals is vars(lab):
+            assert not {"levels", "rows", "state", "result", "block"}.intersection(
+                tb.tb_frame.f_locals
+            )
+            assert not tb.tb_frame.f_locals.get("rooms")
+        tb = tb.tb_next
+
+
+@pytest.mark.parametrize(
+    "owner,attr",
+    [
+        (lab.voice, "POLLS"),
+        (lab.voice, "INTERVAL_MS"),
+        (lab, "STRIDE"),
+        (lab.monitor, "FRAMES"),
+    ],
+)
+def test_polling_contract_drift_fails_before_any_rpc(monkeypatch, owner, attr):
+    monkeypatch.setattr(owner, attr, getattr(owner, attr) + 1)
+    wire = Matrix()
+    _opaque(wire, ValueError, "room_energy_invalid")
+    assert not wire.sent and not wire.probes
