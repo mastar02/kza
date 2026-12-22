@@ -109,7 +109,9 @@ async fn bursts(first: usize, gap: usize, second: usize, expected: &[(Range<usiz
         assert_eq!(clip.pcm_f32le.len(), span.len() * FRAME_SAMPLES * 4);
         for (bytes, sample) in clip
             .pcm_f32le
-            .chunks_exact(FRAME_SAMPLES * 4)
+            .as_chunks::<{ FRAME_SAMPLES * 4 }>()
+            .0
+            .iter()
             .zip(&pcm[span.clone()])
         {
             assert!(
