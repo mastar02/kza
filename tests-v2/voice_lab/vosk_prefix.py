@@ -43,6 +43,7 @@ GRAMMAR = (
     ).split(),
 )
 WORDS = frozenset(" ".join(GRAMMAR).split())
+CLOCKS = ("advance_ns", "union_ns", "first_ns", "first_union_ns")
 BANKS = ("ba1", "hf2", "wn4")
 PLAN = "a70dc52019a90402964c11d2139073bee21967b65de1eaff1dc59f7ac6d3e515"
 JOINT = "6389bd80481894ddd3c542cb6d7a0a9c9b23fc8cae33d88e44396789a71841d2"
@@ -122,6 +123,10 @@ class Observer:
         self.factory = factory
         self.prefixes = PREFIXES[mode]
         self.joint = joint
+        self.aborted = False
+        self.failure = None
+        self.first_ns = []
+        self.first_union_ns = []
         self.build_ns = []
         self.advance_ns = []
         self.combined_ns = []
@@ -135,6 +140,19 @@ class Observer:
         return prefix, bool(final and words)
 
     def __call__(self, pcm):
+        require(not self.aborted, "vk663_aborted")
+        self.aborted = True
+        try:
+            result = self._read(pcm)
+        except Invalid as error:
+            tag = error.args[0] if error.args else None
+            if type(tag) is str and tag in ("vk663_frame", "vk664_parity"):
+                self.failure = tag
+            raise
+        self.aborted = False
+        return result
+
+    def _read(self, pcm):
         require(
             type(pcm) is np.ndarray
             and pcm.dtype == np.dtype("<f4")
@@ -150,8 +168,10 @@ class Observer:
         start = perf_counter_ns()
         decoder = self.factory()
         init = perf_counter_ns() - start
+        require(decoder is not None, "vk658_decoder")
         self.build_ns.append(init)
         step = None if self.joint is None else self.joint.start()
+        require(self.joint is None or callable(step), "vk663_frame")
         previous = hit = first = None
         combined = step is not None
         end = len(frames)
@@ -168,10 +188,14 @@ class Observer:
                 self.advance_ns.append(
                     perf_counter_ns() - begin + (init if tick == 1 else 0)
                 )
+                if tick == 1:
+                    self.first_ns.append(self.advance_ns[-1])
             if step is None:
                 if decoder is None:
                     break
                 continue
+            # Both decisions are defined on the same closed frame. Charge
+            # its complete serial cost even when Vosk is first in that frame.
             value = step(frame)
             if first is None and value >= self.joint.gate:
                 first = tick
@@ -180,6 +204,8 @@ class Observer:
                 self.combined_ns.append(
                     perf_counter_ns() - (start if tick == 1 else begin)
                 )
+                if tick == 1:
+                    self.first_union_ns.append(self.combined_ns[-1])
         self.cpu_ns += process_time_ns() - cpu
         # Check unused samples only after Vosk stops. The bank is all S16.
         if end < len(frames):
@@ -190,7 +216,11 @@ class Observer:
 
     def timing(self, count):
         require(
-            len(self.build_ns) == count
+            not self.aborted
+            and len(self.first_ns)
+            == len(self.first_union_ns)
+            == len(self.build_ns)
+            == count
             and len(self.advance_ns) >= count
             and len(self.combined_ns) >= count
             and self.cpu_ns > 0,
@@ -198,6 +228,8 @@ class Observer:
         )
         return dict(
             create_ns=_quantiles(self.build_ns),
+            first_ns=_quantiles(self.first_ns),
+            first_union_ns=_quantiles(self.first_union_ns),
             advance_ns=_quantiles(self.advance_ns),
             union_ns=_quantiles(self.combined_ns),
             readers_cpu_ns=self.cpu_ns,
@@ -211,6 +243,7 @@ def _quantiles(samples):
     return {
         "n": n,
         "max": values[-1],
+        "overdue": sum(v >= 80_000_000 for v in values),
         **{f"p{p}": values[(p * n - 1) // 100] for p in (50, 95, 99)},
     }
 
@@ -233,9 +266,10 @@ def _assets(root):
             spec is not None and type(spec.origin) is str and spec.origin, "vk658_setup"
         )
         home = Path(spec.origin).parent
+        binding_version = version("vosk")
         require(
             exp.digest(exp.LAB / "VOSK_JOINT.md") == JOINT
-            and version("vosk") == "0.3.45"
+            and binding_version == "0.3.45"
             and all(exp.digest(home / k) == v for k, v in BINDINGS.items())
             and exp.digest(exp.LAB / "VOSK_PREFIX.md") == PLAN,
             "vk658_setup",
@@ -256,7 +290,7 @@ def _assets(root):
         archive=ARCHIVE,
         bindings=BINDINGS,
         grammar=sha(encode(GRAMMAR)),
-        vosk=version("vosk"),
+        vosk=binding_version,
     )
     return source
 
@@ -308,10 +342,16 @@ def _pass(root, mode, reverse):
         observe = Observer(
             lambda: vosk.KaldiRecognizer(model, HZ, grammar), mode, joint
         )
-        if name == "ba1":
-            result = segmental_ba1.evaluate(root, observe, reverse)
-        else:
-            result = segmental_grid.evaluate(root, name, observe, reverse)
+        try:
+            if name == "ba1":
+                result = segmental_ba1.evaluate(root, observe, reverse)
+            else:
+                result = segmental_grid.evaluate(root, name, observe, reverse)
+        except Invalid:
+            # The general scorers intentionally collapse all observer errors.
+            if observe.failure is not None:
+                raise Invalid(observe.failure) from None
+            raise
         transfer._validate(name, result)
         groups[name] = result
         cost[name] = observe.timing(result["cases"])
@@ -327,30 +367,48 @@ def _compare(a, b):
             for run in (a, b)
             for name in BANKS
         )
-        for key in ("advance_ns", "union_ns")
+        for key in CLOCKS
     }
     discard = {
         arm: not same
         or slow["advance_ns"]
-        or (arm == "union" and slow["union_ns"])
+        or slow["first_ns"]
+        or (arm == "union" and (slow["union_ns"] or slow["first_union_ns"]))
         or any(a["groups"][k]["blockers"][arm] for k in BANKS)
         for arm in ("segmental", "union")
     }
-    return dict(identical=same, slow=slow, discard=discard, forward=a, reverse=b)
+    return dict(
+        identical=same,
+        slow=slow,
+        discard=discard,
+        discard_mode=any(discard.values()),
+        forward=a,
+        reverse=b,
+    )
+
+
+def _source(root):
+    identity = _assets(root)
+    plan = exp.digest(exp.LAB / "VOSK_FIRST_FRAME.md")
+    require(
+        plan == "e0a22e63c05fa4e24ac33cd062bb4b6a9b6cefe6b3dc2fda19850bf94337cb78",
+        "vk658_setup",
+    )
+    return dict(identity, first_frame=plan)
 
 
 def run(root):
     cpu = process_time_ns()
     wall = perf_counter_ns()
-    source = _assets(root)
+    source = _source(root)
     # ABBA. Compare each mode against itself with banks AND waves reversed.
     a = _pass(root, "strict", False)
     b = _pass(root, "broad", False)
     c = _pass(root, "broad", True)
     d = _pass(root, "strict", True)
-    require(source == _assets(root), "vk658_changed")
+    require(source == _source(root), "vk658_changed")
     return dict(
-        schema="nexa-synthetic-vosk-prefix-v2",
+        schema="nexa-synthetic-vosk-prefix-v3",
         cpu_ns=process_time_ns() - cpu,
         wall_ns=perf_counter_ns() - wall,
         process_peak_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,

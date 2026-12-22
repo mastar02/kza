@@ -111,7 +111,7 @@ def test_mismatch_against_reference_aborts():
 
 def test_time_quantiles_use_nearest_rank_and_keep_rare_stalls():
     assert vk._quantiles(list(range(100, 0, -1))) == dict(
-        n=100, p50=50, p95=95, p99=99, max=100
+        n=100, p50=50, p95=95, p99=99, max=100, overdue=0
     )
     assert vk._quantiles([5, 6, 7])["p99"] == 7
     with pytest.raises(Invalid):
@@ -126,15 +126,14 @@ def _pass():
             name: {"blockers": {"segmental": [], "union": []}} for name in vk.BANKS
         },
         "cost": {
-            name: {key: {"p99": 79_999_999} for key in ("advance_ns", "union_ns")}
-            for name in vk.BANKS
+            name: {key: {"p99": 79_999_999} for key in vk.CLOCKS} for name in vk.BANKS
         },
     }
 
 
 @pytest.mark.parametrize("bank", vk.BANKS)
 @pytest.mark.parametrize("index", [0, 1])
-@pytest.mark.parametrize("mode", ["advance_ns", "union_ns"])
+@pytest.mark.parametrize("mode", vk.CLOCKS)
 def test_either_order_can_block_by_clock_and_union_has_its_own_budget(
     bank, index, mode
 ):
@@ -143,7 +142,11 @@ def test_either_order_can_block_by_clock_and_union_has_its_own_budget(
     pair[index]["cost"][bank][mode]["p99"] += 1
     score = vk._compare(*pair)
     assert score["identical"] is True and score["slow"][mode] is True
-    assert score["discard"] == {"segmental": mode == "advance_ns", "union": True}
+    assert score["discard_mode"] is True
+    assert score["discard"] == {
+        "segmental": mode in ("advance_ns", "first_ns"),
+        "union": True,
+    }
 
 
 @pytest.mark.parametrize("arm", ["segmental", "union"])
@@ -154,6 +157,7 @@ def test_disagreement_vetoes_both_and_a_shared_veto_only_its_arm(arm):
     a["groups"]["hf2"]["blockers"][arm].append("new_control")
     discard = vk._compare(a, b)["discard"]
     assert discard[arm] is True and sum(discard.values()) == 1
+    assert vk._compare(a, b)["discard_mode"] is True
     del b["groups"]["wn4"]
     with pytest.raises(Invalid, match="vk658_banks"):
         vk._compare(a, b)
@@ -182,6 +186,9 @@ def test_abba_and_unchanged_inputs_required_before_report(monkeypatch):
 @pytest.mark.parametrize(
     "problem, code, public",
     [
+        (Invalid("vk664_parity"), 2, "vk664_parity"),
+        (Invalid("vk663_frame"), 2, "vk663_frame"),
+        (Invalid("vk663_models"), 2, "vk663_models"),
         (Invalid("vk658_archive"), 2, "vk658_archive"),
         (Invalid("vk658_archive\ninternal-data"), 2, "vk658_invalid"),
         (Invalid(), 2, "vk658_invalid"),
@@ -214,3 +221,62 @@ def test_unbound_trial_rejected_before_model_enumeration(monkeypatch):
     monkeypatch.setattr(importlib.metadata, "version", lambda _: "0.3.45")
     with pytest.raises(Invalid, match="vk658_setup"):
         vk._assets(Path("/unused"))
+
+
+def test_budget_separates_startup_from_steady_frames(monkeypatch):
+    # First tick exceeds 80 ms only when both readers are included.
+    # A long tail of cheap P12 steps hides it from the pooled p99.
+    now = 0
+
+    def spend(n):
+        nonlocal now
+        now += n
+
+    def factory():
+        spend(74_000_000)
+        return Fake(final=1)
+
+    class Timed(Pair):
+        def start(self):
+            spend(5_000_000)
+            score = super().start()
+
+            def tick(frame):
+                spend(1_000_000)
+                return score(frame)
+
+            return tick
+
+        def verify(self, pcm, hit):
+            spend(900_000_000)
+            return super().verify(pcm, hit)
+
+    def clock():
+        spend(100)
+        return now
+
+    monkeypatch.setattr(vk, "perf_counter_ns", clock)
+    probe = vk.Observer(factory, "strict", Timed(None))
+    assert probe(_wave(200)) is None
+    times = probe.timing(1)
+    assert times["advance_ns"]["n"] == times["first_ns"]["n"] == 1
+    assert 74_000_000 <= times["first_ns"]["max"] < 75_000_000
+    assert 80_000_000 <= times["first_union_ns"]["p99"] < 81_000_000
+    assert times["union_ns"]["n"] == 200 and times["union_ns"]["overdue"] == 1
+    assert times["union_ns"]["p99"] < 1_100_000
+    assert times["first_union_ns"]["max"] == times["union_ns"]["max"]
+
+
+def test_a_failed_wave_cannot_contribute_partial_measurements():
+    pair = Pair(12)
+    probe = vk.Observer(lambda: Fake(1), "broad", pair)
+    pcm = _wave(18).copy()
+    pcm[-1] = np.nan
+    pcm.flags.writeable = False
+    with pytest.raises(Invalid, match="vk658_amplitude"):
+        probe(pcm)
+    with pytest.raises(Invalid, match="vk663_aborted"):
+        probe(_wave(18))
+    with pytest.raises(Invalid, match="vk658_coverage"):
+        probe.timing(1)
+    assert not pair.matched
