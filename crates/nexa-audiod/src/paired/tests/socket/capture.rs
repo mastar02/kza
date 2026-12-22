@@ -210,9 +210,19 @@ async fn run(trial: Trial) {
         // At most two frames precede the first post-grant boundary, then
         // 32 warm-up frames. Exactly two soft windows fit before index 100.
         floor::through(&service, &pairs, 2).await;
-        for (i, end) in [75, 100].into_iter().enumerate() {
-            floor::through(&service, &pairs, end).await;
-            observed.barrier(0, i + 1).await;
+        // Sample a warmed point before the first 25-frame opportunity.
+        // Health is published before inference, so drain the single blocking
+        // worker before deriving the start from actual private crossings.
+        floor::through(&service, &pairs, 50).await;
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        let start = 50 - meter.count() as u64;
+        assert!((32..=34).contains(&start));
+        // Stop exactly at both ends. Even one frame beyond an offer lets
+        // the next probe race the peer vote for the nonblocking meter.
+        for i in 1..=2 {
+            floor::through(&service, &pairs, start + 25 * i as u64).await;
+            observed.barrier(0, i).await;
+            assert_eq!(meter.count(), 25 * i);
         }
         for (i, end) in [125, 150, 200, 225, 250, 279, 304, 354, 379]
             .into_iter()
@@ -267,6 +277,7 @@ async fn run(trial: Trial) {
         let mut activity = coverage::view(&service, Some(witness.connect_info()), &["hf18"])
             .await
             .unwrap();
+        floor::verify_resets(&service, &witness, &activity).await;
         // The live detector sees the first sample, always zero. The
         // alternate detector uses different markers per band and channel.
         let quiet = |peer: Option<nexa_proto::v1::PrivatePeerVoice>| {

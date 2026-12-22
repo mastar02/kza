@@ -1,7 +1,9 @@
 //! The real capture ring, frame processor, private grant and gRPC projections.
 //! No access to raw peer history is needed to compare the frame counters.
 use super::*;
-use nexa_proto::v1::{PrivateChannelFloor, PrivateWakeCoverage};
+use nexa_proto::v1::{
+    PrivateChannelFloor, PrivateResetCell, PrivateResetMatch, PrivateWakeCoverage,
+};
 use std::sync::atomic::AtomicUsize;
 
 type Pair = Option<(i16, i16)>;
@@ -11,6 +13,7 @@ pub(super) struct Reads {
     low: AtomicUsize,
     soft: AtomicUsize,
     mixed: AtomicUsize,
+    resets: AtomicUsize,
 }
 
 impl Reads {
@@ -19,6 +22,27 @@ impl Reads {
     // frame has its own level, so a shifted or repeated read is observable.
     pub(super) fn assess(&self, pcm: &[u8], live: u8) -> bool {
         assert_eq!(pcm.len(), 25 * N * 2);
+        // Each homogeneous peer vote must be followed by HF20 on the
+        // *active* channel. Its only nonzero sample is last in each frame.
+        // Identify the call by order, not by accepting either PCM shape.
+        let (low, soft) = self.counts();
+        let resets = self.resets.load(Ordering::Acquire);
+        if resets < low + soft {
+            assert_eq!(resets + 1, low + soft);
+            for (i, raw) in pcm.as_chunks::<{ 2 * N }>().0.iter().enumerate() {
+                let marker = match (resets, i) {
+                    (6, 24) => -1_i16, // frame 249 of the sustained interval
+                    (2..=10, _) => 1,
+                    (0..=1 | 11..=27, _) => 2,
+                    _ => panic!("unexpected live reset"),
+                };
+                let (body, last) = raw.split_at(2 * N - 2);
+                assert!(body.iter().all(|&x| x == 0));
+                assert_eq!(last, marker.to_le_bytes());
+            }
+            self.resets.fetch_add(1, Ordering::Release);
+            return false;
+        }
         let last = i16::from_le_bytes(*pcm.last_chunk().unwrap());
         if last == -513 {
             // Original S16, frames 150..=174, including the quiet markers
@@ -84,6 +108,8 @@ impl Reads {
     pub(super) async fn barrier(&self, low: usize, soft: usize) {
         until(|| self.counts() == (low, soft)).await;
         tokio::task::spawn_blocking(|| ()).await.unwrap();
+        // A panic on a detached worker must fail the test here.
+        assert_eq!(self.resets.load(Ordering::Acquire), low + soft);
     }
 
     pub(super) async fn mixed_barrier(&self) {
@@ -232,4 +258,45 @@ pub(super) async fn verify(service: &AudioService<Ma1260, Simulation>, socket: &
         Some(common)
     );
     coverage::verify_headers(service, socket).await;
+}
+
+// A second read is not enough: its result must also reach the closed HF20
+// block. The two later soft windows must not leak into this projection.
+pub(super) async fn verify_resets(
+    service: &AudioService<Ma1260, Simulation>,
+    socket: &UnixStream,
+    activity: &PrivateWakeCoverage,
+) {
+    let mut current = coverage::view(service, Some(socket.connect_info()), &["hf20"])
+        .await
+        .unwrap();
+    let resets = current
+        .channel_floor
+        .as_mut()
+        .unwrap()
+        .reset_pairs
+        .take()
+        .unwrap();
+    assert_eq!(&current, activity);
+    let floor = activity.channel_floor.unwrap();
+    for (row, peer) in [
+        (resets.early, floor.early_voice),
+        (resets.sustained, floor.peer_voice),
+        (resets.soft, floor.soft_voice),
+    ] {
+        let peer = peer.unwrap();
+        assert_eq!(
+            row,
+            Some(PrivateResetMatch {
+                quiet: Some(PrivateResetCell {
+                    known: peer.assessed,
+                    peer_known: peer.speech_like,
+                    active: 0,
+                    both: 0,
+                }),
+                brief: Some(Default::default()),
+                sustained: Some(Default::default()),
+            })
+        );
+    }
 }
