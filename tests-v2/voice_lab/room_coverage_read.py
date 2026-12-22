@@ -141,8 +141,20 @@ class _Room:
         )
 
 
-def _closed_failure(error, *, nested=False):
+def _closed_failure(error):
     """Keep control flow, never the origin's messages, chains or nested traces."""
+    # Charge the root, every child and repeated references to a shared
+    # subtree against one budget. This bounds both work and stack depth.
+    try:
+        return _copy_failure(error, iter(range(32)))
+    except BaseException:
+        # Exhaustion or a failed attribute lookup must not expose a second
+        # traceback chained to the private interrupted operation.
+        return BaseException("room_energy_interrupted")
+
+
+def _copy_failure(error, budget):
+    top_level = next(budget) == 0
     if isinstance(error, ValueError):
         return ValueError("room_energy_invalid")
     if isinstance(error, OSError):
@@ -152,7 +164,7 @@ def _closed_failure(error, *, nested=False):
     if isinstance(error, BaseExceptionGroup):
         return BaseExceptionGroup(
             "room_energy_interrupted",
-            [_closed_failure(child, nested=True) for child in error.exceptions],
+            [_copy_failure(child, budget) for child in error.exceptions],
         )
 
     if isinstance(error, SystemExit):
@@ -171,7 +183,7 @@ def _closed_failure(error, *, nested=False):
     # Preserve a plain top-level interrupt by identity, as before. Never
     # rewrite shared group members or walk into a caller's exception chain.
     if (
-        not nested
+        top_level
         and type(error) is type(clean)
         and error.__cause__ is error.__context__ is None
         and not vars(error)

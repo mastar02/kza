@@ -512,6 +512,64 @@ def test_nested_interruption_preserves_cancellation_without_reusing_group_childr
     assert source[1][0].args == ("synthetic-sentinel",)
 
 
+def _interrupt_private_probe(monkeypatch, stop):
+    def interrupt(self, reader, block, mode, center):
+        assert mode == "hf12" and block["raw_live_varying"] == 2997
+        raise stop
+
+    monkeypatch.setattr(lab._Room, "private", interrupt)
+    wire = Matrix()
+    with pytest.raises(BaseException) as caught:
+        wire.run()
+    assert (wire.sent, len(wire.probes), wire.checked) == (1, 1, 5)
+    _assert_detached(caught.value)
+    return caught.value
+
+
+def test_small_group_at_the_budget_keeps_all_cancellations(monkeypatch):
+    leaf = CancelledError("synthetic-sentinel")
+    group = BaseExceptionGroup("synthetic-sentinel", [leaf] * 31)
+    clean = _interrupt_private_probe(monkeypatch, group)
+    assert type(clean) is BaseExceptionGroup and len(clean.exceptions) == 31
+    for child in clean.exceptions:
+        assert type(child) is CancelledError and not child.args
+        assert child.__traceback__ is None
+        _assert_detached(child)
+
+
+@pytest.mark.parametrize("shape", ["deep", "wide", "shared", "hidden"])
+def test_unreadable_or_excessive_group_aborts_without_trace_or_partial_tree(
+    monkeypatch, shape
+):
+    visits = 0
+
+    class Group(BaseExceptionGroup):
+        @property
+        def exceptions(self):
+            nonlocal visits
+            visits += 1
+            if shape == "hidden":
+                raise RuntimeError("synthetic-sentinel")
+            return super().exceptions
+
+    stop = CancelledError()
+    if shape == "deep":
+        for _ in range(sys.getrecursionlimit() + 1):
+            stop = BaseExceptionGroup("synthetic-sentinel", [stop])
+    elif shape == "wide":
+        stop = BaseExceptionGroup("synthetic-sentinel", [stop] * 32)
+    elif shape == "shared":
+        # Only nine distinct groups. Rebuilding every reference would visit
+        # 511 groups and clone another 512 leaves.
+        for _ in range(9):
+            stop = Group("synthetic-sentinel", [stop, stop])
+    else:
+        stop = Group("synthetic-sentinel", [stop])
+    clean = _interrupt_private_probe(monkeypatch, stop)
+    assert visits <= 32
+    assert type(clean) is BaseException and clean.args == ("room_energy_interrupted",)
+
+
 @pytest.mark.parametrize(
     "kind,args,expected",
     [
