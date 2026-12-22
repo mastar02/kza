@@ -115,7 +115,37 @@ def test_no_publication_after_single_failed_binding(synthetic, monkeypatch, whic
             monkeypatch.setattr(m.cr.alt, "_recheck", recheck)
     with pytest.raises(Invalid):
         m.run(*t.argv)
-    assert not t.folder.exists()
+    assert not os.path.lexists(t.folder)
+
+
+@pytest.mark.parametrize(
+    "error", [ValueError("synthetic-canary"), Invalid("synthetic-canary")]
+)
+def test_api_suppresses_errors_raised_in_another_context(monkeypatch, error):
+    def bad(*args):
+        raise error
+
+    monkeypatch.setattr(m, "_run", bad)
+    try:
+        raise OSError("caller's-canary")
+    except OSError:
+        with pytest.raises(Invalid, match="^wt277_invalid$") as err:
+            m.run(None, None, None, None)
+    assert err.value.__context__ is err.value.__cause__ is None
+    assert err.value.__traceback__.tb_next.tb_next is None
+
+
+def test_verify_plan_identity_and_dependency_locations(monkeypatch):
+    stub = (((1, 2), dict(runner="synthetic")), ({}, {}), ())
+    monkeypatch.setattr(m.cr, "_source", lambda *_: stub)
+    identity = m._source(None, None)
+    assert identity[0][1]["wt277"]["native_switch_run.py"] == m.cs.exp.digest(
+        m.Path(m.__file__)
+    )
+    assert len(identity[0][1]["wt277"]) == 6
+    monkeypatch.setattr(m.score, "rules", None)
+    with pytest.raises(Invalid, match="^wt277_sources$"):
+        m._source(None, None)
 
 
 def test_only_native_readings_reach_scorer(grid, monkeypatch):

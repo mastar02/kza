@@ -127,6 +127,12 @@ def test_missing_or_truncated_cannot_corroborate(grid):
     assert review["subsets"]["all"]["peer_truncated"] == 5
     assert review["subsets"]["all"]["peer_empty"] == 0
     assert review["arms"]["peer"]["groups"]["switch"]["stable"] == 0
+    for k in right:
+        right[k] = dict(status="empty", text="", tokens=1)
+    grid[-1][key("")] = samples._receipt("")
+    mixed = lab.report(*grid)["reviews"]["q17"]["subsets"]["all"]
+    assert mixed["peer_mixed"] == mixed["peer_unusable"] == 5
+    assert mixed["peer_truncated"] == mixed["peer_empty"] == 5
 
 
 @pytest.mark.parametrize(
@@ -251,3 +257,17 @@ def test_no_serialization_error_chain(monkeypatch):
     with pytest.raises(Invalid, match="^wt277_input$") as err:
         lab.report(None)
     assert err.value.__cause__ is err.value.__context__ is None
+
+
+def test_report_drops_validator_and_callers_context(monkeypatch):
+    def invalid(*args):
+        raise Invalid("synthetic-canary")
+
+    monkeypatch.setattr(lab, "_report", invalid)
+    try:
+        raise ValueError("other-canary")
+    except ValueError:
+        with pytest.raises(Invalid, match="^wt277_input$") as err:
+            lab.report(None)
+    assert err.value.__cause__ is err.value.__context__ is None
+    assert err.value.__traceback__.tb_next.tb_next is None

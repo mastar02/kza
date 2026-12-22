@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 
 import cross_reader_run as cr
-from experiment import require
+from experiment import Invalid, require
 from hybrid_run import encode, sha
 import native_reviewers as peers
 import native_switch as rules
@@ -33,7 +33,7 @@ def _source(root, binary):
     identity = cr._source(root, binary)
     here = Path(cs.__file__).parent
     plan = here / "NATIVE_SWITCH.md"
-    local = (peers, rules, score)
+    local = (peers, rules, score, cr, cr.score)
     require(
         Path(__file__) == here / "native_switch_run.py"
         and Path(__file__).resolve(strict=True) == Path(__file__)
@@ -49,6 +49,7 @@ def _source(root, binary):
             for module in modules
         )
         and score.cs is cs.scoring
+        and score.rules is rules
         and score.cross is cr.score
         and score.decisions is rules.decisions
         and rules.router is cr.score.router
@@ -61,7 +62,10 @@ def _source(root, binary):
         == "33755bc7517d026ed1077874c07d056311bb25fab6fb754aa542ce59bf3b8bae",
         "wt277_sources",
     )
-    return identity
+    state, source = identity[0]
+    paths = [Path(m.__file__) for m in local] + [Path(__file__)]
+    hashes = {p.name: cs.exp.digest(p) for p in paths}
+    return ((state, dict(source, wt277=hashes)), *identity[1:])
 
 
 def _primary(root, binary, suite, pin):
@@ -165,6 +169,14 @@ def _replay(root, binary, suite, comparison):
         if suite == "vd54"
         else _ba1(root, binary, data[:3])
     )
+    if suite == "ba1":
+        require(
+            review.get("synthetic_only") is True
+            and review.get("production_authorized_by_report") is False
+            and review.get("independent_validation") is False
+            and review.get("pins") == FT59,
+            "wt277_review",
+        )
     proof = dict(
         readings=sha(encode(readings)),
         receipts=sha(encode(alternate)),
@@ -181,6 +193,9 @@ def _replay(root, binary, suite, comparison):
         and panel.get("room_scored") is (suite == "ba1")
         and type(panel.get("reviews")) is dict
         and panel["reviews"].keys() == set(cr.REVIEWERS)
+        and score.FLAGS.get("production_authorized_by_report") is False
+        and score.FLAGS.get("physical_actions_measured") is False
+        and score.FLAGS.get("synthetic_only") is True
         and all(panel.get(k) is v for k, v in score.FLAGS.items())
         and panel.get("production_authorized_by_report") is False
         and panel.get("physical_actions_measured") is False
@@ -213,7 +228,7 @@ def _replay(root, binary, suite, comparison):
     )
 
 
-def run(root: Path, binary: Path, suite, comparison, verify=None):
+def _run(root: Path, binary: Path, suite, comparison, verify=None):
     cs.store.private(root, folder=True)
     require(
         type(suite) is str
@@ -238,6 +253,32 @@ def run(root: Path, binary: Path, suite, comparison, verify=None):
         )
     require(cs.ft97._sealed(folder, pin)[1] == raw, "wt277_saved")
     return pin
+
+
+def run(root: Path, binary: Path, suite, comparison, verify=None):
+    """Only expose fixed status codes at the public Python boundary."""
+    try:
+        return _run(root, binary, suite, comparison, verify)
+    except Invalid as exc:
+        # Only caller-facing statuses, never a nested parser message.
+        allowed = (
+            "wt277_scope",
+            "wt277_exists",
+            "wt277_verify",
+            "wt277_saved",
+            "wt277_limit",
+        )
+        code = next((s for s in allowed if exc.args == (s,)), "wt277_invalid")
+    except Exception:
+        code = "wt277_invalid"
+    finally:
+        del root, binary, suite, comparison, verify
+    error = Invalid(code)
+    try:
+        raise error from None
+    finally:
+        error.__context__ = None
+        del error
 
 
 def main(argv=None):

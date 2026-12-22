@@ -99,14 +99,15 @@ def _decide(column, observations, receipts, keys):
         )
         if verdicts["bridge"] and not expected_joint:
             unnamed = rules._read(first, receipts)
+            words = rules.measure.words(rules.normalize("NFC", adapted))
             require(
                 verdicts["base"] is None
                 and unnamed is not None
                 and not unnamed["named"]
                 and unnamed["requires_veto"]
                 and cs.typed._facts(unnamed) == cs.typed._goal(candidate, "light")
-                and rules.measure.words(rules.normalize("NFC", first))
-                == rules.measure.words(rules.normalize("NFC", adapted))[1:],
+                and list(words[:1]) == ["nexa"]
+                and rules.measure.words(rules.normalize("NFC", first)) == words[1:],
                 "wt277_omission",
             )
         # Assert the complete typed local projection independently on each
@@ -319,6 +320,12 @@ def _report(suite, slots, pcm, layout, tapes, primary, overlap, readings, altern
                     full=len(ids & spans["full"]),
                     partial=len(ids & spans["partial"]),
                     peer_missing=len(ids & missing),
+                    # A slot with one empty pass and one truncated pass
+                    # contributes to both diagnostics but only once to the union.
+                    peer_unusable=len(
+                        ids & (missing | status["truncated"] | status["empty"])
+                    ),
+                    peer_mixed=len(ids & status["truncated"] & status["empty"]),
                     peer_truncated=len(ids & status["truncated"]),
                     peer_empty=len(ids & status["empty"]),
                     peer_changed=len(ids & changed),
@@ -345,7 +352,12 @@ def report(*args):
     """Calculate the entire paired result with a closed failure mode."""
     try:
         return _report(*args)
-    except BAD:
+    except (Invalid, *BAD):
         pass
     del args
-    raise Invalid("wt277_input") from None
+    error = Invalid("wt277_input")
+    try:
+        raise error from None
+    finally:
+        error.__context__ = None
+        del error
