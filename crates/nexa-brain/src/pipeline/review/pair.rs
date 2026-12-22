@@ -136,16 +136,45 @@ pub(crate) struct Session {
     capped: capped::Renewals,
 }
 
+// An in-flight greeting owns neither the vault nor a slot in its queue.
+pub(crate) struct Handshake {
+    owner: Weak<Review>,
+    closed: CancellationToken,
+}
+
 impl Review {
-    pub(crate) fn pair_available(&self) -> bool {
+    pub(crate) fn begin_pair(self: &Arc<Self>) -> Option<Handshake> {
         let state = self.lock();
-        state.private_ready()
-            && state.pair.is_none()
-            && state.window.as_ref().is_some_and(|w| w.archive.is_some())
+        if !state.private_ready() || state.pair.is_some() {
+            return None;
+        }
+        let window = state.window.as_ref()?;
+        window.archive.as_ref()?;
+        Some(Handshake {
+            owner: Arc::downgrade(self),
+            closed: window.closed.clone(),
+        })
     }
 
+    #[cfg(test)]
+    pub(crate) fn pair_available(self: &Arc<Self>) -> bool {
+        self.begin_pair().is_some()
+    }
+
+    #[cfg(test)]
     pub(crate) fn pair_session(
         self: &Arc<Self>,
+        epoch: u64,
+        now: u64,
+        control: AmbientControlStatus,
+    ) -> Option<Session> {
+        self.begin_pair()?.finish(epoch, now, control)
+    }
+}
+
+impl Handshake {
+    pub(crate) fn finish(
+        self,
         epoch: u64,
         now: u64,
         control: AmbientControlStatus,
@@ -159,7 +188,8 @@ impl Review {
         }
         let mut id = [0; 16];
         SystemRandom::new().fill(&mut id).ok()?;
-        let room_ids: Vec<_> = self
+        let owner = self.owner.upgrade()?;
+        let room_ids: Vec<_> = owner
             .scope
             .iter()
             .filter(|r| ROOMS.contains(&r.as_str()))
@@ -169,8 +199,10 @@ impl Review {
             return None;
         }
         let ready = Arc::new(Notify::new());
-        let mut state = self.lock();
-        if !state.private_ready() || state.pair.is_some() {
+        // Vault::drop cancels the old window under this same lock. A
+        // pause followed by fresh consent cannot revive a prior Hello.
+        let mut state = owner.lock();
+        if self.closed.is_cancelled() || !state.private_ready() || state.pair.is_some() {
             return None;
         }
         let window = state.window.as_ref()?;
@@ -192,7 +224,7 @@ impl Review {
             ready: Arc::clone(&ready),
         });
         Some(Session {
-            owner: Arc::clone(self),
+            owner: Arc::clone(&owner),
             control,
             ready,
             cancelled,

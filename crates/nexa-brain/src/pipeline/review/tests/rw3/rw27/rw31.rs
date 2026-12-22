@@ -347,25 +347,44 @@ async fn rw31_no_space_consumes_the_ticket_and_only_expiry_interrupts() -> Resul
 // Production audiod continuously reads with a two-second renewal budget
 // and hyper 1.13's default 2 MiB stream window. Our synthetic peer stops
 // reading with a 32-byte window, but keeps the UDS and request side open.
-#[tokio::test]
-async fn rv545_an_undrained_renewal_holds_ingress_across_pause() -> Result<(), BrainError> {
+mod rv552 {
+    use super::*;
     use crate::{clients::MemoryClient, control::BoundControl};
     use hyper_util::rt::TokioIo;
-    use nexa_proto::{sockets, v1::review_ingress_client::ReviewIngressClient};
+    use nexa_proto::{
+        sockets,
+        v1::{ReviewDirective, ReviewFetch, review_ingress_client::ReviewIngressClient},
+    };
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicBool, Ordering},
+    };
     use tokio::{
         net::{UnixListener, UnixStream},
-        sync::Notify,
+        sync::{Notify, mpsc},
     };
-    use tokio_stream::StreamExt;
-    use tonic::transport::{Channel, Endpoint, Uri};
+    use tokio_stream::wrappers::ReceiverStream;
+    use tonic::{
+        Streaming,
+        transport::{Channel, Endpoint, Uri},
+    };
+
+    const LIMIT: Duration = Duration::from_secs(2);
 
     #[derive(Debug, Default)]
-    struct Ambient(Notify);
+    struct Ambient {
+        lookup: Notify,
+        hold: AtomicBool,
+        release: Notify,
+    }
 
     #[tonic::async_trait]
     impl MemoryClient for Ambient {
         async fn ambient_control(&self) -> Result<AmbientControlStatus, Status> {
-            self.0.notify_one();
+            self.lookup.notify_one();
+            if self.hold.swap(false, Ordering::SeqCst) {
+                self.release.notified().await;
+            }
             Ok(Default::default())
         }
 
@@ -384,39 +403,75 @@ async fn rv545_an_undrained_renewal_holds_ingress_across_pause() -> Result<(), B
         }
     }
 
-    // Keep the request open without sending any sealed replies.
-    async fn connect(channel: Channel) -> Result<tonic::Streaming<v1::ReviewDirective>, Status> {
-        let hello = ReviewFrame {
-            body: Some(Frame::Hello(v1::ReviewHello {
-                capture_epoch: Some(0),
-                cap_levels: true,
-            })),
-        };
-        let output = ReviewIngressClient::new(channel)
-            .max_decoding_message_size(2048)
-            .max_encoding_message_size(224 * 1024)
-            .exchange(tokio_stream::once(hello).chain(tokio_stream::pending()))
-            .await?;
-        Ok(output.into_inner())
+    struct Peer {
+        tx: mpsc::Sender<ReviewFrame>,
+        output: Streaming<ReviewDirective>,
     }
 
-    const LIMIT: Duration = Duration::from_secs(2);
-    async fn next(
-        stream: &mut tonic::Streaming<v1::ReviewDirective>,
-    ) -> Result<Directive, BrainError> {
-        timeout(LIMIT, stream.message())
-            .await??
-            .and_then(|msg| msg.body)
-            .ok_or_else(|| "missing directive".into())
-    }
+    impl Peer {
+        async fn connect(channel: Channel) -> Result<Self, Status> {
+            let (tx, rx) = mpsc::channel(2);
+            tx.try_send(ReviewFrame {
+                body: Some(Frame::Hello(v1::ReviewHello {
+                    capture_epoch: Some(0),
+                    cap_levels: true,
+                })),
+            })
+            .unwrap();
+            let output = ReviewIngressClient::new(channel)
+                .max_decoding_message_size(2048)
+                .max_encoding_message_size(224 * 1024)
+                .exchange(ReceiverStream::new(rx))
+                .await?;
+            Ok(Self {
+                tx,
+                output: output.into_inner(),
+            })
+        }
 
-    async fn refused(path: &std::path::Path) -> Result<(), BrainError> {
-        let refusal = timeout(LIMIT, connect(channel(path)))
-            .await?
-            .err()
-            .ok_or("unexpected second stream")?;
-        assert_eq!(refusal.code(), tonic::Code::Unavailable);
-        Ok(())
+        async fn next(&mut self) -> Result<Directive, BrainError> {
+            timeout(LIMIT, self.output.message())
+                .await??
+                .and_then(|msg| msg.body)
+                .ok_or_else(|| "missing directive".into())
+        }
+
+        async fn grant(&mut self) -> Result<ReviewGrant, BrainError> {
+            let Directive::Grant(g) = self.next().await? else {
+                panic!("missing grant");
+            };
+            assert!(!g.incomplete_keys.is_empty());
+            Ok(g)
+        }
+
+        async fn fetch(&mut self) -> Result<ReviewFetch, BrainError> {
+            let Directive::Fetch(f) = self.next().await? else {
+                panic!("missing fetch");
+            };
+            Ok(f)
+        }
+
+        async fn renew(&mut self, prior: &ReviewGrant) -> Result<ReviewGrant, BrainError> {
+            jump(1_050).await;
+            let g = self.grant().await?;
+            assert_eq!(g.session, prior.session);
+            assert!((1..2_000).contains(&(g.issued_at_unix_ms - prior.issued_at_unix_ms)));
+            Ok(g)
+        }
+
+        fn reply(&self, f: &ReviewFetch) {
+            let pcm = Zeroizing::new((-1024i16).to_le_bytes().repeat(f.samples as usize));
+            self.tx
+                .try_send(ReviewFrame {
+                    body: Some(Frame::Sealed(seal(f, pcm).unwrap())),
+                })
+                .unwrap();
+        }
+
+        async fn eof(&mut self) -> Result<(), BrainError> {
+            assert!(timeout(LIMIT, self.output.message()).await??.is_none());
+            Ok(())
+        }
     }
 
     async fn jump(ms: u64) {
@@ -425,121 +480,211 @@ async fn rv545_an_undrained_renewal_holds_ingress_across_pause() -> Result<(), B
         tokio::time::resume();
     }
 
-    // Age the session past the longest command without ever missing a
-    // renewal on a healthy stream. The optional keys stay enabled too.
-    async fn renew_twice(
-        stream: &mut tonic::Streaming<v1::ReviewDirective>,
-        initial: &v1::ReviewGrant,
-    ) -> Result<(), BrainError> {
-        let mut prior = initial.issued_at_unix_ms;
-        for _ in 0..2 {
-            jump(1_050).await;
-            let Directive::Grant(g) = next(stream).await? else {
-                panic!("missing renewal");
-            };
-            assert_eq!(g.session, initial.session);
-            assert!((1..2_000).contains(&(g.issued_at_unix_ms - prior)));
-            assert!(!g.incomplete_keys.is_empty());
-            prior = g.issued_at_unix_ms;
-        }
-        Ok(())
+    struct Lab {
+        brain: Arc<Brain>,
+        path: PathBuf,
+        ambient: Arc<Ambient>,
+        server: tokio::task::JoinHandle<Result<(), BrainError>>,
+        _audio: UnixListener,
+        _dir: tempfile::TempDir,
     }
 
-    let dir = tempfile::tempdir_in("/tmp")?;
-    let mut brain = open(dir.path(), lane(COST)).await?;
-    let ambient = Arc::new(Ambient::default());
-    Arc::get_mut(&mut brain).unwrap().memory = Some(ambient.clone());
-    let path = dir.path().join("run").join(sockets::BRAIN);
-    let bound = BoundControl::bind(&path).await?;
-    let _audio = UnixListener::bind(path.with_file_name(sockets::AUDIO))?;
-    let service = brain.clone();
-    let server = tokio::spawn(async move { bound.serve(service).await });
-    let addr = path.clone();
-    let narrow = Endpoint::from_static("http://[::]:50051")
-        .initial_stream_window_size(32)
-        .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
-            let addr = addr.clone();
-            async move { UnixStream::connect(addr).await.map(TokioIo::new) }
-        }));
-    let mut blocked = timeout(LIMIT, connect(narrow)).await??;
-    let Directive::Grant(grant) = next(&mut blocked).await? else {
-        panic!("missing grant");
-    };
-    // Active and still draining. Reject a competitor but keep renewing.
-    assert!(!brain.review.pair_available());
-    refused(&path).await?;
-    renew_twice(&mut blocked, &grant).await?;
-    let now = brain.now();
-    for i in [2, 1] {
-        brain.review.attempt(&command(i, now), now);
+    struct Blocked {
+        peer: Peer,
+        first: ReviewFetch,
+        before_pause: u64,
     }
-    let Directive::Fetch(fetch) = next(&mut blocked).await? else {
-        panic!("missing first fetch");
-    };
-    assert_eq!(fetch.session, grant.session);
-    assert_eq!(fetch.utterance_id, utterance_id(2));
-    assert_eq!(occupancy(&brain).0, 2);
-    // No sealed answer. Leave the second fetch in the stream and wait
-    // for the next renewal, so hyper cannot poll the generator again.
-    assert!(ambient.0.notified().now_or_never().is_some());
-    jump(1_050).await;
-    timeout(LIMIT, ambient.0.notified()).await?;
-    let before_pause = brain.now();
-    assert!(before_pause - now < 2_000);
-    let paused = brain
-        .review
-        .configure(request_state(false, ""), brain.clock.clone())
-        .await?;
-    assert!(!paused.enabled && paused.archive_work.is_none());
-    let resumed = brain
-        .review
-        .configure(all_present(&paused.revision), brain.clock.clone())
-        .await?;
-    assert!(resumed.enabled && brain.review.pair_available());
-    assert_eq!(occupancy(&brain), (0, 0));
-    // Past both offer lifetimes, logical admission is free but the
-    // suspended exchange still holds the service's only transport permit.
-    jump(5_000).await;
-    refused(&path).await?;
-    assert!(brain.review.pair_available());
-    assert!(ambient.0.notified().now_or_never().is_none());
-    // The new window can retain commands while ingress is still occupied.
-    let now = brain.now();
-    brain.review.attempt(&command(0, now), now);
-    assert_eq!(occupancy(&brain).0, 1);
-    let Directive::Fetch(other) = next(&mut blocked).await? else {
-        panic!("missing second fetch");
-    };
-    assert_eq!(other.session, grant.session);
-    assert_eq!(other.utterance_id, utterance_id(1));
-    let Directive::Grant(old) = next(&mut blocked).await? else {
-        panic!("missing pre-pause renewal");
-    };
-    assert_eq!(old.session, grant.session);
-    assert!(!old.incomplete_keys.is_empty());
-    assert!(old.issued_at_unix_ms <= before_pause);
-    assert!(brain.now() - old.issued_at_unix_ms >= 5_000);
-    assert!(timeout(LIMIT, blocked.message()).await??.is_none());
-    let mut output = timeout(LIMIT, connect(channel(&path))).await??;
-    let Directive::Grant(fresh) = next(&mut output).await? else {
-        panic!("missing replacement grant");
-    };
-    assert_ne!(fresh.session, old.session);
-    assert_eq!(occupancy(&brain).0, 1);
-    // The missed ticket is not replayed. Only a later offer reaches audiod.
-    renew_twice(&mut output, &fresh).await?;
-    let now = brain.now();
-    brain.review.attempt(&command(1, now), now);
-    let Directive::Fetch(recovered) = next(&mut output).await? else {
-        panic!("missing new fetch");
-    };
-    assert_eq!(recovered.session, fresh.session);
-    assert_eq!(recovered.utterance_id, utterance_id(1));
-    assert_eq!(recovered.audio_start_bound_unix_ms, now - MS[1]);
-    assert_eq!(recovered.ticket, 2);
-    assert_eq!(occupancy(&brain).0, 2);
-    drop(output);
-    brain.shutdown();
-    timeout(LIMIT, server).await???;
-    Ok(())
+
+    impl Blocked {
+        async fn drain(mut self, brain: &Brain) -> Result<(), BrainError> {
+            let other = self.peer.fetch().await?;
+            assert_eq!(other.session, self.first.session);
+            assert_eq!(other.utterance_id, utterance_id(1));
+            let old = self.peer.grant().await?;
+            assert_eq!(old.session, self.first.session);
+            assert!(old.issued_at_unix_ms <= self.before_pause);
+            assert!(brain.now() - old.issued_at_unix_ms >= 5_000);
+            self.peer.eof().await
+        }
+    }
+
+    impl Lab {
+        async fn new() -> Result<Self, BrainError> {
+            let dir = tempfile::tempdir_in("/tmp")?;
+            let mut brain = open(dir.path(), lane(COST)).await?;
+            let ambient = Arc::new(Ambient::default());
+            Arc::get_mut(&mut brain).unwrap().memory = Some(ambient.clone());
+            let path = dir.path().join("run").join(sockets::BRAIN);
+            let bound = BoundControl::bind(&path).await?;
+            let audio = UnixListener::bind(path.with_file_name(sockets::AUDIO))?;
+            let service = brain.clone();
+            let server = tokio::spawn(async move { bound.serve(service).await });
+            Ok(Self {
+                brain,
+                ambient,
+                path,
+                server,
+                _audio: audio,
+                _dir: dir,
+            })
+        }
+
+        async fn close(self) -> Result<(), BrainError> {
+            self.brain.shutdown();
+            timeout(LIMIT, self.server).await???;
+            Ok(())
+        }
+
+        async fn refused(&self) -> Result<(), BrainError> {
+            let refusal = timeout(LIMIT, Peer::connect(channel(&self.path)))
+                .await?
+                .err()
+                .ok_or("unexpected second stream")?;
+            assert_eq!(refusal.code(), tonic::Code::Unavailable);
+            Ok(())
+        }
+
+        async fn rearm(&self) -> Result<(), BrainError> {
+            let brain = &self.brain;
+            let paused = brain
+                .review
+                .configure(request_state(false, ""), brain.clock.clone())
+                .await?;
+            assert!(!paused.enabled && paused.archive_work.is_none());
+            assert!(!brain.review.pair_available());
+            let resumed = brain
+                .review
+                .configure(all_present(&paused.revision), brain.clock.clone())
+                .await?;
+            assert!(resumed.enabled && brain.review.pair_available());
+            assert_eq!(occupancy(brain), (0, 0));
+            Ok(())
+        }
+
+        async fn block(&self) -> Result<Blocked, BrainError> {
+            let brain = &self.brain;
+            let addr = self.path.clone();
+            let narrow = Endpoint::from_static("http://[::]:50051")
+                .initial_stream_window_size(32)
+                .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
+                    let addr = addr.clone();
+                    async move { UnixStream::connect(addr).await.map(TokioIo::new) }
+                }));
+            let mut peer = timeout(LIMIT, Peer::connect(narrow)).await??;
+            let grant = peer.grant().await?;
+            assert!(!brain.review.pair_available());
+            self.refused().await?;
+            let g = peer.renew(&grant).await?;
+            peer.renew(&g).await?;
+            let now = brain.now();
+            for i in [2, 1] {
+                brain.review.attempt(&command(i, now), now);
+            }
+            let first = peer.fetch().await?;
+            assert_eq!(first.session, grant.session);
+            assert_eq!(first.utterance_id, utterance_id(2));
+            assert_eq!(occupancy(brain).0, 2);
+            // Leave the second fetch unread. Once hyper buffers the next
+            // renewal it cannot poll the generator again until we drain.
+            assert!(self.ambient.lookup.notified().now_or_never().is_some());
+            jump(1_050).await;
+            timeout(LIMIT, self.ambient.lookup.notified()).await?;
+            let before_pause = brain.now();
+            assert!(before_pause - now < 2_000);
+            self.rearm().await?;
+            jump(5_000).await;
+            Ok(Blocked {
+                peer,
+                first,
+                before_pause,
+            })
+        }
+
+        async fn first_offer(&self) -> Result<(Peer, ReviewGrant, ReviewFetch), BrainError> {
+            let mut fresh = timeout(LIMIT, Peer::connect(channel(&self.path))).await??;
+            let initial = fresh.grant().await?;
+            assert!(!self.brain.review.pair_available());
+            self.refused().await?;
+            let grant = fresh.renew(&initial).await?;
+            let now = self.brain.now();
+            self.brain.review.attempt(&command(2, now), now);
+            let f = fresh.fetch().await?;
+            assert_eq!(f.session, grant.session);
+            assert_eq!(f.utterance_id, utterance_id(2));
+            assert_eq!(f.audio_start_bound_unix_ms, now - MS[2]);
+            assert_eq!(f.ticket, 1);
+            assert_eq!(occupancy(&self.brain).0, 1);
+            Ok((fresh, grant, f))
+        }
+    }
+
+    #[tokio::test]
+    async fn rv545_first_offer_precedes_drain_and_survives_it() -> Result<(), BrainError> {
+        let lab = Lab::new().await?;
+        let old = lab.block().await?;
+        let (mut live, grant, f) = lab.first_offer().await?;
+        assert_eq!(old.first.ticket, f.ticket);
+        assert_ne!(old.first.session, f.session);
+        let primary = occupancy(&lab.brain);
+        old.peer.reply(&old.first);
+        old.drain(&lab.brain).await?;
+        assert_eq!(occupancy(&lab.brain), primary);
+        assert!(!lab.brain.review.pair_available());
+        lab.refused().await?;
+        // The old session's Drop must not remove the new Sink. Only the
+        // reply for this session can attach the synthetic opposite view.
+        assert!(lab.brain.review.change.notified().now_or_never().is_some());
+        live.reply(&f);
+        timeout(LIMIT, lab.brain.review.change.notified()).await?;
+        assert_eq!(occupancy(&lab.brain), (1, primary.1 + C));
+        live.renew(&grant).await?;
+        drop(live);
+        lab.close().await
+    }
+
+    #[tokio::test]
+    async fn two_undrained_revocations_exhaust_the_bound() -> Result<(), BrainError> {
+        let lab = Lab::new().await?;
+        let a = lab.block().await?;
+        let b = lab.block().await?;
+        assert_ne!(a.first.session, b.first.session);
+        lab.refused().await?;
+        assert!(lab.brain.review.pair_available());
+        assert!(lab.ambient.lookup.notified().now_or_never().is_none());
+        a.drain(&lab.brain).await?;
+        let (mut live, _, f) = lab.first_offer().await?;
+        // A previous window's sealed reply has the same ticket, room and
+        // nominal utterance. Relaying it on the new stream must close it.
+        assert_eq!(b.first.ticket, f.ticket);
+        assert_eq!(b.first.utterance_id, f.utterance_id);
+        assert_ne!(b.first.session, f.session);
+        let before = occupancy(&lab.brain);
+        live.reply(&b.first);
+        live.eof().await?;
+        assert_eq!(occupancy(&lab.brain), before);
+        b.drain(&lab.brain).await?;
+        lab.close().await
+    }
+
+    #[tokio::test]
+    async fn a_single_hello_cannot_span_pause_and_resume() -> Result<(), BrainError> {
+        let lab = Lab::new().await?;
+        lab.ambient.hold.store(true, Ordering::SeqCst);
+        let waiting = tokio::spawn(Peer::connect(channel(&lab.path)));
+        timeout(LIMIT, lab.ambient.lookup.notified()).await?;
+        assert!(lab.brain.review.pair_available());
+        lab.refused().await?;
+        lab.rearm().await?;
+        assert!(!waiting.is_finished());
+        lab.ambient.release.notify_one();
+        let error = timeout(LIMIT, waiting)
+            .await??
+            .err()
+            .ok_or("stale hello admitted")?;
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert!(lab.brain.review.pair_available());
+        let (live, _, _) = lab.first_offer().await?;
+        drop(live);
+        lab.close().await
+    }
 }
