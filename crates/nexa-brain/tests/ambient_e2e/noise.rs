@@ -338,7 +338,8 @@ async fn exercise(evaluation: bool) -> Result {
             control
                 .set_command_review(Request::new(attempt))
                 .await
-                .unwrap_err()
+                .err()
+                .ok_or("invalid consent unexpectedly accepted")?
                 .code(),
             code
         );
