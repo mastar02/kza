@@ -146,7 +146,10 @@ fn checked(path: &Path, pin: &str, cap: u64) -> Vec<u8> {
         (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec())
     };
     let before = stamp(path.symlink_metadata().unwrap());
-    assert!(path.canonicalize().unwrap().as_os_str() == path.as_os_str());
+    assert!(
+        path.canonicalize().unwrap().as_os_str() == path.as_os_str(),
+        "input path"
+    );
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
@@ -177,15 +180,23 @@ fn inventory(root: &Path, ort: &Path, pins: &Pins) -> Vec<(PathBuf, Case)> {
         for line in std::str::from_utf8(&raw).unwrap().lines() {
             let case: Case = serde_json::from_str(line).unwrap();
             let Case { id, samples, .. } = &case;
-            assert!(id.starts_with(&format!("{split}-")));
-            assert!(id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-            assert!((FRAME..=400_000).contains(samples) && samples.is_multiple_of(FRAME));
+            assert!(id.starts_with(&format!("{split}-")), "wrong split");
+            assert!(
+                id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                "invalid id"
+            );
+            assert!(
+                (FRAME..=400_000).contains(samples) && samples.is_multiple_of(FRAME),
+                "invalid samples"
+            );
             let path = dir.join(format!("{id}.wav"));
-            assert!(names.insert(path.clone()));
-            // Reject any damaged WAV before loading ORT. The inference pass
-            // independently checks the exact bytes that it decodes.
+            assert!(names.insert(path.clone()), "duplicate id");
+            // Every two-byte pattern is a valid S16. Check the actual bytes
+            // left after the header, not just the declared duration. The
+            // inference pass independently verifies and decodes the file.
             let wav = checked(&path, &case.sha256, 2 << 20);
-            assert_eq!(wav.len(), 44 + 2 * case.samples);
+            let pcm = ba1_wave(&wav, case.samples).into_inner();
+            assert!(pcm.len() == 2 * case.samples, "WAV payload");
             bank.push((path, case));
         }
         assert_eq!(names.len(), count + 1);
@@ -210,12 +221,24 @@ const BA1_PCM: hound::WavSpec = hound::WavSpec {
     sample_format: hound::SampleFormat::Int,
 };
 
+fn ba1_wave(raw: &[u8], samples: usize) -> hound::WavReader<&[u8]> {
+    assert!(raw.len() == 44 + 2 * samples, "WAV size");
+    // Hound checks the RIFF tag but does not enforce its declared size.
+    assert!(
+        raw[4..8] == ((raw.len() - 8) as u32).to_le_bytes(),
+        "RIFF size"
+    );
+    let wav = hound::WavReader::new(raw).unwrap_or_else(|_| panic!("WAV header"));
+    assert!(wav.spec() == BA1_PCM, "WAV format");
+    // WavSpec does not include the container width used for the data count.
+    assert!(raw[32..34] == 2u16.to_le_bytes(), "WAV alignment");
+    assert!(wav.duration() as usize == samples, "WAV duration");
+    wav
+}
+
 fn decode(raw: &[u8], samples: usize) -> Vec<f32> {
-    assert_eq!(raw.len(), 44 + 2 * samples);
-    let mut wav = hound::WavReader::new(std::io::Cursor::new(raw)).unwrap();
-    assert_eq!(wav.spec(), BA1_PCM);
-    assert_eq!(wav.duration() as usize, samples);
-    wav.samples::<i16>()
+    ba1_wave(raw, samples)
+        .into_samples::<i16>()
         .map(|v| f32::from(v.unwrap()) / 32768.)
         .collect()
 }
@@ -231,7 +254,10 @@ fn destination(root: &Path, out: &Path) -> (u64, u64) {
     assert!(root.ancestors().all(|dir| missing(&dir.join(".git"))));
     let name = out.file_name().unwrap().to_str().unwrap();
     assert!(name.starts_with("wk554-") && name.ends_with(".jsonl"));
-    assert!(out.as_os_str() == root.join(name).as_os_str() && missing(out));
+    assert!(
+        out.as_os_str() == root.join(name).as_os_str() && missing(out),
+        "output path"
+    );
     (stat.dev(), stat.ino())
 }
 
@@ -298,8 +324,9 @@ mod tests {
     use super::*;
     use nexa_audiod::traits::AudioError;
     use std::os::unix::fs::PermissionsExt;
-    use std::panic::catch_unwind;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::panic::{UnwindSafe, catch_unwind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[derive(Default)]
     struct Marker {
@@ -307,6 +334,7 @@ mod tests {
         fail: bool,
         frames: Vec<f32>,
         resets: usize,
+        calls: Arc<AtomicUsize>,
     }
 
     impl WakeEngine for Marker {
@@ -317,6 +345,7 @@ mod tests {
 
         fn wake_score(&mut self, frame: &[f32]) -> Result<f32, AudioError> {
             assert_eq!(frame.len(), FRAME);
+            self.calls.fetch_add(1, Ordering::Relaxed);
             if let Some(path) = self.change.take() {
                 fs::write(path, b"changed").unwrap();
             }
@@ -403,11 +432,16 @@ mod tests {
                 f32::INFINITY,
                 f32::NEG_INFINITY,
                 1f32.next_up(),
+                0f32.next_down(),
                 -0.01,
             ] {
                 let mut pcm = [0.; FRAME];
                 pcm[at] = score;
-                reject(&pcm);
+                let case = fixture(FRAME);
+                assert_eq!(
+                    rejection(|| measure(&case, &pcm, &mut <[Marker; 2]>::default())),
+                    "invalid probability"
+                );
             }
         }
     }
@@ -447,15 +481,136 @@ mod tests {
         assert!(catch_unwind(wave).is_err());
     }
 
+    fn rejection<T>(run: impl FnOnce() -> T + UnwindSafe) -> String {
+        let Err(cause) = catch_unwind(run) else {
+            panic!("invalid input accepted")
+        };
+        if let Some(s) = cause.downcast_ref::<&str>() {
+            s.to_string()
+        } else {
+            *cause.downcast::<String>().unwrap()
+        }
+    }
+
+    #[test]
+    fn largest_complete_wave_preserves_every_s16_bit_pattern() {
+        let n = 400_000 / FRAME * FRAME;
+        let raw = wave((i16::MIN..=i16::MAX).cycle().take(n));
+        let mut b = Mini::new();
+        b.reseal_last(&raw, n);
+        let bank = inventory(&b.root, &b.ort(), &b.pins());
+        assert_eq!(bank.last().unwrap().1.samples, n);
+        let pcm = decode(&raw, n);
+        assert_eq!(pcm.len(), n);
+        for (value, expected) in pcm.iter().zip((i16::MIN..=i16::MAX).cycle()) {
+            assert_eq!(value.to_bits(), (f32::from(expected) / 32768.).to_bits());
+        }
+    }
+
     #[test]
     fn refuses_other_wave_formats_without_resampling() {
-        let data = wave([0; FRAME]);
-        for (at, value) in [(22, 2u8), (24, 0), (34, 8)] {
-            let mut damaged = data.clone();
-            damaged[at] = value;
-            assert!(catch_unwind(|| decode(&damaged, FRAME)).is_err());
+        for (tag, channels, hz, bits) in [
+            (1u16, 2u16, 16_000u32, 16u16),
+            (1, 1, 8_000, 16),
+            (1, 1, 16_000, 8),
+            (3, 1, 16_000, 32),
+        ] {
+            // Keep the same number of bytes and a coherent format header.
+            let mut raw = wave([0; FRAME]);
+            let align = channels * (bits / 8);
+            raw[20..22].copy_from_slice(&tag.to_le_bytes());
+            raw[22..24].copy_from_slice(&channels.to_le_bytes());
+            raw[24..28].copy_from_slice(&hz.to_le_bytes());
+            raw[28..32].copy_from_slice(&(hz * u32::from(align)).to_le_bytes());
+            raw[32..34].copy_from_slice(&align.to_le_bytes());
+            raw[34..36].copy_from_slice(&bits.to_le_bytes());
+            let wav = hound::WavReader::new(raw.as_slice()).unwrap();
+            assert_eq!(wav.duration() as usize * usize::from(align), 2 * FRAME);
+            assert_ne!(wav.spec(), BA1_PCM);
+            let mut b = Mini::new();
+            b.reseal_last(&raw, FRAME);
+            assert_eq!(b.rejected_before_load(&b.pins(), &b.ort()), "WAV format");
+            assert_eq!(rejection(|| decode(&raw, FRAME)), "WAV format");
         }
-        assert!(catch_unwind(|| decode(&data, FRAME + 1)).is_err());
+    }
+
+    #[test]
+    fn resealed_wrong_file_length_is_rejected_in_both_directions() {
+        for n in [FRAME - 1, FRAME + 1] {
+            let raw = wave(vec![0; n]);
+            assert_eq!(decode(&raw, n).len(), n);
+            let mut b = Mini::new();
+            b.reseal_last(&raw, FRAME);
+            assert_eq!(b.rejected_before_load(&b.pins(), &b.ort()), "WAV size");
+            assert_eq!(rejection(|| decode(&raw, FRAME)), "WAV size");
+        }
+    }
+
+    #[test]
+    fn resealed_riff_size_must_match_the_file() {
+        let mut raw = wave([0; FRAME]);
+        raw[4] ^= 2; // hound accepts the incorrect outer length.
+        assert_eq!(
+            hound::WavReader::new(raw.as_slice()).unwrap().duration() as usize,
+            FRAME
+        );
+        let mut b = Mini::new();
+        b.reseal_last(&raw, FRAME);
+        assert_eq!(b.rejected_before_load(&b.pins(), &b.ort()), "RIFF size");
+        assert_eq!(rejection(|| decode(&raw, FRAME)), "RIFF size");
+    }
+
+    #[test]
+    fn resealed_data_must_match_the_manifest_before_load() {
+        let mut raw = wave([0; FRAME]);
+        raw[40] ^= 2;
+        let mut b = Mini::new();
+        b.reseal_last(&raw, FRAME);
+        assert_eq!(b.rejected_before_load(&b.pins(), &b.ort()), "WAV duration");
+    }
+
+    #[test]
+    fn resealed_invalid_tag_and_padded_pcm_cannot_pass_as_ba1() {
+        let mut b = Mini::new();
+        for (at, byte, cause) in [
+            (0, b'X', "WAV header"),
+            (22, 2, "WAV header"),
+            (24, 0, "WAV header"),
+            (34, 8, "WAV format"),
+        ] {
+            let mut raw = wave([0; FRAME]);
+            raw[at] = byte;
+            b.reseal_last(&raw, FRAME);
+            assert_eq!(b.rejected_before_load(&b.pins(), &b.ort()), cause);
+            assert_eq!(rejection(|| decode(&raw, FRAME)), cause);
+        }
+
+        // 16 significant bits stored in a four-byte container. Hound sees
+        // the expected spec and duration, but the declared PCM cannot fit.
+        let mut raw = wave([0; FRAME]);
+        raw[28..32].copy_from_slice(&64_000u32.to_le_bytes());
+        raw[32..34].copy_from_slice(&4u16.to_le_bytes());
+        raw[40..44].copy_from_slice(&(FRAME as u32 * 4).to_le_bytes());
+        let wav = hound::WavReader::new(raw.as_slice()).unwrap();
+        assert_eq!(wav.spec(), BA1_PCM);
+        assert_eq!(wav.duration() as usize, FRAME);
+        b.reseal_last(&raw, FRAME);
+        assert_eq!(b.rejected_before_load(&b.pins(), &b.ort()), "WAV alignment");
+    }
+
+    #[test]
+    fn resealed_short_payload_despite_valid_spec_and_duration() {
+        let mut raw = wave([0; FRAME]);
+        // Insert an empty chunk in place of the last four samples.
+        raw.copy_within(36..44, 44);
+        raw[36..44].copy_from_slice(b"JUNK\0\0\0\0");
+        let wav = hound::WavReader::new(raw.as_slice()).unwrap();
+        assert_eq!(wav.spec(), BA1_PCM);
+        assert_eq!(wav.duration() as usize, FRAME);
+        assert!(wav.into_samples::<i16>().any(|sample| sample.is_err()));
+        let mut b = Mini::new();
+        b.reseal_last(&raw, FRAME);
+        assert_eq!(b.rejected_before_load(&b.pins(), &b.ort()), "WAV payload");
     }
 
     fn pin(data: &[u8]) -> String {
@@ -532,15 +687,30 @@ mod tests {
             self.root.join("assets").join(ASSETS[0].0)
         }
 
-        fn rejected_before_load(&self, pins: &Pins, ort: &Path) {
+        fn reseal_last(&mut self, raw: &[u8], samples: usize) {
+            let id = "guard-0-000-1";
+            let dir = self.root.join("guard");
+            let path = dir.join("manifest.jsonl");
+            let manifest = fs::read_to_string(&path).unwrap();
+            let first = manifest.lines().next().unwrap();
+            fs::write(dir.join(format!("{id}.wav")), raw).unwrap();
+            let second = serde_json::json!({"id":id,"samples":samples,"sha256":pin(raw)});
+            let edited = format!("{first}\n{second}\n");
+            fs::write(path, &edited).unwrap();
+            self.manifests[2] = pin(edited.as_bytes());
+        }
+
+        fn rejected_before_load(&self, pins: &Pins, ort: &Path) -> String {
             let out = self.root.join("wk554-test.jsonl");
             let opened = AtomicBool::new(false);
             let load = |_: &Path| {
                 opened.store(true, Ordering::Relaxed);
                 <[Marker; 2]>::default()
             };
-            assert!(catch_unwind(|| acquire(&self.root, &out, ort, false, pins, load)).is_err());
-            assert!(!opened.into_inner() && !out.exists());
+            let cause = rejection(|| acquire(&self.root, &out, ort, false, pins, load));
+            assert!(!opened.into_inner(), "model loader reached");
+            assert!(!out.exists());
+            cause
         }
     }
 
@@ -550,6 +720,7 @@ mod tests {
         let mut forward = String::new();
         for reverse in [false, true] {
             let out = bank.root.join(format!("wk554-{reverse}.jsonl"));
+            let loads = AtomicUsize::new(0);
             let run = || {
                 acquire(
                     &bank.root,
@@ -558,6 +729,7 @@ mod tests {
                     reverse,
                     &bank.pins(),
                     |path| {
+                        loads.fetch_add(1, Ordering::Relaxed);
                         assert_eq!(path, bank.root.join("assets/models/wakeword/nexa.onnx"));
                         <[Marker; 2]>::default()
                     },
@@ -578,7 +750,9 @@ mod tests {
                 forward.clone_from(&raw);
             }
             assert_eq!(rows, bank.rows);
-            assert!(catch_unwind(run).is_err());
+            assert_eq!(rejection(|| destination(&bank.root, &out)), "output path");
+            assert_eq!(rejection(run), "output path");
+            assert_eq!(loads.into_inner(), 1);
             assert_eq!(fs::read_to_string(out).unwrap(), raw);
         }
         assert_eq!(fs::read(bank.root.join("unrelated")).unwrap(), b"keep");
@@ -590,17 +764,34 @@ mod tests {
         let out = b.root.join("wk554-new.jsonl");
         destination(&b.root, &out);
         let rejects = |p: &Path| assert!(catch_unwind(|| destination(&b.root, p)).is_err());
-        for name in ["else.jsonl", "wk554-new.txt", "tune/wk554-new.jsonl"] {
+        for name in [
+            "else.jsonl",
+            "wk554-new.txt",
+            "tune/wk554-new.jsonl",
+            "../wk554-new.jsonl",
+        ] {
             rejects(&b.root.join(name));
         }
-        fs::set_permissions(&b.root, fs::Permissions::from_mode(0o755)).unwrap();
-        rejects(&out);
+        for mode in [0o755, 0o750, 0o701, 0o1700, 0o2700] {
+            fs::set_permissions(&b.root, fs::Permissions::from_mode(mode)).unwrap();
+            rejects(&out);
+        }
         fs::set_permissions(&b.root, fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink(b.root.join("absent"), &out).unwrap();
         rejects(&out);
         fs::remove_file(&out).unwrap();
+        let sub = b.root.join("nested");
+        fs::create_dir(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        let nested = sub.join("wk554-new.jsonl");
+        destination(&sub, &nested);
+        fs::write(b.root.join(".git"), "synthetic").unwrap();
+        rejects(&out);
+        assert!(catch_unwind(|| destination(&sub, &nested)).is_err());
+        fs::remove_file(b.root.join(".git")).unwrap();
         fs::create_dir(b.root.join(".git")).unwrap();
         rejects(&out);
+        assert!(catch_unwind(|| destination(&sub, &nested)).is_err());
     }
 
     #[test]
@@ -621,39 +812,52 @@ mod tests {
     }
 
     #[test]
-    fn resealing_does_not_excuse_invalid_ids_or_lengths() {
-        for id in ["holdout-0-000-1", "tune-0-000_1", "tune-0-000-0"] {
-            let mut b = Mini::new();
-            let dir = b.root.join("tune");
-            let old = dir.join("tune-0-000-1.wav");
-            let target = dir.join(format!("{id}.wav"));
-            if target.exists() {
-                fs::remove_file(old).unwrap();
-            } else {
-                fs::rename(old, target).unwrap();
-            }
-            let path = dir.join("manifest.jsonl");
-            let edited = fs::read_to_string(&path)
-                .unwrap()
-                .replace("tune-0-000-1", id);
-            fs::write(path, &edited).unwrap();
-            b.manifests[0] = pin(edited.as_bytes());
-            b.rejected_before_load(&b.pins(), &b.ort());
+    fn symlinked_parents_cannot_substitute_a_split_or_assets() {
+        for name in ["tune", "assets", "assets/models"] {
+            let b = Mini::new();
+            let path = b.root.join(name);
+            let moved = b.root.join("moved");
+            fs::rename(&path, &moved).unwrap();
+            std::os::unix::fs::symlink(moved, path).unwrap();
+            assert_eq!(b.rejected_before_load(&b.pins(), &b.ort()), "input path");
         }
-        for n in [0, FRAME + 1, 313 * FRAME] {
-            // Keep length, digest and WAV mutually consistent to isolate the bounds.
+    }
+
+    #[test]
+    fn resealing_does_not_excuse_invalid_ids_or_lengths() {
+        for (id, cause) in [
+            ("holdout-0-000-1", "wrong split"),
+            ("tune-0-000_1", "invalid id"),
+            ("tune-0-000-0", "duplicate id"),
+            ("tune-0/../tune-0-000-1", "invalid id"),
+        ] {
             let mut b = Mini::new();
             let dir = b.root.join("tune");
             let path = dir.join("manifest.jsonl");
             let raw = fs::read_to_string(&path).unwrap();
             let first = raw.lines().next().unwrap();
-            let wav = wave(vec![0; n]);
-            fs::write(dir.join("tune-0-000-1.wav"), &wav).unwrap();
-            let second = serde_json::json!({"id":"tune-0-000-1","samples":n,"sha256":pin(&wav)});
-            let edited = format!("{first}\n{second}\n");
+            let old = dir.join("tune-0-000-1.wav");
+            let edited = if cause == "duplicate id" {
+                // The second row repeats the exact digest, too.
+                fs::remove_file(old).unwrap();
+                format!("{first}\n{first}\n")
+            } else {
+                if !id.contains('/') {
+                    fs::rename(old, dir.join(format!("{id}.wav"))).unwrap();
+                }
+                raw.replace("tune-0-000-1", id)
+            };
             fs::write(path, &edited).unwrap();
             b.manifests[0] = pin(edited.as_bytes());
-            b.rejected_before_load(&b.pins(), &b.ort());
+            assert_eq!(b.rejected_before_load(&b.pins(), &b.ort()), cause);
+        }
+        for n in [0, FRAME + 1, 313 * FRAME] {
+            let mut b = Mini::new();
+            b.reseal_last(&wave(vec![0; n]), n);
+            assert_eq!(
+                b.rejected_before_load(&b.pins(), &b.ort()),
+                "invalid samples"
+            );
         }
     }
 
@@ -664,35 +868,58 @@ mod tests {
         let mut bytes = fs::read(&last).unwrap();
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(last, bytes).unwrap();
-        b.rejected_before_load(&b.pins(), &b.ort());
+        assert_eq!(b.rejected_before_load(&b.pins(), &b.ort()), "input drift");
     }
 
     #[test]
     fn drift_or_inference_failure_never_publishes_a_partial_run() {
-        for path in [
-            Some("tune/tune-0-000-0.wav"),
-            Some("assets/models/wakeword/embedding_model.onnx"),
-            Some("tune/manifest.jsonl"),
-            Some("wk554-test.jsonl"),
-            None,
+        let entries = |root: &Path| {
+            fs::read_dir(root)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect::<HashSet<_>>()
+        };
+        for (path, fail, calls) in [
+            // Changing the next WAV must abort before its first frame.
+            (Some("tune/tune-0-000-1.wav"), None, [2, 2]),
+            // Already-read inputs are checked again after all six waves.
+            (Some("tune/tune-0-000-0.wav"), None, [12, 12]),
+            (
+                Some("assets/models/wakeword/embedding_model.onnx"),
+                None,
+                [12, 12],
+            ),
+            (Some("tune/manifest.jsonl"), None, [12, 12]),
+            (Some("wk554-test.jsonl"), None, [12, 12]),
+            (None, Some(0), [1, 0]),
+            (None, Some(1), [1, 1]),
         ] {
             let b = Mini::new();
             let out = b.root.join("wk554-test.jsonl");
-            let load = |_: &Path| {
-                let first = Marker {
-                    change: path.map(|p| b.root.join(p)),
-                    fail: path.is_none(),
-                    ..Default::default()
-                };
-                [first, Marker::default()]
-            };
-            assert!(
-                catch_unwind(|| acquire(&b.root, &out, &b.ort(), false, &b.pins(), load)).is_err()
-            );
+            let mut expected = entries(&b.root);
+            let mut models = <[Marker; 2]>::default();
+            models[0].change = path.map(|p| b.root.join(p));
+            if let Some(index) = fail {
+                models[index].fail = true;
+            }
+            let seen = models.each_ref().map(|m| m.calls.clone());
+            let error =
+                rejection(|| acquire(&b.root, &out, &b.ort(), false, &b.pins(), |_| models));
+            assert_eq!(seen.map(|v| v.load(Ordering::Relaxed)), calls);
             if let Some(name) = path {
                 assert_eq!(fs::read(b.root.join(name)).unwrap(), b"changed");
+                if b.root.join(name) == out {
+                    assert_eq!(error, "output path");
+                    expected.insert(out);
+                } else {
+                    assert_eq!(error, "input drift");
+                }
+            } else {
+                assert!(error.contains("Unavailable"));
             }
-            assert_eq!(out.exists(), path == Some("wk554-test.jsonl"));
+            // A failed acquisition leaves no output or temporary sibling,
+            // even when a concurrent creator has claimed the output path.
+            assert_eq!(entries(&b.root), expected);
         }
     }
 }
