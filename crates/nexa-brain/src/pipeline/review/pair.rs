@@ -145,15 +145,11 @@ pub(crate) struct Handshake {
 impl Review {
     pub(crate) fn begin_pair(self: &Arc<Self>) -> Option<Handshake> {
         let state = self.lock();
-        if !state.private_ready() || state.pair.is_some() {
-            return None;
-        }
-        let window = state.window.as_ref()?;
-        window.archive.as_ref()?;
-        Some(Handshake {
+        let pending = Handshake {
             owner: Arc::downgrade(self),
-            closed: window.closed.clone(),
-        })
+            closed: state.window.as_ref()?.closed.clone(),
+        };
+        pending.current(&state).then_some(pending)
     }
 
     #[cfg(test)]
@@ -173,6 +169,23 @@ impl Review {
 }
 
 impl Handshake {
+    fn current(&self, state: &super::State) -> bool {
+        !self.closed.is_cancelled()
+            && state.private_ready()
+            && state.pair.is_none()
+            && state.window.as_ref().is_some_and(|w| w.archive.is_some())
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        self.owner
+            .upgrade()
+            .is_some_and(|owner| self.current(&owner.lock()))
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        self.closed.cancelled().await;
+    }
+
     pub(crate) fn finish(
         self,
         epoch: u64,
@@ -202,11 +215,10 @@ impl Handshake {
         // Vault::drop cancels the old window under this same lock. A
         // pause followed by fresh consent cannot revive a prior Hello.
         let mut state = owner.lock();
-        if self.closed.is_cancelled() || !state.private_ready() || state.pair.is_some() {
+        if !self.current(&state) {
             return None;
         }
         let window = state.window.as_ref()?;
-        window.archive.as_ref()?;
         if now < window.since_ms {
             return None;
         }
