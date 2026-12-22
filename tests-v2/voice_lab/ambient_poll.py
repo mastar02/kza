@@ -1,13 +1,13 @@
 """AM568. Observe adjacent AM1 closures on an injected local channel.
 
-The caller guards consent, review demand, process identity and configuration.
+The caller supplies a local reader and guards consent, review demand, process
+identity and configuration. Only health and microphone counts are requested.
 One fresh health read and two public microphone reads bracket each private
-sample. End each room's series at a missing or overtaken observation. Return
-aggregate deltas only; omit the baseline and never infer the contents of gaps.
+sample. Start a new baseline after each missing or overtaken observation.
+Return aggregate deltas only; never infer the contents of gaps.
 """
 
 from asyncio import CancelledError
-import math
 import time
 
 import ambient_progress as am
@@ -37,7 +37,7 @@ class _Meter:
         )
 
     def add(self, block, pre, post):
-        _need(0 < pre <= post < (1 << 64) - 1)
+        _need(type(pre) is type(post) is int and 0 < pre <= post < (1 << 64) - 1)
         if block is None:
             self.out["missing"] += 1
             self.last = None
@@ -67,14 +67,12 @@ def _sample(watch, audio, n, allow, now, wait):
     microphones = audio.unary_unary("/nexa.v1.AudioService/GetMicrophones")
     series = {room: _Meter() for room in poll._ROOMS}
     previous = capture = public = None
-    last = 0
+    last = None
 
     def stamp():
         nonlocal last
-        t = now()
-        _need(type(t) in (int, float) and math.isfinite(t))
-        tick = round(t * 1_000_000_000)
-        _need(tick >= last)
+        tick = now()
+        _need(type(tick) is int and (last is None or tick >= last))
         last = tick
         return tick
 
@@ -131,12 +129,19 @@ def _sample(watch, audio, n, allow, now, wait):
     return result
 
 
-def observe(watch, audio, n, allow, *, now=time.monotonic, wait=time.sleep):
-    """Return per-room totals, including explicit zeros. Read no saved audio."""
+def observe(watch, audio, n, allow, *, now=time.monotonic_ns, wait=time.sleep):
+    """Count AM1 deltas. Use a monotonic clock in ns and a wait in seconds.
+
+    A premature exit cannot certify an observation, even with exit code 0.
+    Convert malformed readings, invalid timing and lost permission to a
+    closed error, distinct from reader or internal failures.
+    """
     try:
         return _sample(watch, audio, n, allow, now, wait)
-    except Exception:
+    except (ValueError, KeyError):
         failure = ValueError("ambient_poll_invalid")
+    except Exception:
+        failure = RuntimeError("ambient_poll_unavailable")
     except CancelledError:
         failure = CancelledError()
     except KeyboardInterrupt:
