@@ -262,8 +262,10 @@ def test_single_pass_incidents_and_drift_survive_saturation(data):
 
 def test_exact_plan_branch_applies_to_actions_only(campaign):
     groups = budget.report(*campaign)["arms"]["wla1-nano"]["groups"]
+    assert groups["queries"]["stages"]["exact_admitted"] == 18
+    assert groups["clarifications"]["stages"]["exact_admitted"] == 4
     for key in ("exact_plan", "exact_plan_played"):
-        assert groups["all"]["stages"][key] == groups["actions"]["stages"][key]
+        assert groups["all"]["stages"][key] == groups["actions"]["stages"][key] == 32
         for group in ("queries", "controls", "clarifications"):
             assert groups[group]["stages"][key] == 0
 
