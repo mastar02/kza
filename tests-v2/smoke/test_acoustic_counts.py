@@ -1,4 +1,4 @@
-"""AC9 and PX3. Entirely fake in-memory transport and synthetic acoustic rows."""
+"""AC9, PX3 and AC305. Entirely fake in-memory transport and synthetic acoustic rows."""
 
 from collections import Counter
 from copy import deepcopy
@@ -656,3 +656,331 @@ def test_px3_second_scan_cannot_bypass_existing_guards(issue, capsys):
         # Permission checked again even with all receipts acknowledged.
         assert lab.counter == 3 and len(lab.requests) == 8 and len(lab.ws.sent) == 4
     assert not failure.value.args and capsys.readouterr() == ("", "")
+
+
+def _stereo(index, a, b, *, pair=False, bound="unclassified", origin=None):
+    item = row() | dict(index=index, kind="command", pair_available=pair)
+    item["channel_contrast"] = (
+        "live" if bound in ("clipped", "indeterminate") else bound
+    )
+    item["rounding_contrast"] = bound
+    item["trial_coverage"][:2] = [a, b]
+    if origin is not None:
+        item["command_origin"] = origin
+    return item
+
+
+def _joint_counts(group):
+    return {k: v for k, v in group.items() if k.startswith("joint_")}
+
+
+@pytest.mark.parametrize("bad", [None, 0, 1, "true", [], {}])
+def test_joint_option_is_local_and_strictly_boolean(bad):
+    lab = Local()
+    with pytest.raises(ac.Changed) as error:
+        lab.read(joint_channels=bad)
+    assert type(error.value.__context__) is ac.Changed
+    assert not lab.counter and not lab.requests and not lab.ws.sent
+
+
+@pytest.mark.parametrize("origins,reads", [(False, False), (True, False), (True, True)])
+def test_joint_preserves_previous_counts_wire_and_acknowledgements(
+    origins, reads, capsys, monkeypatch
+):
+    # Keep even the normally fresh live_hello client ID fixed across the fakes.
+    monkeypatch.setattr(
+        ac, "uuid", SimpleNamespace(UUID=UUID, uuid4=lambda: UUID(int=80))
+    )
+
+    def scan(**kwargs):
+        lab = Local(
+            _stereo(
+                3,
+                view("quiet"),
+                view("sustained", "rail", "unavailable"),
+                pair=True,
+                bound="clipped",
+                origin="direct" if origins else None,
+            ),
+            origins=origins,
+        )
+        if reads:
+            lab.flags += ("read_coverage",)
+            for item in lab.rows:
+                item["read_coverage"] = dict(second="done", third="unavailable")
+        result = lab.read(command_origin=origins, read_coverage=reads, **kwargs)
+        return result, lab.requests, lab.ws.sent, lab.counter
+
+    default = scan()
+    assert scan(joint_channels=False) == default
+    result, *wire = scan(joint_channels=True)
+    assert wire == list(default[1:])
+    assert not any(
+        k.startswith("joint_") for g in default[0]["living"].values() for k in g
+    )
+    assert not any(
+        value in json.dumps(result)
+        for value in (ID, LIVE, NONCE, CANARY, "index", "expires_at")
+    )
+    group = result["living"]["command_direct" if origins else "command"]
+    assert _joint_counts(group) == {
+        "joint_cell_paired_clipped_a_four_b_rail_vad_b_only": 1,
+        "joint_rail_b_only": 1,
+        "joint_weak_a_b_only": 1,
+        "joint_weak_a_quiet_b_sustained": 1,
+    }
+    for key in _joint_counts(group):
+        del group[key]
+    assert json.dumps(result) == json.dumps(default[0])
+    assert capsys.readouterr() == ("", "")
+
+
+def test_joint_sparse_matrices_count_each_crop_once_across_pages():
+    margins = ("rail", "below_two", "below_four", "four")
+    voices = [
+        ("sustained", "sustained", "both"),
+        ("sustained", "quiet", "a_only"),
+        ("brief", "sustained", "b_only"),
+        ("quiet", "sustained", "b_only"),
+        ("sustained", "brief", "a_only"),
+        ("quiet", "brief", "neither"),
+        ("levels", "sustained", "incomplete"),
+        ("sustained", "levels", "incomplete"),
+        ("levels", "levels", "incomplete"),
+    ]
+    entries = []
+    expected = Counter()
+    for pair, tag in [(False, "unpaired"), (True, "paired")]:
+        for ma in margins:
+            for mb in margins:
+                for sa, sb, voice in voices:
+                    entries.append(
+                        _stereo(len(entries) + 3, view(sa, ma), view(sb, mb), pair=pair)
+                    )
+                    expected[
+                        f"joint_cell_{tag}_unclassified_a_{ma}_b_{mb}_vad_{voice}"
+                    ] += 1
+    lab = Local(*reversed(entries))
+    group = lab.read(joint_channels=True)["living"]["command"]
+    assert group["both_levels"] == sum(expected.values()) == 288
+    assert group["paired"] == group["both_levels_without_pair"] == 144
+    assert group["other_neutral_compared"] == 192
+    assert (
+        group["other_neutral_gain_sustained"]
+        == group["other_neutral_loss_sustained"]
+        == 64
+    )
+    expected.update(
+        joint_rail_a_only=54,
+        joint_rail_b_only=54,
+        joint_weak_a_b_only=16,
+        joint_weak_b_a_only=16,
+        joint_weak_a_brief_b_sustained=8,
+        joint_weak_a_quiet_b_sustained=8,
+        joint_weak_b_brief_a_sustained=8,
+        joint_weak_b_quiet_a_sustained=8,
+    )
+    assert _joint_counts(group) == dict(expected)
+    assert all(type(n) is int and n > 0 for n in _joint_counts(group).values())
+
+
+def test_joint_room_origin_and_rounding_are_independent_of_pair_availability():
+    bounds = ("unclassified", "zero", "clipped", "indeterminate", "live", "other")
+    lab = Local(origins=True)
+    lab.by_room = {"living": lab.rows}
+    for i, bound in enumerate(bounds, 3):
+        rows = lab.by_room.setdefault("hall" if i < 6 else "cocina", [])
+        rows.insert(
+            0,
+            _stereo(
+                i,
+                view("sustained"),
+                view("brief", "below_two"),
+                bound=bound,
+                origin="ambiguous" if i % 2 else "direct",
+            ),
+        )
+    lab.status["saved_requests"] += len(bounds)
+    summary = lab.read(joint_channels=True, command_origin=True)
+    assert summary["escritorio"] == {}
+    assert all(not _joint_counts(g) for g in summary["living"].values())
+    for room, origin, labels in (
+        ("hall", "ambiguous", ("unclassified", "clipped")),
+        ("hall", "direct", ("zero",)),
+        ("cocina", "ambiguous", ("live",)),
+        ("cocina", "direct", ("indeterminate", "other")),
+    ):
+        assert _joint_counts(summary[room]["command_" + origin]) == {
+            f"joint_cell_unpaired_{label}_a_four_b_below_two_vad_a_only": 1
+            for label in labels
+        }
+
+
+def test_joint_missing_levels_never_count_as_silence_or_complete_vad():
+    entries = []
+    for missing in (view("none", "unknown", "pending"), view("detector", "unknown")):
+        for a, b in ((missing, view("sustained")), (view("sustained"), missing)):
+            entries.append(_stereo(len(entries) + 3, a, b))
+    entries.append(_stereo(7, view("sustained"), view("none", "unknown", "absent")))
+    group = Local(*reversed(entries)).read(joint_channels=True)["living"]["command"]
+    assert group["clips"] == 5
+    assert not group["both_levels"] and not _joint_counts(group)
+
+
+@pytest.mark.parametrize(
+    "issue", ["pair", "margin", "signal", "rounding", "text", "flag", "expired", "swap"]
+)
+def test_joint_discards_invalid_or_changed_second_inventory(issue, capsys):
+    lab = Local(
+        _stereo(4, view("quiet"), view("sustained", "below_two"), bound="live"),
+        _stereo(3, view("sustained", "below_two"), view("quiet"), bound="other"),
+    )
+
+    def damage(reply):
+        if lab.counter != 2:
+            return
+        a, b = reply["snapshot"]["rows"][:2]
+        if issue == "pair":
+            a["pair_available"] = 1
+        elif issue == "margin":
+            a["trial_coverage"][0]["trial_margin"] = CANARY
+        elif issue == "signal":
+            a["trial_coverage"][1]["trial_signal"] = CANARY
+        elif issue == "rounding":
+            a["rounding_contrast"] = "other"
+        elif issue == "text":
+            a["trial_coverage"][0]["text"] = CANARY
+        elif issue == "flag":
+            a["joint_channels"] = True
+        elif issue == "expired":
+            a["expires_at"] = 14
+        else:
+            a["trial_coverage"], b["trial_coverage"] = (
+                b["trial_coverage"],
+                a["trial_coverage"],
+            )
+
+    lab.alter = damage
+    with pytest.raises(ac.Changed) as error:
+        lab.read(joint_channels=True)
+    assert type(error.value.__context__) is ac.Changed
+    assert not error.value.args and capsys.readouterr() == ("", "")
+    assert len(lab.ws.sent) == (4 if issue == "swap" else 3)
+
+
+def test_joint_excludes_noncommands_cut_and_secondary_from_every_bucket():
+    items = [
+        command(6, "cut"),
+        command(5, "secondary"),
+        row() | dict(index=4, kind="conversation"),
+        row()
+        | dict(
+            index=3,
+            kind="incomplete",
+            channel_contrast="missing",
+            rounding_contrast="missing",
+        ),
+    ]
+    lab = Local(*items, origins=True)
+    lab.status.update(saved_requests=5, saved_segments=1)
+    groups = lab.read(command_origin=True, joint_channels=True)["living"]
+    assert set(groups) == {
+        "command_cut",
+        "command_secondary",
+        "conversation",
+        "incomplete",
+        "follow_up",
+        "recovered",
+    }
+    for group in groups.values():
+        assert group["clips"] == 1
+        assert "both_levels" not in group
+        assert not _joint_counts(group)
+
+
+def test_joint_weakness_and_voice_must_coincide_on_the_same_crop_without_pw1():
+    def local(weak, strong):
+        return Local(
+            _stereo(4, view("quiet", "four"), view(weak, "below_two")),
+            _stereo(3, view("quiet", "below_four"), view(strong, "below_two")),
+        )
+
+    yes, no = ("sustained", "brief"), ("brief", "sustained")
+    assert local(*yes).read() == local(*no).read()
+    hit = local(*yes).read(joint_channels=True)["living"]["command"]
+    miss = local(*no).read(joint_channels=True)["living"]["command"]
+    assert hit["both_levels_without_pair"] == miss["both_levels_without_pair"] == 2
+    assert hit["joint_weak_a_b_only"] == hit["joint_weak_a_quiet_b_sustained"] == 1
+    assert not any(k.startswith("joint_weak_") for k in miss)
+
+
+@pytest.mark.parametrize(
+    "kind,origin",
+    [
+        ("command", "cut"),
+        ("command", "secondary"),
+        *(
+            (kind, origin)
+            for kind in ("conversation", "incomplete", "follow_up", "recovered")
+            for origin in (None, "not_command")
+        ),
+    ],
+)
+@pytest.mark.parametrize("pair", [False, True])
+def test_joint_rejects_forbidden_second_channel_instead_of_skipping_it(
+    kind, origin, pair
+):
+    item = _stereo(
+        3,
+        view("quiet"),
+        view("sustained", "below_four"),
+        pair=pair,
+        origin=origin,
+        bound="missing" if kind == "incomplete" else "unclassified",
+    )
+    item["kind"] = kind
+    origins = origin is not None
+    lab = Local(item, origins=origins)
+    if kind == "conversation":
+        lab.status.update(saved_requests=2, saved_segments=1)
+    with pytest.raises(ac.Changed) as error:
+        lab.read(command_origin=origins, joint_channels=True)
+    assert type(error.value.__context__) is ac.Changed
+    # A rejected page must never be acknowledged, even without a PW1 result.
+    assert lab.counter == 1 and len(lab.requests) == 2
+    assert [m["type"] for m in lab.ws.sent] == ["live_hello", "live_reset_ack"]
+
+
+def test_joint_valid_rounding_changes_invalidate_the_tape_even_at_equal_counts():
+    def inventory(first, second):
+        return Local(
+            _stereo(4, view("brief"), view("sustained"), bound=first),
+            _stereo(3, view("brief"), view("sustained"), bound=second),
+        )
+
+    # Both arrangements pass independently and have the same aggregate cells.
+    stable = inventory("live", "indeterminate").read(joint_channels=True)
+    assert stable == inventory("indeterminate", "live").read(joint_channels=True)
+    counts = stable["living"]["command"]
+    assert counts["contrast_live"] == counts["both_levels"] == 2
+    assert counts["rounding_live"] == counts["rounding_indeterminate"] == 1
+
+    lab = inventory("live", "indeterminate")
+
+    def swap_bounds(reply):
+        if lab.counter == 2:
+            a, b = reply["snapshot"]["rows"][:2]
+            a["rounding_contrast"], b["rounding_contrast"] = (
+                b["rounding_contrast"],
+                a["rounding_contrast"],
+            )
+
+    lab.alter = swap_bounds
+    with pytest.raises(ac.Changed) as error:
+        lab.read(joint_channels=True)
+    assert type(error.value.__context__) is ac.Changed
+    # Both pages passed validation and were acknowledged before comparison.
+    assert lab.counter == 3 and len(lab.requests) == 8
+    assert lab.ws.sent[2:] == [
+        dict(type="live_ack", receipts=[envelope(n)["receipt"]]) for n in (2, 6)
+    ]
