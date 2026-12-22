@@ -2,14 +2,20 @@
 
 Use report(root, left, right, summary) with the same two (revision, binary,
 index) triples and the FT109-C summary digest made by this checkout. The
-caller attests those builds. No runner is invoked. Every group has the
-original BA1 denominator. Groups overlap, including eight singleton cells
-for the two voices and four profiles of holdout item 003.
+caller attests those builds. No runner is invoked. "all" covers 1204 BA1
+positions. Request, control, goal and plural groups include absences, even
+in the eight singleton cells for holdout item 003. Groups overlap. Groups
+by kind require a delivery. Surface "_pair" groups require both readings
+to match the normalized surface, regardless of the reference or decision.
+Each group's n counts members. Its delivered count is the denominator
+for models and across. A zero denominator means no observed outcomes.
 
 Agreement compares the recorded first Turbo reading and type-5 shadow.
 A Turbo retry is never a witness. Normalized words discard punctuation,
 including pauses. Neither equality nor a surface count establishes routing.
-"matched" is the actual multi-rate gate. "success" is the FT63-M bit,
+"matched" is the recorded multi-rate gate. Its lexical breakdown uses
+agree or disagree only for two nonempty word sequences. If either is
+empty it counts as matched_not_comparable. "success" is the FT63-M bit,
 including the original FT63 reply oracle. A missing tail stays unknown.
 
 Per model and direction, gained and lost are separate sets of positions
@@ -144,7 +150,9 @@ def _events(row, bits, wire, facts):
         unknown_tail_checked=row["tail_checked"] and facts["tail_unknown"],
         matched_tail_veto=gate == "matched" and veto,
         matched_admitted=gate == "matched" and row["admitted"],
+        matched_agree=gate == "matched" and facts["agree"],
         matched_disagree=gate == "matched" and facts["disagree"],
+        matched_not_comparable=gate == "matched" and not facts["comparable"],
         voice=bool(row["speech_parts"] or row["tts_events"]),
         slow_llm=path == "PATH_TYPE_SLOW_LLM",
         rejected=path == "PATH_TYPE_REJECTED",

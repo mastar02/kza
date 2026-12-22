@@ -1,6 +1,7 @@
 """IN601. Fabricated 16-batch input and real FT63-J/FT109-C verification."""
 
 from copy import deepcopy
+from typing import get_args
 
 import pytest
 
@@ -12,6 +13,13 @@ import test_delivery_repeat_score as source
 campaign, archive, sealed = source.campaign, source.archive, source.sealed
 bundle = source.bundle
 echo, stage, compare = lab.echo, lab.stage, lab.compare
+PATHS = (
+    "slow_llm",
+    "rejected",
+    "compound",
+    "no_path",
+    *(f"fast_{k}" for k in lab._PATHS),
+)
 
 
 def _install(tmp, data, files):
@@ -84,6 +92,15 @@ def test_full_ba1_keeps_absences_and_opposite_changes_without_text(
                     )
             assert pair["left"]["matched"] == 2
             assert pair["left"]["turn"] == 4
+            metrics = full["models"][model][order]
+            for side in ("left", "right"):
+                events = metrics[side]
+                assert events["matched"] == sum(
+                    events[f"matched_{label}"]
+                    for label in ("agree", "disagree", "not_comparable")
+                )
+                assert sum(events[k] for k in (*lab._GATES, "gate_absent")) == 156
+                assert sum(events[k] for k in PATHS) == full["delivered"]
             assert cells[-1]["models"][model][order]["right"]["denied"] == 0
 
     changes = groups["request"]["models"]["turn_on"]
@@ -102,6 +119,8 @@ def test_full_ba1_keeps_absences_and_opposite_changes_without_text(
     assert ctl["changes"]["reason"] == 1
     assert ctl["changes"]["control_expanded"] == ctl["gained"]["exposure"] == 1
     assert ctl["right"]["success"] == ctl["left"]["success"] == 0
+    assert groups["control"]["across"]["control_expanded_any"] == 1
+    assert groups["control"]["across"]["exposure_gained_any"] == 1
 
 
 @pytest.mark.parametrize(
@@ -165,6 +184,9 @@ def test_matched_words_and_gate_do_not_override_tail_or_earn_success(bundle, rea
     [
         ("source", "ft109_identity"),
         ("table", "ft109c_table"),
+        ("path", "ft63j_turn"),
+        ("multi_rate_gate", "ft63j_turn"),
+        ("wake_gate", "ft63j_turn"),
         ("swapped", "ft63_row"),
         ("last", "ft63_count"),
         ("summary", "in601_summary"),
@@ -188,8 +210,18 @@ def test_resealed_misalignment_is_rejected(tmp_path, history, bundle, mutation, 
         lines = files[name].splitlines(keepends=True)
         if mutation == "swapped":
             lines[-2:] = lines[-2:][::-1]
-        else:
+        elif mutation == "last":
             lines.pop()
+        else:
+            # Reach the turn validator on a type-5 payload in the final batch.
+            i = next(
+                i
+                for i, p in enumerate(bundle.schedule[2][name].values())
+                if p["kind"] == 5
+            )
+            wire = stage.record(lines[i], "fixture")
+            wire[mutation] = "unrecognised"
+            lines[i] = encode(wire)
         files[name] = b"".join(lines)
     manifest["outputs"] = {k: sha(v) for k, v in files.items() if k != echo.INDEX}
     files[echo.INDEX] = encode(manifest)
@@ -268,4 +300,144 @@ def test_reloading_after_aggregation_rejects_drift_in_an_absent_position(
     loads = iter((bundle.data, (drift, ledger, original, items)))
     monkeypatch.setattr(echo.inputs, "load", lambda _: next(loads))
     with pytest.raises(Invalid, match="ft63_inventory"):
+        lab.report(root, bundle.left, bundle.right, pin)
+
+
+@pytest.mark.parametrize(
+    "first,relation",
+    [
+        ("¡Nexa! Apagá las luces del escritorio.", "agree"),
+        ("Nexa, prendé las luces del escritorio", "disagree"),
+        ("", "not_comparable"),
+    ],
+)
+def test_matched_gate_keeps_first_pair_even_when_retry_equals_shadow(
+    bundle, first, relation
+):
+    k = "holdout-0-003-1"
+    case, _, baseline, _ = (part[k] for part in bundle.data)
+    _, p, wire = source.wire._attempt({0: case}, kind=5)
+    p["reads"].insert(0, dict(p["reads"][0], text=first))
+    wire.update(reads_used=2, reads_requested=2)
+    source.wire._seal(case, p, wire)
+    score = echo.receipts.verify(case, p, wire)
+    bits = compare.tables._projection(case, p, baseline["bits"], score)
+    facts = lab._inputs(case, dict(p, trace={"tail": "quiet"}), baseline["bits"])
+    flags = lab._events(score, bits, wire, facts)
+    assert facts["reread"] and facts["shadow_exact"] and flags["matched"]
+    assert flags["matched_admitted"] and flags["primary_used"]
+    for label in ("agree", "disagree", "not_comparable"):
+        assert flags[f"matched_{label}"] is (label == relation)
+    assert facts["in578_off_both"] is (relation == "agree")
+
+
+def test_categories_cover_the_pinned_wire_and_ba1_vocabulary():
+    assert set(lab._CONTROLS) == set(get_args(echo.receipts.fj.Control))
+    assert {None, *lab._GATES} == echo.receipts.checks.GATES
+    names = {"SLOW_LLM", "REJECTED", "COMPOUND", "UNSPECIFIED"}
+    names.update("FAST_" + k.upper() for k in lab._PATHS)
+    assert {"PATH_TYPE_" + k for k in names} == echo.receipts._PATHS
+
+
+def test_mislabelled_control_rejected_before_grouping(bundle):
+    cases, *rest = bundle.data
+    k = next(k for k in reversed(cases) if not cases[k]["request"])
+    changed = dict(cases)
+    changed[k] = dict(cases[k], control="unrecognised")
+    with pytest.raises(Invalid, match="ft57bs_matrix"):
+        compare._schedule((changed, *rest))
+
+
+def test_surface_groups_count_the_observed_pair_even_on_controls(bundle):
+    cases, _, baseline, items = bundle.data
+    facts = {k: lab._inputs(c, items[k], baseline[k]["bits"]) for k, c in cases.items()}
+    controls = iter(lab._groups(cases, facts)["control_multi_rate"])
+    for name, text in (
+        ("in577_1", "Nexa… ¿cómo está la luz del escritorio, por favor?"),
+        ("in577_2", "Nexa, ¿me decís cómo está la luz del escritorio?"),
+        ("in578_on", "Nexa, prendé las luces del escritorio."),
+        ("in578_off", "Nexa, apagá las luces del escritorio."),
+    ):
+        k = next(controls)
+        p = deepcopy(items[k])
+        p["reads"][0]["text"] = p["shadow"] = text
+        facts[k] = lab._inputs(cases[k], p, baseline[k]["bits"])
+        groups = lab._groups(cases, facts)
+        assert not facts[k][name + "_reference"]
+        assert k in groups[name + "_pair"] and k in groups["control"]
+        assert k not in groups["off_plural"]
+
+
+def test_plural_focus_requires_goal_cohort_and_surface_without_delivery(bundle):
+    cases = bundle.data[0]
+    k = "holdout-1-003-3"
+    assert bundle.data[3][k] is None
+    facts = {key: dict(in578_off_reference=True) for key in lab._FOCUS}
+    for field, value in (("goal", "f04"), ("cohort", "reference")):
+        changed = dict(cases)
+        changed[k] = dict(cases[k], **{field: value})
+        with pytest.raises(Invalid, match="in601_focus"):
+            lab._groups(changed, facts)
+    facts[k]["in578_off_reference"] = False
+    with pytest.raises(Invalid, match="in601_focus"):
+        lab._groups(cases, facts)
+
+
+def test_pins_are_distinct_and_summary_belongs_to_this_direction(
+    tmp_path, history, bundle, monkeypatch
+):
+    root, pin, out = history
+    a, b = bundle.left, bundle.right
+    for other in (
+        (a[0], *b[1:]),
+        (b[0], a[1], b[2]),
+        (*b[:2], a[2]),
+        (*b[:2], compare.FT63),
+    ):
+        with pytest.raises(Invalid, match="in601_pins"):
+            lab.report(root, a, other, pin)
+    with pytest.raises(Invalid, match="in601_pins"):
+        lab.report(root, a, b, None)
+    with pytest.raises(Invalid, match="ac7_seal"):
+        lab.report(root, a, b, "0" * 64)
+    isolated = tmp_path.resolve()
+    _install(isolated, bundle, bundle.b)
+    reverse = isolated / f"ft109-score-{b[0]}-{a[0]}"
+    stage.store_new(isolated, reverse, {compare.SUMMARY: compare._summary(out, pin)[0]})
+    with pytest.raises(Invalid, match="in601_summary"):
+        lab.report(isolated, b, a, pin)
+    monkeypatch.setattr(lab, "_SCORER", "0" * 64)
+    with pytest.raises(Invalid, match="in601_comparator"):
+        lab.report(root, a, b, pin)
+
+
+@pytest.mark.parametrize(
+    "summary,reason", [(False, "in601_changed"), (True, "in601_drift")]
+)
+def test_same_byte_replacement_after_aggregation_is_rejected(
+    tmp_path, history, bundle, monkeypatch, summary, reason
+):
+    _, pin, out = history
+    root = tmp_path.resolve()
+    _install(root, bundle, bundle.b)
+    stage.store_new(
+        root, root / out.name, {compare.SUMMARY: compare._summary(out, pin)[0]}
+    )
+    path = (
+        root / out.name / compare.SUMMARY
+        if summary
+        else compare.repeat.folder(root, bundle.right[0]) / source.BATCH
+    )
+    original = lab._report
+
+    def replace(*args):
+        result = original(*args)
+        other = root / "replacement"
+        other.write_bytes(path.read_bytes())
+        other.chmod(0o600)
+        other.replace(path)
+        return result
+
+    monkeypatch.setattr(lab, "_report", replace)
+    with pytest.raises(Invalid, match=reason):
         lab.report(root, bundle.left, bundle.right, pin)
