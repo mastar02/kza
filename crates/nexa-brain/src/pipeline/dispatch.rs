@@ -129,6 +129,14 @@ fn foreign_recipient(text: &str) -> bool {
         .is_some_and(other_assistant)
 }
 
+// A recognizer can omit a pause or move a name from the end to the
+// middle of a command. Start after the first token: address() checks
+// the opening (including the special, separately verified "next up").
+// Only inspect the body on routes that do not accept literal messages.
+fn rival_inside(plain: &str) -> bool {
+    plain.split_whitespace().skip(1).any(other_assistant)
+}
+
 // Read-only household intents can disclose lists, reminders, calendar
 // entries or integration details. Only these narrow local queries can
 // stand alone without an initial name.
@@ -250,40 +258,60 @@ enum Address {
     Absent,
 }
 
+// Parsers can consume requests like "podés, por favor" before a wake
+// alias. Inspect the original separators for quoted commands, too.
+// This is veto-only: skipping a prefix here never verifies an address.
+fn conflicting_prefix(text: &str) -> bool {
+    let folded = nexa_nlu::normalize::fold(text);
+    let mut rest = folded.as_str();
+    let boundary = |c: char| !c.is_alphanumeric() && c != '_';
+    loop {
+        let body = rest.trim_start_matches(boundary);
+        if rest[..rest.len() - body.len()].contains(['«', '»', '“', '”', '‘', '’', '"', '\'', '`'])
+        {
+            return true;
+        }
+        let (word, tail) = body.split_at(body.find(boundary).unwrap_or(body.len()));
+        if word.is_empty() {
+            return false;
+        }
+        if other_assistant(word) || word == "casa" {
+            return true;
+        }
+        let paused_no = word == "no"
+            && tail
+                .split(|c| !boundary(c))
+                .next()
+                .is_some_and(|sep| sep.contains([',', ';', ':', '.', '!']));
+        if !(paused_no
+            || nexa_nlu::normalize::ADDRESS_FILLERS.contains(&word)
+            || matches!(
+                word,
+                "nexa" | "por" | "favor" | "podes" | "podrias" | "puedes" | "podras" | "ok" | "hey"
+            ))
+        {
+            return false;
+        }
+        rest = tail;
+    }
+}
+
 // Inspect punctuation before words() erases quotation marks. Aliases
 // useful to a recognizer must not become household permissions.
 fn address(text: &str) -> Address {
     const PAUSE: &[char] = &[' ', ',', '.', '!', ':', ';', '-', '—', '–', '…', '?'];
-    let other = |mut body: &str| {
-        // The grammar removes fillers and repeated names. Check the
-        // addressee and quotation marks under them before trusting a route.
-        for _ in 0..6 {
-            let Some(next) = nexa_nlu::normalize::ADDRESS_FILLERS
-                .iter()
-                .copied()
-                .chain(["nexa"])
-                .find_map(|word| {
-                    body.strip_prefix(word)
-                        .filter(|tail| tail.starts_with(PAUSE))
-                })
-            else {
-                break;
-            };
-            body = next
-                .trim_start_matches(PAUSE)
-                .trim_start_matches(['¡', '¿']);
-        }
-        body.starts_with(['«', '»', '“', '”', '‘', '’', '"', '\'', '`'])
+    let other = |body: &str| {
+        conflicting_prefix(body)
             || body
                 .rsplit_once(',')
                 .is_some_and(|(_, tail)| other_assistant(&words(tail)))
-            || words(body)
-                .split_whitespace()
-                .next()
-                .is_some_and(|word| word == "casa" || other_assistant(word))
     };
-    if text.starts_with("next up, ") {
-        return Address::Split;
+    if let Some(body) = text.strip_prefix("next up, ") {
+        return if other(body) {
+            Address::Other
+        } else {
+            Address::Split
+        };
     }
     let text = text.strip_prefix(['¡', '¿']).unwrap_or(text);
     if let Some(body) = text.strip_prefix("nexa")
@@ -1317,13 +1345,16 @@ impl Brain {
         // A trailing wake spelling can also be dropped by the parser. It
         // may identify a different recipient even with no comma. A name
         // inside a reminder or message is not by itself an addressee.
-        let foreign_tail = protected && (foreign_recipient(&primary) || foreign_recipient(&shadow));
+        // Consent to retain audio must not change the recipient of a command.
+        let foreign_tail = foreign_recipient(&primary) || foreign_recipient(&shadow);
+        let rival = foreign_tail || rival_inside(&primary) || rival_inside(&shadow);
         // Local answers can disclose private information or start a new
         // listening window. Check the recipient even for a notice on a
         // rejected light request. Literal message bodies remain distinct.
         let checks_recipient = match &routed.route {
             Route::Domotics(_)
             | Route::Compound(_)
+            | Route::Media(_)
             | Route::HomeState(_)
             | Route::HomeClarification(_)
             | Route::Time(_)
@@ -1331,7 +1362,7 @@ impl Brain {
             | Route::RoomRequired => true,
             // Keep the original route during admission. Some state and
             // clock questions are only resolved just before answering.
-            Route::SlowLlm if foreign_tail => {
+            Route::SlowLlm if rival => {
                 self.router
                     .home_state_query(&routed, query_source)
                     .is_some()
@@ -1351,10 +1382,9 @@ impl Brain {
             ),
             _ => false,
         };
-        let conflicting_address = (protected
-            && !utterance.parakeet_shadow_text.trim().is_empty()
+        let conflicting_address = (!utterance.parakeet_shadow_text.trim().is_empty()
             && address(&normalize_utterance(&utterance.parakeet_shadow_text)) == Address::Other)
-            || (foreign_tail && checks_recipient);
+            || (rival && checks_recipient);
         let ordinary_followup_denied = protected
             && follow_up
             && !light_followup
@@ -1382,7 +1412,8 @@ impl Brain {
         } else if ordinary_followup_denied {
             Some("unverified_followup")
         } else if (private_unnamed && !light_followup && !read_only_route(&routed.route))
-            || (protected && (name == Address::Other || (recovered && !addressed)))
+            || name == Address::Other
+            || (protected && recovered && !addressed)
         {
             Some("missing_initial_name")
         } else if conflicting_address {
@@ -1522,7 +1553,7 @@ impl Brain {
             && !multi_rate
             && !private_unnamed
             && !split
-            && !foreign_tail
+            && !rival
             && !private_turn
             && direct_command
             && trusted
