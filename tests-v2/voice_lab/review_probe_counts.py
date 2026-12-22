@@ -26,12 +26,16 @@ _LOAD = re.compile(
 )
 
 
+class _Malformed(Exception):
+    pass
+
+
 def _add(totals, line):
     if match := _BATCH.fullmatch(line):
         reader, *counts = match.groups()
         values = tuple(map(int, counts))
         if sum(values) != 32:
-            raise ValueError
+            raise _Malformed
         target = totals[reader.decode("ascii")]
         target["batches"] += 1
         for field, value in zip(_OUTCOMES, values, strict=True):
@@ -40,7 +44,7 @@ def _add(totals, line):
         reason, reader = match.groups()
         totals[reader.decode("ascii")]["prepare_" + reason.decode("ascii")] += 1
     else:
-        raise ValueError
+        raise _Malformed
 
 
 def _scan(stream):
@@ -54,20 +58,19 @@ def _scan(stream):
         if not line or index == _MAX_LINES:
             break
         _add(totals, line)
-    raise ValueError
+    raise _Malformed
 
 
 def summarize(stream):
-    """Require at least one complete event. Suppress payloads on failure."""
+    """Require at least one event. Keep the error category, never the payload."""
     try:
         return _scan(stream)
-    except (ValueError, OSError, EOFError):
-        unexpected = False
+    except _Malformed:
+        failure = ValueError("probe_counts")
+    except (OSError, EOFError):
+        failure = OSError("probe_read")
     except Exception:
-        # Distinguish an internal error without exposing the input or chaining
-        # a stream exception. Raise outside the scope holding the partial tally.
-        unexpected = True
+        failure = RuntimeError("probe_reader")
+    # Do not chain the original exception or retain the partial scan on error.
     del stream
-    if unexpected:
-        raise RuntimeError("probe_reader")
-    raise ValueError("probe_counts")
+    raise failure

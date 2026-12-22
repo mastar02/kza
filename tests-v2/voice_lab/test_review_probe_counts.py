@@ -113,7 +113,7 @@ def test_boundaries(monkeypatch):
         _read(_LITERAL)
 
 
-@pytest.mark.parametrize("failure", [True, None, "", bytearray(), _LITERAL + _LITERAL])
+@pytest.mark.parametrize("failure", [None, "", bytearray(), _LITERAL + _LITERAL])
 def test_stream_failure_has_no_partial_output_or_chained_message(failure, capsys):
     class Stream:
         calls = 0
@@ -123,8 +123,6 @@ def test_stream_failure_has_no_partial_output_or_chained_message(failure, capsys
             self.calls += 1
             if self.calls == 1:
                 return _LITERAL
-            if failure is True:
-                raise OSError("untrusted")
             return failure
 
     stream = Stream()
@@ -135,8 +133,20 @@ def test_stream_failure_has_no_partial_output_or_chained_message(failure, capsys
     assert capsys.readouterr() == ("", "")
 
 
-@pytest.mark.parametrize("failure", [None, OSError, RuntimeError])
-def test_failed_scan_does_not_keep_the_partial_scan_in_its_exception(failure):
+@pytest.mark.parametrize(
+    "failure, expected, message",
+    [
+        (None, ValueError, "probe_counts"),
+        (OSError, OSError, "probe_read"),
+        (PermissionError, OSError, "probe_read"),
+        (EOFError, OSError, "probe_read"),
+        (ValueError, RuntimeError, "probe_reader"),
+        (RuntimeError, RuntimeError, "probe_reader"),
+    ],
+)
+def test_failed_scan_does_not_keep_the_partial_scan_in_its_exception(
+    failure, expected, message, capsys
+):
     class Broken:
         calls = 0
 
@@ -148,11 +158,13 @@ def test_failed_scan_does_not_keep_the_partial_scan_in_its_exception(failure):
                 raise failure("bad sample")
             return b"bad sample\n"
 
-    error_type = RuntimeError if failure is RuntimeError else ValueError
-    with pytest.raises(error_type) as captured:
-        counts.summarize(Broken())
+    stream = Broken()
+    with pytest.raises(expected) as captured:
+        counts.summarize(stream)
+    assert stream.calls == 2
+    assert capsys.readouterr() == ("", "")
     exc = captured.value
-    assert str(exc) == ("probe_reader" if failure is RuntimeError else "probe_counts")
+    assert str(exc) == message
     assert exc.__cause__ is None and exc.__context__ is None
     trace = exc.__traceback__.tb_next
     assert trace is not None and trace.tb_next is None
@@ -174,7 +186,17 @@ def test_empty_input_is_not_evidence_of_zero_events():
         _read(b"")
 
 
-def test_batch_matches_real_service_emitter_with_synthetic_stages(caplog):
+def test_parser_error_is_distinct_from_invalid_evidence(monkeypatch):
+    def broken(*_args):
+        raise ValueError("internal")
+
+    monkeypatch.setattr(counts, "_add", broken)
+    with pytest.raises(RuntimeError, match="^probe_reader$") as err:
+        _read(_LITERAL)
+    assert err.value.__context__ is None
+
+
+def test_service_batches_in_expected_cat_format_with_synthetic_stages(caplog):
     import logging
     from collections import Counter
 
