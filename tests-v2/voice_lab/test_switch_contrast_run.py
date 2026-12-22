@@ -370,3 +370,36 @@ def test_invalid_paths_and_repeated_flags_are_opaque(tmp_path, capsys):
         out = capsys.readouterr()
         assert not out.out and out.err == "WK356 contrast failed\n"
         assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    ("index", "reason"), [(0, "wk356_rows"), (1, "wk356_ct2"), (7, "wk356_sherpa")]
+)
+@pytest.mark.parametrize("bad", [None, [], {}, {"payload": None, "rows": False}])
+def test_missing_receipt_sections_are_invalid(bank, index, reason, bad):
+    source, pcm, spec, pages = bank
+    pages[lab.TITLES[index]] = encode(bad)
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        lab._contrast(
+            source,
+            pcm,
+            pages.__getitem__,
+            spec,
+            lab._pins([sha(v) for v in pages.values()]),
+        )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        [],
+        {},
+        {"context": {}},
+        {"context": None, "run": {}},
+        {"context": {}, "run": None},
+    ],
+)
+def test_missing_witness_fields_are_invalid(bad):
+    with pytest.raises(Invalid, match="^wk356_witness$"):
+        lab._witness_doc({}, "cohere", {}, bad)

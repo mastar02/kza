@@ -85,6 +85,11 @@ def _catalog_doc(source, rows):
     )
 
 
+def _field(doc, key, kind, reason):
+    require(type(doc) is dict and type(doc.get(key)) is kind, reason)
+    return doc[key]
+
+
 def catalog(root, verify=None):
     import literal_delivery_compare as parent
     import literal_delivery_inputs as w
@@ -109,7 +114,11 @@ def catalog(root, verify=None):
                 for k, x in zip(bank.keys, bank.pcm, strict=True)
             )
             and encode(w.manifest(bank.keys, bank.pcm))
-            == encode(stage.record(raw, "wk356_input")["manifest"]),
+            == encode(
+                _field(
+                    stage.record(raw, "wk356_input"), "manifest", dict, "wk356_input"
+                )
+            ),
             "wk356_bank_pcm",
         )
         rows = ref.rows(bank)
@@ -122,8 +131,8 @@ def catalog(root, verify=None):
 def _witness_doc(source, name, pcm, payload):
     import switch_contrast_sherpa as witness
 
-    context = payload["context"]
-    run = payload["run"]
+    context = _field(payload, "context", dict, "wk356_witness")
+    run = _field(payload, "run", dict, "wk356_witness")
     expected = dict(
         schema="nexa-synthetic-wk356-sherpa-v1",
         name=name,
@@ -133,9 +142,8 @@ def _witness_doc(source, name, pcm, payload):
         run_sha256=sha(encode(run)),
     )
     require(
-        type(payload) is dict
+        type(name) is str
         and name in NAMES
-        and type(context) is dict
         and sha(encode(context)) == witness.CONTEXT[name]
         and encode(payload) == encode(expected),
         "wk356_witness",
@@ -168,7 +176,9 @@ def sherpa(root, name, verify=None):
         payload = (
             witness.acquire(root, name, pcm)
             if prior is None
-            else stage.record(prior, "wk356_saved")["payload"]
+            else _field(
+                stage.record(prior, "wk356_saved"), "payload", dict, "wk356_saved"
+            )
         )
         texts, metrics = witness.verify(root, name, pcm, payload)
         raw, again, cost = _witness_doc(source, name, pcm, payload)
@@ -186,7 +196,7 @@ def _cell(raw, spec, pcm, order, arm):
         code=FILES["switch_contrast_audio.py"],
         pcm=a.MANIFEST,
     )
-    payload = d["payload"]
+    payload = _field(d, "payload", dict, "wk356_ct2")
     require(
         raw == a._receipt(expected, spec, pcm, order, arm, payload), "wk356_rebuilt"
     )
@@ -220,7 +230,7 @@ def _contrast(source, pcm, read, spec, pins):
     import switch_contrast_score as score
 
     raw = read(CATALOG)
-    rows = stage.record(raw, "wk356_rows")["rows"]
+    rows = _field(stage.record(raw, "wk356_rows"), "rows", dict, "wk356_rows")
     require(
         raw == _catalog_doc(source, rows)
         and score.WITNESSES == NAMES
@@ -235,7 +245,9 @@ def _contrast(source, pcm, read, spec, pins):
     diagnostics = {}
     for name in NAMES:
         raw = read(SHERPA + name)
-        payload = stage.record(raw, "wk356_sherpa")["payload"]
+        payload = _field(
+            stage.record(raw, "wk356_sherpa"), "payload", dict, "wk356_sherpa"
+        )
         body, columns[name], costs[name] = _witness_doc(source, name, pcm, payload)
         require(body == raw, "wk356_verification")
         diagnostics[name] = costs[name]["diagnostics"]["non_eos_fallbacks"]
