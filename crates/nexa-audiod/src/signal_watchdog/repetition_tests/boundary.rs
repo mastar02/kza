@@ -1,0 +1,164 @@
+//! HF281. Characterize the passive diagnostic, including its blind spots.
+//! The synthetic source has no USB owner. Only the selected S16 lane goes
+//! to the watchdog, even when both channels are present for comparison.
+use super::*;
+
+const PERIOD: usize = 320; // One possible 20 ms ALSA read at 16 kHz.
+const FRAMES: usize = 3 * RUN_FRAMES;
+const _: () = assert!(FRAME_SAMPLES == 4 * PERIOD);
+
+#[derive(Clone, Copy)]
+enum Evidence {
+    Neither,
+    Passive(usize),
+    Frozen(FrozenSignal),
+}
+
+#[derive(Default)]
+struct Muted(AtomicUsize);
+
+#[tonic::async_trait]
+impl DspProbe for Muted {
+    async fn read_azimuth(&self) -> Option<f32> {
+        unreachable!()
+    }
+
+    async fn unmuted_for_recovery(&self) -> bool {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+}
+
+fn s16(frames: usize) -> Vec<i16> {
+    microphone(frames)
+        .as_flattened()
+        .iter()
+        .map(|x| (x * 32_768.) as i16)
+        .collect()
+}
+
+async fn replay(pcm: &[i16], offset: usize, active: usize, expect: Evidence) {
+    let reports = Reports::default();
+    let _listener = reports.listen();
+    let (mut tx, mut rx) = capture_ring_with_frames(2);
+    rx.compare_during(Some(1));
+    let mut frame = [0.; FRAME_SAMPLES];
+    let mut watch = SignalWatchdog::default();
+    let mut totals = SignalFaultFrames::default();
+    let muted = Arc::new(Muted::default());
+    let mut check = FreezeCheck::new(Some(muted.clone()));
+    let mut sample = offset;
+    for n in 1..=FRAMES {
+        let mut same = n > 1;
+        for part in frame.as_chunks_mut::<PERIOD>().0 {
+            let before = tx.stereo_snapshot(None);
+            // The other lane changes on every frame, including during mute.
+            let mut raw = [[500 + n as i16; 2]; PERIOD];
+            for pair in &mut raw {
+                pair[active] = pcm[sample % pcm.len()];
+                sample += 1;
+            }
+            let mono = raw.map(|pair| f32::from(pair[active]) / 32_768.);
+            tx.try_push_compared(&mono, raw.as_flattened(), active, before)
+                .unwrap();
+            let (size, matched) = rx.read_comparing(part, same).await;
+            assert_eq!(size, PERIOD);
+            same = matched;
+            assert_eq!(rx.discard_if_discontinuous().unwrap(), None);
+        }
+        assert!(rx.take_arrival().is_some());
+        assert!(rx.take_channels(Some(1)).is_some());
+        assert!(rx.between_live_frames());
+        let signal = watch.capture(&frame, same, &mut totals, true);
+        let expected = match expect {
+            Evidence::Frozen(kind) if n >= RUN_FRAMES => Some(kind),
+            _ => None,
+        };
+        assert_eq!(
+            signal, expected,
+            "frame {n}, offset {offset}, lane {active}"
+        );
+        assert_eq!(
+            watch.freeze_started(),
+            expected.is_some() && n == RUN_FRAMES
+        );
+        if let Some(kind) = signal {
+            assert_eq!(check.on_capture(kind, true, &mut rx, &frame), None);
+        } else {
+            check.clear();
+        }
+        let sum = match expect {
+            Evidence::Passive(lag) if n >= lag + RUN_FRAMES => lag,
+            _ => 0,
+        };
+        assert_eq!(
+            reports.sum(),
+            sum,
+            "frame {n}, offset {offset}, lane {active}"
+        );
+        tokio::time::advance(Duration::from_millis(80)).await;
+    }
+    let frozen = matches!(expect, Evidence::Frozen(_));
+    let counted = (FRAMES - RUN_FRAMES + 1) as u64;
+    assert_eq!(totals.frozen, if frozen { counted } else { 0 });
+    assert_eq!(totals.clipping, 0);
+    assert_eq!(totals.near_zero, if pcm == [0] { counted } else { 0 });
+    assert_eq!(muted.0.load(Ordering::Relaxed) > 0, frozen);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_four_frame_cycle_depends_on_alignment_and_reuse_of_one_block() {
+    let mut cycle = s16(4);
+    cycle.copy_within(..FRAME_SAMPLES, 2 * FRAME_SAMPLES);
+    // A B A C has a fundamental period of four, but the nearest match for
+    // each A is two frames away. B and C differ at their first sample.
+    assert_ne!(cycle[FRAME_SAMPLES], cycle[3 * FRAME_SAMPLES]);
+    for lane in [0, 1] {
+        replay(&cycle, 0, lane, Evidence::Neither).await;
+        for shift in [1, PERIOD] {
+            replay(&cycle, shift, lane, Evidence::Passive(4)).await;
+        }
+    }
+    // A recurring one-LSB notch makes the second A unique. Unlike a
+    // transient glitch, it preserves the exact four-frame repeat.
+    cycle[3 * FRAME_SAMPLES - 1] += 1;
+    replay(&cycle, 0, 0, Evidence::Passive(4)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn time_to_the_next_matching_frame_depends_on_sample_alignment() {
+    let cycle = s16(4);
+    // For a cycle of p reads, whole frames match every p/gcd(p,4)
+    // frames. The shorter 300 ms loop exceeds the eight-tag horizon.
+    for (periods, expect) in [
+        (14, Evidence::Passive(7)),
+        (15, Evidence::Neither),
+        (16, Evidence::Passive(4)),
+    ] {
+        replay(&cycle[..periods * PERIOD], 0, 1, expect).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn tone_veto_is_passive_only_and_muted_checks_cannot_grant_recovery() {
+    // A single cycle of a synthetic digital tone. 96 samples yields three
+    // distinct frames; 80 divides the frame exactly and exercises Repeated.
+    for (samples, expect) in [
+        (96, Evidence::Neither),
+        (80, Evidence::Frozen(FrozenSignal::Repeated)),
+    ] {
+        let tone: Vec<_> = (0..samples)
+            .map(|i| {
+                (3000. * (std::f64::consts::TAU * i as f64 / samples as f64).sin()).round() as i16
+            })
+            .collect();
+        replay(&tone, 0, 1, expect).await;
+    }
+    replay(&[0], 0, 0, Evidence::Frozen(FrozenSignal::Zeros)).await;
+    let mut quiet = s16(FRAMES);
+    for sample in &mut quiet {
+        *sample /= 128;
+    }
+    assert!(quiet.iter().all(|x| x.unsigned_abs() < 128));
+    replay(&quiet, 0, 0, Evidence::Neither).await;
+}
