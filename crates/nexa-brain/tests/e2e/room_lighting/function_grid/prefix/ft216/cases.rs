@@ -29,7 +29,11 @@ async fn only_a_unique_and_authorized_group_qualifies_even_without_a_room_plan()
             ("shared", LightOff, SEPARATE, Shared),
         ] {
             let result = trial(label, goal, text, input, private).await?;
-            assert_eq!(result == Sent, input == NoPlan);
+            assert_eq!(
+                result,
+                if input == NoPlan { Sent } else { Silent },
+                "{label}"
+            );
         }
     }
     Ok(())
@@ -70,10 +74,11 @@ async fn a_shadow_or_a_fallback_offer_cannot_supply_authority() -> Result {
                 OtherText,
             ),
         ] {
-            assert!(matches!(
+            assert_eq!(
                 trial(label, goal, text, input, private).await?,
-                Silent | Model | LocalWithdrawal
-            ));
+                Silent,
+                "{label}"
+            );
         }
     }
     Ok(())
@@ -123,6 +128,18 @@ async fn vetoed_captures_disclose_no_text_and_never_call_the_model() -> Result {
                 "¡Nexa! ¡Porfa, apágame la luz! No lo hagas.",
                 OtherText,
             ),
+            (
+                "unfinished",
+                LightOff,
+                "¡Nexa! ¡Porfa, apágame la luz! ¡Perdón!",
+                OtherText,
+            ),
+            (
+                "ellipsis",
+                LightOn,
+                "Nexa, por fa prendé la luz... digo...",
+                OtherText,
+            ),
         ] {
             assert_eq!(trial(label, goal, text, input, private).await?, Silent);
         }
@@ -168,6 +185,16 @@ async fn explicit_withdrawals_after_a_separated_courtesy_stay_local() -> Result 
                 "split_better_not",
                 LightOff,
                 "Nexa, por fa apágame la luz. Mejor no.",
+            ),
+            (
+                "separate_cancel_bang",
+                LightOff,
+                "¡Nexa! ¡Porfa! ¡Apágame la luz! ¡Cancelá!",
+            ),
+            (
+                "split_better_ellipsis",
+                LightOn,
+                "Nexa, por fa prendé la luz... Mejor no.",
             ),
         ] {
             let outcome = trial(label, goal, text, Withdrawal, private).await?;

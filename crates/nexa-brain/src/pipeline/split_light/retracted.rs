@@ -187,6 +187,40 @@ mod tests {
     use nexa_nlu::normalize::normalize_utterance;
 
     #[test]
+    fn a_separate_exclamation_or_ellipsis_can_delimit_a_veto() {
+        for request in [
+            "¡Nexa! ¡Porfa! ¡Apágame la luz!",
+            "Nexa, por fa prendé la luz",
+        ] {
+            for join in [" ", "... ", "… "] {
+                for end in ["¡Cancelá!", "¡Mejor no!", "Cancelá."] {
+                    let text = normalize_utterance(&format!("{request}{join}{end}"));
+                    assert!(withdrawn_switch(&text), "{text}");
+                    assert!(!incomplete_light_correction(&text));
+                }
+                for end in ["¡Perdón!", "¡Digo!", "digo..."] {
+                    let text = normalize_utterance(&format!("{request}{join}{end}"));
+                    assert!(!withdrawn_switch(&text));
+                    assert!(incomplete_light_correction(&text), "{text}");
+                }
+                for end in [
+                    "¿Mejor no?",
+                    "«Cancelá»",
+                    "¡Cancelá.",
+                    "¡Perdón.",
+                    "¿Perdón?",
+                    "dijo cancelá",
+                    "Perdón, la de la cocina",
+                ] {
+                    let text = normalize_utterance(&format!("{request}{join}{end}"));
+                    assert!(!withdrawn_switch(&text), "{text}");
+                    assert!(!incomplete_light_correction(&text), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_retracted_separated_courtesy_cannot_get_a_success_claim() {
         for request in [
             "¡Nexa! ¡Porfa! ¡Apágame la luz!",

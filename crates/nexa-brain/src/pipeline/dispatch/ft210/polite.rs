@@ -36,6 +36,11 @@ async fn trial(
         admitted,
     } = prepare(&brain, &script, &u, generation).await?;
     let reason = payload["reason"].as_str().map(str::to_owned);
+    if matches!(text, SEPARATE | COMMA | SPLIT) && reason.as_deref() != Some("local_light_courtesy")
+    {
+        assert!(!admitted, "{label} {context:?} {reason:?}");
+        assert!(payload["transcript"].is_null() && payload["normalized"].is_null());
+    }
     let tails = script.checks.load(Ordering::Relaxed);
     eprintln!(
         "FT213 {label} private={private} context={context:?} route={} admitted={admitted} reason={} tails={tails}",
@@ -102,10 +107,11 @@ async fn complete_courtesy_is_a_local_primary_switch_only() -> Result<(), BrainE
         };
         for private in [true, false] {
             for context in [Context::Clear, Context::Agreed] {
-                let (actual, _) = trial(label, text, private, context, grant, |_| {}).await?;
+                let (actual, reason) = trial(label, text, private, context, grant, |_| {}).await?;
                 // The new primary-only grammar cannot supply a missing second parse.
                 if context == Context::Agreed {
                     assert_eq!(actual, None);
+                    assert_eq!(reason.as_deref(), Some("unverified_light_courtesy"));
                 } else if actual != Some(op) {
                     misses.push((label, private));
                 }
