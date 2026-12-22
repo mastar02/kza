@@ -933,6 +933,14 @@ impl Review {
         } else {
             expiry
         };
+        #[cfg(test)]
+        let idle = if let Some(archive) = &mut window.archive
+            && tests::rw3::rv443::enabled()
+        {
+            archive.rv443_wait(ready, comparison_expiry, idle)
+        } else {
+            idle
+        };
         let job = window.dispatch(language, now, expiry, comparison_expiry);
         (idle, job.map(|job| (generation, job)))
     }
@@ -1260,6 +1268,10 @@ impl Brain {
                                 archive.defer_comparison(id, false);
                             } else if matches!(response, Err(archive::Failure::Busy)) {
                                 // A canceled native inference can still be winding down.
+                                #[cfg(test)]
+                                if let Ok(Err(status)) = &result {
+                                    tests::rw3::rv442::note(id, status);
+                                }
                                 archive.defer_comparison(id, true);
                                 after = Instant::now() + IDLE;
                             } else {
