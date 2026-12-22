@@ -309,6 +309,49 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_veto_can_follow_one_spoken_repair() {
+        for text in [
+            "Nexa, apagá la luz, perdón, cancelá.",
+            "Nexa, apagá la luz. Perdón, mejor no.",
+            "Nexa, apagá el escritorio, perdón, cancelá",
+            "Nexa prendé la luz del living perdon cancela",
+            "Nexa… por favor, encendé las luces. Digo, mejor no.",
+            "¡Nexa! ¡Porfa! ¡Apágame la luz! Perdón. ¡Cancelá!",
+            "Nexa, poné la luz al cuarenta por ciento, perdón, cancelá.",
+            "¡Nexa, poné la luz al 40%… perdón… mejor no!",
+            "Nexa, prendé el escritorio. Digo... cancelá, por favor.",
+        ] {
+            let text = normalize_utterance(text);
+            assert!(withdrawn_switch(&text), "{text}");
+            assert!(!incomplete_light_correction(&text), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_interjection_is_never_permission_to_crop_an_unrelated_request() {
+        for text in [
+            "Nexa, apagá la luz, perdón, cancelá el timer.",
+            "Nexa, apagá la luz, perdón, ¿mejor no?",
+            "Nexa, apagá la luz, perdón, no.",
+            "Nexa, apagá la luz. Perdón, la del living.",
+            "Nexa, apagá la luz. Digo, encendé la del hall.",
+            "Nexa, ¿está la luz apagada? Perdón, cancelá.",
+            "Nexa, «apagá la luz», perdón, cancelá.",
+            "Nexa, dijo apagá la luz. Perdón, mejor no.",
+            "Nexa, apagá la luz. Perdón, digo, cancelá.",
+            "Nexa, apagá la luz. Después, cancelá.",
+            "Nexa, apagá la luz. Perdóncancelá.",
+            "Nexa, apagá la luzperdón, cancelá.",
+            "Nexa, apagá la luz. Código, cancelá.",
+            "Nexa, apagá la luz. ¿Perdón? Cancelá.",
+            "Alexa, apagá la luz, perdón, cancelá.",
+            "Apagá la luz, perdón, cancelá.",
+        ] {
+            assert!(!withdrawn_switch(&normalize_utterance(text)), "{text}");
+        }
+    }
+
+    #[test]
     fn a_dangling_repair_only_vetoes_a_whole_named_request() {
         for text in [
             "Nexa, prende el escritorio. Perdón.",

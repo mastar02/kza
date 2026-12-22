@@ -232,6 +232,26 @@ async fn explicit_withdrawals_after_a_separated_courtesy_stay_local() -> Result 
                 LightOn,
                 "Nexa, por fa prendé la luz... Mejor no.",
             ),
+            (
+                "repair_off",
+                LightOff,
+                "Nexa, apagá la luz, perdón, cancelá.",
+            ),
+            (
+                "repair_after_period",
+                LightOff,
+                "Nexa, apagá la luz. Perdón, mejor no.",
+            ),
+            (
+                "repair_split",
+                LightOff,
+                "¡Nexa! ¡Porfa! ¡Apágame la luz! Perdón. ¡Cancelá!",
+            ),
+            (
+                "repair_on",
+                LightOn,
+                "Nexa, por fa prendé la luz. Digo, cancelá.",
+            ),
         ] {
             let outcome = trial(label, goal, text, Withdrawal, private).await?;
             if outcome != LocalWithdrawal {

@@ -101,10 +101,11 @@ async fn weather_courtesy_and_compounds_keep_complete_requests_only() -> Result 
 #[tokio::test]
 async fn cancellation_and_nonorders_cannot_authorize_even_matching_model_suggestions() -> Result {
     const PROHIBITION: &str = "quiero que nadie prenda el escritorio";
+    const RETRACTED: &str = "apagá el escritorio, perdón, cancelá";
     let cases = [
         ("si escuchás esto, no hagas nada", "turn_on", 0.99),
         ("no la prendas, dejala como está", "turn_on", 0.99),
-        ("apagá el escritorio, perdón, cancelá", "turn_off", 0.99),
+        (RETRACTED, "turn_off", 0.99),
         (PROHIBITION, "turn_on", 0.99),
         ("repetí la frase apagá el escritorio", "turn_off", 0.99),
         (
@@ -148,6 +149,23 @@ async fn cancellation_and_nonorders_cannot_authorize_even_matching_model_suggest
             assert!(posts(&ha).await?.is_empty());
             assert!(h.tail.requests.lock().await.is_empty());
             assert!(h.spoken.try_recv().is_err());
+            continue;
+        }
+        // Even a denied offer would let the model invent a confirmation.
+        // This complete retraction must get the local no-change notice.
+        if *phrase == RETRACTED {
+            assert_eq!(turn["admitted"], true, "{turn}");
+            assert_eq!(turn["reason"], "withdrawn_light_switch", "{turn}");
+            assert_eq!(receive(&mut h.spoken).await?, "No hice cambios en la casa.");
+            h.playback().await?;
+            assert_eq!(
+                llm.received_requests()
+                    .await
+                    .ok_or("missing model requests")?
+                    .len(),
+                proposals
+            );
+            assert!(posts(&ha).await?.is_empty());
             continue;
         }
         proposals += 1;
