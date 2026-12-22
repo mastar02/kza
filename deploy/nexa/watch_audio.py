@@ -617,6 +617,24 @@ _MIC_WIRES = {
 _PC2_COVERAGE = {**dict.fromkeys(range(1, 11), 0), 11: 2}
 _PC2_STARTS = dict.fromkeys(range(1, 9), 0)
 _HF4_COVERAGE = {**dict.fromkeys(range(1, 11), 0), 12: 2}
+_AM1_COVERAGE = {**dict.fromkeys(range(1, 11), 0), 13: 2}
+_AMBIENT = (
+    "unknown",
+    "excluded",
+    "cooldown",
+    "cooldown_voice",
+    "vad_rejected",
+    "level_rejected",
+    "opened",
+    "ongoing",
+    "too_short",
+    "near_minimum",
+    "published",
+    "unsent",
+    "interrupted",
+    "censored",
+)
+_AM1_AMBIENT = dict.fromkeys(range(1, len(_AMBIENT) + 1), 0)
 _FLOOR = (
     "paired_frames",
     "low_frames",
@@ -688,6 +706,7 @@ def _coverage_version(
     mixed_voice=False,
     voice_pairs=False,
     reset_pairs=False,
+    ambient=False,
 ):
     modes = (
         starts,
@@ -700,9 +719,12 @@ def _coverage_version(
         mixed_voice,
         voice_pairs,
         reset_pairs,
+        ambient,
     )
     if any(type(flag) is not bool for flag in modes) or sum(modes) > 1:
         raise ValueError()
+    if ambient:
+        return "am1"
     if reset_pairs:
         return "hf20"
     if voice_pairs:
@@ -940,6 +962,40 @@ def _floor_counts(data, n, version):
     return result
 
 
+def _ambient_counts(data, n):
+    """Count the previous route on this grant, never infer requests or speech."""
+    row = singular(fields(data, _AM1_AMBIENT))
+    counts = {name: number(row.get(tag, 0)) for tag, name in enumerate(_AMBIENT, 1)}
+    # The first frame after each gap has no observable predecessor.
+    frames = sum(
+        counts[name]
+        for name in (
+            "unknown",
+            "excluded",
+            "cooldown",
+            "vad_rejected",
+            "level_rejected",
+            "opened",
+            "ongoing",
+        )
+    )
+    closed = counts["too_short"] + counts["published"] + counts["unsent"]
+    terminals = closed + counts["interrupted"] + counts["censored"]
+    # At a block boundary one witnessed opening may still be unresolved.
+    if (
+        frames != n
+        or counts["cooldown_voice"] > counts["cooldown"]
+        or counts["near_minimum"] > counts["too_short"]
+        or counts["opened"] - terminals not in (0, 1)
+        or closed > counts["ongoing"]
+        # The initial unknown has no earlier opening to censor. This
+        # strict bound also excludes a block with zero unknown frames.
+        or counts["censored"] >= counts["unknown"]
+    ):
+        raise ValueError()
+    return {"measured_frames": n, **counts}
+
+
 def coverage_block(
     data,
     *,
@@ -953,6 +1009,7 @@ def coverage_block(
     mixed_voice=False,
     voice_pairs=False,
     reset_pairs=False,
+    ambient=False,
 ):
     version = _coverage_version(
         starts,
@@ -965,12 +1022,20 @@ def coverage_block(
         mixed_voice,
         voice_pairs,
         reset_pairs,
+        ambient,
     )
     floor = version in _FLOOR_WIRES
     wires = _HF4_COVERAGE if floor else _PC2_COVERAGE if starts else None
+    if ambient:
+        wires = _AM1_COVERAGE
     row = singular(fields(data, wires))
-    if (starts and 11 not in row) or (floor and 12 not in row):
+    if (
+        (starts and 11 not in row)
+        or (floor and 12 not in row)
+        or (ambient and 13 not in row)
+    ):
         raise ValueError()
+    routes = row.pop(13) if ambient else None
     outcomes = row.pop(11) if starts else None
     paired = row.pop(12) if floor else None
     if not row.keys() <= set(range(1, len(_COVERAGE) + 1)):
@@ -988,6 +1053,9 @@ def coverage_block(
         or right + c_right + pair + c_pair > q
     ):
         raise ValueError()
+    if ambient:
+        # Validate all PC1 fields above but expose no detector counts.
+        return _ambient_counts(routes, n)
     if floor:
         return _floor_counts(paired, n, version)
     result = dict(zip(_COVERAGE, counts, strict=True))
@@ -1009,6 +1077,7 @@ def coverage_snapshot(
     mixed_voice=False,
     voice_pairs=False,
     reset_pairs=False,
+    ambient=False,
 ):
     version = _coverage_version(
         starts,
@@ -1021,9 +1090,10 @@ def coverage_snapshot(
         mixed_voice,
         voice_pairs,
         reset_pairs,
+        ambient,
     )
     strict = version != "pc1"
-    has_floor = version in _FLOOR_WIRES
+    check_bounds = ambient or version in _FLOOR_WIRES
     call = channel.unary_unary("/nexa.v1.AudioService/GetMicrophones")
     payload = call(
         b"",
@@ -1039,11 +1109,11 @@ def coverage_snapshot(
                 if tag in seen:
                     raise ValueError()
                 seen.add(tag)
-            if has_floor and tag in (2, 5):
+            if check_bounds and tag in (2, 5):
                 number(mic, 1 if tag == 2 else (1 << 32) - 1)
             continue
         data = microphone_fields(mic) if strict else singular(fields(mic))
-        if has_floor:
+        if check_bounds:
             number(data.get(4, 0), 5)
             number(data.get(9, 0), 1)
             number(data.get(14, 0), 1)
@@ -1072,8 +1142,9 @@ def coverage_snapshot(
                 mixed_voice=mixed_voice,
                 voice_pairs=voice_pairs,
                 reset_pairs=reset_pairs,
+                ambient=ambient,
             )
-            if has_floor and block["measured_frames"] > number(data.get(6, 0)):
+            if check_bounds and block["measured_frames"] > number(data.get(6, 0)):
                 raise ValueError()
             rooms[room] = block
     # Without a witnessed block, an old producer is indistinguishable.
@@ -1095,6 +1166,7 @@ def private_coverage(
     mixed_voice=False,
     voice_pairs=False,
     reset_pairs=False,
+    ambient=False,
 ):
     try:
         _coverage_version(
@@ -1108,6 +1180,7 @@ def private_coverage(
             mixed_voice,
             voice_pairs,
             reset_pairs,
+            ambient,
         )
         with connect("audio") as audio:
             result = coverage_snapshot(
@@ -1122,6 +1195,7 @@ def private_coverage(
                 mixed_voice=mixed_voice,
                 voice_pairs=voice_pairs,
                 reset_pairs=reset_pairs,
+                ambient=ambient,
             )
     except Exception:
         # RPC failures and malformed payloads must not disclose their content.
