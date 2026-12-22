@@ -1,6 +1,7 @@
 """PJ87-C. Synthetic BA1 ramps, pinned ledgers and the real FJ2 scorers."""
 
 from copy import deepcopy
+from itertools import pairwise, permutations
 import json
 
 import numpy as np
@@ -26,38 +27,74 @@ QUIET_GIT = "609683445f465518d669a9d0d10b3ac6b3207590"
 QUIET_PIN = "b276eaa4f207612f559ac4d62bebb73fc42f96082f9be05ff5cc07b5519cc6bd"
 RISE_GIT = "5a6aee49158b896b54dac5cdc4af841f3e0e1c26"
 RISE_PIN = "d44320dd0fb886aa513df37f720bb5f74e1502959d847bd8a4a5380810dc1687"
-PJ65_GIT = "553d6dc3a9717a5e1351289b455dae7f23b57b74"
-PJ65_PIN = "642f8c13760533da406254d088746ed0e9e47f43b55e9896fcde7265d7837226"
-PJ66_GIT = "f0163b1617379464cccf6c6c9e673d3cba31d431"
-PJ66_PIN = "7442d1ea58f8d0f0214d3fa849f6e75c474424524e73da472280193558b4b26b"
-PJ67_GIT = "e621f686a1ba7efd2f876273fa87f845d45a4835"
-PJ67_PIN = "95f11c5a5231aa78f5003fe350aa2be4b48df0c93e91ad87e3e9c35122086a6c"
+# Independent of both readers. A matching mistake in both registries must
+# still fail, and the fixture must never copy its origins from either one.
+INTEGRATED = {
+    "65": (
+        "553d6dc3a9717a5e1351289b455dae7f23b57b74",
+        "642f8c13760533da406254d088746ed0e9e47f43b55e9896fcde7265d7837226",
+    ),
+    "66": (
+        "f0163b1617379464cccf6c6c9e673d3cba31d431",
+        "7442d1ea58f8d0f0214d3fa849f6e75c474424524e73da472280193558b4b26b",
+    ),
+    "67": (
+        "e621f686a1ba7efd2f876273fa87f845d45a4835",
+        "95f11c5a5231aa78f5003fe350aa2be4b48df0c93e91ad87e3e9c35122086a6c",
+    ),
+    "68": (
+        "8733d94b10ed843a4ac43f19be375b5f7f79bd44",
+        "afe6b9f2a79340251f8d2da9dbdeb855d4c2c825630d6aa4479c844218ba526d",
+    ),
+    "73": (
+        "5da8a1b5139d91937e4d435c592c60d366fdb571",
+        "4a5d9ea155a3c9017df9c9b96ec168bda9667dc9c844e54ece07527dcfd258b7",
+    ),
+    "75": (
+        "5c2f16c732f93ed156f76dbb2cb02e5cfd03e6c8",
+        "06aabbd0616a067154f5f4ca8ab978f20852bd75ebeff671df1e00153af3be13",
+    ),
+    "77": (
+        "178b4039359595b73c42275abc68bb6630c25291",
+        "e8cdc6ac1298570e8895fb75615602ee079e77ef5f6c9bdac3ef92d9a8081794",
+    ),
+}
+RECENT = tuple(version for version in INTEGRATED if version != "65")
+BUILDS = {
+    "61": (NEW_GIT, NEW_PIN),
+    "134": (QUIET_GIT, QUIET_PIN),
+    "138": (RISE_GIT, RISE_PIN),
+    **INTEGRATED,
+}
+REFERENCES = {
+    "candidate": BUILDS["61"],
+    "lp134": BUILDS["134"],
+    "lp138": BUILDS["138"],
+    **{"pj" + version: build for version, build in INTEGRATED.items()},
+}
+
+
+def _recent_pairs(prefix):
+    # Compare different binaries only in like order. Swap the order only
+    # when repeating the same binary, with either acquisition on the left.
+    names = [prefix + version for version in RECENT]
+    for suffix in ("", "-reverse"):
+        yield from permutations((name + suffix for name in names), 2)
+    for name in names:
+        yield name, name + "-reverse"
+        yield name + "-reverse", name
 
 
 def test_journey_and_design_select_the_same_pinned_reply_policies():
     # Cross-check the two independent readers. The artifacts themselves
     # are verified on the native host, never by a simulated receipt.
     assert design.TARGETS["60"] == dict(git=OLD, sha256=p.pair.NATIVES[OLD])
-    assert design._ORACLES == {
-        "60": "FJ1",
-        "61": "PJ87",
-        "134": "PJ87",
-        "138": "PJ87",
-        "65": "PJ87",
-        "66": "PJ87",
-        "67": "PJ87",
-    }
-    assert design.TARGETS["61"] == dict(git=NEW_GIT, sha256=NEW_PIN)
-    assert design.TARGETS["134"] == dict(git=QUIET_GIT, sha256=QUIET_PIN)
-    assert design.TARGETS["138"] == dict(git=RISE_GIT, sha256=RISE_PIN)
-    assert design.TARGETS["65"] == dict(git=PJ65_GIT, sha256=PJ65_PIN)
-    assert design.TARGETS["66"] == dict(git=PJ66_GIT, sha256=PJ66_PIN)
-    assert design.TARGETS["67"] == dict(git=PJ67_GIT, sha256=PJ67_PIN)
-    assert p._registry() == {
-        target["git"]: target["sha256"]
-        for version, target in design.TARGETS.items()
-        if design._ORACLES[version] == "PJ87"
-    }
+    assert design._ORACLES == {"60": "FJ1", **dict.fromkeys(BUILDS, "PJ87")}
+    assert design.TARGETS.keys() == design._ORACLES.keys()
+    for version, (git, pin) in BUILDS.items():
+        assert design.TARGETS[version] == dict(git=git, sha256=pin)
+    assert len(dict(BUILDS.values())) == len(BUILDS)
+    assert p._registry() == dict(BUILDS.values())
     assert not p._registry().keys() & p.pair.NATIVES.keys()
 
 
@@ -123,14 +160,7 @@ def _acquire(
     model="silent",
 ):
     # Freeze the simulated producer independently of the registry under test.
-    builds = {
-        NEW_GIT: NEW_PIN,
-        QUIET_GIT: QUIET_PIN,
-        RISE_GIT: RISE_PIN,
-        PJ65_GIT: PJ65_PIN,
-        PJ66_GIT: PJ66_PIN,
-        PJ67_GIT: PJ67_PIN,
-    }
+    builds = dict(BUILDS.values())
     target = dict(
         git=git,
         sha256=(p.pair.NATIVES | builds)[git],
@@ -197,6 +227,16 @@ def _seal(root, label, rows, asr, index):
     return [label + "=" + sha(index)]
 
 
+def _reference_runs():
+    yield "old", OLD, fj._REPLIES, "forward"
+    yield "future", OLD, NEW, "forward"
+    for name, (git, _) in REFERENCES.items():
+        prefix = "" if name == "candidate" else name + "-"
+        yield name, git, NEW, "forward"
+        yield prefix + "reverse", git, NEW, "reverse"
+        yield prefix + "stale", git, fj._REPLIES, "forward"
+
+
 @pytest.fixture(scope="module")
 def series(tmp_path_factory):
     root = tmp_path_factory.mktemp("pj87").resolve()
@@ -226,44 +266,16 @@ def series(tmp_path_factory):
         patch.setattr(p.run, "source", source)
         specs = {
             name: _acquire(root, cases, signals, name, git, guides, order)
-            for name, git, guides, order in (
-                ("old", OLD, fj._REPLIES, "forward"),
-                ("candidate", NEW_GIT, NEW, "forward"),
-                ("reverse", NEW_GIT, NEW, "reverse"),
-                ("lp134", QUIET_GIT, NEW, "forward"),
-                ("lp134-reverse", QUIET_GIT, NEW, "reverse"),
-                ("lp138", RISE_GIT, NEW, "forward"),
-                ("lp138-reverse", RISE_GIT, NEW, "reverse"),
-                ("lp138-stale", RISE_GIT, fj._REPLIES, "forward"),
-                ("pj65", PJ65_GIT, NEW, "forward"),
-                ("pj65-reverse", PJ65_GIT, NEW, "reverse"),
-                ("pj65-stale", PJ65_GIT, fj._REPLIES, "forward"),
-                ("pj66", PJ66_GIT, NEW, "forward"),
-                ("pj66-reverse", PJ66_GIT, NEW, "reverse"),
-                ("pj66-stale", PJ66_GIT, fj._REPLIES, "forward"),
-                ("pj67", PJ67_GIT, NEW, "forward"),
-                ("pj67-reverse", PJ67_GIT, NEW, "reverse"),
-                ("pj67-stale", PJ67_GIT, fj._REPLIES, "forward"),
-                ("stale", NEW_GIT, fj._REPLIES, "forward"),
-                ("lp134-stale", QUIET_GIT, fj._REPLIES, "forward"),
-                ("future", OLD, NEW, "forward"),
-            )
+            for name, git, guides, order in _reference_runs()
         }
         for name, git, order, model in (
-            ("variant61", NEW_GIT, "forward", "silent"),
-            ("variant61-reverse", NEW_GIT, "reverse", "silent"),
-            ("variant134", QUIET_GIT, "forward", "silent"),
-            ("variant134-reverse", QUIET_GIT, "reverse", "silent"),
+            *(
+                ("variant" + version + suffix, git, order, "silent")
+                for version, (git, _) in BUILDS.items()
+                for suffix, order in (("", "forward"), ("-reverse", "reverse"))
+            ),
             ("variant134-repeat", QUIET_GIT, "reverse", "silent"),
             ("variant134-other", QUIET_GIT, "forward", "turn_off"),
-            ("variant138", RISE_GIT, "forward", "silent"),
-            ("variant138-reverse", RISE_GIT, "reverse", "silent"),
-            ("variant65", PJ65_GIT, "forward", "silent"),
-            ("variant65-reverse", PJ65_GIT, "reverse", "silent"),
-            ("variant66", PJ66_GIT, "forward", "silent"),
-            ("variant66-reverse", PJ66_GIT, "reverse", "silent"),
-            ("variant67", PJ67_GIT, "forward", "silent"),
-            ("variant67-reverse", PJ67_GIT, "reverse", "silent"),
         ):
             specs[name] = []
             for i in range(2):
@@ -310,21 +322,15 @@ def series(tmp_path_factory):
         ("lp138", "pj65"),
         ("pj65", "lp138"),
         ("pj65", "pj65-reverse"),
-        ("old", "pj66"),
         ("pj65", "pj66"),
         ("pj66", "pj65"),
         ("pj65-reverse", "pj66-reverse"),
-        ("pj66", "pj66-reverse"),
-        ("old", "pj67"),
-        ("candidate", "pj67"),
         ("lp134-reverse", "pj67-reverse"),
         ("lp138", "pj67"),
         ("pj65", "pj67"),
-        ("pj66", "pj67"),
-        ("pj67", "pj66"),
-        ("pj66-reverse", "pj67-reverse"),
-        ("pj67-reverse", "pj66-reverse"),
-        ("pj67", "pj67-reverse"),
+        *(("old", "pj" + version) for version in RECENT),
+        *(("candidate", "pj" + version) for version in RECENT),
+        *_recent_pairs("pj"),
     ],
 )
 def test_cli_replay_full_arms_and_provenance(series, a, b, capsys):
@@ -349,25 +355,15 @@ def test_cli_replay_full_arms_and_provenance(series, a, b, capsys):
         )
     assert result["driver_sha256"] == p.identity.SOURCE
     assert result["asr_sha256"] == p.pair.READS
-    repeat = (a, b) in {
-        ("candidate", "reverse"),
-        ("lp134", "lp134-reverse"),
-        ("lp138", "lp138-reverse"),
-        ("pj65", "pj65-reverse"),
-        ("pj66", "pj66-reverse"),
-        ("pj67", "pj67-reverse"),
-    }
+    repeat = (a, b) == ("candidate", "reverse") or a.removesuffix(
+        "-reverse"
+    ) == b.removesuffix("-reverse")
     assert result["repetition"] is result["order_changed"] is repeat
     for side, name in (("before", a), ("after", b)):
         git, digest = {
             "old": (OLD, p.pair.NATIVES[OLD]),
-            "candidate": (NEW_GIT, NEW_PIN),
             "reverse": (NEW_GIT, NEW_PIN),
-            "lp134": (QUIET_GIT, QUIET_PIN),
-            "lp138": (RISE_GIT, RISE_PIN),
-            "pj65": (PJ65_GIT, PJ65_PIN),
-            "pj66": (PJ66_GIT, PJ66_PIN),
-            "pj67": (PJ67_GIT, PJ67_PIN),
+            **REFERENCES,
         }[name.removesuffix("-reverse")]
         assert (result[side]["binary"], result[side]["sha256"]) == (git, digest)
         assert result[side]["options"]["order"] == (
@@ -465,10 +461,14 @@ def _loaded(series, side="candidate"):
         ("candidate", "lp134-stale", "after"),
         ("lp134", "lp138-stale", "after"),
         ("lp138", "pj65-stale", "after"),
-        ("pj65", "pj66-stale", "after"),
-        ("pj66-stale", "pj65", "before"),
-        ("pj66", "pj67-stale", "after"),
-        ("pj67-stale", "pj66", "before"),
+        *(
+            pair
+            for old, new in pairwise(INTEGRATED)
+            for pair in (
+                ("pj" + old, "pj" + new + "-stale", "after"),
+                ("pj" + new + "-stale", "pj" + old, "before"),
+            )
+        ),
         ("future", "candidate", "before"),
     ],
 )
@@ -565,20 +565,15 @@ def test_valid_variant_schedules_with_different_model_conditions_cannot_pair(ser
         p.build(root, original, changed)
 
 
-@pytest.mark.parametrize("build", ["lp134", "lp138", "pj65", "pj66", "pj67"])
+@pytest.mark.parametrize("build", [name for name in REFERENCES if name != "candidate"])
 def test_candidate_cannot_mix_revision_and_binary_with_prior_builds(series, build):
     root, cases, _ = series
     rows, asr, index = _loaded(series, build)
     with pytest.raises(Invalid, match="fj_pair_source"):
         p.pair._origin(index, asr)
     for name, git, pin in (
-        ("pj87", NEW_GIT, NEW_PIN),
         ("legacy", OLD, p.pair.NATIVES[OLD]),
-        ("lp134", QUIET_GIT, QUIET_PIN),
-        ("lp138", RISE_GIT, RISE_PIN),
-        ("pj65", PJ65_GIT, PJ65_PIN),
-        ("pj66", PJ66_GIT, PJ66_PIN),
-        ("pj67", PJ67_GIT, PJ67_PIN),
+        *((name, *build_pair) for name, build_pair in REFERENCES.items()),
     ):
         if name == build:
             continue
@@ -708,14 +703,14 @@ def test_reject_duplicate_series_cross_order_and_extra_cli_switches(series, caps
         ("old", "old", "pj_unique"),
         ("lp134", "lp134", "pj_unique"),
         ("lp138", "lp138", "pj_unique"),
-        ("pj65", "pj65", "pj_unique"),
-        ("pj65", "old", "pj_origin"),
-        ("pj66", "pj66", "pj_unique"),
-        ("pj66", "old", "pj_origin"),
-        ("pj67", "pj67", "pj_unique"),
-        ("pj67", "old", "pj_origin"),
-        ("pj66", "pj67-reverse", "fj_pair_confound"),
-        ("variant67-reverse", "variant66", "fj_pair_confound"),
+        *(("pj" + v, "pj" + v, "pj_unique") for v in INTEGRATED),
+        *(("pj" + v, "old", "pj_origin") for v in INTEGRATED),
+        *(
+            (prefix + a + left, prefix + b + right, "fj_pair_confound")
+            for prefix in ("pj", "variant")
+            for a, b in permutations(RECENT, 2)
+            for left, right in (("", "-reverse"), ("-reverse", ""))
+        ),
         ("variant66-reverse", "variant65", "fj_pair_confound"),
         ("variant65-reverse", "variant138", "fj_pair_confound"),
         ("lp138", "old", "pj_origin"),
@@ -738,9 +733,7 @@ def test_reject_duplicate_series_cross_order_and_extra_cli_switches(series, caps
         (["../bad=" + "0" * 64], "pj_pin"),
         (specs["candidate"] * 14, "pj_length"),
         (specs["variant134"][:1] * 2, "pj_unique"),
-        (specs["variant65"][:1] * 2, "pj_unique"),
-        (specs["variant66"][:1] * 2, "pj_unique"),
-        (specs["variant67"][:1] * 2, "pj_unique"),
+        *((specs["variant" + v][:1] * 2, "pj_unique") for v in INTEGRATED),
     ):
         with pytest.raises(Invalid, match=f"^{reason}$"):
             p.build(root, specs["old"], malformed)
@@ -779,6 +772,22 @@ def test_mutation_during_comparison_invalidates_both_sides(series, monkeypatch):
     monkeypatch.setattr(p.pair, "_routes", mutate)
     with pytest.raises(Invalid, match="pj_changed"):
         p.build(root, specs["old"], specs["candidate"])
+
+
+@pytest.mark.parametrize("version", RECENT)
+def test_last_variant_page_needs_its_own_seal(series, version, capsys):
+    root, _, specs = series
+    first, last = specs["variant" + version]
+    label, _ = last.split("=")
+    wrong_order = specs["variant" + version + "-reverse"][1].split("=")[1]
+    before = specs["variant61"]
+    for invalid, code in ((label, "pj_pin"), (label + "=" + wrong_order, "ac7_seal")):
+        with pytest.raises(Invalid, match=f"^{code}$"):
+            p.build(root, before, [first, invalid])
+        args = [str(root), "unsealed", "--before", *before, "--after", first, invalid]
+        assert p.main(args) == 2
+        assert capsys.readouterr() == ("", "pj_pair_failure\n")
+        assert not (root / "fj1-score-unsealed").exists()
 
 
 def test_pins_and_all_batches_are_required(series):
@@ -827,12 +836,7 @@ def test_the_correction_marker_is_event_only_and_bound_to_each_decision(series):
         ("variant66", "variant65"),
         ("variant65-reverse", "variant66-reverse"),
         ("variant66-reverse", "variant65-reverse"),
-        ("variant66", "variant66-reverse"),
-        ("variant66", "variant67"),
-        ("variant67", "variant66"),
-        ("variant66-reverse", "variant67-reverse"),
-        ("variant67-reverse", "variant66-reverse"),
-        ("variant67", "variant67-reverse"),
+        *_recent_pairs("variant"),
     ],
 )
 def test_rise_pairs_rebuild_both_variant_pages_in_their_recorded_order(
@@ -840,7 +844,7 @@ def test_rise_pairs_rebuild_both_variant_pages_in_their_recorded_order(
 ):
     root, cases, specs = series
     data = json.loads(p.build(root, specs[left], specs[right]))
-    repeat = right == left + "-reverse"
+    repeat = left.removesuffix("-reverse") == right.removesuffix("-reverse")
     assert data["repetition"] is data["order_changed"] is repeat
     assert data["delta"]["n"] == data["routes"]["total"]["n"] == 142
     assert data["delta"]["changed"] == data["routes"]["changed"] == 0
@@ -848,13 +852,7 @@ def test_rise_pairs_rebuild_both_variant_pages_in_their_recorded_order(
         key for key, case in cases.items() if case["cohort"] == "variant"
     ]
     for side, name in (("before", left), ("after", right)):
-        expected = {
-            "variant134": (QUIET_GIT, QUIET_PIN),
-            "variant138": (RISE_GIT, RISE_PIN),
-            "variant65": (PJ65_GIT, PJ65_PIN),
-            "variant66": (PJ66_GIT, PJ66_PIN),
-            "variant67": (PJ67_GIT, PJ67_PIN),
-        }[name.removesuffix("-reverse")]
+        expected = BUILDS[name.removeprefix("variant").removesuffix("-reverse")]
         assert (data[side]["binary"], data[side]["sha256"]) == expected
         assert data[side]["options"]["model"] == "silent"
         assert data[side]["options"]["order"] == (
@@ -873,8 +871,7 @@ def test_rise_pairs_rebuild_both_variant_pages_in_their_recorded_order(
         ("variant138", "variant65"),
         ("variant65", "variant66"),
         ("variant66", "variant65"),
-        ("variant66", "variant67"),
-        ("variant67", "variant66"),
+        *permutations(("variant" + v for v in RECENT), 2),
     ],
 )
 def test_rise_rejects_cross_build_or_cross_order_variant_pages(series, older, newer):
@@ -887,7 +884,9 @@ def test_rise_rejects_cross_build_or_cross_order_variant_pages(series, older, ne
             p._candidate(root, cases, p._inputs(root, pages))
 
 
-@pytest.mark.parametrize("version", ["65", "66", "67", "67-reverse"])
+@pytest.mark.parametrize(
+    "version", [v + suffix for v in INTEGRATED for suffix in ("", "-reverse")]
+)
 def test_copied_variant_pages_do_not_count_as_a_second_acquisition(series, version):
     root, cases, specs = series
     first = specs["variant" + version]
