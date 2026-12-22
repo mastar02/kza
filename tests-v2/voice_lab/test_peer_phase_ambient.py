@@ -9,7 +9,29 @@ from hybrid_run import sha
 import peer_phase as study
 import test_peer_phase as history
 
-scoped_tree = history.scoped_tree
+lab_tree = history.scoped_tree
+
+
+@pytest.fixture
+def scoped_tree(tmp_path, lab_tree):
+    # Keep the current HF6 reader. Rebuild the complete AM1 producer on disk,
+    # including its historical soft-pair branch outside the 92 report keys.
+    expected = lab_tree.copy()
+    for name in history.LAB_ONLY:
+        del expected[history._key(name)]
+    for name in history.LAB_ADDED:
+        (tmp_path / history._key(name)).unlink()
+    for name in (*history.BEFORE_HF466, history.SOFT_PARENT):
+        key = history._key(name)
+        path = tmp_path / key
+        previous = history._before_lab(name, path.read_bytes())
+        path.write_bytes(previous)
+        if key in expected:
+            expected[key] = sha(previous)
+    assert study._source()["hf6"] == expected
+    assert history._full_signature(expected) == history.GIT_INVENTORIES[history.AM1]
+    return expected
+
 
 # Reverse the changed hunks only, from the bottom of each pinned source.
 # No fixture supplies an entire source or substitutes a digest for its bytes.
