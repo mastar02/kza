@@ -34,6 +34,14 @@ def _trial(p12, proposal):
 
 def test_ideal_recovers_only_missing_or_late_requests_and_preserves_raw_exposure(bank):
     cases, first, pins = bank
+    for key, cohort in ((TUNE, "reference"), (HOLDOUT, "variant")):
+        case = cases[key]
+        assert case["request"] is True
+        assert (case["expected"], case["goal"], case["cohort"]) == (
+            "off",
+            "f02",
+            cohort,
+        )
     # On these synthetic waves the timely interval is (30, 66] frames.
     first[ROOM_TUNE] = _trial(None, 31)
     first[HOLDOUT] = _trial(67, 66)
@@ -63,6 +71,8 @@ def test_ideal_recovers_only_missing_or_late_requests_and_preserves_raw_exposure
     assert ideal["groups"]["requests"]["p12"] == ordinary["groups"]["requests"]["p12"]
     assert ideal["groups"]["f02"]["union"]["timely_gained"] == 1
     assert ideal["groups"]["off_literal"]["union"]["timely_gained"] == 0
+    assert ideal["splits"]["tune"]["room_off"]["union"]["timely_gained"] == 1
+    assert ideal["splits"]["holdout"]["f02"]["union"]["timely_gained"] == 1
     assert ideal["blockers"]["segmental"]
     assert result["blockers"] == []
     assert result["continue_verifier"] is result["synthetic_only"] is True
@@ -94,6 +104,15 @@ def test_gains_are_per_position_not_sums_over_overlapping_groups(bank, gains, bl
         first[key] = _trial(None, 42)
     result = summarize(*bank)
     assert result["ideal"]["groups"]["all"]["union"]["timely_gained"] == len(gains)
+    panels = result["ideal"]["splits"]
+    assert panels["guard"]["off"]["n"] == 0
+    for split, keys in (
+        ("tune", {TUNE, ROOM_TUNE}),
+        ("holdout", {HOLDOUT, ROOM_HOLDOUT}),
+    ):
+        off = panels[split]["off"]
+        assert off["n"] > 0
+        assert off["union"]["timely_gained"] == len(keys.intersection(gains))
     assert sorted(result["blockers"]) == sorted(blockers)
     assert result["continue_verifier"] is (not blockers)
 
