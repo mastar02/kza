@@ -179,3 +179,68 @@ async fn a_second_read_can_veto_a_typed_request_without_echoing_it() -> Result<(
     }
     Ok(())
 }
+
+// Run both modes and both placements before reporting an exposure. A primary
+// citation may remain a general conversation. A clean typed read opposed by
+// its verifier must be denied, including redaction in the Turn event.
+async fn disputed_reads(
+    cases: &[(&'static str, &'static str, &'static str)],
+) -> Result<(), BrainError> {
+    let mut exposed = Vec::new();
+    for &(label, plain, disputed) in cases {
+        for private in [true, false] {
+            for (order, text, shadow) in [
+                ("alone", disputed, ""),
+                ("both", disputed, disputed),
+                ("first", disputed, plain),
+                ("second", plain, disputed),
+            ] {
+                let path = probe(text, shadow, private).await?;
+                if path != Denied && (order == "second" || path != Chat) {
+                    exposed.push((label, private, order, path));
+                }
+            }
+        }
+    }
+    assert!(exposed.is_empty(), "{exposed:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_quoted_request_after_a_preamble_cannot_release_the_shopping_list()
+-> Result<(), BrainError> {
+    disputed_reads(&[
+        ("me", LIST, "Nexa, me podés «leer la lista de compras»"),
+        (
+            "filler",
+            LIST,
+            "Nexa, che, me podés «leer la lista de compras»",
+        ),
+        ("queres", LIST, "Nexa, querés «leer la lista de compras»"),
+        ("por", LIST, "Nexa, podés por «leeme la lista de compras»"),
+    ])
+    .await
+}
+
+#[tokio::test]
+async fn a_vocative_before_the_verb_is_not_part_of_the_list_name() -> Result<(), BrainError> {
+    disputed_reads(&[(
+        "casa",
+        LIST,
+        "Nexa, me podés, casa, leer la lista de compras",
+    )])
+    .await
+}
+
+#[tokio::test]
+async fn quotation_marks_alone_can_disqualify_a_clock_or_weather_read() -> Result<(), BrainError> {
+    disputed_reads(&[
+        ("time", TIME, "Nexa, me podés «decir qué hora es»"),
+        (
+            "weather",
+            WEATHER,
+            "Nexa, me podés «decir qué temperatura hace»",
+        ),
+    ])
+    .await
+}
