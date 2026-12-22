@@ -25,6 +25,8 @@ use tonic::Request;
 mod ambient_floor;
 #[path = "room_pipeline/channels.rs"]
 mod channels;
+#[path = "room_pipeline/continuation_path.rs"]
+mod continuation_path;
 #[path = "room_pipeline/discontinuity.rs"]
 mod discontinuity;
 #[cfg(feature = "voice-lab")]
