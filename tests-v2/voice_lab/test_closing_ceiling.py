@@ -193,7 +193,7 @@ def test_reference_promotion_ceiling():
     ]
     for other in (_sample(ref=None), _sample(ref=("f02", False)), _sample(onset=2559)):
         assert not cc.ceiling([*rows[:-1], other], 0)["training_permitted"]
-    assert not cc.ceiling([*rows, replace(rows[0], issues=("drift",))], 0)[
+    assert not cc.ceiling([*rows, replace(rows[0], key="6", issues=("drift",))], 0)[
         "training_permitted"
     ]
 
@@ -229,9 +229,38 @@ def test_exact_policy_and_sidecar(arm):
 
 
 def test_clock_omission_or_cross_arm_collection():
-    extra = b'{"id":"x","p12_endpoint":{}}\n'
-    for raw in [extra, b'{"id":"x"}\n']:
-        with pytest.raises(Invalid):
-            inputs._decode(raw, {}, "endpoint")
-        with pytest.raises(Invalid):
-            inputs._decode(raw, {}, "current")
+    event = dict(
+        _base(),
+        id="x",
+        sha256="b" * 64,
+        frames=50,
+        threshold=inputs.binder.THRESHOLD,
+        peak=0.25,
+        secondary=0.13,
+        max_wake_ms=1.0,
+        trace=[[0.25, 0.13, 1.0]] * 50,
+    )
+    cases = {"x": {"sha256": event["sha256"], "samples": cc.STEP * 50}}
+    raw = inputs.encode(event)
+    measured = inputs.encode(event | {inputs.CLOCK: inputs.asdict(_frame())})
+    assert inputs._decode(raw, cases, "current") == ({"x": event}, {})
+    assert inputs._decode(measured, cases, "endpoint") == (
+        {"x": event},
+        {"x": _frame()},
+    )
+    for body, arm in ((raw, "endpoint"), (measured, "current")):
+        with pytest.raises(Invalid, match="wk300_fields"):
+            inputs._decode(body, cases, arm)
+
+
+@pytest.mark.parametrize("goal", [None, False, "", "f13", 0])
+def test_missed_requires_a_registered_goal(goal):
+    r = replace(_sample(), goal=goal)
+    assert not r.eligible
+    with pytest.raises(Invalid, match="reference_keys"):
+        cc.ceiling([r], 0)
+
+
+def test_cannot_train_by_multiplying_the_same_local_off():
+    with pytest.raises(Invalid, match="reference_keys"):
+        cc.ceiling([_sample()] * 5, 0)

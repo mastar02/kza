@@ -4,14 +4,17 @@ from collections import Counter
 from dataclasses import dataclass
 from itertools import groupby
 from math import ceil
+from typing import get_args
 
 import bridge_proof as proof
 import bridge_proof_inputs as capture
 from experiment import require
+from function_journey_types import Goal
 
 STEP = capture.FRAME
 TAIL = 24
 SAMPLES_PER_MS = 16
+GOALS = get_args(Goal)
 
 
 @dataclass(frozen=True)
@@ -58,7 +61,14 @@ class Sample:
 
     @property
     def eligible(self):
-        return self.outcome == "timely" and not self.issues and self.missed
+        return (
+            self.goal in GOALS
+            and self.missed
+            and self.cohort in ("action", "query")
+            and self.origin == "new"
+            and self.outcome == "timely"
+            and not self.issues
+        )
 
 
 def _check_ordinary(current, trial, clock):
@@ -190,6 +200,19 @@ def groups(items, attr):
 
 
 def ceiling(items, drifts):
+    """Test the pre-fit opportunity only. Even cancelled controls must be scored later."""
+    require(
+        len({r.key for r in items}) == len(items)
+        and all(
+            type(r.missed) is bool
+            and (
+                (not r.missed and r.goal is None)
+                or (r.goal in GOALS and r.cohort in ("action", "query"))
+            )
+            for r in items
+        ),
+        "wk300_reference_keys",
+    )
     require(type(drifts) is int and drifts >= 0, "wk300_drift")
     references = [r for r in items if r.goal is not None]
     lost = [r for r in references if r.missed]

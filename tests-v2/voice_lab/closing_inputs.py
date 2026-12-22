@@ -74,6 +74,7 @@ def _references(root, order):
         require(
             x["cohort"] == "reference"
             and x["request"] is True
+            and x.get("goal") in ceiling.GOALS
             and x["id"] not in ref
             and type(detected) is bool,
             "wk300_reference",
@@ -278,6 +279,8 @@ def _identity(case, old, reference):
 def _population(rows):
     require(
         len(rows) == len({r.key for r in rows}) == 1204
+        and sum(r.goal in ceiling.GOALS for r in rows) == 80
+        and all(r.goal in ceiling.GOALS for r in rows if r.missed)
         and Counter(r.origin for r in rows)
         == {"ordinary": 312, "new": 117, "unpublished": 775}
         and Counter(r.origin for r in rows if r.goal and not r.missed)
