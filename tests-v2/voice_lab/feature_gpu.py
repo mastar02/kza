@@ -105,7 +105,7 @@ def _positive(value):
     return type(value) is int and 0 < value < 2**63
 
 
-def _one(pair, models, engines, slot, key, x):
+def _one(pair, models, engines, slot, key, x, *, cpu_transfer=None):
     # The pair uses local copies of the wrappers, sharing the same backends.
     rows = []
     attempts = transfers = 0
@@ -115,7 +115,7 @@ def _one(pair, models, engines, slot, key, x):
         nonlocal transfers, transferred
         transfers += 1
         require(transfers == 1, "cp223_transfer")
-        result = _transfer(view)
+        result = (_transfer if cpu_transfer is None else cpu_transfer)(view)
         transferred = True
         return result
 
@@ -124,11 +124,12 @@ def _one(pair, models, engines, slot, key, x):
         nonlocal attempts
         i = attempts
         attempts += 1
+        gpu = i == 0 and cpu_transfer is None
         require(
-            i == len(rows) < 2 and pcm is x and _engine(model, i == 0) is engines[i],
+            i == len(rows) < 2 and pcm is x and _engine(model, gpu) is engines[i],
             "cp223_binding",
         )
-        decode = reads._decoder(model) if i == 0 else cpu._decoder(model, slot)
+        decode = reads._decoder(model) if gpu else cpu._decoder(model, slot)
         result = decode(pcm)
         rows.append(result.copy())
         return result
