@@ -81,7 +81,7 @@ MAX_EVENTS = 200_000
 _UUID = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 )
-_COLOR = re.compile(r"\x1b\[[0-9;]*m")
+_COLOR = re.compile(r"(?:\x1b\[[0-9;]*m)+")
 # tracing_subscriber::fmt: optional UTC time, level, optional worker/spans,
 # then the emitting module. Never search arbitrary message bodies for fields.
 _HEADER = re.compile(
@@ -126,8 +126,8 @@ def _console(line):
         if key == "capped":
             _need(value in ("true", "false"))
             value = value == "true"
-        elif key in ("status", "noise_reason") and value.startswith('"'):
-            _need(value.endswith('"'))
+        elif key in ("status", "noise_reason"):
+            _need(value.startswith('"') and value.endswith('"'))
             value = value[1:-1]
         fields[key] = value
     level, target = header.groups()
@@ -145,15 +145,16 @@ def _millis(value):
 
 def _event(raw):
     _need(raw.endswith(b"\n") and b"\x00" not in raw)
-    line = raw.decode("utf-8")
-    if "Ambient" not in line:
-        return None
-    line = _COLOR.sub("", line).strip(" \r\n")
+    original = raw.decode("utf-8").strip(" \r\n")
+    line = _COLOR.sub("", original).strip(" ")
     markers = sum(line.count(marker) for marker in _MARKERS)
     if not markers:
         return None
     _need(markers == 1)
     if line.startswith("{"):
+        # An ANSI-decorated line is not JSON. Stripping control bytes
+        # from payloads can otherwise turn invalid names into valid ones.
+        _need(line == original)
         event = json.loads(
             line, object_pairs_hook=_unique, parse_constant=_finite, parse_float=_finite
         )
@@ -177,6 +178,15 @@ def _event(raw):
         )
         level, target = event["level"], event["target"]
     else:
+        # Tracing colors whole fields, never the inside of a value or
+        # key. Treat adjacent SGR sequences as one change of style.
+        for start, end in (m.span() for m in _COLOR.finditer(original)):
+            _need(
+                start == 0
+                or end == len(original)
+                or original[start - 1] in " :="
+                or original[end] in " :="
+            )
         level, target, data = _console(line)
 
     message = data.pop("message")
@@ -322,12 +332,12 @@ def _scan(source):
     return {"global": total, "rooms": rooms}
 
 
-class _NoCandidates(ValueError):
-    pass
+class NoCandidates(ValueError):
+    """Valid input contained no candidate records."""
 
 
 def collect(source):
-    """Read a bounded binary stream. Any malformed event rejects the whole scan."""
+    """Raise NoCandidates for empty windows and ValueError for broken events."""
     try:
         result = _scan(source)
     except Exception:
@@ -335,9 +345,9 @@ def collect(source):
     else:
         if result is not None:
             return result
-        failure = _NoCandidates
+        failure = NoCandidates
     del source
-    raise failure("invalid") from None
+    raise failure("no candidates" if failure is NoCandidates else "invalid") from None
 
 
 def main():
@@ -347,7 +357,7 @@ def main():
         result = collect(sys.stdin.buffer)
         print(json.dumps(result, sort_keys=True, separators=(",", ":")))
         return 0
-    except _NoCandidates:
+    except NoCandidates:
         return 3
     except (Exception, KeyboardInterrupt):
         return 2
