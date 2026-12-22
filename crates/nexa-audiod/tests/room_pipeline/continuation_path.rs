@@ -32,6 +32,7 @@ enum Receipt {
     Late,
     Blank,
     Continued,
+    LastOnset,
     Busy,
 }
 
@@ -218,6 +219,9 @@ async fn measure(
     let busy = receipt == Some(Receipt::Busy);
     let onset = match gap_s {
         0 if receipt == Some(Receipt::Continued) => 23,
+        // The first 23 quiet frames alone must never release the parent.
+        // Voice starting at 24 has no second vote in the tail window.
+        0 if receipt == Some(Receipt::LastOnset) => 24,
         0 => 25,
         // The first complete 80 ms tick at or after 3 s is at 3.04 s.
         _ => (gap_s * 1000).div_ceil(80),
@@ -237,6 +241,9 @@ async fn measure(
         frames(&workers[0].0, 1, sample).await;
         frames(&workers[1].0, 1, QUIET).await;
         if let Some((r, first)) = trial {
+            // Capture progress precedes inference. This poll only proves
+            // the tail is pending before input 24. LastOnset independently
+            // distinguishes 23 completed quiet frames from 24.
             if tick == 23 {
                 wait_for_input(&service, Some(DESK), initial as u64 + tick).await;
                 assert!(tail(&service, first).now_or_never().is_none());
@@ -250,7 +257,7 @@ async fn measure(
                     state,
                     match r {
                         Receipt::Continued => CommandTailState::Continued,
-                        Receipt::Blank => CommandTailState::Unspecified,
+                        Receipt::Blank | Receipt::LastOnset => CommandTailState::Unspecified,
                         _ => CommandTailState::Quiet,
                     }
                 );
@@ -416,7 +423,8 @@ async fn only_a_pending_exact_rejection_with_an_idle_quiet_tail_retires_the_pare
     use Receipt::*;
     tokio::time::timeout(Duration::from_secs(8), async {
         for receipt in [
-            Omitted, Exact, Pending, WrongId, WrongRoom, WrongEpoch, Late, Blank, Continued, Busy,
+            Omitted, Exact, Pending, WrongId, WrongRoom, WrongEpoch, Late, Blank, Continued,
+            LastOnset, Busy,
         ] {
             let expected = (!matches!(receipt, Exact | Pending)).then_some(FollowUp);
             measure(Some(DESK), 0, Crossing::Neither, expected, Some(receipt)).await;
