@@ -1,6 +1,8 @@
 """WK485. Fabricated FJ1 schedules and in-memory frame patterns only."""
 
+from collections import OrderedDict
 from copy import deepcopy
+from dataclasses import replace
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
@@ -168,6 +170,12 @@ def test_first_publication_matches_fj1_on_full_synthetic_rows(cases):
     bank = cases, {key: _wave(cases[key]["samples"])[2]}
     for arm, lo in (("ordinary", 33), ("probe", 28)):
         rows, calls = rig._batch(bank, key, lo=lo, warning=lo == 28, earlier=True)
+        # The wire reader owns the full r1 schema. The crop scorer projects
+        # only schema, case and events from each authenticated row.
+        expected = [rows[0]["case"]]
+        assert inputs.rows(encode(rows[0]), expected) == rows
+        with pytest.raises(Invalid, match="^fj_alignment$"):
+            inputs.rows(encode(dict(rows[0], extra=True)), expected)
         [item] = journey_score.analyze(ROOT, cases, rows, calls)
         assert item["bits"]["coverage"] == (lo == 28)
         assert item["signal"]["primary_read"]["initial_name"]
@@ -291,6 +299,8 @@ def test_control_identity_multiset_ignores_background_and_withdrawals(cases, exp
     first, second, third = _pub(), _pub(32, 56), _pub(28, 61)
     if exposure:
         changes = [
+            ([], [first]),
+            ([first], [first, first]),
             ([first], [second]),
             ([first, second], [third]),
             ([first, second], [second, second]),
@@ -302,6 +312,7 @@ def test_control_identity_multiset_ignores_background_and_withdrawals(cases, exp
         ]
     else:
         changes = [
+            ([first, first], [first]),
             ([first, second], [second]),
             ([first, second], [second, first]),
             ([first, second], [first, _pub(32, 56, id="fresh", shadow_ms=3)]),
@@ -316,7 +327,28 @@ def test_control_identity_multiset_ignores_background_and_withdrawals(cases, exp
     assert result["veto"] == ({"new_control_command": len(changes)} if exposure else {})
     paired = result["orders"]["forward"]["groups"]["all"]["paired"]
     assert paired["new_command_identity"] == (len(changes) if exposure else 0)
-    assert paired["more_commands"] == paired["extra"] == 0
+    assert paired["more_commands"] == paired["extra"] == int(exposure)
+    assert paired["fewer_commands"] == (1 if exposure else 2)
+
+
+def test_crop_identity_binds_length_digest_and_location_individually(cases):
+    case = cases[rig.OFF]
+    row = dict(case=dict(id=rig.OFF, scene="solo"), events=[_pub(), _pub(29, 71)])
+    first, shifted = lab._observe(ROOT, case, row)
+    length, digest = first.pcm
+    assert length == shifted.pcm[0] == 42 * F
+    assert digest == row["events"][0]["body"]["pcm_sha256"] != shifted.pcm[1]
+    # Vary a single component *after* location: the same bytes cannot have
+    # two different unique intervals on the same authenticated track.
+    for change in (
+        dict(pcm=(length + F, digest)),
+        dict(pcm=(length, shifted.pcm[1])),
+        dict(interval=shifted.interval),
+    ):
+        other = replace(first, **change)
+        paired = lab._position(True, case["onset"], [first], [other])["paired"]
+        assert paired["substituted"] and paired["new_command_identity"]
+        assert paired["different_pcm"] is ("pcm" in change)
 
 
 def test_half_open_nominal_onset_and_nonfirst_command_loss(cases):
@@ -357,6 +389,37 @@ def test_later_publication_malformed(cases, change, code):
 
 
 @pytest.mark.parametrize(
+    "field,code",
+    [
+        ("room", "fj_crop_invalid"),
+        ("samples", "fj_crop_invalid"),
+        ("pcm_sha256", "fj_crop_invalid"),
+        ("rate", "fj_crop_invalid"),
+        ("kind", "wk485_publication"),
+        ("solo", "wk485_publication"),
+        ("ambiguous", "wk485_publication"),
+        ("leading_speech_cut", "wk485_publication"),
+    ],
+)
+def test_missing_publication_field(cases, field, code):
+    series = _series(cases)
+    event = _pub()
+    del event["body"][field]
+    series["ordinary"]["forward"][0]["events"] = [_pub(), event]
+    # locate() validates room, samples, digest and rate before the scorer.
+    with pytest.raises(Invalid, match=f"^{code}$"):
+        lab.report(ROOT, cases, "reference", series)
+
+
+@pytest.fixture
+def before_locating(monkeypatch):
+    def unexpected(*args):
+        pytest.fail("should validate the inventory first")
+
+    monkeypatch.setattr(lab.journey_crops, "locate", unexpected)
+
+
+@pytest.mark.parametrize(
     "error,code",
     [
         ("branch", "wk485_schedule"),
@@ -367,11 +430,14 @@ def test_later_publication_malformed(cases, change, code):
         ("missing_last", "wk485_inventory"),
         ("bad_scene", "wk485_inventory"),
         ("wrong_schema", "wk485_inventory"),
+        ("schema", "wk485_inventory"),
+        ("case", "wk485_inventory"),
+        ("events", "wk485_inventory"),
         ("bank", "wk485_bank"),
         ("wrong_goal", "wk485_labels"),
     ],
 )
-def test_rejects_mixed_populations_before_opening(cases, error, code, monkeypatch):
+def test_rejects_mixed_populations_before_opening(cases, error, code, before_locating):
     series = _series(cases)
     rows = series["probe"]["reverse"]
     if error == "branch":
@@ -390,16 +456,14 @@ def test_rejects_mixed_populations_before_opening(cases, error, code, monkeypatc
         rows[-1]["case"]["scene"] = "tie"
     elif error == "wrong_schema":
         rows[-1]["schema"] = "other"
+    elif error in ("schema", "case", "events"):
+        del rows[-1][error]
     elif error == "bank":
         cases = dict(reversed(cases.items()))
     else:
         key = _goal(cases)[0]
         cases = cases | {key: dict(cases[key], goal="f04")}
 
-    def unexpected(*args):
-        pytest.fail("should validate the inventory first")
-
-    monkeypatch.setattr(lab.journey_crops, "locate", unexpected)
     with pytest.raises(Invalid, match=f"^{code}$"):
         lab.report(ROOT, cases, "reference", series)
 
@@ -411,6 +475,8 @@ def test_rejects_mixed_populations_before_opening(cases, error, code, monkeypatc
         ("control", None, "wk485_labels"),
         ("cohort", Alias("control"), "wk485_labels"),
         ("room", Alias("escritorio"), "wk485_case"),
+        ("request", 1.0, "wk485_case"),
+        ("action", 0.0, "wk485_case"),
         ("named", 0.0, "wk485_case"),
         ("speaker", False, "wk485_case"),
         ("seed", True, "wk485_case"),
@@ -420,8 +486,12 @@ def test_rejects_mixed_populations_before_opening(cases, error, code, monkeypatc
         ("extra", 1, "wk485_case"),
     ],
 )
-def test_closed_conditions_and_nullable_fields(cases, field, value, reason):
-    k = rig.OFF if field == "control" else rig.OTHER
+def test_closed_conditions_and_nullable_fields(
+    cases, before_locating, field, value, reason
+):
+    k = rig.OFF if field in ("control", "request") else rig.OTHER
+    if field in ("request", "action", "named"):
+        assert type(cases[k][field]) is bool and cases[k][field] == value
     assert not cases[rig.OTHER]["named"]
     changed = dict(cases[k])
     if value is None:
@@ -436,17 +506,68 @@ def test_closed_conditions_and_nullable_fields(cases, field, value, reason):
     "cohort,order",
     [("variant", "forward"), ("variant", "reverse"), ("control", "forward")],
 )
-@pytest.mark.parametrize("damage", ["duplicate", "switch", "alias", "truncated"])
-def test_last_page_identity(cases, cohort, order, damage):
+@pytest.mark.parametrize("arm", ["ordinary", "probe"])
+@pytest.mark.parametrize(
+    "damage",
+    ["duplicate", "switch", "alias", "truncated", "schema", "extra", "missing"],
+)
+def test_last_page_identity(cases, cohort, order, arm, damage, before_locating):
     series = _series(cases, cohort)
-    rows = series["probe"][order]
+    rows = series[arm][order]
     if damage == "duplicate":
         rows[-1] = rows[-2]
     elif damage == "switch":
         rows[-1], rows[-2] = rows[-2], rows[-1]
     elif damage == "truncated":
         rows.pop()
+    elif damage == "schema":
+        rows[-1]["schema"] = Alias(inputs.SCHEMA)
+    elif damage == "extra":
+        rows[-1]["case"]["extra"] = True
+    elif damage == "missing":
+        del rows[-1]["case"]["fault"]
     else:
         rows[-1]["case"]["id"] = Alias(rows[-1]["case"]["id"])
     with pytest.raises(Invalid, match="^wk485_inventory$"):
         lab.report(ROOT, cases, cohort, series)
+
+
+@pytest.mark.parametrize("damage", ["alias", "nonstr", "subclass"])
+@pytest.mark.parametrize(
+    "target,code",
+    [
+        ("series", "wk485_schedule"),
+        ("orders", "wk485_schedule"),
+        ("bank", "wk485_bank"),
+        ("case", "wk485_case"),
+        ("row", "wk485_inventory"),
+        ("condition", "wk485_inventory"),
+    ],
+)
+def test_strict_mapping_keys_and_types(cases, before_locating, target, code, damage):
+    def changed(mapping):
+        if damage == "subclass":
+            return OrderedDict(mapping)
+        if damage == "nonstr":
+            return mapping | {1: None}
+        # Rebuild in order: overwriting a str with an equal alias keeps the str key.
+        first = next(iter(mapping))
+        return {Alias(k) if k == first else k: v for k, v in mapping.items()}
+
+    series = _series(cases)
+    branch = series["ordinary"]
+    rows = branch["forward"]
+    if target == "series":
+        series = changed(series)
+    elif target == "orders":
+        series["ordinary"] = changed(branch)
+    elif target == "bank":
+        cases = changed(cases)
+    elif target == "case":
+        cases = cases | {rig.OFF: changed(cases[rig.OFF])}
+    elif target == "row":
+        rows[-1] = changed(rows[-1])
+    else:
+        rows[-1]["case"] = changed(rows[-1]["case"])
+    with pytest.raises(Invalid, match=f"^{code}$"):
+        lab.report(ROOT, cases, "reference", series)
