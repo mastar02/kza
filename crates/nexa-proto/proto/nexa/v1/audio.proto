@@ -24,6 +24,12 @@ service AudioService {
   // Read-only veto for an existing live capture. Never starts recording.
   rpc WaitForCommandTail(WaitForCommandTailRequest) returns (CommandTailResult);
 
+  // Best effort. Brain silently rejected this exact primary wake and did
+  // not open a follow-up. Audiod may retire only its matching, still idle
+  // opportunity after local quiet evidence. No acceptance, replay or new
+  // capture is requested. Failures leave the existing expiry unchanged.
+  rpc ReleaseRejectedWake(ReleaseRejectedWakeRequest) returns (Empty);
+
   // Streaming PCM playback from nexa-brain -> nexa-audiod (24kHz mono f32le).
   rpc PlayAudioStream(stream PlayAudioChunk) returns (PlayAudioReceipt);
   rpc CancelPlayback(CancelPlaybackRequest) returns (Empty);
@@ -346,6 +352,12 @@ message SubscribeUtterancesRequest {
 }
 
 message WaitForCommandTailRequest {
+  string utterance_id = 1;
+  string room_id = 2;
+  uint64 capture_epoch = 3;
+}
+
+message ReleaseRejectedWakeRequest {
   string utterance_id = 1;
   string room_id = 2;
   uint64 capture_epoch = 3;
