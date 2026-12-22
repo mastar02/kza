@@ -2497,6 +2497,8 @@ def test_lp131_rejects_permuted_modules(monkeypatch, overlay):
                     study._source()
                 rejected += 1
         assert rejected == factorial(len(paths)) - 1
+        pins.update(zip(paths, digests, strict=True))
+        assert study._source()["hf6"] == original
     assert uncached() == original
 
 
