@@ -1,9 +1,13 @@
-//! HF507. The first publication receives no response from Brain. Its name,
-//! transcript and eventual acceptance are not observable by this pipeline.
+//! HF507 receives no response from Brain. AF509 supplies a synthetic rejection
+//! receipt for comparison. Neither fixture tests recognition or admission.
 use super::*;
 use futures_util::FutureExt;
 use nexa_audiod::arbiter::WakeArbiter;
 use nexa_proto::v1::UtteranceKind::{Command, FollowUp, MultiRateWake};
+
+use nexa_proto::v1::{
+    AudioUtterance, CommandTailState, ReleaseRejectedWakeRequest, WaitForCommandTailRequest,
+};
 
 const DESK: &str = "escritorio";
 const PEER: &str = "living";
@@ -15,6 +19,58 @@ enum Crossing {
     Main,
     Bank,
     Neither,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Receipt {
+    Omitted,
+    Exact,
+    Pending,
+    WrongId,
+    WrongRoom,
+    WrongEpoch,
+    Late,
+    Blank,
+    Continued,
+    Busy,
+}
+
+type Service = AudioService<Ma1260, Simulation>;
+
+async fn reject(service: &Service, first: &AudioUtterance, receipt: Receipt) {
+    let mut notice = ReleaseRejectedWakeRequest {
+        utterance_id: first.utterance_id.clone(),
+        room_id: first.room_id.clone(),
+        capture_epoch: first.capture_epoch,
+    };
+    match receipt {
+        Receipt::WrongId => {
+            let id = uuid::Uuid::parse_str(&first.utterance_id).unwrap();
+            notice.utterance_id = uuid::Uuid::from_u128(id.as_u128() ^ 1).to_string();
+        }
+        Receipt::WrongRoom => notice.room_id = PEER.into(),
+        Receipt::WrongEpoch => notice.capture_epoch ^= 1,
+        _ => (),
+    }
+    // Mismatches return exactly the same acknowledgement.
+    let reply = service
+        .release_rejected_wake(Request::new(notice))
+        .await
+        .unwrap();
+    assert_eq!(reply.into_inner(), Empty {});
+}
+
+async fn tail(service: &Service, first: &AudioUtterance) -> CommandTailState {
+    service
+        .wait_for_command_tail(Request::new(WaitForCommandTailRequest {
+            utterance_id: first.utterance_id.clone(),
+            room_id: first.room_id.clone(),
+            capture_epoch: first.capture_epoch,
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .state()
 }
 
 struct Wake {
@@ -54,7 +110,7 @@ fn voice(i: usize) -> f32 {
     }
 }
 
-fn check_pcm(clip: &nexa_proto::v1::AudioUtterance) {
+fn check_pcm(clip: &AudioUtterance, busy: bool) {
     let (frames, tail) = clip.pcm_f32le.as_chunks::<{ 4 * FRAME_SAMPLES }>();
     assert!(tail.is_empty());
     let onset = frames
@@ -63,10 +119,14 @@ fn check_pcm(clip: &nexa_proto::v1::AudioUtterance) {
         .unwrap();
     assert!(frames.len() >= onset + 25);
     if clip.kind() == FollowUp {
-        assert_eq!((onset, frames.len()), (4, 29));
+        assert_eq!((onset, frames.len()), if busy { (6, 31) } else { (4, 29) });
     }
     for (i, frame) in frames.iter().enumerate() {
-        let expected = i.checked_sub(onset).map_or(QUIET, voice);
+        let expected = if busy && i == 4 {
+            0.05
+        } else {
+            i.checked_sub(onset).map_or(QUIET, voice)
+        };
         assert!(
             frame
                 .as_chunks::<4>()
@@ -84,6 +144,16 @@ async fn replay(
     gap_s: u64,
     crossing: Crossing,
     expected: Option<UtteranceKind>,
+) {
+    measure(prior, gap_s, crossing, expected, None).await;
+}
+
+async fn measure(
+    prior: Option<&str>,
+    gap_s: u64,
+    crossing: Crossing,
+    expected: Option<UtteranceKind>,
+    receipt: Option<Receipt>,
 ) {
     let (_, service) = services();
     let mut stream = service
@@ -112,47 +182,97 @@ async fn replay(
             tokio::spawn(pipeline.run(service.clone(), shadow.clone(), shutdown.clone())),
         )
     });
+    // AF509 stops exactly at the first endpoint. HF507 retains its two
+    // additional quiet frames and its original schedule.
+    let initial = if receipt.is_some() { 14 } else { 16 };
     let earliest = Instant::now();
     for ((tx, _), id) in workers.iter().zip([DESK, PEER]) {
         if Some(id) == prior {
             frames(tx, 1, 0.8).await;
             frames(tx, 4, 0.2).await;
-            frames(tx, 11, QUIET).await;
+            frames(tx, initial - 5, QUIET).await;
         } else {
-            frames(tx, 16, QUIET).await;
+            frames(tx, initial, QUIET).await;
         }
     }
-    let parent = if let Some(id) = prior {
+    let first = if let Some(id) = prior {
         let first = stream.next().await.unwrap().unwrap();
         assert_eq!(first.room_id, id);
         assert_eq!(first.kind(), Command);
         assert!(first.uncontested_wake && !first.leading_speech_cut && !first.ambiguous_source);
         assert!(first.follow_up_of.is_empty() && !first.utterance_id.is_empty());
         assert!(first.parakeet_shadow_text.is_empty());
-        first.utterance_id
+        Some(first)
     } else {
-        String::new()
+        None
     };
     let start = Instant::now();
-    let onset = if gap_s == 0 { 25 } else { gap_s * 1000 / 80 };
+    let trial = receipt.map(|r| (r, first.as_ref().unwrap()));
+    if let Some((r, first)) = trial {
+        assert_eq!(first.room_id, DESK);
+        assert_eq!(first.pcm_f32le.len(), initial * FRAME_SAMPLES * 4);
+        if !matches!(r, Receipt::Omitted | Receipt::Pending | Receipt::Late) {
+            reject(&service, first, r).await;
+        }
+    }
+    let busy = receipt == Some(Receipt::Busy);
+    let onset = match gap_s {
+        0 if receipt == Some(Receipt::Continued) => 23,
+        0 => 25,
+        // The first complete 80 ms tick at or after 3 s is at 3.04 s.
+        _ => (gap_s * 1000).div_ceil(80),
+    };
     // Same 25 voiced frames, one marker and 15 quiet frames in every replay.
     for tick in 1..onset + 40 {
         if gap_s != 0 {
             tokio::time::sleep_until((start + Duration::from_millis(80 * tick)).into()).await;
         }
-        let sample = tick.checked_sub(onset).map_or(QUIET, |i| voice(i as usize));
+        let sample = match (receipt, tick) {
+            (Some(Receipt::Blank), 8) => 0.,
+            // One positive then one quiet gives Quiet but leaves an open
+            // follow-up. Never release an opportunity already in use.
+            (Some(Receipt::Busy), 23) => 0.05,
+            _ => tick.checked_sub(onset).map_or(QUIET, |i| voice(i as usize)),
+        };
         frames(&workers[0].0, 1, sample).await;
         frames(&workers[1].0, 1, QUIET).await;
+        if let Some((r, first)) = trial {
+            if tick == 23 {
+                wait_for_input(&service, Some(DESK), initial as u64 + tick).await;
+                assert!(tail(&service, first).now_or_never().is_none());
+                if r == Receipt::Pending {
+                    reject(&service, first, r).await;
+                }
+            }
+            if tick == 24 {
+                let state = tail(&service, first).await;
+                assert_eq!(
+                    state,
+                    match r {
+                        Receipt::Continued => CommandTailState::Continued,
+                        Receipt::Blank => CommandTailState::Unspecified,
+                        _ => CommandTailState::Quiet,
+                    }
+                );
+                if r == Receipt::Late {
+                    reject(&service, first, r).await;
+                }
+            }
+        }
     }
     for id in [DESK, PEER] {
-        wait_for_input(&service, Some(id), 16 + onset + 39).await;
+        wait_for_input(&service, Some(id), initial as u64 + onset + 39).await;
     }
-    let linked = prior == Some(DESK) && gap_s < 30 && expected.is_some();
+    let parent = first.as_ref().map_or("", |u| u.utterance_id.as_str());
+    let linked = prior == Some(DESK)
+        && gap_s < 30
+        && expected.is_some()
+        && !matches!(receipt, Some(Receipt::Exact | Receipt::Pending));
     if let Some(kind) = expected {
         let u = stream.next().await.unwrap().unwrap();
         assert_eq!(u.kind(), kind, "{prior:?} {gap_s} {crossing:?}");
         assert_eq!(u.room_id, DESK);
-        assert_eq!(u.follow_up_of, if linked { &parent } else { "" });
+        assert_eq!(u.follow_up_of, if linked { parent } else { "" });
         assert_ne!(u.utterance_id, parent);
         assert!(!u.leading_speech_cut && !u.ambiguous_source);
         assert_eq!(u.uncontested_wake, kind != FollowUp);
@@ -172,7 +292,7 @@ async fn replay(
                 ""
             }
         );
-        check_pcm(&u);
+        check_pcm(&u, busy);
     }
     assert_quiet(&mut stream).await;
     let snapshot = service
@@ -192,7 +312,7 @@ async fn replay(
         assert_eq!((w.detected, w.selected, w.published), (n, n, n));
         assert_eq!(
             w.guard_normal_voice_frames,
-            5 * u64::from(prior == Some(id)) + 25 * u64::from(id == DESK)
+            5 * u64::from(prior == Some(id)) + (25 + u64::from(busy)) * u64::from(id == DESK)
         );
         assert_eq!(
             (
@@ -215,21 +335,21 @@ async fn replay(
     );
     assert!(stream.next().now_or_never().is_none());
     let desk = desk.lock().unwrap();
-    let second = &desk[16 + onset as usize - 1..];
+    let second = &desk[initial + onset as usize - 1..];
     assert_eq!(second.len(), 40);
     for (i, &(at, sample)) in second.iter().enumerate() {
         assert_eq!(sample, voice(i));
         if gap_s > 0 {
             // Bracket the first endpoint between injection and receipt. Check
             // actual callbacks through the eighth quiet frame and beyond.
-            let due = Duration::from_millis(gap_s * 1000 + i as u64 * 80);
+            let due = Duration::from_millis((onset + i as u64) * 80);
             assert!(at.duration_since(start) >= due);
             assert!(at.duration_since(earliest) < due + Duration::from_millis(400));
         }
     }
     let elapsed = |i: usize| second[i].0.duration_since(start).as_millis();
     eprintln!(
-        "prior={prior:?} gap_s={gap_s} input={crossing:?} marker_ms={} quiet8_ms={} result={expected:?} linked={linked}",
+        "prior={prior:?} receipt={receipt:?} gap_s={gap_s} input={crossing:?} marker_ms={} quiet8_ms={} result={expected:?} linked={linked}",
         elapsed(10),
         elapsed(32)
     );
@@ -280,6 +400,72 @@ async fn the_window_is_room_local_and_may_expire_before_follow_up_closes() {
                 runs.spawn(replay(prior, gap_s, Crossing::Bank, secondary));
                 runs.spawn(replay(prior, gap_s, Crossing::Neither, unmarked));
             }
+        }
+        while let Some(done) = runs.join_next().await {
+            done.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+// A burst cannot prove the secondary path: the shared arbiter can still
+// veto that crossing due to recent activity. It can prove parent identity.
+#[tokio::test]
+async fn only_a_pending_exact_rejection_with_an_idle_quiet_tail_retires_the_parent() {
+    use Receipt::*;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for receipt in [
+            Omitted, Exact, Pending, WrongId, WrongRoom, WrongEpoch, Late, Blank, Continued, Busy,
+        ] {
+            let expected = (!matches!(receipt, Exact | Pending)).then_some(FollowUp);
+            measure(Some(DESK), 0, Crossing::Neither, expected, Some(receipt)).await;
+        }
+        measure(Some(DESK), 0, Crossing::Main, Some(Command), Some(Exact)).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "AF509: uses a real 30-second listening window"]
+async fn rejected_primary_allows_a_later_independent_secondary_after_quiet() {
+    use Receipt::*;
+    tokio::time::timeout(Duration::from_secs(43), async {
+        let mut runs = tokio::task::JoinSet::new();
+        for (gap_s, unmarked, bank) in [
+            (3, Some(FollowUp), Some(FollowUp)),
+            (26, Some(FollowUp), Some(FollowUp)),
+            (28, None, None),
+            (30, None, Some(MultiRateWake)),
+        ] {
+            for (receipt, absent, secondary) in [
+                (Omitted, unmarked, bank),
+                (Exact, None, Some(MultiRateWake)),
+            ] {
+                for (crossing, expected) in [
+                    (Crossing::Main, Some(Command)),
+                    (Crossing::Bank, secondary),
+                    (Crossing::Neither, absent),
+                ] {
+                    runs.spawn(measure(
+                        Some(DESK),
+                        gap_s,
+                        crossing,
+                        expected,
+                        Some(receipt),
+                    ));
+                }
+            }
+        }
+        for receipt in [WrongId, WrongRoom, WrongEpoch, Late, Blank] {
+            runs.spawn(measure(
+                Some(DESK),
+                3,
+                Crossing::Bank,
+                Some(FollowUp),
+                Some(receipt),
+            ));
         }
         while let Some(done) = runs.join_next().await {
             done.unwrap();
