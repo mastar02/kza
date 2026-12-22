@@ -1,6 +1,6 @@
-//! Two coarse RMS ratios over the same complete three-region observation.
-//! Keep the two buckets only. Zero-floor categories reveal which regions
-//! have RMS below one S16 unit, including sub-unit signals.
+//! Coarse RMS ratios over the same neutral interval. A trimmed tail can
+//! still support the onset observation. Only a complete pair is eligible
+//! for phase contrast. Floor categories mean RMS below one S16 unit.
 
 use std::num::NonZeroU8;
 
@@ -49,19 +49,21 @@ fn bucket(inside: &super::Level<'_>, outside: &super::Level<'_>) -> u8 {
     }
 }
 
+fn valid<const N: usize>(levels: [&super::Level<'_>; N]) -> bool {
+    let frames: usize = levels.iter().map(|v| usize::from(v.frames)).sum();
+    frames <= super::CAPACITY
+        && levels.iter().all(|v| {
+            v.frames >= super::MIN_REGION
+                && *v.power <= v.samples() * u64::from(i16::MIN.unsigned_abs()).pow(2)
+        })
+}
+
 impl Contrast {
     pub(in crate::pipeline::review::archive) fn from_phases(p: super::Phases) -> Option<Self> {
         let [Some(before), Some(during), Some(after)] = p.levels() else {
             return None;
         };
-        let levels = [&before, &during, &after];
-        let frames: u16 = levels.iter().map(|v| u16::from(v.frames)).sum();
-        if usize::from(frames) > super::CAPACITY
-            || levels.iter().any(|v| {
-                v.frames < super::MIN_REGION
-                    || *v.power > v.samples() * u64::from(i16::MIN.unsigned_abs()).pow(2)
-            })
-        {
+        if !valid([&before, &during, &after]) {
             return None;
         }
         // Two three-bit codes, offset by one to keep two zero floors
@@ -73,6 +75,42 @@ impl Contrast {
     pub(in crate::pipeline::review::archive) fn labels(self) -> [&'static str; 2] {
         let code = usize::from(self.0.get() - 1);
         [LABELS[code >> 3], LABELS[code & 7]]
+    }
+}
+
+/// Keep the complete codes 1..=64 unchanged. The next eight represent
+/// only a leading comparison. The archive still stores one byte per view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::pipeline::review::archive) struct Measurement(NonZeroU8);
+
+const PAIRS: u8 = 64;
+const _: () = assert!(size_of::<Option<Measurement>>() == 1);
+
+impl Measurement {
+    pub(in crate::pipeline::review::archive) fn from_phases(p: super::Phases) -> Option<Self> {
+        // A present but invalid third region invalidates the whole attempt.
+        if p.frames[2].is_some() {
+            return Contrast::from_phases(p).map(|pair| Self(pair.0));
+        }
+        let [Some(before), Some(during), None] = p.levels() else {
+            return None;
+        };
+        // Accumulator::finish clears every sum with insufficient coverage.
+        if p.sums[2] != 0 || !valid([&before, &during]) {
+            return None;
+        }
+        NonZeroU8::new(PAIRS + 1 + bucket(&during, &before)).map(Self)
+    }
+
+    pub(in crate::pipeline::review::archive) fn pair(self) -> Option<[&'static str; 2]> {
+        (self.0.get() <= PAIRS).then(|| Contrast(self.0).labels())
+    }
+
+    pub(in crate::pipeline::review::archive) fn onset(self) -> &'static str {
+        match self.pair() {
+            Some([before, _]) => before,
+            None => LABELS[usize::from(self.0.get() - PAIRS - 1)],
+        }
     }
 }
 
@@ -164,6 +202,84 @@ mod tests {
         assert!(Contrast::from_phases(phases([3, 81, 3], [0; 3])).is_some());
         for frames in [[3, 82, 3], [255, 7, 3], [255; 3]] {
             assert_eq!(Contrast::from_phases(phases(frames, [0; 3])), None);
+        }
+    }
+
+    #[test]
+    fn onset_preserves_every_real_pair_and_never_invents_the_tail() {
+        for inner in [0, 1, 8, 512, 32_768] {
+            for before in [0, 1, 2, 4, 8, 16, 128, 256, 257, 513, 32_768] {
+                let expected =
+                    labels([before, inner, 1]).unwrap_or_else(|| panic!("valid complete pair"))[0];
+                for after in [0, 1, 32_768] {
+                    let rms = [before, inner, after];
+                    let full = super::Measurement::from_phases(phases([3, 8, 4], rms))
+                        .unwrap_or_else(|| panic!("three valid spans"));
+                    assert_eq!(full.pair(), labels(rms));
+                    assert_eq!(full.onset(), expected);
+                }
+                let mut p = phases([3, 8, 0], [before, inner, 0]);
+                p.frames[2] = None;
+                let short =
+                    super::Measurement::from_phases(p).unwrap_or_else(|| panic!("two valid spans"));
+                assert_eq!(short.onset(), expected);
+                assert_eq!(short.pair(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn onset_rejects_truncated_invalid_or_inconsistent_measures() {
+        for i in 0..3 {
+            let mut p = phases([3; 3], [1; 3]);
+            p.frames[i] = None;
+            // Missing post must have been cleared, not a hidden malformed sum.
+            assert!(super::Measurement::from_phases(p).is_none());
+            for n in [0, 1, 2, 85, 255] {
+                let mut shape = [3; 3];
+                shape[i] = n;
+                assert!(super::Measurement::from_phases(phases(shape, [1; 3])).is_none());
+            }
+            let mut p = phases([3; 3], [32_768; 3]);
+            p.sums[i] += 1;
+            assert!(super::Measurement::from_phases(p).is_none());
+        }
+        for i in 0..2 {
+            let mut p = phases([3, 84, 0], [32_768; 3]);
+            p.frames[2] = None;
+            p.sums[i] += 1;
+            assert!(super::Measurement::from_phases(p).is_none());
+            let mut p = phases([3, 84, 0], [0; 3]);
+            p.frames[2] = None;
+            p.frames[i] = None;
+            assert!(super::Measurement::from_phases(p).is_none());
+        }
+    }
+
+    #[test]
+    fn onset_uses_full_frames_and_excludes_incomplete_tail() {
+        for tail in [0, 1, 2, 3] {
+            let n = 6 + tail;
+            let Some(mut acc) = Accumulator::new(n * 1280 + 960) else {
+                panic!("valid observation")
+            };
+            for i in 0..(4 * n + 3) {
+                let level: u64 = if i < 12 {
+                    2
+                } else if i < 24 {
+                    4
+                } else {
+                    32_768
+                };
+                acc.observe(320 * level * level);
+            }
+            let p = acc
+                .finish(4, 6)
+                .unwrap_or_else(|| panic!("inclusive bounds"));
+            let got = super::Measurement::from_phases(p)
+                .unwrap_or_else(|| panic!("valid prefix and interior"));
+            assert_eq!(got.onset(), "under_four");
+            assert_eq!(got.pair(), (tail == 3).then_some(["under_four", "below"]));
         }
     }
 

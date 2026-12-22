@@ -65,8 +65,8 @@ fn ac182_binds_powers_to_row_slot_attempt_and_both_observed_lengths() {
         let anchor = Some((samples, 4, 6));
         let (t, v, p) = checked(samples);
         assert_eq!(
-            p.reduce(t, &v, anchor).unwrap().labels(),
-            ["eight_up", "under_four"]
+            p.reduce(t, &v, anchor).unwrap().pair(),
+            Some(["eight_up", "under_four"])
         );
         for axis in 0..5 {
             let (t, mut v, mut p) = checked(samples);
@@ -81,6 +81,35 @@ fn ac182_binds_powers_to_row_slot_attempt_and_both_observed_lengths() {
         }
         let (t, v, p) = checked(samples);
         assert_eq!(p.reduce(t, &v, Some((samples - 1, 4, 6))), None);
+    }
+}
+
+#[test]
+fn sustained_neutral_prefix_survives_a_missing_tail_but_not_a_wrong_attempt() {
+    for samples in [FULL, HALF] {
+        for last in 7..=9 {
+            let anchor = Some((samples, 4, last));
+            let (t, v, p) = checked(samples);
+            let measured = p.reduce(t, &v, anchor).unwrap();
+            assert_eq!(measured.pair(), None);
+            assert_eq!(measured.onset(), "under_eight");
+            let (t, v, mut p) = checked(samples);
+            p.attempt += 1;
+            assert_eq!(p.reduce(t, &v, anchor), None);
+            let (t, mut v, p) = checked(samples);
+            v.voice = None;
+            assert_eq!(p.reduce(t, &v, anchor), None);
+        }
+        for bounds in [
+            None,
+            Some((samples, 3, 9)),
+            Some((samples, 7, 8)),
+            Some((samples, 4, 10)),
+            Some((samples - 1, 4, 9)),
+        ] {
+            let (t, v, p) = checked(samples);
+            assert_eq!(p.reduce(t, &v, bounds), None);
+        }
     }
 }
 
