@@ -18,6 +18,7 @@ _SPLITS = {
 }
 _HF2 = dict(request=192, phonetic=192, named_nonorder=64, mention=64)
 _WN4 = dict.fromkeys(grid.wn4.ROLES, 64)
+_TRANSITIONS = ("both", "gained", "lost", "neither")
 
 
 def _counts(row, names, limit):
@@ -35,6 +36,11 @@ def _exposure(new, earlier):
         yield "new_control"
     if earlier:
         yield "advanced_control"
+
+
+def _off_shortfall(prior, now, total):
+    # Paired checks exclude any compensated loss at full saturation.
+    return now <= prior and now < total
 
 
 def _ba_panel(panel):
@@ -68,6 +74,7 @@ def _ba_panel(panel):
         and gain <= min(now["timely"], prior["late"] + now["any_added"])
         and lost <= min(prior["timely"], now["earlier"], now["premature_added"])
         and now["premature"] == prior["premature"] + now["premature_added"]
+        and now["late"] <= prior["late"] + now["late_added"]
         and now["late_added"] <= min(now["late"], now["any_added"])
         and now["unsafe_advance"] <= now["earlier"] <= prior["any"],
         "nv713_union",
@@ -75,7 +82,7 @@ def _ba_panel(panel):
     return counts + changes
 
 
-def _ba1(report):
+def _ba_partitions(report):
     splits = report["splits"]
     require(splits.keys() == _SPLITS.keys(), "nv713_splits")
     names = (
@@ -105,6 +112,10 @@ def _ba1(report):
     for name in names:
         _partition(panels["total"][name], *(panels[s][name] for s in _SPLITS))
 
+
+def _ba1(report):
+    _ba_partitions(report)
+    splits = report["splits"]
     original = list(
         dict.fromkeys(
             reason
@@ -116,16 +127,21 @@ def _ba1(report):
     yield from (r for r in original if r != "no_off_gain")
     for split in _SPLITS:
         off = splits[split]["off"]
-        prior, now = off["p12"]["timely"], off["union"]["timely"]
-        # A saturated panel cannot gain. The paired checks above exclude
-        # a compensated loss when both counts equal the full denominator.
-        if now <= prior and now < off["n"]:
+        if _off_shortfall(off["p12"]["timely"], off["union"]["timely"], off["n"]):
             yield "no_off_gain_" + split
     f02 = splits["holdout"]["f02"]
     if f02["union"]["timely"] <= f02["p12"]["timely"]:
         yield "no_f02_gain_holdout"
     controls = report["groups"]["controls"]["union"]
     yield from _exposure(controls["any_added"], controls["earlier"])
+    # WK266 only names timing transitions on requests. On controls these
+    # describe exposure, never a request success.
+    if controls["timely_lost"]:
+        yield "lost_timely_control"
+    if controls["premature_added"]:
+        yield "new_premature"
+    if controls["late_added"]:
+        yield "new_late"
 
 
 def _panel(panel, n, requests, off):
@@ -133,25 +149,7 @@ def _panel(panel, n, requests, off):
     require(counts == (n, requests, off, n - requests), "nv713_quota")
     old, new = (panel["arms"][a] for a in ("p12", "union"))
     change = panel["paired"]["union"]
-    # Each matrix has its own denominator. No gain may hide a loss.
-    for key, size in (
-        ("crossed", n),
-        ("premature", n),
-        ("late", n),
-        ("timely_requests", requests),
-        ("timely_off", off),
-        ("control_exposures", n - requests),
-    ):
-        pair = _counts(change[key], ("both", "gained", "lost", "neither"), size)
-        both, gained, lost, _ = pair
-        require(
-            sum(pair) == size
-            and type(old[key]) is type(new[key]) is int
-            and old[key] == both + lost
-            and new[key] == both + gained,
-            "nv713_pair",
-        )
-        counts += pair
+    counts += _matrices(old, new, change, n, requests, off)
     for arm in (old, new):
         missing, within = _counts(arm, ("missing", "in_window"), n)
         crossed_requests = arm["crossed"] - arm["control_exposures"]
@@ -164,11 +162,49 @@ def _panel(panel, n, requests, off):
             and 0 <= within - arm["timely_requests"] <= arm["control_exposures"],
             "nv713_clock",
         )
+    return counts + _changes(change, old["crossed"], n)
+
+
+def _matrices(old, new, change, n, requests, off):
+    # Each matrix has its own denominator. No gain may hide a loss.
+    counts = ()
+    for key, size in (
+        ("crossed", n),
+        ("premature", n),
+        ("late", n),
+        ("timely_requests", requests),
+        ("timely_off", off),
+        ("control_exposures", n - requests),
+    ):
+        pair = _counts(change[key], _TRANSITIONS, size)
+        both, gained, lost, _ = pair
+        require(
+            sum(pair) == size
+            and type(old[key]) is type(new[key]) is int
+            and old[key] == both + lost
+            and new[key] == both + gained,
+            "nv713_pair",
+        )
+        counts += pair
+    require(
+        all(
+            change["timely_off"][k] <= change["timely_requests"][k]
+            for k in _TRANSITIONS
+        ),
+        "nv713_pair",
+    )
+    return counts
+
+
+def _changes(change, prior_crossed, n):
     extra = _counts(
         change, ("advanced", "unsafe_advance", "new_timely", "new_timely_off"), n
     )
     advanced, unsafe, timely, new_off = extra
     added = change["crossed"]["gained"]
+    # The first-hit union can recover only missing or previously late waves.
+    from_late = change["timely_requests"]["gained"] - timely
+    off_from_late = change["timely_off"]["gained"] - new_off
     require(
         not any(
             change[k]["lost"] for k in ("crossed", "control_exposures", "premature")
@@ -176,17 +212,18 @@ def _panel(panel, n, requests, off):
         and change["timely_requests"]["lost"]
         <= min(advanced, change["premature"]["gained"])
         and change["late"]["gained"] <= added
-        and advanced <= old["crossed"]
+        and advanced <= prior_crossed
         and unsafe <= advanced + added
         and timely
         <= min(
             change["timely_requests"]["gained"],
             added - change["control_exposures"]["gained"],
         )
-        and new_off <= min(timely, change["timely_off"]["gained"]),
+        and new_off <= timely
+        and 0 <= off_from_late <= from_late <= change["late"]["lost"],
         "nv713_union",
     )
-    return counts + extra
+    return extra
 
 
 def _grid(name, report):
@@ -216,6 +253,9 @@ def _grid(name, report):
     original = grid._blockers(name, "union", summary, groups)
     require(original == report["blockers"]["union"], "nv713_blockers")
     yield from original
+    arms = summary["arms"]
+    if _off_shortfall(arms["p12"]["timely_off"], arms["union"]["timely_off"], off):
+        yield "no_off_gain"
     # Count disjoint roles only, including addressed negations and withdrawals.
     yield from _exposure(
         summary["paired"]["union"]["control_exposures"]["gained"],
@@ -253,4 +293,4 @@ def blockers(reports) -> list[str]:
             stops.extend(f"{name}_{r}" for r in reasons)
     except (AttributeError, KeyError, TypeError):
         raise Invalid("nv713_structure") from None
-    return stops
+    return list(dict.fromkeys(stops))

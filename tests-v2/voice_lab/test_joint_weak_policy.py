@@ -154,7 +154,7 @@ def test_saturated_holdout_still_requires_f02_and_cannot_erase_losses(valid, gri
         ("hf2", {"hf2-0-12-0": (36, 35)}, ["advanced_control"]),
         ("hf2", {"hf2-0-28-0": (None, 31)}, ["new_mention", "new_control"]),
         ("hf2", {"hf2-0-28-0": (31, 32)}, []),
-        ("wn4", {"direct-0": (26, 27)}, ["no_direct_gain"]),
+        ("wn4", {"direct-0": (26, 27)}, ["no_direct_gain", "no_off_gain"]),
         ("wn4", {"negated-0": (None, 31)}, ["new_control"]),
         ("wn4", {"cancel-0": (38, 37)}, ["advanced_control"]),
         ("wn4", {"negated-0": (32, 32), "cancel-0": (33, 35)}, []),
@@ -166,7 +166,7 @@ def test_saturated_holdout_still_requires_f02_and_cannot_erase_losses(valid, gri
         (
             "wn4",
             {"direct-1": (32, 26), "direct-2": (None, 27)},
-            ["timely_lost", "unsafe_advance", "new_premature"],
+            ["timely_lost", "unsafe_advance", "new_premature", "no_off_gain"],
         ),
         ("wn4", {"direct-1": (32, 27)}, []),
     ],
@@ -252,3 +252,107 @@ def test_wn4_agreeing_totals_cannot_hide_a_negated_exposure(valid):
         pair["neither"] += 1
     with pytest.raises(Invalid, match="^nv713_clock$"):
         blockers(dict(valid, wn4=changed))
+
+
+def test_ba1_omitting_a_new_late_hit_even_in_matching_totals_is_invalid(
+    valid, grid_ba1
+):
+    report = _ba(grid_ba1, {"tune-0-000-0": (None, 67)})
+    assert blockers(dict(valid, ba1=report)) == ["ba1_new_late"]
+    for panels in (report["groups"], report["splits"]["tune"]):
+        for name in ("all", "requests"):
+            panel = panels[name]
+            assert panel["p12"]["late"] == 0
+            assert panel["union"]["late"] == panel["union"]["late_added"] == 1
+            panel["union"]["late_added"] = 0
+    report["blockers"]["union"].remove("new_late")
+    with pytest.raises(Invalid, match="^nv713_union$"):
+        blockers(dict(valid, ba1=report))
+
+
+@pytest.mark.parametrize("field", ["both", "gained", "lost", "neither"])
+def test_wn4_each_off_transition_must_fit_the_matching_request_cell(valid, field):
+    # Keep each matrix and its margins internally balanced. Only the subset
+    # relation between requests and off requests is broken.
+    updates = {"direct-2": (31, None)}
+    if field == "both":
+        updates = {"direct-2": (31, 26), "direct-3": (None, 31)}
+    elif field == "neither":
+        updates = {f"direct-{i}": (31, None) for i in range(64)}
+    report = _other("wn4", updates)
+    for panel in (report["summary"], report["groups"]["direct"]):
+        changes = panel["paired"]["union"]
+        off = changes["timely_off"]
+        off[field] += 1
+        off["both" if field == "neither" else "neither"] -= 1
+        assert off[field] > changes["timely_requests"][field]
+        for arm, edge in (("p12", "lost"), ("union", "gained")):
+            panel["arms"][arm]["timely_off"] = off["both"] + off[edge]
+    with pytest.raises(Invalid, match="^nv713_pair$"):
+        blockers(dict(valid, wn4=report))
+
+
+@pytest.mark.parametrize("name", ["hf2", "wn4"])
+def test_off_gain_requires_all_saturated_or_strict_progress(valid, name):
+    if name == "hf2":
+        keys = [c.key for c in grid.hf2.fw.grid() if c.intent == "off"]
+        more = {"hf2-0-05-0": (None, 31), "hf2-0-05-1": (None, 31)}
+        # WK264 always requires an off hit on a previously missing wave.
+        inherited = ["hf2_no_new_timely_off"]
+    else:
+        keys = [f"direct-{i}" for i in range(64) if i % 16 < 2]
+        more = {"direct-2": (None, 31), "direct-3": (None, 31)}
+        inherited = []
+
+    def check(updates):
+        report = _other(name, updates)
+        before = encode(report)
+        reasons = blockers({**valid, name: report})
+        assert encode(report) == before
+        return reasons
+
+    full = {**dict.fromkeys(keys, (31, None)), **more}
+    assert check(full) == inherited
+    gap = name + "_no_off_gain"
+    assert check({**full, keys[-1]: (None, None)}) == [*inherited, gap]
+    assert check({**full, keys[-1]: (None, 31)}) == []
+    loss = [
+        name + "_" + r
+        for r in ("timely_lost", "unsafe_advance", "new_premature", "no_off_gain")
+    ]
+    full[keys[0]] = (31, 26)
+    assert check(full) == [*inherited, *loss]
+    assert check({**full, keys[-1]: (None, 31)}) == loss
+
+
+def test_control_timing_is_visible_once_even_with_the_same_request_veto(
+    valid, grid_ba1
+):
+    updates = {"holdout-0-024-0": (35, 30), "guard-0-024-0": (None, 67)}
+    expected = {
+        "ba1_unsafe_advance",
+        "ba1_new_unnamed",
+        "ba1_new_control",
+        "ba1_advanced_control",
+        "ba1_lost_timely_control",
+        "ba1_new_premature",
+        "ba1_new_late",
+    }
+    for extra in ({}, {"tune-0-000-0": (None, 30), ON: (None, 67)}):
+        report = _ba(grid_ba1, {**updates, **extra})
+        prior = encode(report)
+        assert sorted(blockers(dict(valid, ba1=report))) == sorted(expected)
+        assert prior == encode(report)
+
+
+@pytest.mark.parametrize("from_missing", [5, 4])
+def test_off_gain_from_late_must_also_be_a_request_gain_from_late(valid, from_missing):
+    # All five improved requests were originally missing. Marking the only off
+    # as recovered from late contradicts the partition or the late matrix.
+    report = deepcopy(valid["hf2"])
+    for panel in (report["summary"], report["groups"]["request"]):
+        panel["paired"]["union"]["new_timely_off"] = 0
+        panel["paired"]["union"]["new_timely"] = from_missing
+    report["blockers"]["union"] = ["no_new_timely_off"]
+    with pytest.raises(Invalid, match="^nv713_union$"):
+        blockers(dict(valid, hf2=report))
