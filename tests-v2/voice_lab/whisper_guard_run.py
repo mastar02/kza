@@ -20,6 +20,7 @@ import whisper_guard_table as table
 ROUTER = "a30aef4744ff36175dd55dfb29cc9e9a7864e5d4d5fefab83aa1d62208c71453"
 ALTERNATE = "fd16f11fbfd685447ed2263694f28c8e4df03efa6e4879a39dc49e8f14f3a84f"
 FOLDER = "wla7-guard1"
+ORIGINAL_INDEX = "ccbbd9aa2a6d43be3674615a8a3671659e26c2a6adf1f740d7e372ea97c05987"
 INDEX = storage.INDEX
 REPORT = "totals.json"
 
@@ -144,10 +145,41 @@ def _stored(folder, seal):
     return storage._stored(folder, seal, False, names=(REPORT,))
 
 
-def run(root, binary, pin, *, verify=None):
+def _compare(original, files, current):
+    """Keep the live plan and require the complete archived result, byte for byte."""
+    before = stage.record(original[INDEX], "wla7_reference")
+    after = stage.record(files[INDEX], "wla7_candidate")
+    plan = before["plan"]
+    candidate = after["plan"]
+    producer = plan["source"]["git"]
+    require(
+        candidate["source"] == current == exp.source()
+        and audio._origin(current, producer) == audio._origin(plan["source"], producer),
+        "wla7_checkout",
+    )
+    # Only the two replay readers may differ. Keep the frozen table, router,
+    # source inventory, material, ordered route digest and all output bytes.
+    code = plan["code"].copy()
+    for name in ("whisper_guard_audio.py", "whisper_guard_run.py"):
+        code[name] = candidate["code"][name]
+    expected = dict(before, plan=dict(plan, code=code, source=current))
+    require(
+        encode(expected) == files[INDEX] and original[REPORT] == files[REPORT],
+        "wla7_mismatch",
+    )
+    return {**files, INDEX: encode(dict(after, reference_index=ORIGINAL_INDEX))}
+
+
+def run(root, binary, pin, *, verify=None, compare=False):
     require(pin == ROUTER and (verify is None or identity.digest(verify)), "wla7_pins")
     node = stage.private(root, folder=True)
+    require(type(compare) is bool, "wla7_mode")
     folder = root / FOLDER
+    if compare:
+        reference = _stored(folder, ORIGINAL_INDEX)
+        current = exp.source()
+        require(identity.revision(current["git"]), "wla7_checkout")
+        folder = root / (FOLDER + "-" + current["git"])
     if verify is None:
         require(not os.path.lexists(folder), "wla7_new")
         saved = None
@@ -155,6 +187,9 @@ def run(root, binary, pin, *, verify=None):
         saved = _stored(folder, verify)
     files = _files(root, binary, pin)
     require(os.path.samestat(node, stage.private(root, folder=True)), "wla7_root")
+    if compare:
+        files = _compare(reference, files, current)
+        require(_stored(root / FOLDER, ORIGINAL_INDEX) == reference, "wla7_reference")
     seal = sha(files[INDEX])
     if saved is None:
         stage.store_new(root, folder, files)
@@ -170,11 +205,24 @@ def main(argv=None):
     parser.add_argument("binary", type=Path)
     parser.add_argument("pin")
     parser.add_argument("--verify")
+    parser.add_argument(
+        "--compare",
+        action="store_true",
+        help="Require the pinned WLA7 results and keep a separate receipt per commit.",
+    )
     args = parser.parse_args(argv)
     old = logging.root.manager.disable
     try:
         logging.disable(logging.CRITICAL)
-        print(run(args.root, args.binary, args.pin, verify=args.verify))
+        print(
+            run(
+                args.root,
+                args.binary,
+                args.pin,
+                verify=args.verify,
+                compare=args.compare,
+            )
+        )
         return 0
     except KeyboardInterrupt:
         return 130
