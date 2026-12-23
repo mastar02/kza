@@ -505,3 +505,163 @@ def test_a_short_bank_prefix_still_needs_a_prior_vote_and_its_own_wait():
     second["end"] = 86 * F
     with pytest.raises(Invalid, match="^hx860_unanchored$"):
         _run(s)
+
+
+@pytest.mark.parametrize("later", [36, 40, 44])
+def test_primary_with_15_frame_lead_cannot_borrow_a_later_peak(later):
+    s = _ordinary(0)
+    _hit(s, 35, 0, binder.THRESHOLD)
+    _hit(s, later, 0, binder.PROBE_MIN)
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+    s.events[KEY]["clips"][0]["score"] = binder.THRESHOLD
+    assert _run(s)[KEY] == s.events[KEY]
+
+
+def test_strict_can_block_a_primary_in_an_extended_prefix():
+    s = _ordinary(0, count=3)
+    _hit(s, 35, 0, binder.THRESHOLD)
+    _hit(s, 40, 0, binder.PROBE_MIN)
+    e = s.events[KEY]
+    e.update(guard=1)
+    assert _run(s)[KEY] == e
+    # A guard frame elsewhere cannot explain an earlier strict crossing.
+    _hit(s, 8, 0, binder.THRESHOLD)
+    _hit(s, 35, 0, gp.f32(0.6))
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+@pytest.mark.parametrize("lead", [16, 17, 18])
+def test_primary_extension_needs_two_voiced_and_two_quiet_frames(lead):
+    s = _ordinary(0)
+    _hit(s, 20 + lead, 0, binder.PROBE_MIN)
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+@pytest.mark.parametrize("first", [0, 1])
+@pytest.mark.parametrize("second", [0, 1])
+def test_only_a_primary_can_retain_a_pending_banks_pcm(first, second):
+    s = _ordinary(first)
+    _hit(s, 39 if first else 35, first, binder.PROBE_MIN)
+    e = s.events[KEY]
+    e.update(selected=2, detected=2)
+    if second:
+        # The next possible full bank prefix would start at 41, before
+        # the earlier endpoint at 62. A bank never receives that PCM.
+        _hit(s, 62, 1, BANK_MIN)
+        clip = fixture.clip() | dict(start=41 * F, end=79 * F, score=BANK_MIN)
+    else:
+        _hit(s, 63, 0, binder.PROBE_MIN)
+        clip = fixture.clip() | dict(kind=1, shadow="", start=48 * F, end=79 * F)
+    e["clips"].append(clip)
+    if first and not second:
+        # The verifier need not have posted its receipt at trigger 63.
+        assert _run(s)[KEY] == e
+    else:
+        with pytest.raises(Invalid, match="^hx860_unanchored$"):
+            _run(s)
+
+
+def _short_after_drop(start, count=0):
+    s = _ordinary(1, count=count)
+    _hit(s, start + 13, 1, binder.PROBE_MIN)
+    e = s.events[KEY]
+    e.update(detected=2, selected=2, dropped=1)
+    e["clips"][0].update(start=start * F, end=(start + 32) * F)
+    return s
+
+
+@pytest.mark.parametrize("at,lane", [(39, 0), (46, 1), (105, 1)])
+def test_unseen_selection_requires_a_bank_wait_and_endpoint_at_the_cut(at, lane):
+    s = _short_after_drop(62)
+    _hit(s, at, lane, binder.PROBE_MIN)
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+def test_unseen_bank_requires_no_raw_primary_and_sufficient_peak():
+    s = _short_after_drop(62, count=9)
+    _hit(s, 45, 1, BANK_MIN)
+    _hit(s, 125, 1, binder.PROBE_MIN)  # Enough total hits, too late for this cut.
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+    # Exactly three waiting frames, then 13 post-trigger frames.
+    _hit(s, 48, 1, binder.PROBE_MIN)
+    assert _run(s)[KEY] == s.events[KEY]
+    _hit(s, 61, 0, binder.THRESHOLD)
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+def test_unseen_bank_can_retire_its_last_half_frame_but_no_more():
+    # Hit 14 + 10 ticks, trigger 24 and 62.5 frames, spent through frame 87.
+    s = _short_after_drop(88)
+    _hit(s, 14, 1, binder.PROBE_MIN)
+    assert _run(s)[KEY] == s.events[KEY]
+    s = _short_after_drop(89)
+    _hit(s, 14, 1, binder.PROBE_MIN)
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+def test_unseen_bank_must_rebuild_full_history_after_a_primary():
+    s = _short_after_drop(99)
+    _hit(s, 35, 0, binder.PROBE_MIN)
+    _hit(s, 82, 1, binder.PROBE_MIN)
+    e = s.events[KEY]
+    e.update(detected=3, selected=3)
+    first = fixture.clip() | dict(
+        kind=1, shadow="", start=20 * F, end=62 * F, leading_speech_cut=True
+    )
+    e["clips"].insert(0, first)
+    # After 37 frames the 24-frame history + trigger + 13 cannot fit.
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+    # One more frame allows a bank to open at 86 and close through 99.
+    e["clips"][-1].update(start=100 * F, end=132 * F)
+    assert _run(s)[KEY] == e
+
+
+def test_two_unexplained_retirements_need_distinct_unpublished_selections():
+    s = _short_after_drop(38)
+    _hit(s, 21, 1, BANK_MIN)  # Could submit through 37.
+    _hit(s, 88, 1, BANK_MIN)  # After [38,70), could submit through 104.
+    _hit(s, 118, 1, BANK_MIN)
+    e = s.events[KEY]
+    e["clips"].append(fixture.clip() | dict(start=105 * F, end=137 * F, score=BANK_MIN))
+    e.update(detected=3, selected=3, dropped=1)
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+    e.update(detected=4, selected=4, dropped=2)
+    assert _run(s)[KEY] == e
+
+
+def test_visible_bank_cap_spends_the_remaining_half_frame():
+    s = _ordinary(1)
+    _hit(s, 39, 1, binder.PROBE_MIN)
+    _hit(s, 121, 1, BANK_MIN)
+    e = s.events[KEY]
+    e.update(detected=2, selected=2)
+    e["clips"][0]["end"] = 107 * F + F // 2
+    c = fixture.clip() | dict(start=108 * F, end=140 * F, score=BANK_MIN)
+    e["clips"].append(c)
+    assert _run(s)[KEY] == e
+    c["start"] -= F
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+def test_primary_inside_a_short_bank_prefix_must_have_been_guarded():
+    s = _short_after_drop(62, count=3)
+    _hit(s, 39, 1, binder.PROBE_MIN)
+    # A primary between retirement and the next bank hit would empty
+    # the very history that supplied the retained prefix.
+    _hit(s, 68, 0, binder.THRESHOLD)
+    e = s.events[KEY]
+    e["guard"] = 1
+    assert _run(s)[KEY] == e
+    e["guard"] = 0
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
