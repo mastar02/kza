@@ -67,6 +67,8 @@ def test_groups_paired_once_and_no_credit_for_discordant_or_unscheduled():
     group = result["all"]
     assert (group["n"], group["discordant"]) == (7, 2)
     assert (group["absent_n"], group["absent_discordant"]) == (4, 1)
+    assert (group["budget_n"], group["budget_discordant"]) == (5, 2)
+    assert (group["absent_budget_n"], group["absent_budget_discordant"]) == (3, 1)
     assert group["conflicts"] == dict(
         baseline_repeat=1, diagnostic_repeat=1, stages=2, forward=1, inverse=1
     )
@@ -90,6 +92,8 @@ def test_groups_paired_once_and_no_credit_for_discordant_or_unscheduled():
     for g in result.values():
         assert g["n"] == g["discordant"] + g["total"]["n"]
         assert g["absent_n"] == g["absent_discordant"] + g["absent"]["n"]
+        for subset in ("budget", "absent_budget"):
+            assert g[subset + "_n"] == g[subset + "_discordant"] + g[subset]["n"]
         for panel in panels:
             c = g[panel]
             assert sum(c["terminal"].values()) == c["n"]

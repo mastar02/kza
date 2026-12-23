@@ -252,3 +252,40 @@ def test_combine_three_splits_without_counting_repetitions(monkeypatch, tmp_path
         assert all_rows["total"]["receipt"]["n"] == (2 if name == "strict" else 3)
         assert groups[name]["total"]["f02"]["total"]["receipt"]["n"] == 2
         assert groups[name]["total"]["controls"]["discordant"] == int(name == "strict")
+
+
+@pytest.mark.parametrize("a,b", [({"a": 1}, {"a": 1, "b": 1}), ({"a": 1}, {})])
+def test_inconsistent_comparison_schema_fails_in_both_directions(a, b):
+    with pytest.raises(Invalid, match="^hx913_fields$"):
+        s._changes(a, b)
+
+
+def test_four_collections_use_their_own_seals_and_verifier(monkeypatch, tmp_path):
+    visits = []
+
+    def reader(kind):
+        def collect(root, name, pin):
+            visits.append((kind, name))
+            assert root == tmp_path and name.startswith(kind) and pin == name + "0"
+            return {root / name / "commit": pin}
+
+        return collect
+
+    monkeypatch.setattr(s.ep.files, "inventory", reader("baseline"))
+    monkeypatch.setattr(s.diag, "inventory", reader("diagnostic"))
+    campaigns = _index()
+    pins = {k: {j: v + "0" for j, v in c.items()} for k, c in campaigns.items()}
+    result = s._inputs(tmp_path, campaigns, pins)
+    assert len(visits) == len(set(visits)) == len(result) == 4
+    for (kind, d), (folder, inventory) in result.items():
+        assert folder == tmp_path / campaigns[kind][d]
+        assert inventory == {folder / "commit": pins[kind][d]}
+
+
+def test_an_empty_comparison_cannot_certify_a_nonempty_schedule(monkeypatch):
+    _replay(monkeypatch, lambda *a: None)
+    ticks = {labels.OFF: 44}
+    monkeypatch.setattr(s.ep, "_capture", lambda *_: ({}, ticks, {}))
+    monkeypatch.setattr(s.diag, "capture", lambda *_: ({}, ticks, {}, {}))
+    with pytest.raises(Invalid, match="^hx913_schedule_rows$"):
+        s._four(_matrix(), b"tune", "tune", 0, ticks, ticks, {})

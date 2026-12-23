@@ -64,6 +64,7 @@ def _inputs(root, campaigns, pins):
 
 
 def _changes(a, b):
+    require(type(a) is type(b) is dict and a.keys() == b.keys(), "hx913_fields")
     return [k for k in a if encode(a[k]) != encode(b[k])]
 
 
@@ -117,6 +118,13 @@ def _four(data, plan, split, count, cases, base, waves):
             and encode(traced) == encode(untraced) == encode(ticks),
             "hx913_tick",
         )
+        require(
+            all(
+                type(v) is dict and list(v) == list(cases)
+                for v in (run, trial, rows[d], budget)
+            ),
+            "hx913_schedule_rows",
+        )
         plain[d] = _observe(run, waves)
         taken[d] = _observe(trial, waves)
         trials[d] = trial
@@ -153,7 +161,10 @@ def _panels(root, data, plans, prepared, progress):
         require(
             len(cases) == ep.SPLITS[split]
             and list(cases) == list(digests)
-            and baseline.keys() == {*ep.MODES, "original"},
+            and baseline.keys() == {*ep.MODES, "original"}
+            and all(
+                type(v) is dict and list(v) == list(cases) for v in baseline.values()
+            ),
             "hx913_snapshot",
         )
         waves = ep._waveforms(root, split, cases, digests)

@@ -177,12 +177,18 @@ def report(cases, base, trial, rows, ticks, budget, conflicts):
     for name, keys in groups.items():
         missing = {k for k in keys if not base[k]["clips"]}
         disputed = [k for k in keys if k in conflicts]
+        eligible = [k for k in keys if budget[k] is not None]
+        eligible_missing = [k for k in eligible if k in missing]
         counts = Counter(reason for k in disputed for reason in conflicts[k])
         total = [k for k in keys if k in positions]
         absent = [k for k in total if k in missing]
         result[name] = dict(
             n=len(keys),
             absent_n=len(missing),
+            budget_n=len(eligible),
+            absent_budget_n=len(eligible_missing),
+            budget_discordant=sum(k in conflicts for k in eligible),
+            absent_budget_discordant=sum(k in conflicts for k in eligible_missing),
             discordant=len(disputed),
             absent_discordant=sum(k in missing for k in disputed),
             conflicts={reason: counts[reason] for reason in _CONFLICTS},
