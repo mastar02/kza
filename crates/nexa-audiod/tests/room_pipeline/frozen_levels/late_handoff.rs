@@ -6,6 +6,10 @@ use tracing::field::{Field, Visit};
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
+#[cfg(feature = "voice-lab")]
+#[path = "late_handoff/strict_controls.rs"]
+mod strict_controls;
+
 #[derive(Debug, PartialEq)]
 enum Mark {
     Secondary(u64, u64),

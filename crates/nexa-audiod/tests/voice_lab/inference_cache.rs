@@ -669,6 +669,14 @@ fn guard_pressure(
     settle_ms: u64,
     paced: bool,
 ) -> u8 {
+    // GP1 binds the original adapter and its clocks. A distinct opt-in
+    // replays the same probabilities with BA14's newer adapter and clocks.
+    // Never let a bare GP1 flag, RA1 or a BA15 bank use that inventory.
+    let flag = flag.to_str().expect("invalid guard pressure flag");
+    let (inventory, count) = match flag.strip_prefix("ba14/") {
+        Some(count) => (&SCREEN_CACHES, count),
+        None => (&GUARD_CACHES, flag),
+    };
     assert!(
         threshold == 0.40
             && settle_ms == 0
@@ -676,13 +684,13 @@ fn guard_pressure(
             && key.bank
             && key.primary[0] == PRIMARY_HEAD
             && key.probe.is_none()
-            && loaded.is_some_and(|sha| GUARD_CACHES.contains(&(key.manifest.as_str(), sha))),
+            && loaded.is_some_and(|sha| inventory.contains(&(key.manifest.as_str(), sha))),
         "guard pressure requires a registered .40 read replay with reference heads and no probe"
     );
-    match flag.to_str() {
-        Some("0") => 0,
-        Some("3") => 3,
-        Some("9") => 9,
+    match count {
+        "0" => 0,
+        "3" => 3,
+        "9" => 9,
         _ => panic!("guard rejections must be exactly 0, 3 or 9"),
     }
 }

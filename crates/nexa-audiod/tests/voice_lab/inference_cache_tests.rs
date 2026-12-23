@@ -371,6 +371,64 @@ fn guard_pressure_distinguishes_both_trials_and_preserves_the_control_policy() {
 }
 
 #[test]
+fn guard_pressure_keeps_the_ba14_inventory_separate_from_gp1_and_ba15() {
+    use std::ffi::OsStr;
+
+    let mut request = key();
+    request.primary[0] = PRIMARY_HEAD.into();
+    request.probe = None;
+    for (i, (manifest, pin)) in SCREEN_CACHES.into_iter().enumerate() {
+        request.manifest = manifest.into();
+        for (flag, count) in [("ba14/0", 0), ("ba14/3", 3), ("ba14/9", 9)] {
+            let test = |flag: &str, req: &Key, cache: Option<&str>, threshold, settle, paced| {
+                std::panic::catch_unwind(|| {
+                    guard_pressure(OsStr::new(flag), req, cache, threshold, settle, paced)
+                })
+            };
+            assert_eq!(
+                test(flag, &request, Some(pin), 0.4, 0, false).unwrap(),
+                count
+            );
+            for wrong in [
+                None,
+                Some(GUARD_CACHES[i].1),
+                Some(SCREEN_CACHES[(i + 1) % 3].1),
+                Some(ADDRESSED_CACHE),
+            ] {
+                assert!(test(flag, &request, wrong, 0.4, 0, false).is_err());
+            }
+            for wrong in [
+                "0",
+                "3",
+                "9",
+                "ba14",
+                "ba14/03",
+                "ba14/1",
+                "ba14/3 ",
+                "ba14/ba14/3",
+            ] {
+                assert!(test(wrong, &request, Some(pin), 0.4, 0, false).is_err());
+            }
+            let mut other = request.clone();
+            other.manifest = ADDRESSED.0.into();
+            assert!(test(flag, &other, Some(ADDRESSED_CACHE), 0.4, 0, false).is_err());
+            let mut probe = request.clone();
+            probe.probe = key().probe;
+            assert!(test(flag, &probe, Some(pin), 0.4, 0, false).is_err());
+            let mut unbanked = request.clone();
+            unbanked.bank = false;
+            assert!(test(flag, &unbanked, Some(pin), 0.4, 0, false).is_err());
+            let mut wrong = request.clone();
+            wrong.primary[0] = P12_HEAD.into();
+            assert!(test(flag, &wrong, Some(pin), 0.4, 0, false).is_err());
+            assert!(test(flag, &request, Some(pin), 0.45, 0, false).is_err());
+            assert!(test(flag, &request, Some(pin), 0.4, 720, false).is_err());
+            assert!(test(flag, &request, Some(pin), 0.4, 0, true).is_err());
+        }
+    }
+}
+
+#[test]
 fn guard_pressure_demands_canonical_flags_matching_read_cache_and_ordinary_heads() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
