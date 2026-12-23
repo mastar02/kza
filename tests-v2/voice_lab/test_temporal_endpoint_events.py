@@ -766,3 +766,17 @@ def test_later_unseen_trigger_can_need_one_fewer_guard():
     _hit(s, 59, 0, binder.THRESHOLD)
     with pytest.raises(Invalid, match="^hx860_unanchored$"):
         _run(s)
+
+
+def test_missing_guard_cannot_be_bypassed_by_another_trigger_or_the_pulse():
+    s = _series(count=3, tick=39)
+    e = s.events[KEY]
+    assert _run(s)[KEY] == e  # Geometry alone admits the auxiliary pulse.
+    _hit(s, 23, 0, binder.THRESHOLD)
+    _hit(s, 34, 1, binder.PROBE_MIN)
+    # All possible bank openings from 38 through 44 share frame 23.
+    # The raw hits also prevent the auxiliary lane from reaching the tail.
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+    e["guard"] = 1
+    assert _run(s)[KEY] == e

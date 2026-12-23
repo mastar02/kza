@@ -64,9 +64,18 @@ def _origin():
     return code
 
 
+def _json_input(reader, *args):
+    # Restrict recursion and numeric conversion failures to the JSON readers.
+    # Recursion in the aggregators, for example, is a programming error.
+    try:
+        return reader(*args)
+    except (ValueError, RecursionError):
+        raise Invalid("hx885_input") from None
+
+
 def _prior(root):
     artifact = ks.run.banks.grid.sc2.artifact
-    old = artifact(root / "rc849mh1.json", PRIOR)
+    old = _json_input(artifact, root / "rc849mh1.json", PRIOR)
     pins = old["pins"]
     known = {
         root / "rc840mh1.done": SOURCE,
@@ -79,7 +88,9 @@ def _prior(root):
         known[path] = pin
     prior = ks.compare(root, "rc840mh1", pins)
     require(encode(prior) == encode(old) and prior["veto"], "hx885_ks849")
-    trace = artifact(root / "rc840mh1-forward.json", pins["forward"]["json"])["trace"]
+    trace = _json_input(
+        artifact, root / "rc840mh1-forward.json", pins["forward"]["json"]
+    )["trace"]
     table = masks.make(root, prior, trace)
     seal = _read(root / "rc861mask1.done", receipts._SOURCE).splitlines()
     require(table.keys() == SPLITS.keys(), "hx885_table")
@@ -100,22 +111,33 @@ def _prior(root):
 def _cost(log, raw):
     # libtest emits an optional progress line after 60 seconds. The
     # ignored test, measured count and terminal line are part of HX869.
-    require(
-        re.fullmatch(
-            rb"\nrunning 1 test\n"
-            rb"(?:test inference_cache::late_tick::temporal_capture has been running for over 60 seconds\n)?"
-            rb"test inference_cache::late_tick::temporal_capture \.\.\. ok\n\n"
-            rb"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
-            rb"119 filtered out; finished in [0-9]+\.[0-9][0-9]s\n\n",
-            log,
-        )
-        is not None,
-        "hx885_test",
+    native = re.fullmatch(
+        rb"\nrunning 1 test\n"
+        rb"(test inference_cache::late_tick::temporal_capture has been running for over 60 seconds\n)?"
+        rb"test inference_cache::late_tick::temporal_capture \.\.\. ok\n\n"
+        rb"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
+        rb"119 filtered out; finished in ([0-9]+\.[0-9][0-9])s\n\n",
+        log,
     )
+    require(native is not None, "hx885_test")
     match = re.fullmatch(rb"(\d+\.\d\d) (\d+\.\d\d) (\d+\.\d\d) ([1-9]\d*)\n", raw)
     require(match is not None, "hx885_time")
-    wall, user, system, rss = (int(x.replace(b".", b"")) for x in match.groups())
-    require(wall > 0 and user > 0, "hx885_cost")
+    progress, elapsed = native.groups()
+    try:
+        rust, wall, user, system, rss = (
+            int(x.replace(b".", b"")) for x in (elapsed, *match.groups())
+        )
+    except ValueError:
+        raise Invalid("hx885_time") from None
+    # The outer process includes libtest. Its two-decimal display can
+    # truncate where libtest rounds up, at most one centisecond apart.
+    require(
+        wall > 0
+        and user > 0
+        and rust <= wall + 1
+        and (progress is None or min(rust, wall) >= 6000),
+        "hx885_cost",
+    )
     return dict(
         wall_ms=10 * wall, user_ms=10 * user, system_ms=10 * system, rss_kib=rss
     )
@@ -297,7 +319,14 @@ def _panels(root, data, plans, prepared, progress):
         "hx885_splits",
     )
     for split, snapshot in prepared.splits:
-        cases, baseline, digests = json.loads(snapshot)
+        rows = _json_input(json.loads, snapshot)
+        require(
+            type(rows) is list
+            and len(rows) == 3
+            and all(type(row) is dict for row in rows),
+            "hx885_split",
+        )
+        cases, baseline, digests = rows
         require(
             len(cases) == SPLITS[split] and list(cases) == list(digests), "hx885_split"
         )

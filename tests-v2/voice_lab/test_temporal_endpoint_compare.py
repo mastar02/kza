@@ -202,12 +202,37 @@ def test_native_run_must_show_cpu_memory_and_elapsed(bad):
         r._cost(LOG, bad)
 
 
-def test_one_slow_annotation_is_supported():
+def _slow(elapsed, copies=1):
     progress = b"test inference_cache::late_tick::temporal_capture has been running for over 60 seconds\n"
-    log = LOG.replace(b"running 1 test\n", b"running 1 test\n" + progress)
-    assert r._cost(log, b"61.03 19.47 1.98 2921456\n")["wall_ms"] == 61030
-    with pytest.raises(Invalid, match="hx885_test"):
-        r._cost(log.replace(progress, progress * 2), TIME)
+    return LOG.replace(b"49.51", elapsed).replace(
+        b"running 1 test\n", b"running 1 test\n" + progress * copies
+    )
+
+
+def test_one_slow_annotation_is_supported():
+    wall = TIME.replace(b"49.54", b"61.03")
+    assert r._cost(_slow(b"61.00"), wall)["wall_ms"] == 61030
+    assert r._cost(_slow(b"60.00"), wall)["wall_ms"] == 61030
+    # The notice is optional, including for longer tests.
+    assert r._cost(LOG.replace(b"49.51", b"61.00"), wall)["wall_ms"] == 61030
+    with pytest.raises(Invalid, match="^hx885_test$"):
+        r._cost(_slow(b"61.00", copies=2), wall)
+
+
+@pytest.mark.parametrize(
+    "elapsed,wall",
+    [(b"49.51", b"61.03"), (b"59.99", b"60.01"), (b"60.00", b"59.99")],
+)
+def test_slow_annotation_requires_both_clocks_to_reach_a_minute(elapsed, wall):
+    with pytest.raises(Invalid, match="^hx885_cost$"):
+        r._cost(_slow(elapsed), TIME.replace(b"49.54", wall))
+
+
+def test_in_process_duration_fits_wall_after_centisecond_rounding():
+    for wall in (b"49.51", b"49.50"):
+        assert r._cost(LOG, TIME.replace(b"49.54", wall))["user_ms"] == 19470
+    with pytest.raises(Invalid, match="^hx885_cost$"):
+        r._cost(LOG, TIME.replace(b"49.54", b"49.49"))
 
 
 @pytest.mark.parametrize("kind", ["hard", "soft", "empty", "directory"])
@@ -227,13 +252,56 @@ def test_observation_must_be_a_single_nonempty_regular_file(tmp_path, kind):
         r._read(p, sha(TIME))
 
 
-def test_internal_exception_is_not_mistaken_for_a_bad_capture(monkeypatch, tmp_path):
+@pytest.mark.parametrize("error", [KeyError, ValueError, RecursionError])
+def test_internal_exception_is_not_mistaken_for_a_bad_capture(
+    monkeypatch, tmp_path, error
+):
     def defect(*args):
-        raise KeyError("internal")
+        raise error("internal")
 
     monkeypatch.setattr(r, "_inventories", defect)
-    with pytest.raises(KeyError, match="internal"):
+    with pytest.raises(error, match="internal"):
         r.compare(tmp_path.resolve(), {}, {})
+
+
+@pytest.mark.parametrize("prior", [True, False])
+@pytest.mark.parametrize(
+    "payload",
+    [b'{"synthetic": "\xff"}', b'{"synthetic":', None],
+    ids=["unicode", "malformed", "deep"],
+)
+def test_compare_rejects_bad_json_at_the_read_boundary(
+    tmp_path, monkeypatch, prior, payload
+):
+    root = tmp_path.resolve()
+    monkeypatch.setattr(r, "_inventories", lambda *_: {})
+    if payload is None:
+        # The nesting depth that exhausts the decoder varies by platform.
+        payload = b"[[]]"
+
+        def too_deep(raw):
+            assert raw == payload
+            raise RecursionError("synthetic")
+
+        monkeypatch.setattr(r.json, "loads", too_deep)
+    if prior:
+        (root / "rc849mh1.json").write_bytes(payload)
+        monkeypatch.setattr(r, "PRIOR", sha(payload))
+    else:
+        prepared = r.ssl_guard._Prepared(tuple((key, payload) for key in r.SPLITS))
+        monkeypatch.setattr(r.ssl_guard, "prepare", lambda _: prepared)
+        monkeypatch.setattr(r, "_prior", lambda _: ({}, {}, []))
+    with pytest.raises(Invalid, match="^hx885_input$") as exc:
+        r.compare(root, {}, {})
+    assert exc.value.__suppress_context__ and exc.value.__cause__ is None
+
+
+@pytest.mark.parametrize("raw", [b"null", b"[{}]", b'[{"k":{}},[],{"k":"pin"}]'])
+def test_json_snapshot_needs_the_three_mappings(raw, monkeypatch):
+    monkeypatch.setattr(r, "SPLITS", {"tune": 1})
+    prepared = r.ssl_guard._Prepared(tuple((key, raw) for key in r.SPLITS))
+    with pytest.raises(Invalid, match="^hx885_split$"):
+        r._panels(None, {}, {}, prepared, None)
 
 
 def test_boundaries_of_one_signed_capture_are_exercised(monkeypatch, tmp_path):
