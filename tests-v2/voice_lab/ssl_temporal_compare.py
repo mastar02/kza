@@ -54,13 +54,28 @@ def _counts(row, fields):
 
 def _coverage(row):
     _counts(row, _COVERAGE)
+    n, ref, union = row["n"], row["reference"], row["union"]
+    gained, lost = row["gained"], row["lost"]
+    added, advanced = row["added"], row["advanced"]
+    early, timely, late = row["premature"], row["timely"], row["late"]
+    changed = added + advanced
+    fired = early + timely + late
     require(
-        sum(row[k] for k in _STATES) == row["n"]
-        and row["union"] == row["reference"] + row["gained"] - row["lost"]
-        and row["lost"] <= row["reference"]
-        and row["gained"] <= row["timely"]
-        and row["added"] + row["advanced"]
-        <= row["n"] - row["no_vad"] - row["vad_no_cross"],
+        sum(row[k] for k in _STATES) == n
+        and union == ref + gained - lost
+        # Neither gains nor additions can be timely P12 rows. They can
+        # overlap each other. A loss always advances P12 to a premature tick.
+        and ref + max(gained, added) <= n
+        and lost <= min(ref, early, advanced)
+        and gained <= timely
+        and gained + lost <= changed <= fired
+        # A timely addition is a gain. Losses and additions are disjoint.
+        and added + lost <= gained + early + late
+        # On changed rows the union is the standalone tick. Only unchanged
+        # rows can explain a difference in either direction.
+        and union + early <= n
+        and union - timely <= n - changed
+        and timely - union <= fired - changed,
         "ks849_counts",
     )
 
@@ -72,14 +87,16 @@ def _exposure(a, b, p):
     earlier, later = p["control_advanced"], p["control_delayed"]
     added = a["added"] - p["control_lost"]
     advanced = a["advanced"] - later
+    # A timely transition beyond the one-sided exposures must use a
+    # shifted common exposure. It cannot reuse a row timely on both sides.
+    shifted = sum(max(0, p[k] - p["control_" + k]) for k in ("lost", "gained"))
     require(
         0 <= added == b["added"] - p["control_gained"]
         and 0 <= advanced == b["advanced"] - earlier
         and added + advanced + earlier + later <= p["control_both"]
-        and p["both"] <= p["control_both"]
+        and p["both"] + shifted <= p["control_both"]
         and p["control_neither"] <= p["neither"]
-        and sum(max(0, p[k] - p["control_" + k]) for k in ("lost", "gained"))
-        <= earlier + later,
+        and shifted <= earlier + later,
         "ks849_exposure",
     )
 

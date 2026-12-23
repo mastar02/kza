@@ -1,6 +1,8 @@
 """KS849. Fail closed on mixed masks, missing receipts and reordered outcomes."""
 
 from copy import deepcopy
+from itertools import combinations_with_replacement, product
+from math import inf
 
 import pytest
 
@@ -151,24 +153,129 @@ def test_matching_marginals_cannot_move_a_transition_outside_its_parent(
         lab._crosscheck(*inputs)
 
 
+def _outcomes():
+    # Two ordered first times on each side of, and inside, (14, 25].
+    # Ties and no crossing (infinity) are possible on either detector.
+    for p12, tick in product((13, 14, 15, 25, 26, 27, inf), repeat=2):
+        first = min(p12, tick)
+        ref, union = 14 < p12 <= 25, 14 < first <= 25
+        yield (
+            ref,
+            tick <= 14,
+            14 < tick <= 25,
+            25 < tick < inf,
+            union and not ref,
+            ref and not union,
+            tick < p12 == inf,
+            tick < p12 < inf,
+        )
+
+
+@pytest.mark.parametrize("n", [1, 2, 3])
+def test_coverage_matches_enumerated_first_times(n):
+    # Independent oracle over the two detector clocks. An earlier P12
+    # can both rescue a late tick and preempt a timely one.
+    valid = {
+        tuple(map(sum, zip(*waves, strict=True)))
+        for waves in combinations_with_replacement(set(_outcomes()), n)
+    }
+    accepted = set()
+    for counts in product(range(n + 1), repeat=8):
+        ref, early, timely, late, gained, lost, added, advanced = counts
+        silent = n - early - timely - late
+        if silent < 0:
+            continue
+        row = dict(
+            n=n,
+            reference=ref,
+            premature=early,
+            timely=timely,
+            late=late,
+            no_vad=silent,
+            vad_no_cross=0,
+            union=ref + gained - lost,
+            gained=gained,
+            lost=lost,
+            added=added,
+            advanced=advanced,
+        )
+        try:
+            lab._coverage(row)
+        except Invalid as exc:
+            assert exc.args == ("ks849_counts",)
+        else:
+            accepted.add(counts)
+    assert accepted == valid
+
+
 @pytest.mark.parametrize(
     "changes",
     [
         {"control_advanced": 0},
         {"control_delayed": 0},
         {"control_advanced": 2, "control_delayed": 0},
-        {"control_both": 1, "control_neither": 61},
-        {"control_gained": 0, "control_neither": 61},
-        {"control_lost": 0, "control_neither": 61},
-        {"control_gained": 0, "control_lost": 0, "control_neither": 62},
+        {"control_both": 1},
+        {"control_gained": 0},
+        {"control_lost": 0},
+        {"control_gained": 0, "control_lost": 0},
     ],
 )
 def test_exposure_counts_bind_both_timing_shifts_even_when_totals_balance(
     inputs, changes
 ):
+    old, new, pairs = (table["wn4"] for table in inputs)
     for label in ("all", "controls", "negated"):
-        inputs[2]["wn4"][label].update(changes)
-    with pytest.raises(Invalid, match="ks849_exposure"):
+        row = pairs[label]
+        row.update(changes)
+        # Only 64 of the 320 controls are negations. Balance each group.
+        row["control_neither"] = row["control_n"] - sum(
+            row["control_" + k] for k in ("both", "gained", "lost")
+        )
+    lab._partitions("wn4", pairs, lab.run.banks.scopes._CONTROLS["wn4"])
+    with pytest.raises(Invalid, match="^ks849_exposure$"):
+        lab._exposure(old["negated"], new["negated"], pairs["negated"])
+    with pytest.raises(Invalid, match="^ks849_exposure$"):
+        lab._crosscheck(*inputs)
+
+
+def test_unbalanced_control_totals_fail_even_when_timing_shifts_fit(inputs):
+    old, new, pairs = (table["wn4"] for table in inputs)
+    for label in ("all", "controls", "negated"):
+        pairs[label]["control_neither"] -= 1
+    lab._partitions("wn4", pairs, lab.run.banks.scopes._CONTROLS["wn4"])
+    lab._exposure(old["negated"], new["negated"], pairs["negated"])
+    with pytest.raises(Invalid, match="^ks849_exposure$"):
+        lab._crosscheck(*inputs)
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+def test_shared_timely_and_shifted_rows_compete_for_joint_exposure(inputs, inverse):
+    old, new, pairs = (table["wn4"] for table in inputs)
+    for label in ("all", "controls", "negated"):
+        # Move the old-only late crossing into the window. All three
+        # exposures on that side are now timely, one after a shift.
+        old[label].update(late=0, timely=2, gained=2, union=3)
+        row = pairs[label]
+        row["lost"] += 1
+        row["neither"] -= 1
+        if inverse:
+            old[label], new[label] = new[label], old[label]
+            row["lost"], row["gained"] = row["gained"], row["lost"]
+            # Any-time losses/gains and shifts are symmetric here.
+            assert row["control_lost"] == row["control_gained"] == 1
+            assert row["control_advanced"] == row["control_delayed"] == 1
+    lab._crosscheck(*inputs)
+
+    # Invent a common timely P12 without adding a common exposure.
+    # Both matrices and the two coverage marginals still balance.
+    for label in ("all", "controls", "negated"):
+        for table in (old, new):
+            table[label]["reference"] += 1
+            table[label]["union"] += 1
+            lab._coverage(table[label])
+        pairs[label]["both"] += 1
+        pairs[label]["neither"] -= 1
+    with pytest.raises(Invalid, match="^ks849_exposure$"):
         lab._crosscheck(*inputs)
 
 
