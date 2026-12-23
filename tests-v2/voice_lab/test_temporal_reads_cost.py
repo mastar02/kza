@@ -256,3 +256,18 @@ def test_nano_reconciles_both_metrics_and_rejects_extra_content():
         edit(damaged[0])
         with pytest.raises(Invalid, match=f"^hx918_{reason}$"):
             cost.report(keys, wla, damaged)
+
+
+def test_ambiguous_wall_clock_cannot_be_reconstructed_from_projected_ms():
+    ns = 2**53 + 1
+    assert ns / _MS == (ns + 1) / _MS
+    with pytest.raises(Invalid, match="^hx918_clock$"):
+        cost._nano_row(dict(text="", latency_ms=ns / _MS))
+
+
+def test_rare_unambiguous_wall_clock_rounds_only_once():
+    # At this scale one float step is almost one nanosecond.
+    ns = 4503599627370507
+    ms = ns / _MS
+    assert (ns - 1) / _MS < ms < (ns + 1) / _MS
+    assert cost._nano_row(dict(text="", latency_ms=ms))["wall_ns"] == ns

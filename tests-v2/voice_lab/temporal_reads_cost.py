@@ -74,7 +74,7 @@ def _sizes(keys, wla):
             "hx918_samples",
         )
         sizes[key] = first["samples"]
-        # WT102's row check needs only the authenticated clip length.
+        # The authenticated caller supplies both WT102 orders. Cross-check lengths here.
         size = SimpleNamespace(size=sizes[key])
         for order in _ORDERS:
             ct2_reads._check(wla[order][key], key, size)
@@ -105,8 +105,14 @@ def _nano_row(row):
         type(ms) is float and math.isfinite(ms) and 0 < ms < 2**63 / _MS,
         "hx918_clock",
     )
-    ns = round(ms * _MS)
-    require(0 < ns < 2**63 and ns / _MS == ms, "hx918_clock")
+    # Require a unique integer preimage. Extremely large ns clocks can
+    # project to the same float. Avoid rounding the scaled float twice.
+    numerator, denominator = ms.as_integer_ratio()
+    ns = (2 * numerator * _MS + denominator) // (2 * denominator)
+    require(
+        0 < ns < 2**63 and ns / _MS == ms and (ns - 1) / _MS < ms < (ns + 1) / _MS,
+        "hx918_clock",
+    )
     return dict(text=row["text"], wall_ns=ns)
 
 
