@@ -87,6 +87,15 @@ def _default_unload(model: Any) -> None:
         close()
 
 
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    # The production runtime is created before asyncio.run and may be
+    # disposed after it. A synchronous call then has no local event loop.
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
 class _SlotFuture(asyncio.Future[Any]):
     """Propagate cancellation to the lane before returning to the caller.
 
@@ -240,7 +249,8 @@ class ModelSlot:
         # Admission and lifecycle changes belong to the loop. A synchronous
         # owner may close from another thread, including during a native swap.
         self._admission = threading.Lock()
-        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop = _running_loop()
+        self._loading = False
         self._closed = False
         self._failures = 0
         self._inflight = 0
@@ -286,9 +296,6 @@ class ModelSlot:
     def _dispatch(self, call: Callable[[], Any]) -> asyncio.Future[Any]:
         """Run ``call`` on the slot lane; release accounting when the thread finishes."""
         loop = asyncio.get_running_loop()
-        self._inflight += 1
-        self._idle_event().clear()
-
         owner = threading.get_ident()
 
         def release_threadsafe(job: concurrent.futures.Future[Any]) -> None:
@@ -304,12 +311,16 @@ class ModelSlot:
             except RuntimeError:  # loop already closed during shutdown
                 pass
 
+        reserved = False
         try:
             # Serialize the handoff with close(). Never hold this lock while
             # awaiting a result, notifying observers or invoking model code.
             with self._admission:
                 self._require_open()
                 self._loop = loop
+                self._inflight += 1
+                reserved = True
+                self._idle_event().clear()
                 if self._executor is not None:
                     cf = self._lane.submit(self._executor.submit, call)
                 else:
@@ -319,7 +330,8 @@ class ModelSlot:
                     schedule = partial(loop.run_in_executor, None)
                     cf = self._lane.submit(schedule, partial(contextvars.copy_context().run, call))
         except BaseException:
-            self._release()
+            if reserved:
+                self._release()
             raise
         cf.add_done_callback(release_threadsafe)
         return _SlotFuture(cf)
@@ -403,11 +415,20 @@ class ModelSlot:
     def _transition(self, state: SlotState) -> None:
         with self._admission:
             self._require_open()
+            self._loop = asyncio.get_running_loop()
             self._state = state
+
+    def _load_model(self) -> None:
+        try:
+            self._swap()
+        except (asyncio.CancelledError, concurrent.futures.CancelledError) as exc:
+            # This cancellation came from the synchronous backend, never
+            # from the caller. Surface it as an unavailable model at the RPC.
+            raise SlotUnavailableError("native model swap cancelled") from exc
 
     async def _run_lifecycle(self, verb: str) -> None:
         try:
-            await self._dispatch(self._swap)
+            await self._dispatch(self._load_model)
         except (Exception, asyncio.CancelledError) as exc:
             # A cancelled loader must not strand a slot in a transient state.
             # A late native completion still owns its permit until release.
@@ -420,18 +441,30 @@ class ModelSlot:
             raise SlotUnavailableError(f"slot {self.slot_id} {verb} failed") from exc
         # close() can race a blocking load that has already started.
         self._transition(SlotState.READY)
+        self._require_open()
         self._failures = 0
         self._changed()
+        self._require_open()
         logger.info("Slot %s %s ok (%s on %s)", self.slot_id, verb, self.model_name, self.device)
 
     async def load(self) -> None:
         """Initial load. On failure the slot stays ``UNAVAILABLE`` (no retry).
 
         Raises:
-            SlotUnavailableError: The loader raised.
+            ResourceExhaustedError: The slot has outstanding native work.
+            SlotUnavailableError: The loader failed or the slot is closed.
         """
+        self._require_open()
+        # Reload has an explicit drain. Initial load must never jump the
+        # queue, even after the original waiter withdrew its request.
+        if self._loading or self._inflight or self._state is SlotState.RELOADING:
+            raise ResourceExhaustedError(f"slot {self.slot_id} is busy")
         self._transition(SlotState.LOADING)
-        await self._run_lifecycle("load")
+        self._loading = True
+        try:
+            await self._run_lifecycle("load")
+        finally:
+            self._loading = False
 
     async def reload(self) -> None:
         """Drain in-flight work, unload, ``del``+``gc`` and recreate on the slot lane.
@@ -449,7 +482,9 @@ class ModelSlot:
         if self._state in (SlotState.LOADING, SlotState.RELOADING):
             raise ResourceExhaustedError(f"slot {self.slot_id} is already {self._state.value}")
         self._transition(SlotState.RELOADING)
+        self._require_open()
         self._changed()
+        self._require_open()
         task = asyncio.ensure_future(self._drain_and_swap())
         self._lifecycle_task = task
         task.add_done_callback(_consume)
@@ -502,10 +537,7 @@ class ModelSlot:
         elif self._inflight or self._model is not None:
             # Join the same FIFO, never release a still-running job's model.
             self._lane.submit(self._schedule_close, self._drop)
-        try:
-            current = asyncio.get_running_loop()
-        except RuntimeError:
-            current = None
+        current = _running_loop()
         if current is not None and (owner is current or owner is None):
             self._notify_closed()
         elif owner is not None and owner.is_running():

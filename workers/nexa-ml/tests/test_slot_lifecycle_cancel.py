@@ -32,7 +32,7 @@ async def test_loader_cancellation_leaves_slot_available_for_recovery(kind, fail
         if fail_at == 2:
             await asyncio.wait_for(slot.load(), GATE_TIMEOUT_S)
         # The caller stays interested. Only the synchronous loader cancels.
-        with pytest.raises((asyncio.CancelledError, SlotUnavailableError)):
+        with pytest.raises(SlotUnavailableError):
             await asyncio.wait_for(slot.load() if fail_at == 1 else slot.reload(), GATE_TIMEOUT_S)
         assert (slot.state, slot.inflight) == (SlotState.UNAVAILABLE, 0)
         with pytest.raises(SlotUnavailableError):
