@@ -377,9 +377,8 @@ class TtsSlot:
         finally:
             if not finished:
                 stop.set()
-                future.add_done_callback(_consume)
-
-
-def _consume(future: asyncio.Future[Any]) -> None:
-    if not future.cancelled():
-        future.exception()
+                # A queued synthesis has no producer to observe stop. Withdraw
+                # it immediately. A running producer keeps its native permit
+                # until the slot lane returns, even after its waiter is gone.
+                if not future.cancel() and not future.cancelled():
+                    future.exception()  # already completed before cancellation
