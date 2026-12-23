@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from nexa_ml import runtime, slot, whisper_slot
@@ -47,6 +48,13 @@ def test_real_caller_cancel_and_pressure_census_on_selected_worker(capsys):
             held = row["held"]
             assert 0 <= held["n"] <= row["cancelled"]
             assert held["bytes"] == held["n"] * 65536
+            assert (
+                1
+                <= row["native_at_probe"]
+                <= row["native_at_schedule"]
+                <= row["native_peak"]
+                <= 8
+            )
             if shared:
                 assert row["command_before_ambient"] == 1
                 assert (
@@ -67,12 +75,80 @@ def test_real_caller_cancel_and_pressure_census_on_selected_worker(capsys):
                     assert row["immediate_admitted"] == 1
 
 
+def test_probe_sees_release_between_scheduling_and_entry():
+    async def run():
+        lane = SimpleNamespace(inflight=8)
+        release = asyncio.Event()
+
+        async def transcribe(audio, options):
+            assert lane.inflight == 7
+            lane.inflight += 1
+            await release.wait()
+            return SimpleNamespace(text=str(bench.IMMEDIATE))
+
+        target = SimpleNamespace(
+            slot=lane, options=lambda **kw: None, transcribe=transcribe
+        )
+
+        def send(token, entry):
+            assert token == bench.IMMEDIATE
+            asyncio.get_running_loop().call_soon(setattr, lane, "inflight", 7)
+            return asyncio.create_task(
+                bench._request(target, None, token, slot.ResourceExhaustedError, entry)
+            )
+
+        result = await bench._withdraw(send, "control", lane)
+        assert lane.inflight == 8
+        release.set()
+        assert await result[0]
+        assert result[-2:] == (8, 7)
+
+    asyncio.run(run())
+
+
+def test_stuck_close_has_a_separate_deadline_after_outer_expiry(monkeypatch):
+    reached = []
+
+    async def load():
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            reached.append("outer")
+            raise
+
+    async def wait():
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            reached.append("inner")
+            raise
+        pytest.fail("cleanup ran beyond its own deadline")
+
+    lane = SimpleNamespace(slot=SimpleNamespace(load=load))
+    worker = SimpleNamespace(
+        command=lane,
+        ambient=SimpleNamespace(template=lane),
+        close=lambda: reached.append("close"),
+    )
+    model = SimpleNamespace(closed=SimpleNamespace(wait=wait))
+    monkeypatch.setattr(bench, "_runtime", lambda *_: (worker, [model]))
+    monkeypatch.setattr(bench, "CLOSE_LIMIT", 0)
+
+    async def run():
+        async with asyncio.timeout(0):
+            await bench._case(runtime, slot, "shared_command", "control")
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(run())
+    assert reached == ["outer", "close", "inner"]
+
+
 def test_shielded_waiter_reaches_model_even_if_caller_cancelled(monkeypatch):
     original = bench._request
     orphan = []
 
-    async def shield_first(target, audio, token, exhausted):
-        call = original(target, audio, token, exhausted)
+    async def shield_first(target, audio, token, exhausted, entry=None):
+        call = original(target, audio, token, exhausted, entry)
         if token == bench.FIRST_WAITER:
             orphan.append(asyncio.create_task(call))
             return await asyncio.shield(orphan[0])

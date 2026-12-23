@@ -39,7 +39,9 @@ def test_complete_run_on_selected_worker(capsys):
                 assert row["next_ns"] is None
             assert 4 + row["next_admitted"] <= row["inflight_blocked"] <= 8
             assert row["fifo"] in (0, 1) and row["recovery_ns"] > 0
+        assert lane["control"]["inflight_at_probe"] == 4
         assert lane["control"]["next_admitted"] == 1
+        assert lane["control"]["inflight_blocked"] == 5
         for path in ("slot", "control"):
             timing = lane["idle_ns"][path]
             assert timing["n"] == 512
@@ -76,6 +78,26 @@ class _Delayed:
 
     async def run(self, fn):
         return fn(bench.MODEL)
+
+
+@pytest.mark.parametrize(
+    "before,after", [(3, 5), (5, 5), (8, 8), (4, 6), (4.0, 5), (4, 5.0)]
+)
+def test_control_rejects_wrong_capacity_even_if_a_reply_is_correct(before, after):
+    class Miscount(_Delayed):
+        def submit(self, fn):
+            if len(self.pending) == 3 and self.inflight < 8:
+                # Restore the count so the bad pre-probe reading is isolated.
+                self.inflight = 4
+            job = super().submit(fn)
+            if len(self.pending) == 3:
+                self.inflight = before
+            elif len(self.pending) == 4:
+                self.inflight = after
+            return job
+
+    with pytest.raises(ValueError, match="incomplete measurement"):
+        asyncio.run(bench._pressure(slot, Miscount(), "control"))
 
 
 def test_finished_cancelled_calls_and_lifo_are_measured_separately():

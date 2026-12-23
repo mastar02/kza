@@ -5,7 +5,9 @@ lane has an independent ambient pool. Block the first native call, register
 two ambient requests before two commands, then withdraw command waiters.
 'turn' acknowledges each cancellation before offering another request.
 'burst' registers them all first and schedules a fresh command in the same
-loop turn as cancellation, before awaiting acknowledgement. Timers only
+loop turn as cancellation, before awaiting acknowledgement. The reservations
+at scheduling (native_at_schedule) can change before the fresh COMMAND
+coroutine enters (native_at_probe). Timers only
 bound failures. 'native' denotes reservations on the COMMAND slot, not thread
 count. 'after_close' follows the models' close notifications, not a thread
 join. This measures neither ASR quality nor RPC latency.
@@ -24,6 +26,7 @@ import numpy as np
 
 from slot_churn import ATTEMPTS, CAPACITY, LIMIT, SIZE, _live, _require
 
+CLOSE_LIMIT = 1.0
 SEED = 788
 ACTIVE = 0
 AMBIENT = (1, 2)
@@ -89,7 +92,9 @@ def _runtime(api, route, release):
     return api.MlRuntime(cfg, loaders), models
 
 
-async def _request(target, audio, token, exhausted):
+async def _request(target, audio, token, exhausted, entry=None):
+    if entry is not None:
+        entry.append(target.slot.inflight)
     options = getattr(target, "template", target).options(
         language="es", beam_size=0, initial_prompt="", hotwords=""
     )
@@ -122,15 +127,18 @@ async def _withdraw(send, mode, slot):
         if mode == "turn":
             await asyncio.sleep(0)
             _require(task.cancelled() or i in rejected)
-    at_probe = slot.inflight
-    probe = send(IMMEDIATE)
+    entry = []
+    scheduled = slot.inflight
+    probe = send(IMMEDIATE, entry)
     await asyncio.sleep(0)
+    _require(len(entry) == 1 and type(entry[0]) is type(scheduled) is int)
+    _require(1 <= entry[0] <= scheduled <= CAPACITY)
     if mode == "burst":
         _require(all(tasks[i].cancelled() for i in cancelled))
     if probe.done():
         _require(probe.result() is False)
         probe = None
-    return probe, cancelled, rejected, peak, at_probe
+    return probe, cancelled, rejected, peak, scheduled, entry[0]
 
 
 def _order(calls, commands, cancelled, shared):
@@ -160,7 +168,7 @@ async def _case(api, slots, route, mode):
     other = ambient.template.slot
     refs = {}
 
-    def send(token):
+    def send(token, entry=None):
         target = (
             ambient
             if token in AMBIENT or (token == ACTIVE and route == "shared_ambient")
@@ -170,7 +178,7 @@ async def _case(api, slots, route, mode):
         audio.flags.writeable = False
         refs[token] = weakref.ref(audio)
         return group.create_task(
-            _request(target, audio, token, slots.ResourceExhaustedError)
+            _request(target, audio, token, slots.ResourceExhaustedError, entry)
         )
 
     try:
@@ -197,9 +205,12 @@ async def _case(api, slots, route, mode):
             commands = list(COMMANDS)
             pending = [send(i) for i in commands]
             await asyncio.sleep(0)
-            probe, cancelled, rejected, peak, at_probe = await _withdraw(
+            probe, cancelled, rejected, peak, scheduled, at_probe = await _withdraw(
                 send, mode, slot
             )
+            # Only the dedicated lane admits solely on native capacity.
+            if not shared:
+                _require((probe is not None) == (at_probe < CAPACITY))
             if probe is not None:
                 commands.append(IMMEDIATE)
                 pending.append(probe)
@@ -223,8 +234,10 @@ async def _case(api, slots, route, mode):
     finally:
         release.set()
         runtime.close()
-        for model in models:
-            await model.closed.wait()
+        # The outer deadline may already have fired while entering finally.
+        async with asyncio.timeout(CLOSE_LIMIT):
+            for model in models:
+                await model.closed.wait()
     _require(slot.state is other.state is slots.SlotState.UNAVAILABLE)
     _require(all(m.closes == 1 and not m.expired and not m.invalid for m in models))
     if not shared:
@@ -237,7 +250,8 @@ async def _case(api, slots, route, mode):
         "held": held,
         "after_close": _live(waiting),
         "active_after_close": int(refs[ACTIVE]() is not None),
-        "native_peak": max(peak, at_probe, blocked),
+        "native_peak": max(peak, scheduled, blocked),
+        "native_at_schedule": scheduled,
         "native_at_probe": at_probe,
         "native_blocked": blocked,
         "immediate_admitted": int(probe is not None),

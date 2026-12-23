@@ -132,7 +132,10 @@ async def _pressure(api, slot, mode, *, refs=None):
         held = _live(refs)
         _require(not executed and not order)
         blocked = slot.inflight
+        _require(type(at_probe) is type(blocked) is int)
         _require(4 + int(probe is not None) <= blocked <= CAPACITY)
+        if mode == "control":
+            _require(at_probe == 4 and probe is not None and blocked == 5)
         start = perf_counter_ns()
     finally:
         release.set()
