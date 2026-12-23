@@ -81,16 +81,22 @@ def _bind(path):
     return _stamp(path.lstat())
 
 
-def _wave(path, pin, n):
-    before = _bind(path)
-    size = 44 + 2 * n
-    require(before[2] == size, "hx926_size")
+def _verified_bytes(path, before, pin, error):
+    size = before[2]
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(path, flags), "rb") as f:
         require(_stamp(os.fstat(f.fileno())) == before, "hx926_changed")
         raw = f.read(size + 1)
         require(_stamp(os.fstat(f.fileno())) == before, "hx926_changed")
-    require(len(raw) == size and sha256(raw).hexdigest() == pin, "hx926_wav")
+    require(len(raw) == size and sha256(raw).hexdigest() == pin, error)
+    return raw
+
+
+def _wave(path, pin, n):
+    before = _bind(path)
+    size = 44 + 2 * n
+    require(before[2] == size, "hx926_size")
+    raw = _verified_bytes(path, before, pin, "hx926_wav")
     header = struct.pack(
         "<4sI8sIHHIIHH4sI",
         b"RIFF",
@@ -133,10 +139,16 @@ def load(root: Path, rows: list, pin: str) -> dict:
     try:
         for (split, wave), (wav, n, cuts) in plan.items():
             path = root / split / f"{wave}.wav"
-            stamps[path], pcm = _wave(path, wav, n)
+            before, pcm = _wave(path, wav, n)
+            stamps[path] = before, wav
             for key, start, end in cuts:
                 result[key] = _cut(pcm, key, start, end)
-        require(all(_bind(p) == s for p, s in stamps.items()), "hx926_changed")
+        # On some filesystems two writes can share a timestamp. A matching
+        # stat alone cannot prove that earlier waves still have the pinned bytes.
+        for path, (before, wav) in stamps.items():
+            require(_bind(path) == before, "hx926_changed")
+            _verified_bytes(path, before, wav, "hx926_changed")
+        require(all(_bind(p) == s for p, (s, _) in stamps.items()), "hx926_changed")
     except OSError:
         raise Invalid("hx926_source") from None
     require(_plan(rows, pin) == plan, "hx926_changed")

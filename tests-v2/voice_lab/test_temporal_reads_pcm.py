@@ -297,3 +297,29 @@ def test_schedule_pin_is_rechecked_after_reads(small, monkeypatch):
     monkeypatch.setattr(lab, "_wave", reorder)
     with pytest.raises(Invalid, match="^hx926_pin$"):
         lab.load(root, rows, _pin(rows))
+
+
+def test_same_inode_size_and_timestamp_still_requires_final_content_check(
+    small, monkeypatch
+):
+    root, rows = small
+    read = lab._wave
+    original_stamp = lab._stamp
+
+    def coarse_stamp(info):
+        return (*original_stamp(info)[:3], 0, 0)
+
+    def rewrite(path, *args):
+        if path.stem == GUARD:
+            target = _path(root, TUNE)
+            with target.open("r+b") as f:
+                f.seek(-1, 2)
+                old = f.read(1)[0]
+                f.seek(-1, 2)
+                f.write(bytes([old ^ 1]))
+        return read(path, *args)
+
+    monkeypatch.setattr(lab, "_stamp", coarse_stamp)
+    monkeypatch.setattr(lab, "_wave", rewrite)
+    with pytest.raises(Invalid, match="^hx926_changed$"):
+        lab.load(root, rows, _pin(rows))
