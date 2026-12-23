@@ -72,8 +72,11 @@ def _source():
         require(plan == plan.resolve() and exp.digest(plan) == PLAN, "hx906_plan")
         for name in modules:
             p = exp.LAB / f"{name}.py"
+            location = getattr(import_module(name), "__file__", None)
             require(
-                Path(import_module(name).__file__) == p == p.resolve(), "hx906_source"
+                isinstance(location, (str, Path))
+                and Path(location) == p == p.resolve(),
+                "hx906_source",
             )
             files[p.name] = exp.digest(p)
     except (OSError, ImportError):
@@ -124,14 +127,27 @@ def acquire(root: Path, pcm, binding: str, index: int) -> dict:
         return _document(header, vp.acquire(root, "nano", part))
 
 
+def _canonical(receipt):
+    """Reject cycles and values outside the JSON encoder's range at the boundary."""
+    try:
+        if (
+            type(receipt) is dict
+            and vp._native(receipt)
+            and type(receipt.get("payload")) is dict
+        ):
+            return encode(receipt)
+    except (RecursionError, ValueError):
+        pass
+    raise Invalid("hx906_receipt")
+
+
 def verify(root: Path, pcm, binding: str, index: int, receipt) -> tuple[dict, dict]:
     """Rebuild both orders and their metrics without opening a recognizer."""
     with _bound(pcm, binding, index) as (part, header):
+        before = _canonical(receipt)
         require(
-            type(receipt) is dict
-            and type(receipt.get("payload")) is dict
-            and vp._native(receipt)
-            and encode(receipt) == encode(_document(header, receipt["payload"])),
-            "hx906_receipt",
+            before == encode(_document(header, receipt["payload"])), "hx906_receipt"
         )
-        return vp.verify(root, "nano", part, receipt["payload"])
+        result = vp.verify(root, "nano", part, receipt["payload"])
+        require(_canonical(receipt) == before, "hx906_changed")
+        return result

@@ -90,7 +90,13 @@ def test_even_a_skipped_last_cut_is_authenticated_before_the_first_batch(
     x.flags.writeable = bad == "mutable"
     pcm["0" * 64 if bad == "digest" else sha(x.tobytes())] = x
     monkeypatch.setattr(nano.vp, "acquire", doubles._forbidden)
-    with pytest.raises(Invalid):
+    if bad in ("fraction", "negative_zero"):
+        reason = "hx906_s16"
+    elif bad in ("empty", "long", "digest", "metadata", "high"):
+        reason = "hx906_pcm"
+    else:
+        reason = "vd54h_pcm"
+    with pytest.raises(Invalid, match=f"^{reason}$"):
         nano.acquire(tmp_path, pcm, BINDING, 0)
 
 
@@ -256,3 +262,94 @@ def test_plan_and_wt453_must_match_before_loading(tmp_path, monkeypatch, name, r
     monkeypatch.setattr(nano.vp, "acquire", doubles._forbidden)
     with pytest.raises(Invalid, match=f"^{reason}$"):
         nano.acquire(tmp_path, _frames(1), BINDING, 0)
+
+
+@pytest.mark.parametrize("missing", ["module", "plan"])
+def test_missing_source_stops_before_the_reader(tmp_path, monkeypatch, missing):
+    if missing == "module":
+        monkeypatch.setattr(nano.vp, "__file__", None)
+    else:
+        monkeypatch.setattr(nano.exp, "LAB", tmp_path)
+    monkeypatch.setattr(nano.vp, "acquire", doubles._forbidden)
+    with pytest.raises(Invalid, match="^hx906_source$"):
+        nano.acquire(tmp_path, _frames(1), BINDING, 0)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "none",
+        "list",
+        "missing",
+        "payload",
+        "key",
+        "tuple",
+        "bytes",
+        "nan",
+        "cycle",
+        "integer",
+    ],
+)
+def test_bad_envelope_rejected_before_wt453(stored, monkeypatch, bad):
+    path, pcm, receipt = stored
+    if bad == "none":
+        receipt = None
+    elif bad == "list":
+        receipt = [receipt]
+    elif bad == "missing":
+        del receipt["payload"]
+    elif bad == "payload":
+        receipt["payload"] = []
+    elif bad == "key":
+        receipt["payload"][1] = "bad"
+    elif bad == "tuple":
+        # JSON encodes this as the original array, even with the original seal.
+        run = receipt["payload"]["run"]
+        run["passes"] = tuple(run["passes"])
+    elif bad == "cycle":
+        receipt["payload"]["self"] = receipt
+    else:
+        receipt["payload"]["bad"] = {
+            "bytes": b"x",
+            "nan": float("nan"),
+            "integer": 10**5000,
+        }[bad]
+    monkeypatch.setattr(nano.vp, "verify", doubles._forbidden)
+    with pytest.raises(Invalid, match="^hx906_receipt$"):
+        nano.verify(path, pcm, BINDING, 1, receipt)
+
+
+@pytest.mark.parametrize("change", ["inventory", "receipt", "source"])
+def test_verify_rechecks_after_wt453(stored, monkeypatch, change):
+    path, pcm, receipt = stored
+    verify = nano.vp.verify
+    digest = nano.exp.digest
+
+    def drift(*args):
+        result = verify(*args)
+        if change == "inventory":
+            pcm.popitem()  # Only the last, incompatible cut.
+        elif change == "receipt":
+            receipt["payload"]["run"]["passes"][0][0]["wall_ns"] += 1
+        else:
+            monkeypatch.setattr(
+                nano.exp,
+                "digest",
+                lambda p: "a" * 64 if p.name == "temporal_reads_nano.py" else digest(p),
+            )
+        return result
+
+    monkeypatch.setattr(nano.vp, "verify", drift)
+    with pytest.raises(Invalid, match="^hx906_changed$"):
+        nano.verify(path, pcm, BINDING, 1, receipt)
+
+
+def test_reader_failure_is_not_an_envelope_error(stored, monkeypatch):
+    path, pcm, receipt = stored
+
+    def fail(*args):
+        raise ValueError("synthetic reader failure")
+
+    monkeypatch.setattr(nano.vp, "verify", fail)
+    with pytest.raises(ValueError, match="^synthetic reader failure$"):
+        nano.verify(path, pcm, BINDING, 1, receipt)
