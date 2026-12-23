@@ -233,63 +233,79 @@ async fn capture(
     end
 }
 
+// A future change to echo handling should revisit these observations.
+// The first scene runs even when the full lab matrix is excluded.
+#[tokio::test]
+async fn the_third_mask_has_the_effect_of_an_input_zero() {
+    three_masks().await;
+}
+
+async fn three_masks() {
+    check_floor(true, 0.01, 3, ("IncompleteAtMax", 5000, 4760)).await;
+}
+
 #[tokio::test]
 #[ignore = "EC916 synthetic characterization of masked levels, not a desired endpoint policy"]
 async fn three_echoes_and_the_post_wake_floor() {
-    for (preroll, peak, longest) in [
-        (true, 0.01, 3),
-        (false, 0.21, 10),
-        (false, 0.19, 10),
-        (false, 0.19, 29),
+    three_masks().await;
+    check_floor(false, 0.21, 10, ("Complete", 1040, 240)).await;
+    check_floor(false, 0.19, 10, ("NoSpeech", 2560, 1760)).await;
+    check_floor(false, 0.19, 29, ("NoSpeech", 2560, 240)).await;
+}
+
+async fn check_floor(preroll: bool, peak: f32, longest: usize, expected: (&str, u64, u64)) {
+    let mut wave = waveform(preroll, longest);
+    for (speaker, masks) in [
+        (None, 0),
+        (Some(OTHER), 0),
+        (Some(TWO), 2),
+        (Some(LONG), longest),
     ] {
-        let mut wave = waveform(preroll, longest);
-        for (speaker, masks) in [
-            (None, 0),
-            (Some(OTHER), 0),
-            (Some(TWO), 2),
-            (Some(LONG), longest),
-        ] {
-            let end = tokio::time::timeout(
+        let end = tokio::time::timeout(
+            Duration::from_secs(5),
+            capture(&wave, preroll, peak, speaker, masks),
+        )
+        .await
+        .unwrap();
+        let post_ms = end.duration_ms.unwrap() - (W as u64 + 1) * 80;
+        let decision = end.decision.as_deref().unwrap();
+        let threshold = end.level.unwrap();
+        let voice = end.voice_ms.unwrap();
+        assert!(threshold.is_finite() && threshold > 0.0);
+        println!(
+            "pre={preroll} peak={peak} span={longest} playback={} masks={masks} threshold={threshold:.6} post_ms={post_ms} voice_ms={voice} decision={decision}",
+            speaker.is_some()
+        );
+        if masks < 3 {
+            assert_eq!(threshold, NOISE_FLOOR_DEFAULT * 1.8);
+            assert_eq!(voice, 0);
+            assert_eq!(
+                (decision, post_ms),
+                if preroll {
+                    ("Complete", 1200)
+                } else {
+                    ("NoSpeech", 2560)
+                }
+            );
+        } else {
+            // A masked frame is currently indistinguishable from a
+            // physical zero here. Record the cost of that assumption.
+            assert_eq!(threshold, nexa_audiod::dsp::NOISE_FLOOR_MIN * 1.8);
+            assert_eq!((decision, post_ms, voice), expected);
+            // Final arm only. Feed the same zeros directly with no speaker,
+            // as a counterfactual to a change from playback state alone.
+            // A later policy may deliberately distinguish the two cases.
+            for frame in &mut wave[W + 4..W + 4 + longest] {
+                frame.fill(0.0);
+            }
+            let quiet = tokio::time::timeout(
                 Duration::from_secs(5),
-                capture(&wave, preroll, peak, speaker, masks),
+                capture(&wave, preroll, peak, None, 0),
             )
             .await
             .unwrap();
-            let post_ms = end.duration_ms.unwrap() - (W as u64 + 1) * 80;
-            let decision = end.decision.as_deref().unwrap();
-            let threshold = end.level.unwrap();
-            let voice = end.voice_ms.unwrap();
-            assert!(threshold.is_finite() && threshold > 0.0);
-            println!(
-                "pre={preroll} peak={peak} span={longest} playback={} masks={masks} threshold={threshold:.6} post_ms={post_ms} voice_ms={voice} decision={decision}",
-                speaker.is_some()
-            );
-            if masks < 3 {
-                assert_eq!(threshold, NOISE_FLOOR_DEFAULT * 1.8);
-                assert_eq!(voice, 0);
-                assert_eq!(
-                    (decision, post_ms),
-                    if preroll {
-                        ("Complete", 1200)
-                    } else {
-                        ("NoSpeech", 2560)
-                    }
-                );
-            } else {
-                // Final arm only. Feed the same zeros directly with no speaker,
-                // as a counterfactual to a change from playback state alone.
-                // A later policy may deliberately distinguish the two cases.
-                for frame in &mut wave[W + 4..W + 4 + longest] {
-                    frame.fill(0.0);
-                }
-                let quiet = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    capture(&wave, preroll, peak, None, 0),
-                )
-                .await
-                .unwrap();
-                println!("zero_control_matches={}", quiet == end);
-            }
+            println!("zero_control_matches={}", quiet == end);
+            assert!(quiet == end, "pre={preroll} peak={peak} masks={masks}");
         }
     }
 }
