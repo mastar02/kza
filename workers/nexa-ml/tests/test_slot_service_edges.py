@@ -74,42 +74,63 @@ async def test_closed_stream_observes_a_finished_producer_exception(harness, mon
     tts = harness.runtime.tts
     opts = tts.options(text="Prueba sintética.", voice="ef_dora", lang_code="", speed=1)
     engine = harness.fakes.tts_engines[0]
-    engine.close_raises = True
+    previous_close_raises = engine.close_raises
     loop = asyncio.get_running_loop()
     previous = loop.get_exception_handler()
-    errors, failed, refs = [], [], []
+    errors, failed, consumed = [], [], []
+    producer = None
+    delivered = asyncio.Event()
     original_close = _ExplodingCloseIterator.close
     original_submit = tts.slot.submit
 
     def watch_close(source):
         try:
             return original_close(source)
-        except RuntimeError:
-            failed.append(True)
+        except RuntimeError as exc:
+            failed.append(exc)
             raise
 
     def watch_submit(call):
+        nonlocal producer
+        assert producer is None
         pending = original_submit(call)
-        refs.append(weakref.ref(pending))
+        producer = weakref.ref(pending)
+        pending.add_done_callback(lambda _: delivered.set())
+        # Observe only the stream's own call to the public Future API. Saving
+        # a bound method here would keep the producer alive across collection.
+        original_exception = type(pending).exception
+
+        def observe_exception():
+            exc = original_exception(producer())
+            consumed.append(len(failed) == 1 and exc is failed[0])
+            return exc
+
+        pending.exception = observe_exception
         return pending
 
     monkeypatch.setattr(_ExplodingCloseIterator, "close", watch_close)
-    monkeypatch.setattr(tts.slot, "submit", watch_submit)
-    loop.set_exception_handler(lambda _loop, info: errors.append(info))
     try:
+        engine.close_raises = True
+        loop.set_exception_handler(lambda _loop, info: errors.append(info))
         async with asyncio.timeout(GATE_TIMEOUT_S):
             async with aclosing(tts.stream(opts)) as stream:
-                assert (await anext(stream)).size
-                while tts.slot.inflight:
-                    await asyncio.sleep(0)
-                # Fence the completed call and its delivery to the asyncio future.
+                with monkeypatch.context() as patch:
+                    patch.setattr(tts.slot, "submit", watch_submit)
+                    assert (await anext(stream)).size
+                await delivered.wait()
+                # The lane barrier uses the original submit, never the spy.
                 await tts.slot.run(lambda _: None)
-                assert failed == [True] and refs[0]().done() and not refs[0]().cancelled()
+                assert len(failed) == 1 and producer().done() and not producer().cancelled()
+                assert not consumed
+            failed.clear()  # Drop the traceback before checking for retained futures.
             del stream
             await asyncio.sleep(0)
             gc.collect()
             await asyncio.sleep(0)
-        assert not errors and refs[0]() is None
+        assert not errors and producer() is None
+        # A failed cancel() on a completed future can silence the loop's
+        # diagnostic even when the stream never retrieved the exception.
+        assert consumed == [True]
     finally:
-        engine.close_raises = False
+        engine.close_raises = previous_close_raises
         loop.set_exception_handler(previous)
