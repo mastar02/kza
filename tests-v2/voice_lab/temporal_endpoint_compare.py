@@ -258,8 +258,11 @@ def _sensitivity(cases, stable, ticks):
             and t is None
             and bool(stable["geometry"][k]["geometry"]),
         )
+        # An empty Counter copies mapping values verbatim, even for a
+        # singleton group whose flags must serialize as integer counts.
+        counts = {key: int(value) for key, value in values.items()}
         for name in scoring._groups(k, case):
-            result.setdefault(name, Counter()).update(values)
+            result.setdefault(name, Counter()).update(counts)
     fields = dict.fromkeys(values, 0)
     return {name: fields | dict(result.get(name, {})) for name in scoring._GROUPS}
 
