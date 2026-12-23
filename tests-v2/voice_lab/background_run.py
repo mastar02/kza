@@ -1,4 +1,4 @@
-"""AC991. Audit synthetic published intervals without changing any decisions."""
+"""AC997. Audit AC991 on the sealed synthetic BA1 inventory read by AC993."""
 
 from pathlib import Path
 
@@ -28,10 +28,11 @@ def _pass(bank, reverse):
         for key in _order(bank.cases, reverse):
             clips = events[key]["clips"]
             for i in _order(range(len(clips)), reverse):
+                pin = sha(encode(clips[i]))
                 observation = frames.measure(
                     bank.waves[key], bank.frames[key], clips[i]
                 )
-                bound[key, i] = (sha(encode(clips[i])), observation)
+                bound[key, i] = (pin, observation)
 
         # Only this reader creates the panel input. Bind by source identity
         # and ordinal, not length, score, equality of outcomes or finish order.
@@ -47,7 +48,10 @@ def _pass(bank, reverse):
             observations[key] = tuple(row[1] for row in rows)
             sealed.append((key, rows))
         require(not bound, "ac997_unbound")
+        receipt = sha(encode([arm, sealed]))
+        before = sha(encode(list(observations.items())))
         report = panel.report(bank.cases, events, observations)
+        require(before == sha(encode(list(observations.items()))), "ac997_observations")
         total = report["total"]
         require(
             {k: t["n"] for k, t in total.items()} == _CENSUS
@@ -55,9 +59,7 @@ def _pass(bank, reverse):
             == sum(map(len, observations.values())),
             "ac997_totals",
         )
-        reports[arm] = dict(
-            report=report, observations_sha256=sha(encode([arm, sealed]))
-        )
+        reports[arm] = dict(report=report, observations_sha256=receipt)
     return {a: reports[a] for a in _ARMS}
 
 
@@ -88,8 +90,10 @@ def evaluate(root: Path) -> dict:
     seal, reports = _read(root, False)
     _, repeated = _read(root, True, seal)
     require(encode(reports) == encode(repeated), "ac997_direction")
+    final = inputs.prepare(root)
     require(
-        inputs.prepare(root).binding() == seal
+        type(final) is inputs.Bank
+        and final.binding() == seal
         and sha(protocol.read_bytes()) == _PROTOCOL,
         "ac997_final",
     )

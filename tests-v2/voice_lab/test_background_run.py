@@ -176,3 +176,73 @@ def test_untrusted_pass_fails_closed(bank, change, monkeypatch, tmp_path):
         monkeypatch.setattr(run.frames, "measure", corrupt)
     with pytest.raises(Invalid, match="ac997_" + reason):
         run.evaluate(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "change", ["observation", "replacement", "clock", "type", "clip_self"]
+)
+def test_caller_never_seals_changed_observations(bank, monkeypatch, tmp_path, change):
+    reason = "observations"
+    if change == "type":
+        reads = 0
+
+        class Other:
+            def binding(self):
+                return bank.binding()
+
+        def fake(root):
+            nonlocal reads
+            reads += 1
+            return Other() if reads == 3 else bank
+
+        monkeypatch.setattr(run.inputs, "prepare", fake)
+        reason = "final"
+    elif change == "clip_self":
+        old = run.frames.measure
+
+        def measure(raw, frames, clip):
+            clip["shadow_ms"] += 1
+            return old(raw, frames, clip)
+
+        monkeypatch.setattr(run.frames, "measure", measure)
+        reason = "clip"
+    else:
+        old = run.panel.report
+
+        def report(cases, events, observations):
+            d = old(cases, events, observations)
+            if observations[gp.ID]:
+                if change == "observation":
+                    observations[gp.ID][0]["silent"] = True
+                elif change == "clock":
+                    events[gp.ID]["trace"][0][2] += 1
+                else:
+                    observations[gp.ID] = observations[gp.ID][::-1]
+            return d
+
+        monkeypatch.setattr(run.panel, "report", report)
+        if change == "clock":
+            reason = "changed"
+    with pytest.raises(Invalid, match="ac997_" + reason):
+        run.evaluate(tmp_path)
+
+
+def test_equal_totals_bind_different_arm_to_its_clip_only(bank, tmp_path):
+    a = run.evaluate(tmp_path)
+    bank.events["original"][gp.ID]["clips"][1]["shadow_ms"] += 1
+    b = run.evaluate(tmp_path)
+    assert a["bank_sha256"] != b["bank_sha256"]
+    for arm, x in a["arms"].items():
+        y = b["arms"][arm]
+        assert x["report"] == y["report"]
+        assert (x["observations_sha256"] != y["observations_sha256"]) == (
+            arm == "original"
+        )
+    assert all(
+        token not in encode(b)
+        for token in (
+            str(tmp_path).encode(),
+            *(k.encode() for k in bank.cases),
+            *bank.waves.values(),
+        )
+    )
