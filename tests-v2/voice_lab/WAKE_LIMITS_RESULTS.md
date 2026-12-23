@@ -1,7 +1,8 @@
 # HC1093 · Hasta dónde se puede mejorar con los puntajes actuales
 
 El 23 de diciembre de 2026 se aplicó el [protocolo de límites](WAKE_LIMITS.md)
-al banco sintético BA1, ya conocido. **Con dos umbrales independientes sólo se
+al banco sintético BA1, ya conocido. La cota retrospectiva usa etiquetas de las
+tres particiones. **Con dos umbrales independientes sólo se
 podrían distinguir hasta 5 de los 84 pedidos sin cruce** si deben seguir fuera
 los 565 controles sin invocación que tampoco cruzaron. Incluir el puntaje de
 P12 eleva esa cota a 53. La regla maximal que da ese resultado también admite
@@ -63,10 +64,11 @@ del detector P12.
 | Todos | frame3 | 15 | 4 | 0 | 64 | 4 | 13 |
 
 Al proteger los 231, `either3` alcanza 58 pedidos y admite 3 controles sin
-invocación en `guard`. Al proteger los 234, `frame3` alcanza 19 pedidos
-y admite 68 controles, incluidos 13 sin invocación. Cada coincidencia
-nueva dentro del grupo protegido en la reserva invalida la protección de
-esa regla. Esa conclusión no se extiende a reglas más conservadoras.
+invocación en `guard` y ninguno en `holdout`. Al proteger los 234, `frame3`
+alcanza 19 pedidos y admite 68 controles, incluidos 13 sin invocación. Cada
+coincidencia nueva dentro del grupo protegido en la reserva invalida la
+protección de esa regla. Esa conclusión no se extiende a reglas más
+conservadoras.
 
 ## Cota retrospectiva con las tres particiones
 
