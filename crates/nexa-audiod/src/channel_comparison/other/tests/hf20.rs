@@ -101,7 +101,7 @@ fn wrong_size_lease_or_incomplete_span_cannot_start_a_seal() {
 fn payload_tag_nonce_and_issuance_are_authenticated() {
     let (ring, mut tx, mut rx) = setup();
     let t = interval(&mut tx, &mut rx);
-    let corrupt: [fn(&mut SealedLive); 6] = [
+    let corrupt: [fn(&mut SealedLive); 8] = [
         |s| s.bytes[LENGTH - 1] ^= 1,
         |s| s.bytes.truncate(LENGTH - 2),
         |s| s.counter -= 1,
@@ -112,6 +112,11 @@ fn payload_tag_nonce_and_issuance_are_authenticated() {
             s.tag = Tag::from(tag);
         },
         |s| s.issued.monotonic += Duration::from_nanos(1),
+        |s| s.issued.started -= Duration::from_nanos(1),
+        |s| {
+            s.issued.started -= Duration::from_nanos(1);
+            s.issued.before -= Duration::from_nanos(1);
+        },
         |s| s.issued.wall += Duration::from_micros(1),
     ];
     for change in corrupt {
@@ -203,7 +208,7 @@ fn invalidation_revoke_and_paused_permission_fail_closed() {
     {
         let mut state = ring.0.state.lock().unwrap();
         let (_, refreshed) = state.window.as_mut().unwrap();
-        refreshed.monotonic -= TTL;
+        refreshed.age_monotonic(TTL);
         refreshed.wall -= TTL;
         state.publish(&ring.0.live);
     }
@@ -213,7 +218,7 @@ fn invalidation_revoke_and_paused_permission_fail_closed() {
 
 #[test]
 fn neither_a_refresh_nor_a_clock_discrepancy_buys_more_time() {
-    let issued = Clock::now();
+    let issued = ClockSample::now().unwrap().clock();
     let deadline = Duration::from_millis(500);
     let later = |elapsed, wall| Clock {
         monotonic: issued.monotonic + elapsed,
@@ -235,8 +240,8 @@ fn neither_a_refresh_nor_a_clock_discrepancy_buys_more_time() {
         state.window.as_mut().unwrap().0 -= deadline;
         state.publish(&ring.0.live);
         let access = ring.access(LEASE).unwrap();
-        let mut issued = Clock::now();
-        issued.monotonic -= deadline;
+        let mut issued = ClockSample::now().unwrap();
+        issued.age_monotonic(deadline);
         issued.wall -= deadline;
         let counter = access.key.reserve().unwrap();
         let mut bytes = active();
@@ -320,7 +325,7 @@ fn producer_expiry_without_rekey_retires_all_reset_access() {
     {
         let mut state = ring.0.state.lock().unwrap();
         let refresh = &mut state.window.as_mut().unwrap().1;
-        refresh.monotonic -= TTL;
+        refresh.age_monotonic(TTL);
         refresh.wall -= TTL;
     }
     assert!(ring.snapshot(0).is_none());
