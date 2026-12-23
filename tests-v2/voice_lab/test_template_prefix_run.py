@@ -47,6 +47,8 @@ def _stubs(monkeypatch):
     monkeypatch.setattr(run, "_SIZES", {"hf2": 3})
     monkeypatch.setattr(run, "_learn", lambda _: ([], set()))
     monkeypatch.setattr(run.dt.front, "engine", lambda _: None)
+    # Independent VAD oracle for the three invented S16 waves.
+    monkeypatch.setattr(run.dt.front, "_first", lambda _, x: None if x[0] == 257 else 1)
     monkeypatch.setattr(
         run.dt,
         "fit",
@@ -110,7 +112,7 @@ def test_count_abstention_and_do_not_erase_control(monkeypatch, tmp_path):
     direct, inverse = _make(), _make(True)
     assert direct["schedules"] != inverse["schedules"]
     verdict = run.compare(tmp_path.resolve(), direct, inverse)
-    assert verdict["prefixes"] == 24 + 2 * (1 + 13)
+    assert verdict["prefixes"] == 3 * 24
     assert (
         verdict["blockers"] == ["control"]
         and not verdict["production_authorized_by_report"]
@@ -250,17 +252,172 @@ def test_pair_requires_external_root(monkeypatch):
             run.compare(path, _make(), _make(True))
 
 
-def test_prefix_replay_rejects_one_lookahead(monkeypatch, tmp_path):
+@pytest.mark.parametrize("frames", [5, 15, 23])
+def test_prefix_replay_rejects_one_lookahead(monkeypatch, tmp_path, frames):
     _stubs(monkeypatch)
     direct, inverse = _make(), _make(True)
     original = Fake.score
 
     def dishonest(self, b, vad):
         f, curve = original(self, b, vad)
-        if len(b) == 5 * 2560 and b[0] == 2:
+        if len(b) == frames * 2560 and b[0] == 2:
             curve[4] = 0.0
         return f, curve
 
     monkeypatch.setattr(Fake, "score", dishonest)
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match="^dt751_prefix$"):
         run.compare(tmp_path.resolve(), direct, inverse)
+
+
+@pytest.mark.parametrize(
+    "frames, error, kind",
+    [
+        (24, "curve", "shape"),
+        (24, "curve", "short"),
+        (24, "curve", "high"),
+        (24, "curve", "low"),
+        (24, "curve", "nonfinite"),
+        (24, "curve", "list"),
+        (15, "prefix", "short"),
+        (5, "prefix", "bits"),
+        (5, "prefix", "bool"),
+        (24, "tail", "after"),
+        (24, "tail", "before"),
+        (24, "tail", "absent"),
+    ],
+)
+def test_malformed_or_outside_horizon(monkeypatch, tmp_path, frames, error, kind):
+    _stubs(monkeypatch)
+    original = Fake.score
+
+    def broken(self, raw, vad):
+        f, x = original(self, raw, vad)
+        if raw[0] != (1 if kind == "absent" else 2):
+            return f, x
+        if kind in ("before", "absent"):
+            x[0] = 0.2  # Consistent on every prefix, no crossing, but not the floor.
+            return f, x
+        if len(x) != frames:
+            return f, x
+        if kind == "shape":
+            return f, x[:, None]
+        if kind == "short":
+            return f, x[:-1]
+        if kind == "list":
+            return f, x.tolist()
+        if kind == "bits":
+            return f, x.view(np.uint64)  # identical bytes, invalid margins
+        if kind == "bool":
+            return True, x
+        if kind == "after":
+            x[14] = 0.4
+        else:
+            x[4] = {"high": 0.51, "low": -1.01, "nonfinite": np.nan}[kind]
+        return f, x
+
+    shared = kind in ("before", "absent")
+    if shared:
+        monkeypatch.setattr(Fake, "score", broken)
+    direct, inverse = _make(), _make(True)
+    if not shared:
+        monkeypatch.setattr(Fake, "score", broken)
+    with pytest.raises(Invalid, match=f"^dt751_{error}$"):
+        run.compare(tmp_path.resolve(), direct, inverse)
+
+
+def test_shared_onset_error_disagrees_with_vad(monkeypatch, tmp_path):
+    _stubs(monkeypatch)
+    original = Fake.score
+
+    def shifted(self, raw, vad):
+        f, x = original(self, raw, vad)
+        return (0 if raw[0] == 2 else f), x
+
+    monkeypatch.setattr(Fake, "score", shifted)
+    with pytest.raises(Invalid, match="^dt751_vad$"):
+        run.compare(tmp_path.resolve(), _make(), _make(True))
+
+
+@pytest.mark.parametrize("field", ["pcm", "vad", "curve", "p12", "segmental", "union"])
+def test_common_scoring_defect_cannot_certify_its_own_trace(
+    monkeypatch, tmp_path, field
+):
+    _stubs(monkeypatch)
+    original = run._score
+
+    def damaged(*args):
+        report, panels, rows, timing = original(*args)
+        row = rows["2"]
+        if field in ("pcm", "curve"):
+            row[field] = "f" * 64
+        elif field == "vad":
+            row[field] = True  # equal to 1 with a loose comparison
+        else:
+            row["first"][field] = 12
+        return report, panels, rows, timing
+
+    # Both traversals, both schedule digests and replay share the same defect.
+    monkeypatch.setattr(run, "_score", damaged)
+    with pytest.raises(Invalid, match="^dt751_row$"):
+        run.compare(tmp_path.resolve(), _make(), _make(True))
+
+
+@pytest.mark.parametrize("defect", [None, "inclusive", "ignore_p12"])
+def test_strict_first_tick_and_union_at_the_last_valid_frame(
+    monkeypatch, tmp_path, defect
+):
+    _stubs(monkeypatch)
+    cases, waves, refs = _inputs()
+    refs = {k: (pin, 12) for k, (pin, _) in refs.items()}
+    monkeypatch.setattr(run, "_sealed", lambda _: {"hf2": refs})
+    monkeypatch.setattr(
+        run,
+        "_waves",
+        lambda _, name, rev: (cases, {k: waves[k] for k in run._order(cases, rev)}),
+    )
+    original = Fake.score
+
+    def scoring(self, raw, vad):
+        f, x = original(self, raw, vad)
+        if raw[0] == 2 and len(x) >= 5:
+            x[4] = 0.2  # Exactly the cut. First strict alert is f + 12, tick 14.
+            if len(x) >= 14:
+                x[13] = 0.3
+        return f, x
+
+    monkeypatch.setattr(Fake, "score", scoring)
+    if defect == "inclusive":
+        cross = run.dt.crossing
+        monkeypatch.setattr(
+            run.dt, "crossing", lambda x, cut: cross(x, float(np.nextafter(cut, 0)))
+        )
+    if defect == "ignore_p12":
+        monkeypatch.setattr(
+            run.grid, "_first", lambda p, t: dict(p12=p, segmental=t, union=t or p)
+        )
+    root = tmp_path.resolve()
+    direct, inverse = run.evaluate(root, False), run.evaluate(root, True)
+    if defect:
+        with pytest.raises(Invalid, match="^dt751_row$"):
+            run.compare(root, direct, inverse)
+    else:
+        rows = direct["trace"]["hf2"]
+        assert rows["2"]["first"] == dict(p12=12, segmental=14, union=12)
+        assert rows["3"]["first"] == dict(p12=12, segmental=5, union=5)
+        assert run.compare(root, direct, inverse)["prefixes"] == 72
+
+
+@pytest.mark.parametrize("field", ["pin", "clock"])
+def test_reconstruction_must_match_the_actual_targets(monkeypatch, tmp_path, field):
+    _stubs(monkeypatch)
+    refs = _inputs()[2]
+    refs["2"] = ("a" * 64, None) if field == "pin" else (refs["2"][0], 11)
+    monkeypatch.setattr(run, "_sealed", lambda _: {"hf2": refs})
+    original = run._score
+
+    def stale(name, cases, audio, _targets, *rest):
+        return original(name, cases, audio, _inputs()[2], *rest)
+
+    monkeypatch.setattr(run, "_score", stale)
+    with pytest.raises(Invalid, match="^dt751_reference$"):
+        run.compare(tmp_path.resolve(), _make(), _make(True))

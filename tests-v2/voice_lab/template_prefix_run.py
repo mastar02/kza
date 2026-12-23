@@ -7,6 +7,8 @@ passes. Never infer access to a device or switch a live wake model here.
 from pathlib import Path
 import time
 
+import numpy as np
+
 import adapt_grid
 import experiment as exp
 from experiment import require
@@ -301,34 +303,85 @@ def _check_dump(d, reverse):
 
 
 class _Closed:
-    """At each possible decision time, physically truncate the PCM before scoring."""
+    """Replay every physically truncated prefix, including those past f + 12."""
 
     def __init__(self, gallery):
         self.gallery = gallery
         self.checks = 0
+        self.observed = {}
 
     def score(self, raw, vad):
+        pcm = dt._inputs(raw)
+        frames = len(pcm) // 1280
+        origin = dt.front._first(vad, pcm)
         f, curve = self.gallery.score(raw, vad)
-        # After f + 12 the score is fixed at the floor by construction.
-        end = len(curve) if f is None else min(f + 13, len(curve))
-        for n in range(1, end + 1):
+        require(
+            (f is None or type(f) is int and 0 <= f < frames)
+            and type(f) is type(origin)
+            and f == origin,
+            "dt751_vad",
+        )
+        require(
+            type(curve) is np.ndarray
+            and curve.dtype == np.float64
+            and curve.shape == (frames,)
+            and np.all((curve >= -1) & (curve <= 0.5)),
+            "dt751_curve",
+        )
+        start = frames if f is None else f
+        require(
+            (curve[:start] == -1).all() and (curve[start + 13 :] == -1).all(),
+            "dt751_tail",
+        )
+        snapshot = curve.copy()
+        for n in range(1, frames + 1):
             onset, short = self.gallery.score(raw[: 2560 * n], vad)
+            expected = origin if n > start else None
             require(
-                onset == (f if f is not None and n > f else None)
+                type(onset) is type(expected)
+                and onset == expected
+                and type(short) is np.ndarray
+                and short.dtype == np.float64
                 and short.shape == (n,)
-                and short.tobytes() == curve[:n].tobytes(),
+                and short.tobytes() == snapshot[:n].tobytes(),
                 "dt751_prefix",
             )
             self.checks += 1
-        require((curve[end:] == -1.0).all(), "dt751_tail")
+        self.observed[sha(raw)] = (origin, snapshot)
         return f, curve
+
+    def verify(self, audio, targets, rows, cut):
+        """Bind each replay row without relying on _score's crossing or union."""
+        require(
+            rows.keys() == audio.keys() == targets.keys()
+            and len(audio) == len(self.observed),
+            "dt751_keys",
+        )
+        for key, raw in audio.items():
+            ref, p12 = targets[key]
+            pin = sha(raw)
+            require(
+                pin == ref
+                and pin in self.observed
+                and (p12 is None or type(p12) is int and 12 <= p12 <= len(raw) // 2560),
+                "dt751_reference",
+            )
+            origin, curve = self.observed.pop(pin)
+            tick = next((i for i, v in enumerate(curve, 1) if v > cut), None)
+            union = p12 if tick is None else tick if p12 is None else min(p12, tick)
+            expected = dict(
+                pcm=pin,
+                vad=origin,
+                curve=sha(curve.astype("<f8", copy=False).tobytes()),
+                first=dict(p12=p12, segmental=tick, union=union),
+            )
+            require(encode(rows[key]) == encode(expected), "dt751_row")
 
 
 def compare(root: Path, direct: dict, inverse: dict):
-    """Refit and replay both reports against sealed audio in a fresh process.
-
-    Timings are observations, not deterministic values. They are excluded
-    from verified hashes and are never used to approve a candidate.
+    """The caller runs this in a fresh process. Refit once and reconstruct each
+    wave with every prefix in canonical order to check both recorded traversals.
+    Historical CPU and wall times are checked structurally only.
     """
     require(
         isinstance(root, Path) and root.is_absolute() and exp.outside(root) == root,
@@ -351,6 +404,7 @@ def compare(root: Path, direct: dict, inverse: dict):
         rebuilt, panels, rows, _ = _score(
             name, cases, audio, targets[name], seen, closed, cut, vad
         )
+        closed.verify(audio, targets[name], rows, cut)
         require(
             encode(rebuilt) == encode(direct["reports"][name])
             and encode(panels) == encode(direct["diagnostics"][name])
