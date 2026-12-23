@@ -2,6 +2,8 @@
 //! and the start of a half-open PCM interval are zero-based.
 use super::*;
 
+mod stages;
+
 // Same contiguous signal in both arms, even on frames without a VAD vote.
 // Nonzero floor, no post-trigger speech, all samples on the S16 grid.
 fn level(i: u64) -> f32 {
@@ -35,7 +37,9 @@ fn check_clip(rec: &Recording, base: AmbientStamp, start: u64, end: u64) {
         Duration::from_millis((end - start - 1) * 80)
     );
     assert_eq!(rec.samples.len(), (end - start) as usize * FRAME_SAMPLES);
-    for (i, block) in (start..end).zip(rec.samples.chunks_exact(FRAME_SAMPLES)) {
+    let (blocks, partial) = rec.samples.as_chunks::<FRAME_SAMPLES>();
+    assert!(partial.is_empty());
+    for (i, block) in (start..end).zip(blocks) {
         assert!(block.iter().all(|&s| s == level(i)), "PCM at {i}");
     }
     assert!(!rec.leading_speech_cut);
