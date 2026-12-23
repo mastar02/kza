@@ -3,8 +3,11 @@
 The caller authenticates the BA1 bank, PCM, occurrence schedule, reader
 receipts and binary, and binds each named file to that schedule externally.
 Identical scripts can have identical keys and bytes even in different
-occurrences. Each still gets its own attempt. No real devices or permissions.
+occurrences. Each still gets its own attempt. A receipt alone cannot prove
+which of those identical attempts produced it. No real devices or permissions.
 """
+
+from copy import deepcopy
 
 from bridge_proof_inputs import FRAME
 import delivery_echo_run as echo
@@ -101,14 +104,17 @@ def evaluate(cases, scripts, execute, stored=None):
     """
     try:
         before = _stamp(cases, scripts)
-        bound = {k: hx._case(case) for k, case in cases.items()}
+        # The callback can mutate and restore its inputs between batches.
+        # Bind both the bodies and their verifiers to one private snapshot.
+        manifest, schedule = deepcopy((cases, scripts))
+        bound = {k: hx._case(case) for k, case in manifest.items()}
         require(
             all(type(k) is str and k == c["id"] for k, c in bound.items()),
             "hx923_cases",
         )
         batches = {
             f"batch-{i:04d}.jsonl": block
-            for i, block in enumerate(_blocks(bound, scripts))
+            for i, block in enumerate(_blocks(bound, schedule))
         }
     except BAD:
         raise Invalid("hx923_inputs") from None
