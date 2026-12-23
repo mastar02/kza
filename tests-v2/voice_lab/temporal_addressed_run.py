@@ -36,7 +36,11 @@ PILOT = "f2896f8afff1355de091ab8311c89cd5b00ac6376e50609b73b2baf373a063a2"
 
 
 def _pilot_bytes(root):
-    """The complete pilot is immutable. Only these two visible arms are needed."""
+    """Verify the origin host's absolute-path seal and the pinned tune plan.
+
+    Only the normal silent/budget captures and their receipts are reopened.
+    Other entries are covered by the list digest, not read back here.
+    """
     done = root / "rc869pilot1.done"
     require(
         done.resolve() == done
@@ -90,8 +94,21 @@ def _pilot(root):
         )
         observed = events.read(data, cases, base, ticks, 0, False)
         portions[arm] = scoring.report(cases, base, observed, ticks)
+
+    def matches(panel, **expected):
+        # A boolean or float must not substitute an integer count.
+        return encode({k: panel.get(k) for k in expected}) == encode(expected)
+
     report = portions["budget"]
-    evidence = dict(
+    require(
+        matches(portions["silent"]["all"], n=348, changed=0, pulsed=0, veto={})
+        and matches(report["all"], n=348, veto={"control_publication": 3})
+        and matches(report["requests"], gained_full=37)
+        and matches(report["prohibition"], gained=3)
+        and (raw, plan) == _pilot_bytes(root),
+        "hx888_result",
+    )
+    return dict(
         done=PILOT,
         split="tune",
         mode="normal",
@@ -100,16 +117,6 @@ def _pilot(root):
         prohibitions=report["prohibition"]["gained"],
         veto=report["all"]["veto"],
     )
-    require(
-        portions["silent"]["all"]["changed"] == 0
-        and evidence["n"] == 348
-        and evidence["requests"] == 37
-        and evidence["prohibitions"] == 3
-        and evidence["veto"]["control_publication"] == 3
-        and (raw, plan) == _pilot_bytes(root),
-        "hx888_result",
-    )
-    return evidence
 
 
 def _rss_kib():

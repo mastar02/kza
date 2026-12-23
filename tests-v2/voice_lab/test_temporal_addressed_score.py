@@ -309,3 +309,29 @@ def test_control_margin_at_last_tick_is_separately_vetoed(data, key):
     assert controls["temporal"]["any"] == 0
     for arm in ("union", "temporal"):
         assert report["veto"][arm] == ["unobserved_control_close"]
+
+
+def test_last_emission_and_unobservable_close_preserve_p12_independently(data):
+    cases, _, trace = data
+    # f+13 = N-1 can still emit at exactly N, including an exact speech end.
+    cases[_id()]["end"] = N * FRAME
+    _alerts(data, _id(), temporal=N)
+    _alerts(data, _id(12), p12=N, temporal=N + 1)
+    _alerts(data, _id(24), temporal=N + 1, score=CUT)
+    trace[_id(36)]["vad"] = N - 12  # Incomplete. Tick, features and score stay absent.
+    out = study.report(*data, CUT)
+    groups = out["groups"]
+    assert groups["f02"]["temporal"]["timely_gained"] == 1
+    assert groups["controls"]["temporal"]["any"] == 0
+    assert groups["negated"]["too_late"] == groups["negated"]["union"]["tied"] == 1
+    assert groups["cancelled"]["tied_cut"] == 1 and not groups["cancelled"]["too_late"]
+    assert groups["quoted"]["short_window"] == 1 and not groups["quoted"]["window"]
+    for reasons in out["veto"].values():
+        assert reasons == ["unobserved_control_close"]
+
+
+def test_complete_window_at_n_cannot_be_reported_as_no_score(data):
+    key = _id(71, 3, 3)
+    _alerts(data, key, temporal=N + 1, score=None)
+    with pytest.raises(Invalid, match="^hx876_margin$"):
+        study.report(*data, CUT)
