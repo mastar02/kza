@@ -211,3 +211,42 @@ def test_inputs_are_reopened_after_last_occurrence(monkeypatch, tmp_path, kind):
 
     with pytest.raises(Invalid, match="^hx927_drift$"):
         make(progress=replace)
+
+
+def test_published_manifest_cannot_clear_an_input_veto(monkeypatch, tmp_path):
+    bank = _bank(monkeypatch, tmp_path)()
+    sealed = bank.binding()
+    evidence = bank.manifest()["evidence"]
+    evidence["external_veto"].clear()
+    evidence["captures"]["geometry-guard-g0"]["veto"].clear()
+    assert bank.binding() == sealed
+
+
+def test_progress_failure_is_not_an_input_error(monkeypatch, tmp_path):
+    def broken(*args):
+        raise BrokenPipeError
+
+    with pytest.raises(Invalid, match="^hx927_progress$"):
+        _bank(monkeypatch, tmp_path)(progress=broken)
+
+
+def test_cannot_open_root(monkeypatch, tmp_path):
+    make = _bank(monkeypatch, tmp_path)
+
+    def denied(_):
+        raise PermissionError
+
+    monkeypatch.setattr(s.exp, "outside", denied)
+    with pytest.raises(Invalid, match="^hx927_root$"):
+        make()
+
+
+def test_disappearing_files_after_first_read_are_drift(monkeypatch, tmp_path):
+    def missing(*a):
+        raise FileNotFoundError
+
+    def changed(*a):
+        monkeypatch.setattr(s.ep.ssl_guard, "prepare", missing)
+
+    with pytest.raises(Invalid, match="^hx927_drift$"):
+        _bank(monkeypatch, tmp_path)(progress=changed)

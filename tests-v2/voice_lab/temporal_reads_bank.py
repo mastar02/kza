@@ -5,6 +5,7 @@ Only the recognizers see a deduplicated inventory. Reopen the pinned source
 waves instead of persisting a second copy of any PCM.
 """
 
+from copy import deepcopy
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -35,6 +36,8 @@ def _source():
 
 @dataclass(frozen=True, repr=False, slots=True)
 class Bank:
+    """Owned mutable tables. Seal binding() and recheck it at each handoff."""
+
     cases: dict
     positions: list
     deliveries: dict
@@ -57,7 +60,7 @@ class Bank:
             positions_sha256=sha(encode(self.positions)),
             deliveries_sha256=sha(encode(list(self.deliveries.items()))),
             rows_sha256=sha(encode(self.rows)),
-            evidence=self.evidence,
+            evidence=deepcopy(self.evidence),
         )
 
     def binding(self):
@@ -189,8 +192,11 @@ def _catalog(root, data, plans, prepared, progress):
                 _register(
                     cases, waves, mode, arm, pair, ticks, positions, deliveries, sources
                 )
-                if progress:
-                    progress(stem, proof[stem]["publications"], len(sources))
+                if progress is not None:
+                    try:
+                        progress(stem, proof[stem]["publications"], len(sources))
+                    except (OSError, ValueError):
+                        raise Invalid("hx927_progress") from None
     require(
         len(positions) == len(cases_all) * len(ARMS) * len(ep.MODES)
         and len(deliveries) == sum(v["publications"] for v in proof.values())
@@ -201,48 +207,61 @@ def _catalog(root, data, plans, prepared, progress):
 
 
 def prepare(root: Path, campaigns: dict, pins: dict, *, progress=None) -> Bank:
-    """Reconstruct both sealed directions. Any disagreement blocks paired reads."""
-    require(
-        isinstance(root, Path)
-        and root.is_absolute()
-        and root == exp.outside(root)
-        and root.is_dir(),
-        "hx927_root",
-    )
+    """Require event parity except shadow_ms, retaining both measured clocks.
+
+    ssl_guard.prepare also reopens the BA1 wave inventory at the final check.
+    """
     try:
+        require(
+            isinstance(root, Path)
+            and root.is_absolute()
+            and root == exp.outside(root)
+            and root.is_dir(),
+            "hx927_root",
+        )
+    except OSError:
+        raise Invalid("hx927_root") from None
+    try:
+        require(type(campaigns) is type(pins) is dict, "hx927_parameters")
+        names, seals = campaigns.copy(), pins.copy()
         code = _source()
-        data = ep._inventories(root, campaigns, pins)
+        data = ep._inventories(root, names, seals)
         known, plans, prior = ep._prior(root)
         prepared = ep.ssl_guard.prepare(root)
         cases, positions, deliveries, rows, proof = _catalog(
             root, data, plans, prepared, progress
         )
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        raise Invalid("hx927_input") from None
+    try:
         require(
-            code == _source()
+            campaigns == names
+            and pins == seals
+            and code == _source()
             and prepared == ep.ssl_guard.prepare(root)
-            and data == ep._inventories(root, campaigns, pins)
+            and data == ep._inventories(root, names, seals)
             and all(
                 p.resolve() == p and p.stat().st_nlink == 1 and exp.digest(p) == pin
                 for p, pin in known.items()
             ),
             "hx927_drift",
         )
-        return Bank(
-            cases,
-            positions,
-            deliveries,
-            rows,
-            dict(
-                source=code,
-                campaigns=campaigns.copy(),
-                pins=pins.copy(),
-                captures=proof,
-                masks=ep.receipts._SOURCE,
-                baseline=ep.ssl_guard._DONE,
-                ks840=ep.SOURCE,
-                ks849=ep.PRIOR,
-                external_veto=prior,
-            ),
-        )
     except (OSError, json.JSONDecodeError, UnicodeError):
-        raise Invalid("hx927_input") from None
+        raise Invalid("hx927_drift") from None
+    return Bank(
+        cases,
+        positions,
+        deliveries,
+        rows,
+        dict(
+            source=code,
+            campaigns=names,
+            pins=seals,
+            captures=proof,
+            masks=ep.receipts._SOURCE,
+            baseline=ep.ssl_guard._DONE,
+            ks840=ep.SOURCE,
+            ks849=ep.PRIOR,
+            external_veto=prior,
+        ),
+    )

@@ -383,3 +383,16 @@ def test_execution_requires_immutable_receipt_bytes(small, convert):
     cases, scripts, execute, _ = small
     with pytest.raises(Invalid, match="^ft63_frame$"):
         sim.evaluate(cases, scripts, lambda body: convert(execute(body)))
+
+
+def test_private_copy_must_match_the_first_stamp_before_execution(small, monkeypatch):
+    cases, scripts, _, _ = small
+
+    def during_snapshot(inputs):
+        manifest, schedule = deepcopy(inputs)
+        # A valid schedule on its own, but different from both outer stamps.
+        return manifest, dict(reversed(schedule.items()))
+
+    monkeypatch.setattr(sim, "deepcopy", during_snapshot)
+    with pytest.raises(Invalid, match="^hx923_snapshot$"):
+        sim.evaluate(cases, scripts, pytest.fail)

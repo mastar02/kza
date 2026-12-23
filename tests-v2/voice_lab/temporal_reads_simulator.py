@@ -107,6 +107,7 @@ def evaluate(cases, scripts, execute, stored=None):
         # The callback can mutate and restore its inputs between batches.
         # Bind both the bodies and their verifiers to one private snapshot.
         manifest, schedule = deepcopy((cases, scripts))
+        require(_stamp(manifest, schedule) == before, "hx923_snapshot")
         bound = {k: hx._case(case) for k, case in manifest.items()}
         require(
             all(type(k) is str and k == c["id"] for k, c in bound.items()),
