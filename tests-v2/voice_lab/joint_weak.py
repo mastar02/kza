@@ -206,6 +206,11 @@ def _pass(root, torch, reverse, inputs):
 
 def _parity(direct, inverse):
     """Retain the two raw reports even when a clock difference changes a hit."""
+    require(
+        type(direct["replica"]) is type(inverse["replica"]) is int
+        and (direct["replica"], inverse["replica"]) == (1, 2),
+        "nv712_replica",
+    )
     require(direct["exposures"] == inverse["exposures"], "nv712_exposures")
     differences = {}
     for name in BANKS:
@@ -233,6 +238,12 @@ def _parity(direct, inverse):
             require(
                 encode(direct["reports"][name]) == encode(inverse["reports"][name]),
                 "nv712_report",
+            )
+        if not any(differences[name].values()):
+            require(
+                encode(direct["diagnostics"][name]["panels"])
+                == encode(inverse["diagnostics"][name]["panels"]),
+                "nv712_panels",
             )
     return differences
 

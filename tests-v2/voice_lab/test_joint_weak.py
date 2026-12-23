@@ -94,13 +94,21 @@ def test_grid_alignment_validates_the_position_not_just_the_count(reverse, error
 
 def _runs():
     direct = dict(
-        exposures="verified", blockers=["keep"], trace={}, reports={}, diagnostics={}
+        replica=1,
+        exposures="verified",
+        blockers=["keep"],
+        trace={},
+        reports={},
+        diagnostics={},
     )
     for name in lab.BANKS:
         direct["trace"][name] = {"a": _row(), "b": _row(19)}
         direct["reports"][name] = {"bank": name}
-        direct["diagnostics"][name] = dict(bank_sha256=sha(name.encode()))
+        direct["diagnostics"][name] = dict(
+            bank_sha256=sha(name.encode()), panels={"n": 2}
+        )
     inverse = deepcopy(direct)
+    inverse["replica"] = 2
     for name, rows in direct["trace"].items():
         inverse["trace"][name] = deepcopy(dict(reversed(rows.items())))
     return direct, inverse
@@ -149,4 +157,20 @@ def test_unpaired_runs_do_not_produce_a_summary(change):
     if change == "report":
         a["reports"]["ba1"]["bank"] = "substitution"
     with pytest.raises(Invalid, match="nv712_"):
+        lab._compare(a, b)
+
+
+@pytest.mark.parametrize("first,last", [(1, 1), (True, 2), (1, 2.0), (2, 1)])
+def test_two_independent_artifact_loads_are_required(first, last):
+    a, b = _runs()
+    a["replica"], b["replica"] = first, last
+    with pytest.raises(Invalid, match="nv712_replica"):
+        lab._compare(a, b)
+
+
+def test_disagreement_in_the_panels_is_not_explained_by_elapsed_time():
+    a, b = _runs()
+    b["trace"]["wn4"]["a"]["reference_ns"] += 1
+    a["diagnostics"]["wn4"]["panels"]["n"] = 1
+    with pytest.raises(Invalid, match="nv712_panels"):
         lab._compare(a, b)

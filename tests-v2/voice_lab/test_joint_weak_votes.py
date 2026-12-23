@@ -66,7 +66,7 @@ def test_all_votes_including_zero_are_distinct_from_no_proposal(grid):
         (27, None, None, 1, 0),  # Unanimous but completion fell outside the wave.
         (45, None, 46, 1, 0),
         (46, None, 47, 0, 0),
-        (26, 26, 27, 0, 0),
+        (25, 26, 27, 0, 0),
         (27, 32, 39, 0, 0),  # P12 crossed while verification was running.
         (27, 46, 45, 1, 1),  # Late P12.
     ],
@@ -116,6 +116,8 @@ def test_wn4_direct_room_off_is_a_request_outside_the_wk264_off_group():
     "bad",
     [
         _row(30),
+        _row(30, "111", 30, 31),
+        _row(30, "111", 29, 31),
         _row(None, "111"),
         _row(30, "10"),
         dict(_row(30), votes=(True, True, 1)),

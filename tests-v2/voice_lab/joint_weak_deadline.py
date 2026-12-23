@@ -39,6 +39,8 @@ def decide(
     require(sha(clip) == window, "nv718_window")
     try:
         result = reader(clip)
+    except Invalid:
+        raise
     except Exception:
         raise Invalid("nv718_reader") from None
     require(

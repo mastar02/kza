@@ -238,3 +238,11 @@ def test_clock_requires_integer_stamps(monkeypatch, stamps):
     )
     with pytest.raises(Invalid, match="^nv718_clock$"):
         deadline.decide(RAW, None, 16, PIN, lambda _: PASS)
+
+
+def test_reader_validation_preserves_closed_diagnostic_code():
+    def bad(_):
+        raise Invalid("nv714_probability")
+
+    with pytest.raises(Invalid, match="^nv714_probability$"):
+        deadline.decide(RAW, None, 16, PIN, bad)

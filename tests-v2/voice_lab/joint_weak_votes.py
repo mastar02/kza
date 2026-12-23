@@ -63,6 +63,7 @@ def _observations(rows):
                 t is None or type(t) is int and t > 0
                 for t in (tick, p12, final, first["union"])
             )
+            and (tick is None or p12 is None or tick < p12)
             and first == grid._first(p12, final)
             and (final is None or tick is not None and all(votes) and final >= tick),
             "nv717_clock",
