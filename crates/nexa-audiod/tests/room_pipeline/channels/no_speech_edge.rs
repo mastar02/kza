@@ -5,9 +5,11 @@
 use super::*;
 use futures_util::FutureExt;
 use nexa_audiod::traits::DisabledShadow;
+use nexa_proto::v1::ChannelComparison;
 use tokio::sync::oneshot;
 
 const W: usize = 64;
+const BURST: std::ops::RangeInclusive<usize> = 65..=72;
 const LAST: usize = 80;
 const END: usize = 105; // Beyond both NoSpeech deadlines and the command tail.
 
@@ -26,19 +28,85 @@ impl Scene {
         match i {
             63 => 768,
             W => 48,
-            65..=72 => self.post.0,
+            _ if BURST.contains(&i) => self.post.0,
             _ => 32,
+        }
+    }
+
+    fn check_totals(self, totals: &ChannelComparison, active: usize, first: usize) {
+        let voice = u32::from((first..=LAST).contains(&self.vote));
+        let middle = if (0.2..0.5).contains(&self.post.1) {
+            BURST.count() as u32
+        } else {
+            0
+        };
+        assert_eq!(totals.live_channel, Some(active as u32));
+        assert_eq!(totals.voice_frames, voice, "{self:?}");
+        assert_eq!(
+            totals.background_frames,
+            (LAST - first + 1) as u32 - middle - voice
+        );
+        for channel in 0..=1 {
+            let energy = |i: usize| {
+                let level = if channel == active {
+                    self.level(i)
+                } else {
+                    -(i as i16)
+                };
+                u64::from(level.unsigned_abs()).pow(2) * FRAME_SAMPLES as u64
+            };
+            assert_eq!(
+                totals.energy[channel],
+                (first..=LAST).map(energy).sum::<u64>()
+            );
+            assert_eq!(
+                totals.voice_energy[channel],
+                u64::from(voice) * energy(self.vote)
+            );
+            assert_eq!(
+                totals.background_energy[channel],
+                (first..=LAST)
+                    .filter(|&i| i != self.vote && (middle == 0 || !BURST.contains(&i)))
+                    .map(energy)
+                    .sum::<u64>()
+            );
         }
     }
 }
 
-impl VadEngine for Scene {
+// Each engine checks its own sample clock, even on rejected recordings
+// where no published clip will be available for a PCM comparison.
+#[derive(Clone, Copy)]
+struct Frames {
+    scene: Scene,
+    frame: usize,
+}
+
+impl Frames {
+    fn advance(&mut self, samples: &[f32]) -> usize {
+        self.frame += 1;
+        let expected = f32::from(self.scene.level(self.frame)) / 32768.;
+        assert_eq!(samples.len(), FRAME_SAMPLES);
+        assert!(
+            samples.iter().all(|&s| s == expected),
+            "frame {}",
+            self.frame
+        );
+        self.frame
+    }
+}
+
+impl VadEngine for Frames {
+    fn reset(&mut self) {
+        self.frame = 0;
+    }
+
     fn speech_probability(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
-        let level = (samples[0] * 32768.) as i16;
-        Ok(if level == self.level(self.vote) {
+        let i = self.advance(samples);
+        Ok(if i == self.scene.vote {
             0.50
-        } else if level == self.post.0 {
-            self.post.1
+        } else if BURST.contains(&i) {
+            self.scene.post.1
         } else {
             0.
         })
@@ -46,28 +114,27 @@ impl VadEngine for Scene {
 }
 
 struct Crossings {
-    scene: Scene,
-    frame: usize,
+    input: Frames,
     processed: mpsc::UnboundedSender<(usize, oneshot::Sender<()>)>,
 }
 
 impl WakeEngine for Crossings {
     fn reset(&mut self) {
-        self.frame = 0;
+        self.input.reset();
     }
 
-    fn wake_score(&mut self, _: &[f32]) -> Result<f32, AudioError> {
-        self.frame += 1;
+    fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
+        let i = self.input.advance(samples);
         // A synchronous detector runs on the room's blocking worker. Fence
         // frame i before its score reaches the endpoint, including W itself.
         let (resume, wait) = oneshot::channel();
         self.processed
-            .send((self.frame, resume))
+            .send((i, resume))
             .map_err(|_| AudioError::Unavailable)?;
         wait.blocking_recv().map_err(|_| AudioError::Unavailable)?;
-        Ok(if Some(self.frame) == self.scene.prior {
+        Ok(if Some(i) == self.input.scene.prior {
             0.40
-        } else if self.frame == W && self.scene.wake {
+        } else if i == W && self.input.scene.wake {
             0.90
         } else {
             0.
@@ -75,22 +142,22 @@ impl WakeEngine for Crossings {
     }
 }
 
-async fn replay(active: usize, scene: Scene, start: Option<usize>, rejected: u64) {
+async fn replay(active: usize, scene: Scene, start: Option<usize>, rejections: &[usize]) {
     let (_, service) = services();
     let mut plain = subscribe(&service, false).await;
     let mut review = subscribe(&service, true).await;
     let (stop, shutdown) = watch::channel(false);
     let (tx, blocks) = mpsc::channel(1);
     let (processed, mut seen) = mpsc::unbounded_channel();
+    let vad = Frames { scene, frame: 0 };
     let wake = Crossings {
-        scene,
-        frame: 0,
+        input: vad,
         processed,
     };
     let mut config = room("escritorio");
     config.mic_channel = active as u8;
     let worker = tokio::spawn(
-        RoomPipeline::new(&config, StereoSource { active, blocks }, scene, wake, 0.4)
+        RoomPipeline::new(&config, StereoSource { active, blocks }, vad, wake, 0.4)
             .with_quiet_context()
             .run(
                 service.clone(),
@@ -107,26 +174,46 @@ async fn replay(active: usize, scene: Scene, start: Option<usize>, rejected: u64
             .microphones
             .remove(0)
     };
-    for i in 1..=END {
+    let published = u64::from(start.is_some());
+    let rejected = rejections.len() as u64;
+    let mut i = 0;
+    let end_fence = loop {
+        i += 1;
         tx.send(([scene.level(i), -(i as i16)], 1)).await.unwrap();
         let (step, resume) = seen.recv().await.unwrap();
         assert_eq!(step, i);
-        if (62..=65).contains(&i) {
-            // This heartbeat includes exactly the decisions through i-1.
-            let counters = status().await.wake.unwrap();
-            assert_eq!(counters.guard_normal_frames, (i - 1) as u64);
-            assert_eq!(
-                counters.guard_normal_voice_frames,
-                u64::from(scene.vote < i)
-            );
-            assert_eq!(
-                counters.no_speech,
-                u64::from(scene.prior.is_some_and(|p| p + 32 < i)),
-                "{scene:?} frame {i}"
-            );
+        if i == END {
+            break resume;
         }
+        // Capture i is visible, but only decisions through i-1 are complete.
+        // In particular observe both sides of each NoSpeech and selection.
+        let mic = status().await;
+        assert_eq!(mic.frames_captured, i as u64);
+        if BURST.contains(&i) {
+            assert_eq!(mic.last_rms, f32::from(scene.post.0) / 32768.);
+        }
+        let counters = mic.wake.unwrap();
+        let detected = if i <= W {
+            u64::from(scene.prior.is_some_and(|p| p < i))
+        } else {
+            rejected + published
+        };
+        assert_eq!(counters.guard_normal_frames, (i - 1) as u64);
+        assert_eq!(
+            counters.guard_normal_voice_frames,
+            u64::from(scene.vote < i)
+        );
+        assert_eq!(
+            (counters.detected, counters.no_speech, counters.selected),
+            (
+                detected,
+                rejections.iter().filter(|&&frame| frame < i).count() as u64,
+                u64::from(i > LAST) * published,
+            ),
+            "{scene:?} before frame {i}"
+        );
         resume.send(()).unwrap();
-    }
+    };
 
     if let Some(first) = start {
         let clip = plain.next().await.unwrap().unwrap();
@@ -152,22 +239,10 @@ async fn replay(active: usize, scene: Scene, start: Option<usize>, rejected: u64
                         .repeat(FRAME_SAMPLES))
                 )
         );
-        let voice = u32::from(scene.vote >= first);
-        let middle = if scene.post.1 == 0.25 { 8 } else { 0 };
-        assert_eq!(totals.live_channel, Some(active as u32));
-        assert_eq!(totals.voice_frames, voice, "{scene:?}");
-        assert_eq!(totals.background_frames, length as u32 - middle - voice);
-        let squared = |x: usize| (x * x * FRAME_SAMPLES) as u64;
-        assert_eq!(
-            totals.energy[1 - active],
-            (first..=LAST).map(squared).sum::<u64>()
-        );
-        assert_eq!(
-            totals.voice_energy[1 - active],
-            u64::from(voice) * squared(scene.vote)
-        );
+        scene.check_totals(&totals, active, first);
     }
 
+    // Keep END blocked even while draining the two independent subscriptions.
     let mic = status().await;
     let w = mic.wake.unwrap();
     assert_eq!((mic.frames_captured, mic.recoveries), (END as u64, 0));
@@ -175,7 +250,6 @@ async fn replay(active: usize, scene: Scene, start: Option<usize>, rejected: u64
     // vote was observed even if its original recording failed.
     assert_eq!(w.guard_normal_frames, END as u64 - 1);
     assert_eq!(w.guard_normal_voice_frames, 1);
-    let published = u64::from(start.is_some());
     assert_eq!(
         (w.detected, w.no_speech),
         (rejected + published, rejected),
@@ -184,6 +258,7 @@ async fn replay(active: usize, scene: Scene, start: Option<usize>, rejected: u64
     assert_eq!((w.selected, w.published), (published, published));
     assert_eq!(w.incomplete + w.dropped + w.recovered + w.yielded, 0);
     assert_eq!(w.guard_blocked_frames + w.playback_blocked_frames, 0);
+    end_fence.send(()).unwrap();
     stop.send_replace(true);
     worker.await.unwrap().unwrap();
     assert!(plain.next().now_or_never().is_none());
@@ -198,11 +273,11 @@ async fn last_rejected_frame_is_not_preroll_and_a_busy_crossing_is_not_replayed(
                 for vote in [63, W] {
                     // Prior 30, 31, 32 reaches 32 post-trigger frames at
                     // 62, 63, 64. In the last case W is still in capture.
-                    for (prior, first) in [
-                        (None, Some(49)),
-                        (Some(30), Some(63)),
-                        (Some(31), Some(W)),
-                        (Some(32), None),
+                    for (prior, first, rejections) in [
+                        (None, Some(49), &[][..]),
+                        (Some(30), Some(63), &[62]),
+                        (Some(31), Some(W), &[63]),
+                        (Some(32), None, &[64]),
                     ] {
                         let scene = Scene {
                             prior,
@@ -210,7 +285,7 @@ async fn last_rejected_frame_is_not_preroll_and_a_busy_crossing_is_not_replayed(
                             vote,
                             post,
                         };
-                        replay(active, scene, first, u64::from(prior.is_some())).await;
+                        replay(active, scene, first, rejections).await;
                     }
                 }
             }
@@ -224,36 +299,52 @@ async fn last_rejected_frame_is_not_preroll_and_a_busy_crossing_is_not_replayed(
 async fn neither_an_untriggered_burst_nor_insufficient_evidence_produces_a_command() {
     tokio::time::timeout(Duration::from_secs(5), async {
         for active in 0..=1 {
-            let scene = Scene {
-                prior: Some(31),
-                wake: false,
-                vote: 63,
-                post: (512, 0.25),
-            };
-            replay(active, scene, None, 1).await;
-            replay(
-                active,
-                Scene {
-                    prior: None,
-                    ..scene
-                },
-                None,
-                0,
-            )
-            .await;
-            // With the vote outside the second clip, halve the level of
-            // the 0.125 case. Both endpoints should now reject.
-            replay(
-                active,
-                Scene {
+            for post in [(512, 0.25), (1024, 0.125)] {
+                let untriggered = |prior| Scene {
+                    prior,
+                    wake: false,
+                    vote: 63,
+                    post,
+                };
+                replay(active, untriggered(Some(31)), None, &[63]).await;
+                replay(active, untriggered(None), None, &[]).await;
+            }
+            for vote in [63, W] {
+                let scene = Scene {
+                    prior: Some(31),
                     wake: true,
+                    vote,
                     post: (512, 0.125),
-                    ..scene
-                },
-                None,
-                2,
-            )
-            .await;
+                };
+                replay(active, scene, None, &[63, 96]).await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn second_endpoint_straddles_both_post_trigger_evidence_thresholds() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for active in 0..=1 {
+            // The vote at W is in the clip but precedes the endpoint's
+            // post-trigger observations. Hold one factor fixed in each pair.
+            for vote in [63, W] {
+                let scene = |post| Scene {
+                    prior: Some(31),
+                    wake: true,
+                    vote,
+                    post,
+                };
+                let below = scene((512, 0.20_f32.next_down()));
+                replay(active, below, None, &[63, 96]).await;
+                replay(active, scene((512, 0.20)), Some(W), &[63]).await;
+
+                // 819 and 820 straddle .025 RMS in S16 at the same low VAD.
+                replay(active, scene((819, 0.125)), None, &[63, 96]).await;
+                replay(active, scene((820, 0.125)), Some(W), &[63]).await;
+            }
         }
     })
     .await
