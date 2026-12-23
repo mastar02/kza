@@ -222,7 +222,17 @@ HF466_INVENTORY = "fe335160d5ba9588ed071ef70aa829908c312574dfb5c9db8bebbc1d9d08e
 # change as one unit. HF6 binds their bytes, without sending a receipt.
 AF517_RUNTIME = "a92f31472704658a3e24c02d4180615088c7289c482ff8f008cd3b562b87c1ee"
 AF517_INVENTORY = "53d6b986dc10b6634cd6714b9e3e76f29bcb5db7cd841ed88f417f5a8a1e77c5"
-LAB_RUNTIMES = (HF466_RUNTIME, AF517_RUNTIME)
+# 6870efcf. The temporal diagnostic changes runtime.rs. Bind it together
+# with the sampled grant and its two readers. HF6 neither schedules
+# those diagnostics nor measures whether a live channel stayed valid.
+HF1057_RUNTIME = "c7a529a2f02659a63f62c473a7b9d130af0a4ec26ba3a4b9bc725b4c1c2bc96c"
+HF1057_CLOCK = {
+    "channel_comparison/other.rs": "add45b465a13bcba739b45427ba3cb80fead84a8d331712791c89ee974b12dce",
+    "channel_comparison/other/credential.rs": "18e628153f97b9483c3982ed21c7d324f46743ec6d9d68b3994a3742a1b59dd6",
+    "channel_comparison/other/live.rs": "090dfb00f3b35056d05eafa4cec5e24f302aee68cffc682e8b6447a3049d4e82",
+}
+HF1057_INVENTORY = "65ded8bb82d91703ff48181ff9dcf9bf1d6f0499c9bb57ff61375d800fa77152"
+LAB_RUNTIMES = (HF466_RUNTIME, AF517_RUNTIME, HF1057_RUNTIME)
 RETIREMENT_RUNTIMES = (LP180_RUNTIME, AM1_RUNTIME, *LAB_RUNTIMES)
 JOINT_RUNTIMES = (HF168_RUNTIME, *RETIREMENT_RUNTIMES)
 AFTER_HF65 = {
@@ -238,6 +248,7 @@ AFTER_HF65 = {
     AM1_RUNTIME: (AM1_INVENTORY,),
     HF466_RUNTIME: (HF466_INVENTORY,),
     AF517_RUNTIME: (AF517_INVENTORY,),
+    HF1057_RUNTIME: (HF1057_INVENTORY,),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -537,6 +548,8 @@ def _source():
         base.parent.parent,
         base.parent,
         base,
+        base / "channel_comparison",
+        base / "channel_comparison/other",
         base / "paired",
         base / "paired/incomplete",
         base / "paired/incomplete/coverage",
@@ -591,6 +604,10 @@ def _source():
             expected[runtime] = AFTER_CUT_RUNTIME
         if hf65 and (revision := _raw_pin(runtime)) in AFTER_HF65:
             expected[runtime] = revision
+            if revision == HF1057_RUNTIME:
+                expected.update(
+                    {base / name: pin for name, pin in HF1057_CLOCK.items()}
+                )
             if revision in RETIREMENT_RUNTIMES:
                 expected[base / "prefix_guard.rs"] = LP180_GUARD
         for path, pin in expected.items():

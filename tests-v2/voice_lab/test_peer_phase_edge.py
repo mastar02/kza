@@ -55,6 +55,9 @@ def latest():
         path = study.exp.ROOT / key
         assert path.is_file() and not path.is_symlink()
         files[key] = path.read_bytes()
+    for name in history.clocks.BEFORE:
+        key = history._key(name)
+        files[key] = history.clocks.previous(name, files[key])
     for name in history.BEFORE_AF517:
         key = history._key(name)
         files[key] = history._before_receipt(name, files[key])
