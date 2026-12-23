@@ -304,3 +304,36 @@ def test_rejects_mixed_wla_identity_or_metadata(sample, change):
     next(iter(sample[1].values())).update(change)
     with pytest.raises(Invalid):
         build(*sample)
+
+
+def test_ineligible_ticks_are_still_present_in_geometry(sample):
+    # HX867 only the budget arm requires eligibility.
+    bank, _, _ = sample
+    for p in bank.positions:
+        if p["arm"] == "budget":
+            p["tick"] = None
+    build(*sample)
+    for p in bank.positions:
+        if p["arm"] == "budget":
+            p["tick"] = 41
+    with pytest.raises(Invalid, match="^hx936_tick$"):
+        build(*sample)
+
+
+@pytest.mark.parametrize("index", [1, -1])
+@pytest.mark.parametrize("alter", ["float", "past_end"])
+def test_actual_repeated_clip_bounds_are_checked_on_every_occurrence(
+    sample, index, alter
+):
+    bank, _, _ = sample
+    d = list(bank.deliveries.values())[index]
+    c = d["clip"].copy()
+    if alter == "float":
+        c["start"] = float(c["start"])
+    else:
+        size = c["end"] - c["start"]
+        c["start"] = bank.cases[d["id"]]["samples"]
+        c["end"] = c["start"] + size
+    _reseal(bank, index, clip=c)
+    with pytest.raises(Invalid):
+        build(*sample)

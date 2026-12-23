@@ -69,6 +69,8 @@ def _positions(bank):
             and type(p["clips"]) is list,
             "hx936_position",
         )
+        # HX867 emits no budget pulse for an ineligible crossing. Geometry
+        # still emits it. When both fire their clock must agree.
         tick = p["tick"]
         require(
             (

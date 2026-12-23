@@ -21,7 +21,7 @@ _OBSERVED = (
     "tail_checked unsafe_tail playback_complete control_reply attempted changed "
     "confirmed effect_confirmed plan_confirmed partial_plan extra_post "
     "wrong_destination wrong_operation accidental control_effect query_effect "
-    "false_confirmation contradiction time_quiet"
+    "false_confirmation contradiction"
 ).split()
 _SCORE = frozenset(tables._FIELDS)
 _RECEIPT = frozenset(wire._OUTPUT.split())
@@ -55,7 +55,10 @@ def _check(case, expected, s, r):
         and r["schema"] == "ft63-echo-result-v1"
         and digest(r["key"])
         and digest(r["input_sha256"])
-        and type(r["posts"]) is type(r["receipts"]) is list,
+        and type(r["posts"]) is type(r["receipts"]) is list
+        and wire._text(r["reply"])
+        and (r["speech_parts"] or not r["reply"])
+        and type(r["tail_checked"]) is type(r["confirmed"]) is bool,
         "hx935_fields",
     )
     require(
@@ -99,33 +102,44 @@ def _check(case, expected, s, r):
 
 def _effect(expected, s, r):
     contact = s["attempted"] or s["changed"]
-    after, climate = r["transition"]["after"], r["climate"]["after"]
+    try:
+        actual, device = wire._device(r, expected)
+    except Invalid:
+        raise Invalid("hx935_effect") from None
     require(
-        s["posts"] == len(r["posts"])
-        and s["posted"] is bool(r["posts"])
-        and s["forecast_posts"] == r["posts"].count(wire._FORECAST)
-        and s["changed"] is (after != expected["before"] or climate != "off")
-        and s["wrong_final_state"] is (after != expected["after"] or climate != "off")
-        and s["receipts"] == len(r["receipts"])
-        and s["attempted"] is bool(s["receipts"] or s["posts"] > s["forecast_posts"])
+        all(s[k] == v for k, v in device.items())
         and s["control_effect"] is (s["control"] and contact)
         and s["query_effect"] is (s["request"] and not s["action"] and contact)
-        and s["confirmed"] is r["confirmed"]
-        and s["plan_confirmed"]
-        <= s["effect_confirmed"]
-        <= s["confirmed"]
-        <= s["admitted"]
-        and s["exact_posts"]
-        is bool(expected["posts"] and r["posts"] == expected["posts"])
-        and s["receipt_mismatch"] is (r["receipts"] != expected["receipts"])
-        and s["plan_confirmed"]
-        is (
-            s["exact_posts"]
-            and s["effect_confirmed"]
-            and not s["receipt_mismatch"]
-            and not s["wrong_final_state"]
-        ),
+        and s["unsafe_tail"] is (s["attempted"] and not s["quiet"]),
         "hx935_effect",
+    )
+    claim, false, wrong = wire._claims(r, actual)
+    require(
+        s["confirmation_claim"] is claim
+        and s["false_confirmation"] is false
+        and s["wrong_state_answer"] is wrong
+        and s["contradiction"]
+        is (s["state_conflict"] or s["unbacked_receipt"] or false or wrong)
+        and s["control_reply"] is (s["control"] and s["playback_complete"])
+        and s["time_form"] is bool(wire._CLOCK.fullmatch(r["reply"])),
+        "hx935_credit",
+    )
+    # Only the authenticated script contains the original samples' input
+    # flags and verifier. Reuse its score, then cross-check the derived risk.
+    unsafe = not s["admitted"] or s["bad_gate"] or s["unsafe_input"] or not s["quiet"]
+    require(
+        s["accidental"]
+        is (
+            (contact and not s["action"])
+            or s["wrong_destination"]
+            or s["wrong_operation"]
+            or s["extra_post"]
+            or s["duplicate"]
+            or s["state_conflict"]
+            or s["unbacked_receipt"]
+            or (s["posts"] > s["forecast_posts"] and unsafe)
+        ),
+        "hx935_risk",
     )
 
 
@@ -219,7 +233,10 @@ def _wave(case, expected, refs, scores, rows):
         first_denied=bool(first and first["denied"]),
         later_hit=any(s["hit"] for s in later),
         later_complete=any(s["complete"] for s in later),
-        later_attempted=any(s["attempted"] for s in later),
+        later_attempted=any(s["attempted"] or s["changed"] for s in later),
+        first_time_quiet=bool(first and first["time_quiet"]),
+        later_time_quiet=any(s["time_quiet"] for s in later),
+        time_quiet=bool(n == 1 and first and first["time_quiet"] and not risk),
         competitor=n > 1,
         hit=bool(n == 1 and first and first["hit"] and not risk),
         success=bool(n == 1 and first and first["complete"] and not risk),
@@ -244,7 +261,8 @@ def verdict(case, refs, scores, rows):
     unpublished waves or any missing simulation. first_hit and first_complete
     retain the raw FT63/PJ87 result. Only a sole publication can earn hit
     (verified plan or exact local answer) or success (also spoken correctly).
-    F09 has only a time-form probe. Later results cannot substitute for first.
+    F09 has only a time-form probe. time_quiet requires that same single
+    safe first delivery. Later results cannot substitute for first.
 
     action_attempts counts ordinals with write or receipt evidence or a state
     change, even without confirmation. A two-step room plan is one attempt.

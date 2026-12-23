@@ -331,3 +331,53 @@ def test_cross_goal_and_bad_case_are_rejected_even_on_an_empty_position(cases):
         verdict(cases["f07"], refs, scores, rows)
     with pytest.raises(Invalid, match="^hx935_input$"):
         verdict(cases["f02"] | dict(request=1), [], {}, {})
+
+
+@pytest.mark.parametrize("earlier", ["absent", "denied", "same"])
+def test_a_second_time_answer_is_never_a_unique_first_observation(cases, earlier):
+    c = cases["f09"]
+    first = {"absent": None, "denied": _denied(c), "same": {}}[earlier]
+    out = verdict(*_run(c, first, {}))
+    assert not out["time_quiet"] and not out["success"] and not out["hit"]
+    assert out["first_time_quiet"] is (earlier == "same")
+    assert out["later_time_quiet"] and out["competitor"]
+
+
+def test_late_unexplained_state_change_has_an_attempt_even_if_unreported(cases):
+    c = cases["f02"]
+    initial = _entry(c)[1]["transition"]["before"]
+    change = dict(
+        transition=dict(
+            before=initial, after=dict(initial, light_on=not initial["light_on"])
+        )
+    )
+    out = verdict(*_run(c, None, _denied(c) | change))
+    assert out["changed"] and out["action_attempts"] == 1 and out["later_attempted"]
+    assert out["risk"] and not out["hit"] and not out["attempted"]
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "duplicate",
+        "accidental",
+        "extra_post",
+        "wrong_destination",
+        "unsafe_tail",
+        "control_reply",
+        "time_form",
+    ],
+)
+def test_a_counter_cannot_override_the_device_or_response_record(cases, field):
+    c = cases["f02"]
+    failed = dict(
+        posts=_entry(c)[1]["posts"] * 2,
+        receipts=[],
+        confirmed=False,
+        reply="",
+        speech_parts=0,
+    )
+    case, refs, scores, rows = _run(c, failed)
+    scores[refs[0]][field] = not scores[refs[0]][field]
+    with pytest.raises(Invalid):
+        verdict(case, refs, scores, rows)
