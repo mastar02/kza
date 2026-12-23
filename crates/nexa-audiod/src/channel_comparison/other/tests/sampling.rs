@@ -231,3 +231,17 @@ fn a_retry_that_straddles_the_reference_cannot_prove_ordering() {
     assert!(!ring.grant_with(LEASE, || Some(crossing)));
     assert!(ring.snapshot(0).is_none());
 }
+
+impl OtherRing {
+    // Enter the same terminal state as three consecutively stalled clock
+    // reads. Keep the injected clock local to this synthetic source.
+    pub(crate) fn stall_renewal_for_test(&self, lease: u64) {
+        let base = {
+            let state = self.0.state.lock().unwrap();
+            assert_eq!(state.lease, lease);
+            state.window.unwrap().1
+        };
+        assert!(!self.grant_with(lease, || paused(base, MS, 3)));
+        assert!(self.snapshot(0).is_none());
+    }
+}

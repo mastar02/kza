@@ -23,6 +23,7 @@ type Input = oneshot::Sender<Streaming<ReviewFrame>>;
 type Output = mpsc::Receiver<Result<ReviewDirective, Status>>;
 
 mod capture;
+mod clock_recovery;
 
 struct Brain(Mutex<Option<(Input, Output)>>);
 
