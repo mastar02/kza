@@ -80,11 +80,9 @@ def test_native_failure_stops_loading_without_disclosing_details(
         return session(path, **kwargs)
 
     monkeypatch.setattr(lab.ort, "InferenceSession", fail)
-    with pytest.raises(Invalid, match="^vk663_models$") as exc:
+    with joint._closed("vk663_models", lab.root):
         vk._CrossCheck(lab.root)
     assert len(lab.opened) == index
-    assert exc.value.__cause__ is None
-    assert exc.value.__context__ is None or exc.value.__suppress_context__
     assert capsys.readouterr() == ("", "")
 
 
@@ -93,9 +91,8 @@ def test_reference_inference_error_is_not_reported_as_a_miss(lab, monkeypatch, i
     pair = vk._CrossCheck(lab.root)
 
     monkeypatch.setattr(lab.opened[index], "run", _failed_session)
-    with pytest.raises(Invalid, match="^vk663_frame$") as exc:
+    with joint._closed("vk663_frame", lab.root):
         pair.verify(np.frombuffer(bytes(12 * 1280 * 4), "<f4"), None)
-    assert exc.value.__context__ is None or exc.value.__suppress_context__
 
 
 def _failed_session(*args):
@@ -106,7 +103,7 @@ def test_live_session_error_aborts_wave_and_all_partial_timings(lab, monkeypatch
     pair = vk._CrossCheck(lab.root)
     monkeypatch.setattr(lab.opened[2], "run", _failed_session)
     probe = vk.Observer(lambda: joint.Fake(None), "strict", pair)
-    with pytest.raises(Invalid, match="^vk663_frame$"):
+    with joint._closed("vk663_frame", lab.root):
         probe(joint._wave(18))
     # Only the live frontend advanced, through its first P12 decision.
     assert [len(s.calls) for s in lab.opened] == [12, 12, 0, 0, 0, 0]
@@ -177,11 +174,10 @@ def test_pass_restores_only_attributed_reader_errors(
 
     monkeypatch.setattr(segmental_ba1, "evaluate", evaluate)
     monkeypatch.setattr(segmental_grid, "evaluate", evaluate)
-    with pytest.raises(Invalid, match=f"^{reason or wrapper}$") as exc:
+    with joint._closed(reason or wrapper, lab.root):
         vk._pass(lab.root, "broad", reverse)
     assert wrapped == [wrapper]
     assert len(lab.opened[0].calls) == frames
-    assert exc.value.__context__ is None or exc.value.__suppress_context__
 
 
 def _make(path):
@@ -269,7 +265,7 @@ def sources(inventory, monkeypatch):
 def test_missing_source_is_a_setup_failure(inventory, sources, name):
     path = sources[name]
     path.rename(path.with_suffix(".absent"))
-    with pytest.raises(Invalid, match="^vk658_setup$"):
+    with joint._closed("vk658_setup", inventory.root):
         vk._source(inventory.root)
 
 
@@ -292,7 +288,7 @@ def test_source_changed_during_last_pass_blocks_report(
         return joint._pass()
 
     monkeypatch.setattr(vk, "_pass", visit)
-    with pytest.raises(Invalid, match="^vk658_changed$"):
+    with joint._closed("vk658_changed", inventory.root):
         vk.run(inventory.root)
     assert len(visits) == 4 and visits[-1] == ("strict", True)
 
@@ -358,9 +354,16 @@ def test_inventory_reports_the_version_it_validated(inventory, monkeypatch, late
 )
 def test_missing_file_is_a_closed_diagnostic(inventory, relative):
     (inventory.root / relative).unlink()
-    with pytest.raises(Invalid) as exc:
+    code = "vk658_archive" if relative.endswith(".zip") else "vk658_setup"
+    with joint._closed(code, inventory.root):
         vk._assets(inventory.root)
-    assert str(inventory.root) not in str(exc.value)
+
+
+def test_bad_zip_beyond_the_digest_check(inventory, monkeypatch):
+    inventory.archive.write_bytes(b"native-detail")
+    monkeypatch.setattr(vk, "ARCHIVE", vk.exp.digest(inventory.archive))
+    with joint._closed("vk658_archive", inventory.root, "BadZipFile"):
+        vk._assets(inventory.root)
 
 
 @pytest.mark.parametrize(

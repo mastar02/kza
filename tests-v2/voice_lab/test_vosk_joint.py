@@ -1,14 +1,31 @@
 """Synthetic VK664 checks, including vetoes before publication of a report."""
 
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import sys
+import traceback
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from experiment import Invalid
 import vosk_prefix as vk
+
+
+@contextmanager
+def _closed(code, *hidden):
+    """Check the public exception and the chain Python actually displays."""
+    with pytest.raises(Invalid) as caught:
+        yield
+    error = caught.value
+    assert error.args == (code,)
+    assert error.__cause__ is None
+    assert error.__context__ is None or error.__suppress_context__
+    shown = "".join(traceback.format_exception(error))
+    assert code in shown
+    assert all(str(detail) not in shown for detail in ("native-detail", *hidden))
 
 
 def _wave(n):
@@ -271,6 +288,7 @@ def test_abba_and_unchanged_inputs_required_before_report(monkeypatch):
         (Invalid("vk663_frame"), 2, "vk663_frame"),
         (Invalid("vk663_models"), 2, "vk663_models"),
         (Invalid("vk658_archive"), 2, "vk658_archive"),
+        (Invalid("vk658_unknown"), 2, "vk658_invalid"),
         (Invalid("vk658_archive\ninternal-data"), 2, "vk658_invalid"),
         (Invalid(), 2, "vk658_invalid"),
         (Invalid(["not a string"]), 2, "vk658_invalid"),
@@ -285,7 +303,76 @@ def test_fixed_diagnostics_only(monkeypatch, capsys, problem, code, public):
     monkeypatch.setattr(vk, "run", fail)
     assert vk.main(["/unused"]) == code
     result = capsys.readouterr()
-    assert not result.out and result.err.strip() == public
+    assert result == ("", public + "\n" if public else "")
+
+
+@pytest.mark.parametrize(
+    "stage,code",
+    [
+        ("factory", "vk658_decoder"),
+        ("Result", "vk658_decoder"),
+        ("PartialResult", "vk658_decoder"),
+        ("start", "vk663_frame"),
+        ("unknown", "vk658_invalid"),
+    ],
+)
+def test_observer_closes_native_failures_and_unlisted_codes(monkeypatch, stage, code):
+    pair = Pair(None)
+    decoder = Fake(1 if stage == "Result" else None)
+    calls = []
+
+    def fail(*args):
+        calls.append(stage)
+        if stage == "unknown":
+            raise Invalid("vk658_unknown")
+        raise RuntimeError("native-detail")
+
+    if stage == "unknown":
+        monkeypatch.setattr(vk, "_tokens", fail)
+    elif stage == "start":
+        pair.start = fail
+    elif stage != "factory":
+        setattr(decoder, stage, fail)
+    probe = vk.Observer(fail if stage == "factory" else lambda: decoder, "strict", pair)
+    with _closed(code, "vk658_unknown"):
+        probe(_wave(12))
+    assert calls == [stage] and probe.failure == code
+    assert probe.aborted and not pair.matched
+
+
+@pytest.mark.parametrize(
+    "stage", ["SetLogLevel", "Model", "dictionary", "Nexa", "[unk]"]
+)
+def test_pass_fails_before_opening_readers(monkeypatch, tmp_path, stage):
+    calls = []
+
+    def visit(name):
+        calls.append(name)
+        if stage == name:
+            raise RuntimeError("native-detail", tmp_path)
+
+    def lookup(word):
+        visit("dictionary")
+        if word == stage:
+            # Admit a forbidden name or remove a required grammar token.
+            return 0 if word == "Nexa" else -1
+        return 0 if word in vk.WORDS else -1
+
+    def model(_):
+        visit("Model")
+        return SimpleNamespace(vosk_model_find_word=lookup)
+
+    vosk = SimpleNamespace(SetLogLevel=lambda _: visit("SetLogLevel"), Model=model)
+    monkeypatch.setitem(sys.modules, "vosk", vosk)
+    monkeypatch.setattr(vk, "_CrossCheck", lambda _: pytest.fail("unexpected P12 load"))
+    order = ["SetLogLevel", "Model", "dictionary"]
+    code = "vk658_model" if stage in order[:2] else "vk658_dictionary"
+    with _closed(code, tmp_path):
+        vk._pass(tmp_path, "strict", False)
+    if stage in order:
+        assert calls == order[: order.index(stage) + 1]
+    else:
+        assert calls[:3] == order
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux CPU trial")
