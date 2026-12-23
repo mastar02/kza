@@ -1,0 +1,155 @@
+"""ML771. Contract checks independent of which worker is on PYTHONPATH."""
+
+import asyncio
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+from nexa_ml import slot
+
+import slot_churn as bench
+
+
+def test_complete_run_on_selected_worker(capsys):
+    assert bench.main([]) == 0
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert not output.err and "/" not in output.out
+    assert (
+        report["slot_sha256"]
+        == hashlib.sha256(Path(slot.__file__).read_bytes()).hexdigest()
+    )
+    assert report["capacity"] == 8 and report["payload_bytes"] == 65536
+    for kind in ("dedicated", "to_thread"):
+        lane = report[kind]
+        for name in ("control", "turn", "burst"):
+            row = lane[name]
+            attempts = 0 if name == "control" else 128
+            assert row["admitted"] == row["cancelled"] == attempts - row["rejected"]
+            assert 0 <= row["executed"] <= row["held"]["n"] <= row["admitted"]
+            for stage in ("held", "after"):
+                assert row[stage]["bytes"] == row[stage]["n"] * 65536
+            assert row["next_admitted"] == int(row["inflight_at_probe"] < 8)
+            if row["next_admitted"]:
+                assert row["next_ns"] > 0
+            else:
+                assert row["next_ns"] is None
+            assert 4 + row["next_admitted"] <= row["inflight_blocked"] <= 8
+            assert row["fifo"] in (0, 1) and row["recovery_ns"] > 0
+        assert lane["control"]["next_admitted"] == 1
+        for path in ("slot", "control"):
+            timing = lane["idle_ns"][path]
+            assert timing["n"] == 512
+            assert 0 < timing["p50"] <= timing["p95"] <= timing["p99"]
+
+
+class _Delayed:
+    """Deliberately holds cancelled inputs, runs them and reverses survivors."""
+
+    def __init__(self):
+        self.inflight = 0
+        self.pending = []
+
+    def submit(self, fn):
+        if self.inflight == 8:
+            raise slot.ResourceExhaustedError
+        self.inflight += 1
+        if self.inflight == 1:
+            self.active = asyncio.create_task(asyncio.to_thread(fn, bench.MODEL))
+            return self.active
+        future = asyncio.get_running_loop().create_future()
+        self.pending.append((fn, future))
+        return future
+
+    async def track(self, future):
+        await self.active
+        while self.pending:
+            fn, result = self.pending.pop()
+            value = fn(bench.MODEL)
+            if not result.cancelled():
+                result.set_result(value)
+        self.inflight = 0
+        return await future
+
+    async def run(self, fn):
+        return fn(bench.MODEL)
+
+
+def test_finished_cancelled_calls_and_lifo_are_measured_separately():
+    row = asyncio.run(bench._pressure(slot, _Delayed(), "burst"))
+    assert row["held"] == {"n": 4, "bytes": 262144}
+    assert row["after"] == {"n": 0, "bytes": 0}
+    assert row["cancelled"] == row["executed"] == 4
+    assert row["rejected"] == 124 and row["fifo"] == 0
+    assert row["next_admitted"] == 0 and row["next_ns"] is None
+
+
+def test_unconfirmed_cancellation_invalidates_the_run_and_opens_the_gate():
+    class Gone(_Delayed):
+        def submit(self, fn):
+            job = super().submit(fn)
+            if self.inflight == 5:
+                job.set_result(None)
+            return job
+
+    async def run():
+        lane = Gone()
+        with pytest.raises(ValueError, match="incomplete measurement"):
+            await bench._pressure(slot, lane, "burst")
+        assert await asyncio.wait_for(lane.active, 1) is True
+
+    asyncio.run(run())
+
+
+def test_missing_reply_and_wrong_capacity_are_not_counted_as_pressure():
+    class Broken(_Delayed):
+        async def track(self, future):
+            await super().track(future)
+            return None
+
+    with pytest.raises(ValueError, match="incomplete measurement"):
+        asyncio.run(bench._pressure(slot, Broken(), "control"))
+
+    class Reject:
+        inflight = 4
+
+        def submit(self, fn):
+            raise slot.ResourceExhaustedError
+
+    with pytest.raises(ValueError, match="incomplete measurement"):
+        bench._offer(slot, Reject(), object())
+
+
+def test_delayed_release_is_observed_without_inference_or_sleep():
+    async def run():
+        lane = _Delayed()
+        lane.inflight = 1
+
+        def release():
+            lane.inflight = 0
+            lane.on_change()
+
+        asyncio.get_running_loop().call_soon(release)
+        await asyncio.wait_for(bench._drain(lane), 1)
+        assert lane.inflight == 0 and lane.on_change is None
+
+    asyncio.run(run())
+
+
+def test_nearest_rank_needs_complete_integer_samples():
+    samples = list(range(512, 0, -1))
+    assert bench._stats(samples) == {"n": 512, "p50": 256, "p95": 487, "p99": 507}
+    for tail in ([], [0], [True], [1.0]):
+        with pytest.raises(ValueError, match="incomplete measurement"):
+            bench._stats(samples[:-1] + tail)
+
+
+def test_no_partial_output_or_external_details(monkeypatch, capsys):
+    async def incomplete(api):
+        raise TimeoutError("unpublishable")
+
+    monkeypatch.setattr(bench, "report", incomplete)
+    for args in ([], ["unpublishable"]):
+        assert bench.main(args) == 2
+        assert capsys.readouterr() == ('{"ok":false}\n', "")
