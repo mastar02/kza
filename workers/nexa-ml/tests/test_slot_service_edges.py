@@ -1,0 +1,59 @@
+"""Admission through the real streaming RPC, with the synthetic Kokoro adapter."""
+
+import asyncio
+import threading
+
+import grpc
+import pytest
+from conftest import GATE_TIMEOUT_S, Harness
+
+from nexa_ml.pb import common_pb2, ml_pb2
+
+
+@pytest.mark.parametrize("fill", [False, True], ids=["no-waiters", "cancelled-waiters"])
+async def test_tts_replacement_can_queue_behind_active_producer(harness: Harness, fill):
+    gate = threading.Event()
+    harness.fakes.tts_gates.append(gate)
+    engine = harness.fakes.tts_engines[0]
+    slot = harness.runtime.tts.slot
+    capacity = harness.runtime.config.max_pending if fill else 1
+    calls = []
+
+    def stream(voice="ef_dora"):
+        request = ml_pb2.SynthesizeRequest(text="Prueba sintética.", voice=voice)
+        call = harness.stub.SynthesizeStream(request, timeout=GATE_TIMEOUT_S)
+        calls.append(call)
+        return call
+
+    try:
+        async with asyncio.timeout(GATE_TIMEOUT_S / 2):
+            first = stream().__aiter__()
+            assert (await anext(first)).sequence == 0
+            waiting = [stream() for _ in range(capacity - 1)]
+            while slot.inflight != capacity:
+                await asyncio.sleep(0)
+            for call in waiting:
+                assert call.cancel()
+            # Wait for server-side cancellation of every handler, not merely
+            # local cancellation of the corresponding client calls.
+            while True:
+                health = await harness.stub.GetHealth(common_pb2.Empty())
+                if f"rpc_cancelled={len(waiting)}" in health.base.detail.split():
+                    break
+            reserved = slot.inflight
+            replacement = stream("em_alex")
+            while slot.inflight == reserved and not replacement.done():
+                await asyncio.sleep(0)
+            early_status = await replacement.code() if replacement.done() else None
+            assert engine.pulled == 1
+            gate.set()
+            assert [chunk.is_final async for chunk in first][-1]
+            assert (reserved, early_status) == (1, None)
+            assert [chunk.is_final async for chunk in replacement][-1]
+            assert await replacement.code() == grpc.StatusCode.OK
+            assert engine.requests == [("ef_dora", 1.0), ("em_alex", 1.0)]
+            assert slot.inflight == 0
+    finally:
+        gate.set()
+        for call in calls:
+            call.cancel()
