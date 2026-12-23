@@ -1024,6 +1024,10 @@ fn require_screen(subordinate: bool, key: &Key, loaded: Option<&str>) {
 }
 
 #[cfg(test)]
+#[path = "late_tick.rs"]
+mod late_tick;
+
+#[cfg(test)]
 #[path = "inference_cache_tests.rs"]
 mod tests;
 
