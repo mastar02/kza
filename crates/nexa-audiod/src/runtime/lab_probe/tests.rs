@@ -47,14 +47,14 @@ struct Result {
 }
 
 fn simulate(count: u64, edit: impl FnMut(u64, &mut Tick)) -> Option<Result> {
-    let (probe, out) = simulate_until(count, edit);
+    let (probe, out, _) = simulate_until(count, edit);
     out.map(|(at, rec)| Result { at, rec, probe })
 }
 
 fn simulate_until(
     count: u64,
     mut edit: impl FnMut(u64, &mut Tick),
-) -> (Probe, Option<(u64, Recording)>) {
+) -> (Probe, Option<(u64, Recording)>, AmbientStamp) {
     let mut history = VecDeque::new();
     let mut prefix = PrefixGuard::default();
     let mut probe = Probe::default();
@@ -129,7 +129,7 @@ fn simulate_until(
         history.push_back((samples, t.voice, origin));
         prefix.push(t.voice, rms);
     }
-    (probe, out)
+    (probe, out, base)
 }
 
 fn baseline() -> Result {
