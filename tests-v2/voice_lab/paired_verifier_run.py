@@ -1,9 +1,8 @@
 """HP1043. Bind two Parakeet passes and replay all nine pairs in FT63.
 
-The external launcher checks the pinned binary SHA, inputs, outputs, source,
-both WE4 receipts, inventory and protocol before and after the run. It also
-authenticates the index and verifies dependency origins by Git revision.
-These functions validate the FT63 replay against those trusted inputs.
+This lower layer verifies replay structure. It cannot distinguish a second
+acquisition from reordered observations alone. Use paired_verifier_score.report
+to bind both orders, the simulator inputs and the stored results to HP1043.
 A change in Turbo quality counts as drift even for identical text. Parakeet
 timings are independent observations. No acoustic parameters are re-estimated.
 """

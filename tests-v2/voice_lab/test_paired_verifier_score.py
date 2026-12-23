@@ -259,7 +259,7 @@ def test_full_grid_commits_to_one_candidate_and_does_not_duplicate_cases(
 ):
     data = complete(fixture)
     raw = source(monkeypatch, data[0])
-    report = score.report(*data, source=raw)
+    report = score._project(*data, source=raw)
     assert report["n"] == 65
     assert report["candidate"] == "review_hp100+review_hp100"
     assert report["gains"] == 26
@@ -268,10 +268,10 @@ def test_full_grid_commits_to_one_candidate_and_does_not_duplicate_cases(
     assert report["cells"][report["candidate"]]["quiet"]["n"] == 12
     assert b"private" not in encode(report)
     with pytest.raises(Invalid, match="hp1038_seal"):
-        score.report(*data, source=raw + b" ")
+        score._project(*data, source=raw + b" ")
     data[0][-1]["position"] += 1
     with pytest.raises(Invalid, match="hp1050_origin"):
-        score.report(*data, source=raw)
+        score._project(*data, source=raw)
 
 
 @pytest.mark.parametrize(
@@ -321,7 +321,7 @@ def test_incomplete_projections_cannot_be_scored(fixture, change, monkeypatch):
         type="fields",
     )[change]
     with pytest.raises(Invalid, match="^hp1050_" + reason + "$"):
-        score.report(rows, answers, columns, source=source(monkeypatch, rows))
+        score._project(rows, answers, columns, source=source(monkeypatch, rows))
 
 
 @pytest.mark.parametrize(
@@ -347,3 +347,47 @@ def test_overlapping_invalid_data_are_not_independent_agreement(fixture, failure
             answers[o][key] = ("a", math.inf if failure == "infinite" else -4)
     with pytest.raises(Invalid):
         score.replay.drift(rows, answers)
+
+
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("wait", [0, 300, 800])
+def test_compare_same_pass_even_if_other_baseline_expired(fixture, order, wait):
+    rows, answers, _ = fixture
+    native = bank._id(rows[0], 0)
+    paired = bank._id(rows[0], 2)
+    other = next(o for o in ORDERS if o != order)
+
+    def set_delay(o, key, ms):
+        answers[o][key] = (answers[o][key][0], ms)
+
+    # The other pass improves. Its expired baseline cannot cancel this loss.
+    threshold = 1800 - wait
+    set_delay(other, native, 1800)
+    set_delay(order, native, threshold - 0.001)
+    set_delay(order, paired, threshold)
+    out = score._report(*fixture)
+    q = f"q{wait}"
+    assert out["lost_deadlines"][q] == 1
+    assert out["lost_by_order"][order][q] == 1
+    assert out["lost_by_order"][other][q] == 0
+    assert ("lost_deadline" in out["veto"]) == (wait != 800)
+    # A tie at the exclusive boundary is not a newly lost success.
+    set_delay(order, native, threshold)
+    assert score._report(*fixture)["lost_deadlines"][q] == 0
+
+
+def test_expired_in_both_passes_is_one_case(fixture):
+    rows, answers, _ = fixture
+    key = bank._id(rows[0], 2)
+    for o in ORDERS:
+        answers[o][key] = (answers[o][key][0], 1800)
+    out = score._report(*fixture)
+    assert out["lost_deadlines"] == {"q0": 1, "q300": 1, "q800": 1}
+    assert all(out["lost_by_order"][o] == out["lost_deadlines"] for o in ORDERS)
+
+
+def test_public_report_cannot_accept_unverified_projections(fixture, monkeypatch):
+    data = complete(fixture)
+    raw = source(monkeypatch, data[0])
+    with pytest.raises(TypeError):
+        score.report(*data, source=raw)

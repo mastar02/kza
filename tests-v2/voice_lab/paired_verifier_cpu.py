@@ -112,7 +112,7 @@ def _read(raw, expected):
 
 
 def verify(raw: bytes, jobs: tuple) -> dict:
-    """Reopen a complete ordered native JSONL without assets, files or inference."""
+    """Check the native batch shape and order. This does not attest its acquisition."""
     return _read(raw, _inputs(jobs))
 
 

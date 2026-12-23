@@ -12,6 +12,7 @@ from experiment import Invalid, require
 from hybrid_run import encode
 import measure
 import paired_verifier_bank as bank
+import paired_verifier_evidence as evidence
 import paired_verifier_run as replay
 from paired_verifier_source import ORDERS, VIEWS
 from third_vote_report import words
@@ -205,18 +206,24 @@ def _report(rows, answers, columns):
     ]
     late = sum(any(delays[k][o] >= 1500 for o in ORDERS) for k in gains)
 
-    def eligible(clock, k, wait):
-        return all(clock[k][o] < 1800 - wait for o in ORDERS)
-
-    lost_deadlines = {
-        f"q{w}": sum(
-            before[k]["success"]
-            and after[k]["success"]
-            and eligible(base_delays, k, w)
-            and not eligible(delays, k, w)
+    # Compare like with like. A missed deadline in the opposite baseline
+    # must not cancel a new loss, and each case counts at most once.
+    def lost(order, wait):
+        return {
+            k
             for k in groups["requests"]
-        )
-        for w in WAITS
+            if before[k]["success"]
+            and after[k]["success"]
+            and base_delays[k][order] < 1800 - wait <= delays[k][order]
+        }
+
+    misses = {o: {f"q{w}": lost(o, w) for w in WAITS} for o in ORDERS}
+    lost_deadlines = {
+        f"q{w}": len(set().union(*(misses[o][f"q{w}"] for o in ORDERS))) for w in WAITS
+    }
+    lost_by_order = {
+        o: {q: len(keys) for q, keys in by_wait.items()}
+        for o, by_wait in misses.items()
     }
     result = cells[pair]
     all_rows = result["all"]
@@ -232,7 +239,7 @@ def _report(rows, answers, columns):
         lost_deadline=bool(lost_deadlines["q0"] or lost_deadlines["q300"]),
     )
     return dict(
-        schema="nexa-hp1050-v2",
+        schema="nexa-hp1050-v3",
         synthetic_only=True,
         production_authorized=False,
         candidate=pair,
@@ -240,13 +247,14 @@ def _report(rows, answers, columns):
         gains=len(gains),
         late_gains=late,
         lost_deadlines=lost_deadlines,
+        lost_by_order=lost_by_order,
         veto=[k for k, v in reasons.items() if v],
         cells=cells,
     )
 
 
-def report(rows, answers, columns, *, source):
-    """Accept only replay() output. An invalid pair has no promotable score."""
+def _project(rows, answers, columns, *, source):
+    """Internal projection. The public entry point authenticates its inputs."""
     try:
         require(encode(bank._decode(source)) == encode(rows), "hp1050_origin")
         require(bank.src._census(rows), "hp1050_census")
@@ -278,3 +286,9 @@ def report(rows, answers, columns, *, source):
         return _report(rows, answers, data)
     except BAD:
         raise Invalid("hp1050_shape") from None
+
+
+def report(root, binary):
+    """Score only HP1043's pinned synthetic campaign, never caller-supplied projections."""
+    source, rows, answers, columns, provenance = evidence.reopen(root, binary, __file__)
+    return _project(rows, answers, columns, source=source) | {"evidence": provenance}
