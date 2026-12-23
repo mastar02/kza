@@ -165,7 +165,7 @@ async def test_changed_pcm_is_not_found_and_no_later_read_repairs_it(
             await tx(uds.request(wire, pcm_f32le=unknown), timeout=3)
         assert exc.value.code() == grpc.StatusCode.NOT_FOUND
         await tx(uds.request(wire, pcm_f32le=waves[1]), timeout=3)
-        snapshot = server.snapshot()
+        snapshot = await uds.terminal_snapshot(server)
     assert snapshot["counts"] == dict(ok=1, unknown=1, error=0, cancelled=0, pending=0)
     assert all(snapshot["calls"][0][k] is None for k in service.rpc.RESULT)
     events[1:] = [
@@ -228,7 +228,7 @@ async def test_only_command_and_canonical_samples_may_reach_lookup(runtime, wire
         with pytest.raises(grpc.aio.AioRpcError) as exc:
             await channel.unary_unary("/nexa.v1.MlService/ReloadModel")(b"", timeout=2)
         assert exc.value.code() == grpc.StatusCode.UNIMPLEMENTED
-        snapshot = server.snapshot()
+        snapshot = await uds.terminal_snapshot(server)
     assert snapshot["counts"] == dict(
         ok=0, unknown=0, error=len(bad) + 2, cancelled=0, pending=0
     )
@@ -482,4 +482,6 @@ async def test_a_hash_alone_cannot_lie_about_the_prefix_or_its_native_source(
                 uds.request(wire, pcm_f32le=raw), timeout=3
             )
         assert exc.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-        assert server.snapshot()["counts"]["error"] == 1
+        snap = await uds.terminal_snapshot(server)
+        assert snap["counts"]["error"] == 1
+        assert snap["calls"][0]["status"] == "INVALID_ARGUMENT"

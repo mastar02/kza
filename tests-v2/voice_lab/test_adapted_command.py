@@ -199,7 +199,8 @@ async def test_warm_native_command_only_and_load_only_one_bundle(setup, runtime,
             with pytest.raises(grpc.aio.AioRpcError) as err:
                 await send(rpc.request(h, mode=h.pb.STT_MODE_REVIEW), timeout=2)
             assert err.value.code() == grpc.StatusCode.INVALID_ARGUMENT
-        snapshot = service.snapshot()
+            snapshot = await rpc.terminal_snapshot(service)
+        assert snapshot["calls"][1]["status"] == "INVALID_ARGUMENT"
         assert snapshot["identity"] == before[0]
         assert snapshot["counts"] == dict(ok=1, error=1, pending=0, cancelled=0)
         assert snapshot["calls"][0]["text_sha256"] == sha(rpc.SECRET.encode())

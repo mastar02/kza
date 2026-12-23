@@ -137,6 +137,62 @@ def client(service):
     return grpc.aio.insecure_channel(f"unix:{service.path}")
 
 
+async def terminal_snapshot(service):
+    """Wait for the handler's terminal record after the client sees a status."""
+    # context.abort can deliver a client error before the handler unwinds.
+    # Only wait for accounting, never for a particular verdict or count.
+    async with asyncio.timeout(2):
+        while True:
+            snap = service.snapshot()
+            if not snap["counts"]["pending"] and all(
+                row["elapsed_ns"] is not None for row in snap["calls"]
+            ):
+                return snap
+            await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_client_error_can_precede_server_accounting(
+    runtime, harness, monkeypatch
+):
+    h = harness
+    original = app.Service._transcribe
+    aborted = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed(service, payload, context):
+        async def abort(*args):
+            try:
+                await context.abort(*args)
+            except grpc.aio.AbortError:
+                aborted.set()
+                await release.wait()
+                raise
+
+        return await original(service, payload, Obj(abort=abort, code=context.code))
+
+    monkeypatch.setattr(app.Service, "_transcribe", delayed)
+    async with app.serve(h.root, runtime) as service, client(service) as channel:
+        try:
+            with pytest.raises(grpc.aio.AioRpcError) as exc:
+                await h.stub(channel).Transcribe(
+                    request(h, mode=h.pb.STT_MODE_REVIEW), timeout=2
+                )
+            assert exc.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            async with asyncio.timeout(2):
+                await aborted.wait()
+            assert service.snapshot()["counts"]["pending"] == 1
+            # The handler cannot finish before this task yields to the loop.
+            release.set()
+            snap = await terminal_snapshot(service)
+        finally:
+            release.set()
+        assert snap["counts"] == dict(ok=0, error=1, cancelled=0, pending=0)
+        assert snap["calls"][0]["status"] == "INVALID_ARGUMENT"
+        assert snap["calls"][0]["elapsed_ns"] is not None
+        assert len(h.decodes) == 1
+
+
 @pytest.mark.asyncio
 async def test_real_uds_two_clients_one_slot_and_no_text(runtime, harness):
     h = harness
@@ -242,7 +298,7 @@ async def test_only_command_and_bad_inputs_stay_out_of_model(runtime, harness):
         with pytest.raises(grpc.aio.AioRpcError) as exc:
             await reload(b"", timeout=2)
         assert exc.value.code() == grpc.StatusCode.UNIMPLEMENTED
-        snap = service.snapshot()
+        snap = await terminal_snapshot(service)
         assert snap["counts"] == dict(ok=0, error=14, cancelled=0, pending=0)
         assert all(
             r["status"] == "INVALID_ARGUMENT" and all(r[k] is None for k in app.RESULT)
@@ -264,7 +320,7 @@ async def test_transport_failure_does_not_invent_a_score(runtime, harness):
             exc.value.code() == grpc.StatusCode.INTERNAL
             and SECRET not in exc.value.details()
         )
-        row = service.snapshot()["calls"][0]
+        row = (await terminal_snapshot(service))["calls"][0]
         assert row["status"] == "INTERNAL" and all(row[k] is None for k in app.RESULT)
         h.fail = None
         await h.stub(channel).Transcribe(request(h), timeout=2)
