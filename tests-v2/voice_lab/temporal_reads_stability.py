@@ -78,6 +78,7 @@ def _drift(refs, left, right):
             continue  # HX939 checked coverage on both sides of the common plan.
         drift["score_drift"] |= scores[ref] != other_scores[ref]
         a, b = rows[ref], other_rows[ref]
+        require(a.keys() == b.keys(), "hx947_fields")
         for k in a:
             if encode(a[k]) != encode(b[k]):
                 if k in _INPUT:

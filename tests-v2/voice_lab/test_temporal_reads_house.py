@@ -261,3 +261,35 @@ def test_callback_cannot_change_future_arms_or_hide_persistent_drift(
         with pytest.raises(Invalid, match="^hx940_changed$"):
             run(*inputs, mutate)
     assert count == len(expected[0])
+
+
+def test_evidence_must_also_be_native(inputs):
+    bank, columns = inputs
+    bank.evidence["proof"] = (0, 1)
+    with pytest.raises(Invalid, match="^hx940_columns$"):
+        run(bank, columns, pytest.fail)
+
+
+def test_copied_snapshot_matches_the_bound_input(inputs, monkeypatch):
+    import temporal_reads_house as h
+
+    def altered(pair):
+        bank, cols = deepcopy(pair)
+        bank.evidence["prior"] = True
+        return bank, cols
+
+    monkeypatch.setattr(h, "deepcopy", altered)
+    with pytest.raises(Invalid, match="^hx940_changed$"):
+        run(*inputs, pytest.fail)
+
+
+def test_reader_order_is_checked_before_invoking_ft63(inputs, monkeypatch):
+    import temporal_reads_house as h
+
+    def reordered(*args):
+        plans, reasons, literals = build(*args)
+        return dict(reversed(plans.items())), reasons, literals
+
+    monkeypatch.setattr(h, "build", reordered)
+    with pytest.raises(Invalid, match="^hx940_readers$"):
+        run(*inputs, pytest.fail)

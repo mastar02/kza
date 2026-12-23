@@ -250,3 +250,20 @@ def test_disappearing_files_after_first_read_are_drift(monkeypatch, tmp_path):
 
     with pytest.raises(Invalid, match="^hx927_drift$"):
         _bank(monkeypatch, tmp_path)(progress=changed)
+
+
+@pytest.mark.parametrize("progress", [False, "", 0, {}])
+def test_progress_shape_is_checked_before_io(monkeypatch, tmp_path, progress):
+    make = _bank(monkeypatch, tmp_path)
+    monkeypatch.setattr(s, "_source", lambda: pytest.fail("unexpected inventory"))
+    with pytest.raises(Invalid, match="^hx927_parameters$"):
+        make(progress=progress)
+
+
+@pytest.mark.parametrize("error", [RuntimeError, TypeError])
+def test_callback_errors_are_separate_from_evidence(monkeypatch, tmp_path, error):
+    def broken(*args):
+        raise error("private progress detail")
+
+    with pytest.raises(Invalid, match="^hx927_progress$"):
+        _bank(monkeypatch, tmp_path)(progress=broken)

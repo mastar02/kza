@@ -375,3 +375,12 @@ def test_calendar_column_and_prior_guards(trial, change, code):
         captures.pop("silent-holdout-g0")
     with pytest.raises(Invalid, match=f"^{code}$"):
         report(*trial)
+
+
+@pytest.mark.parametrize("flag", ["unnamed_detection", "unnamed_selection"])
+@pytest.mark.parametrize("split,n", [("tune", 1), ("guard", 2)])
+def test_unnamed_veto_cannot_exceed_that_population(trial, flag, split, n):
+    captures = trial[0].evidence["captures"]
+    captures[f"budget-{split}-g0"]["veto"][flag] = n
+    with pytest.raises(Invalid, match="^hx939_veto$"):
+        report(*trial)

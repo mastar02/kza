@@ -195,7 +195,7 @@ def _catalog(root, data, plans, prepared, progress):
                 if progress is not None:
                     try:
                         progress(stem, proof[stem]["publications"], len(sources))
-                    except (OSError, ValueError):
+                    except (OSError, ValueError, RuntimeError, TypeError):
                         raise Invalid("hx927_progress") from None
     require(
         len(positions) == len(cases_all) * len(ARMS) * len(ep.MODES)
@@ -222,7 +222,16 @@ def prepare(root: Path, campaigns: dict, pins: dict, *, progress=None) -> Bank:
     except OSError:
         raise Invalid("hx927_root") from None
     try:
-        require(type(campaigns) is type(pins) is dict, "hx927_parameters")
+        require(
+            type(campaigns) is type(pins) is dict
+            and all(
+                type(k) is str and type(v) is str
+                for d in (campaigns, pins)
+                for k, v in d.items()
+            )
+            and (progress is None or callable(progress)),
+            "hx927_parameters",
+        )
         names, seals = campaigns.copy(), pins.copy()
         code = _source()
         data = ep._inventories(root, names, seals)

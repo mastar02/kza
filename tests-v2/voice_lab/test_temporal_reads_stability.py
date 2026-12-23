@@ -321,3 +321,19 @@ def test_wrong_pass_ordinal_or_incomplete_evidence_fails_closed(trial, change, r
         bank.positions[-1], bank.positions[-2] = bank.positions[-2], bank.positions[-1]
     with pytest.raises(Invalid, match="^" + reason + "$"):
         report(bank, runs)
+
+
+@pytest.mark.parametrize("order", ["forward", "reverse"])
+def test_asymmetric_receipt_fields_fail_in_either_direction(trial, order):
+    bank, runs = _paired(trial)
+    rows = runs[order][2]["nano"][1]
+    next(iter(rows.values()))["unexpected"] = True
+    # Public reporting authenticates both rows in HX935 before comparison.
+    with pytest.raises(Invalid, match="^hx935_fields$"):
+        report(bank, runs)
+
+    from temporal_reads_stability import _drift
+
+    ref = next(iter(rows))
+    with pytest.raises(Invalid, match="^hx947_fields$"):
+        _drift([ref], *(run[2]["nano"] for run in runs.values()))

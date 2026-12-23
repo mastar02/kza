@@ -24,7 +24,12 @@ def _identity(bank, columns):
         type(bank) is Bank
         # A tuple could otherwise replace a required list without changing
         # the encoded binding, making the same bank impossible to reopen.
-        and all(map(_native, (bank.cases, bank.positions, bank.deliveries, bank.rows)))
+        and all(
+            map(
+                _native,
+                (bank.cases, bank.positions, bank.deliveries, bank.rows, bank.evidence),
+            )
+        )
         and type(columns) is dict
         and tuple(columns) == _ORDERS
         and all(
@@ -84,6 +89,7 @@ def _arm(cases, plan, prefix, execute, saved, files):
         body = b"".join(encode(plan[ref][1]) for ref in batch)
         require(len(batch) == n > 0 and sha(body) == inputs[name], "hx940_batch")
         cursor += n
+        require(prefix + name not in files, "hx940_files")
         files[prefix + name] = raw
         batches.append(
             dict(
@@ -117,10 +123,15 @@ def run(bank, columns, execute, *, stored=None):
         before = _identity(bank, columns)
         # Bind both passes before the first callback, including future arms.
         snapshot, readings = deepcopy((bank, columns))
+        require(_identity(snapshot, readings) == before, "hx940_changed")
         prepared = {order: build(snapshot, *readings[order]) for order in _ORDERS}
     except BAD:
         raise Invalid("hx940_input") from None
 
+    require(
+        all(tuple(plans) == ("parakeet", "nano") for plans, _, _ in prepared.values()),
+        "hx940_readers",
+    )
     files, runs, results = {}, {}, {}
     for order, (plans, reasons, literals) in prepared.items():
         runs[order], outcomes = {}, {}

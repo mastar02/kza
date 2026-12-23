@@ -238,6 +238,8 @@ def _proof(captures, mode, arm, split, panel):
         )
         require(
             veto.get("unnamed_pulse", 0) == panel["unnamed"]["pulsed"]
+            and veto.get("unnamed_detection", 0) <= panel["unnamed"]["n"]
+            and veto.get("unnamed_selection", 0) <= panel["unnamed"]["n"]
             and all(veto.get(k, 0) == pair[k] for k in fields),
             "hx939_veto",
         )
