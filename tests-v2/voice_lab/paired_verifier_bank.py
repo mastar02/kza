@@ -53,13 +53,7 @@ def _views(root, row):
     match = _KEY.fullmatch(key) if type(key) is str else None
     require(match and match[1] == split, "hp1038_id")
     start, end = entry["begin"], entry["end"]
-    require(
-        type(start) is type(end) is type(item["samples"]) is int
-        and 0 <= start < end <= case["samples"]
-        and start % 1280 == end % 1280 == 0
-        and 0 < end - start == item["samples"] <= 112000,
-        "hp1038_window",
-    )
+    require(src._window(case, entry, item), "hp1038_window")
     path = root / split / (key + ".wav")
     require(
         path.resolve() == path and path.is_file() and path.stat().st_size <= 2**20,
@@ -69,6 +63,15 @@ def _views(root, row):
     signals = (
         native,
         *(signal_views.transform(native, k)[0] for k in ("peak", "hp100")),
+    )
+    require(
+        all(
+            type(x) is np.ndarray
+            and x.dtype == np.dtype("<f4")
+            and x.shape == (item["samples"],)
+            for x in signals
+        ),
+        "hp1038_pcm",
     )
     frozen = tuple(np.frombuffer(x.tobytes(), dtype="<f4") for x in signals)
     seals = dict(zip(src.VIEWS, map(sha, frozen), strict=True))
@@ -119,19 +122,18 @@ def prepare(root: Path, raw: bytes, order: str):
     for r in rows:
         item = r["item"]
         words._item(r["case"], r["entry"], r["baseline"], item)
+        primary = r["primary"]
         require(
-            type(item["kind"]) is int
-            and item["kind"] == 5
-            and not item["trace"]["unrepresentable"]
-            and len(item["reads"]) == 1
-            and item["shadow"].strip()
-            and set(r["primary"]) == set(src.ORDERS),
+            src._secondary(r["entry"], item)
+            and type(primary) is dict
+            and primary.keys() == set(src.ORDERS),
             "hp1038_item",
         )
-        for arm in r["primary"].values():
-            require(set(arm) == set(src.VIEWS), "hp1038_grid")
+        for arm in primary.values():
+            require(type(arm) is dict and arm.keys() == set(src.VIEWS), "hp1038_grid")
             for read in arm.values():
                 words._read(read)
+    require(src._census(rows), "hp1038_census")
     jobs = _jobs(root, rows, order == "reverse")
     require(len(jobs) == 195, "hp1038_count")
     return rows, jobs

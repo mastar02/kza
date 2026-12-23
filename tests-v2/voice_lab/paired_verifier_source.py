@@ -13,8 +13,8 @@ import delivery_signal_trials as historical
 import delivery_signals as signals
 import experiment as exp
 from experiment import require
-from hybrid_run import encode, sha
-from journey_inputs import git
+import hybrid_run as codec
+import journey_inputs
 
 SOURCE = "deb475303bbc72fe463e1d1bc96848a59382cc69"
 BINARY = "19e71cc16ccd22c7199dcb8cdc06103d5eaebe092523afb4e1c2cc5a3e6fc3a4"
@@ -33,36 +33,75 @@ PASSES = "ced3e1e26f8ec34d9df8567ce8a34bb8bbcb890fc69bf5d5f74f6b75692a39c9"
 
 
 def _check(root, binary):
+    # This exporter lives outside SOURCE. Check the historical dependencies,
+    # including the modules that verify the receipts and seal the export.
+    for module in (
+        exp,
+        codec,
+        journey_inputs,
+        historical,
+        signals,
+        historical.signals,
+        historical.stage,
+        historical.echo,
+        historical.signals.words,
+    ):
+        file = exp.LAB / (module.__name__ + ".py")
+        require(
+            getattr(module, "__file__", None) == str(file)
+            and file.is_file()
+            and file.resolve(strict=True) == file,
+            "hp1037_module",
+        )
     plan = Path(__file__).with_name("PAIRED_VERIFIER.md")
     require(
-        sha(plan.read_bytes()) == PROTOCOL
-        and git(exp.ROOT, "rev-parse", "HEAD") == SOURCE
-        and not git(exp.ROOT, "status", "--porcelain", "--untracked-files=all")
+        codec.sha(plan.read_bytes()) == PROTOCOL
+        and journey_inputs.git(exp.ROOT, "rev-parse", "HEAD") == SOURCE
+        and not journey_inputs.git(
+            exp.ROOT, "status", "--porcelain", "--untracked-files=all"
+        )
         and exp.digest(binary) == BINARY,
         "hp1037_origin",
     )
-    for module in historical, signals, historical.signals:
-        file = Path(module.__file__)
-        require(
-            file.resolve(strict=True) == file == exp.LAB / (module.__name__ + ".py"),
-            "hp1037_module",
-        )
     historical.stage.private(root, folder=True)
+
+
+def _window(case, entry, item):
+    start, end = entry["begin"], entry["end"]
+    return (
+        type(start) is type(end) is type(item["samples"]) is int
+        and type(case["samples"]) is int
+        and 0 <= start < end <= case["samples"]
+        and start % 1280 == end % 1280 == 0
+        and 0 < end - start == item["samples"] <= 112000
+    )
+
+
+def _secondary(entry, item):
+    # FT64-W already validates the trace (including unrepresentable == [])
+    # and the read schema on both paths. Restrict that population to HP1037.
+    return (
+        type(item["kind"]) is type(entry["kind"]) is int
+        and item["kind"] == entry["kind"] == 5
+        and len(item["reads"]) == 1
+        and item["command_tail"] in ("quiet", "unknown")
+        and bool(item["shadow"].strip())
+    )
+
+
+def _census(rows):
+    return (
+        len(rows) == 65
+        and all(type(r["case"]["request"]) is bool for r in rows)
+        and sum(r["case"]["request"] for r in rows) == 35
+        and sum(r["item"]["command_tail"] == "quiet" for r in rows) == 12
+    )
 
 
 def _row(i, case, entry, baseline, item, views, passes):
     key = case["id"]
-    require(
-        item["kind"] == entry["kind"] == 5
-        and len(item["reads"]) == 1
-        and item["samples"] == entry["end"] - entry["begin"]
-        and 0 < item["samples"] <= 112000
-        and item["samples"] % 1280 == 0
-        and item["command_tail"] in ("quiet", "unknown")
-        and bool(item["shadow"].strip()),
-        "hp1037_clip",
-    )
-    fingerprints = {name: sha(views[name]) for name in VIEWS}
+    require(_secondary(entry, item) and _window(case, entry, item), "hp1037_clip")
+    fingerprints = {name: codec.sha(views[name]) for name in VIEWS}
     require(fingerprints["native"] == entry["key"], "hp1037_native")
     primary = {order: {v: passes[order][key][v] for v in VIEWS} for order in ORDERS}
     return dict(
@@ -81,7 +120,7 @@ def _freeze(grid, bank):
     originals = signals._seals(cases, ledger, baseline, items)
     require(
         list(originals) == INVENTORY
-        and sha(encode(passes)) == PASSES
+        and codec.sha(codec.encode(passes)) == PASSES
         and signals._seals(*bank[:4]) == originals,
         "hp1037_inputs",
     )
@@ -99,13 +138,8 @@ def _freeze(grid, bank):
         for i, (k, c) in enumerate(cases.items())
         if items[k] is not None and items[k]["kind"] == 5
     ]
-    require(
-        len(rows) == 65
-        and sum(r["case"]["request"] for r in rows) == 35
-        and sum(r["item"]["command_tail"] == "quiet" for r in rows) == 12,
-        "hp1037_census",
-    )
-    return encode(
+    require(_census(rows), "hp1037_census")
+    return codec.encode(
         dict(
             schema="nexa-synthetic-paired-verifier-v1",
             source=SOURCE,
