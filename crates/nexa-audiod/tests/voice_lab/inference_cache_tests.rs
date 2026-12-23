@@ -379,6 +379,13 @@ fn guard_pressure_keeps_the_ba14_inventory_separate_from_gp1_and_ba15() {
     request.probe = None;
     for (i, (manifest, pin)) in SCREEN_CACHES.into_iter().enumerate() {
         request.manifest = manifest.into();
+        let malformed = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"ba14/3\xff");
+        assert!(
+            std::panic::catch_unwind(|| {
+                guard_pressure(malformed, &request, Some(pin), 0.4, 0, false)
+            })
+            .is_err()
+        );
         for (flag, count) in [("ba14/0", 0), ("ba14/3", 3), ("ba14/9", 9)] {
             let test = |flag: &str, req: &Key, cache: Option<&str>, threshold, settle, paced| {
                 std::panic::catch_unwind(|| {
