@@ -128,6 +128,9 @@ def _veto(groups, arm):
         lost_timely_request=requests["timely_lost"],
         added_control=controls["any_added"],
         advanced_control=controls["earlier"],
+        # A margin on the final frame has no observed emission. Preserve
+        # the exposure separately instead of treating this as a safe miss.
+        unobserved_control_close=groups["controls"]["too_late"],
     )
     if arm == "temporal":
         for tag in ("quoted", "confusable", "omitted"):

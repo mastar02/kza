@@ -297,3 +297,15 @@ def test_inventory_and_abstention_masks_fail_closed(data, bad):
         expected = "hx876_absent"
     with pytest.raises(Invalid, match=f"^{expected}$"):
         study.report(*data, CUT)
+
+
+@pytest.mark.parametrize("key", [12, 24, 36, 48, 60])
+def test_control_margin_at_last_tick_is_separately_vetoed(data, key):
+    _alerts(data, _id(), temporal=31)
+    _alerts(data, _id(key), temporal=N + 1)
+    report = study.report(*data, CUT)
+    controls = report["groups"]["controls"]
+    assert controls["too_late"] == 1
+    assert controls["temporal"]["any"] == 0
+    for arm in ("union", "temporal"):
+        assert report["veto"][arm] == ["unobserved_control_close"]
