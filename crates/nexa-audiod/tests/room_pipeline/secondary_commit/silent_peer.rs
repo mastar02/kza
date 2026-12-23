@@ -66,6 +66,11 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Losses {
 
 async fn replay(timing: Timing, quiet: bool) {
     use Timing::*;
+    // Other tests can register the same drop callsite without a subscriber.
+    // Keep callsite interest mixed until the local dispatcher is dropped.
+    let _off = tracing::Dispatch::new(
+        tracing_subscriber::registry().with(tracing::level_filters::LevelFilter::OFF),
+    );
     let trace = Losses::default();
     let _guard =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(trace.clone()));

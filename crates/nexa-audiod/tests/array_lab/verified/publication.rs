@@ -90,3 +90,36 @@ fn the_delayed_flag_alone_is_not_evidence_of_a_primary() {
     case.delayed = true;
     trace.reconcile(case, false, &calls[1..], &[]);
 }
+
+#[test]
+#[should_panic(expected = "missing late primary veto")]
+fn a_delayed_primary_requires_the_actual_veto() {
+    let (mut case, mut trace, calls) = pair();
+    case.delayed = true;
+    trace.drops.clear();
+    trace.reconcile(case, false, &calls[1..], &[]);
+}
+
+#[test]
+#[should_panic(expected = "duplicate proof veto")]
+fn two_losses_cannot_account_for_one_clip() {
+    let (case, mut trace, calls) = pair();
+    let (_, second, _) = pair();
+    trace.drops.extend(second.drops);
+    trace.reconcile(case, false, &calls, &calls[..1]);
+}
+
+#[test]
+#[should_panic(expected = "unexpected veto during an election")]
+fn a_peer_veto_is_not_an_election_yield() {
+    let (case, trace, calls) = pair();
+    trace.reconcile(case, true, &calls, &calls[..1]);
+}
+
+#[test]
+#[should_panic(expected = "unexpected primary in a secondary pair")]
+fn a_primary_is_not_a_secondary_witness() {
+    let (case, mut trace, calls) = pair();
+    trace.opened[0].tempo = false;
+    trace.reconcile(case, false, &calls, &calls[..1]);
+}

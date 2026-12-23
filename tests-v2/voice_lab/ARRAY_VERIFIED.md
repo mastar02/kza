@@ -146,7 +146,9 @@ La matriz actual mantiene las mismas 24 señales, los tres brazos y los dos
   En PR3 y PR4 la cesión experimental sigue teniendo una causa distinta.
 
 La etiqueta `quiet_proof_invalid` por sí sola no identifica al competidor.
-Estas comprobaciones usan los testigos de la señal programada. No permiten
+Los registros de apertura y entrega comprueban que el veto es compatible
+con la competencia entre salas. Incluso en esta simulación una invalidación
+interna por otra causa puede emitir la misma etiqueta. La prueba no permite
 atribuir un descarte de la casa ni medir su frecuencia. La prueba
 `two_verified_rooms_share_one_delivery_in_either_service_order` ejecuta
 el par de escritorio y hall con ambos órdenes al activar `voice-lab`, sin

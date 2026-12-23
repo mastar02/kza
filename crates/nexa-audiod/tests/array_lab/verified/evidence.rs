@@ -295,10 +295,13 @@ impl Observed {
                 );
             } else if let Some(loss) = loss {
                 // In PR2 all tempo microphones open at source frame 42.
-                // Without a primary, a second publication is blocked only
-                // by the peer that delivered this very episode. The
-                // optional PR3/PR4 elections keep their own yield reason.
-                assert!(!election && self.opened.iter().all(|o| o.tempo));
+                // Check that a peer delivery is consistent with the veto.
+                // Other invalidations can emit the same drop cause.
+                assert!(!election, "unexpected veto during an election");
+                assert!(
+                    self.opened.iter().all(|o| o.tempo),
+                    "unexpected primary in a secondary pair"
+                );
                 let [peer] = sent else {
                     panic!("proof veto without a delivery");
                 };
