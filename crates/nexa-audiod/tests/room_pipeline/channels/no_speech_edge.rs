@@ -35,17 +35,22 @@ impl Scene {
 
     fn check_totals(self, totals: &ChannelComparison, active: usize, first: usize) {
         let voice = u32::from((first..=LAST).contains(&self.vote));
-        let middle = if (0.2..0.5).contains(&self.post.1) {
-            BURST.count() as u32
-        } else {
-            0
-        };
+        let background = |&i: &usize| i != self.vote && (!BURST.contains(&i) || self.post.1 < 0.2);
         assert_eq!(totals.live_channel, Some(active as u32));
         assert_eq!(totals.voice_frames, voice, "{self:?}");
         assert_eq!(
             totals.background_frames,
-            (LAST - first + 1) as u32 - middle - voice
+            (first..=LAST).filter(background).count() as u32
         );
+        for pair in [
+            &totals.energy,
+            &totals.voice_energy,
+            &totals.background_energy,
+        ] {
+            assert_eq!(pair.len(), 2);
+        }
+        assert_eq!(totals.clipped_samples, [0; 2]);
+        assert_eq!(totals.zero_frames, [0; 2]);
         for channel in 0..=1 {
             let energy = |i: usize| {
                 let level = if channel == active {
@@ -65,10 +70,7 @@ impl Scene {
             );
             assert_eq!(
                 totals.background_energy[channel],
-                (first..=LAST)
-                    .filter(|&i| i != self.vote && (middle == 0 || !BURST.contains(&i)))
-                    .map(energy)
-                    .sum::<u64>()
+                (first..=LAST).filter(background).map(energy).sum::<u64>()
             );
         }
     }
@@ -76,29 +78,31 @@ impl Scene {
 
 // Each engine checks its own sample clock, even on rejected recordings
 // where no published clip will be available for a PCM comparison.
-#[derive(Clone, Copy)]
 struct Frames {
     scene: Scene,
-    frame: usize,
+    frame: Arc<AtomicUsize>,
 }
 
 impl Frames {
+    fn new(scene: Scene) -> Self {
+        Self {
+            scene,
+            frame: Arc::default(),
+        }
+    }
+
     fn advance(&mut self, samples: &[f32]) -> usize {
-        self.frame += 1;
-        let expected = f32::from(self.scene.level(self.frame)) / 32768.;
+        let i = self.frame.fetch_add(1, Ordering::Relaxed) + 1;
+        let expected = f32::from(self.scene.level(i)) / 32768.;
         assert_eq!(samples.len(), FRAME_SAMPLES);
-        assert!(
-            samples.iter().all(|&s| s == expected),
-            "frame {}",
-            self.frame
-        );
-        self.frame
+        assert!(samples.iter().all(|&s| s == expected), "frame {i}");
+        i
     }
 }
 
 impl VadEngine for Frames {
     fn reset(&mut self) {
-        self.frame = 0;
+        self.frame.store(0, Ordering::Relaxed);
     }
 
     fn speech_probability(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
@@ -143,15 +147,18 @@ impl WakeEngine for Crossings {
 }
 
 async fn replay(active: usize, scene: Scene, start: Option<usize>, rejections: &[usize]) {
+    // All scenes have a single voice vote, outside the subsequent burst.
+    assert!((0.0..0.5).contains(&scene.post.1));
     let (_, service) = services();
     let mut plain = subscribe(&service, false).await;
     let mut review = subscribe(&service, true).await;
     let (stop, shutdown) = watch::channel(false);
     let (tx, blocks) = mpsc::channel(1);
     let (processed, mut seen) = mpsc::unbounded_channel();
-    let vad = Frames { scene, frame: 0 };
+    let vad = Frames::new(scene);
+    let vad_frame = Arc::clone(&vad.frame);
     let wake = Crossings {
-        input: vad,
+        input: Frames::new(scene),
         processed,
     };
     let mut config = room("escritorio");
@@ -183,15 +190,17 @@ async fn replay(active: usize, scene: Scene, start: Option<usize>, rejections: &
         let (step, resume) = seen.recv().await.unwrap();
         assert_eq!(step, i);
         if i == END {
+            // In this gapless run infer_frame completes VAD before the wake
+            // fence. Check its position since the opening reset, including
+            // the quiet suffix where a mid-stream reset could go unnoticed.
+            assert_eq!(vad_frame.load(Ordering::Relaxed), step);
             break resume;
         }
         // Capture i is visible, but only decisions through i-1 are complete.
         // In particular observe both sides of each NoSpeech and selection.
         let mic = status().await;
         assert_eq!(mic.frames_captured, i as u64);
-        if BURST.contains(&i) {
-            assert_eq!(mic.last_rms, f32::from(scene.post.0) / 32768.);
-        }
+        assert_eq!(mic.last_rms, f32::from(scene.level(i)) / 32768.);
         let counters = mic.wake.unwrap();
         let detected = if i <= W {
             u64::from(scene.prior.is_some_and(|p| p < i))
@@ -244,6 +253,7 @@ async fn replay(active: usize, scene: Scene, start: Option<usize>, rejections: &
 
     // Keep END blocked even while draining the two independent subscriptions.
     let mic = status().await;
+    assert_eq!(mic.last_rms, f32::from(scene.level(END)) / 32768.);
     let w = mic.wake.unwrap();
     assert_eq!((mic.frames_captured, mic.recoveries), (END as u64, 0));
     // The heartbeat publishes the previous inference. The single >=.50
@@ -258,6 +268,9 @@ async fn replay(active: usize, scene: Scene, start: Option<usize>, rejections: &
     assert_eq!((w.selected, w.published), (published, published));
     assert_eq!(w.incomplete + w.dropped + w.recovered + w.yielded, 0);
     assert_eq!(w.guard_blocked_frames + w.playback_blocked_frames, 0);
+    // Check both streams in the live epoch as well as after shutdown.
+    assert!(plain.next().now_or_never().is_none());
+    assert!(review.next().now_or_never().is_none());
     end_fence.send(()).unwrap();
     stop.send_replace(true);
     worker.await.unwrap().unwrap();
@@ -299,24 +312,25 @@ async fn last_rejected_frame_is_not_preroll_and_a_busy_crossing_is_not_replayed(
 async fn neither_an_untriggered_burst_nor_insufficient_evidence_produces_a_command() {
     tokio::time::timeout(Duration::from_secs(5), async {
         for active in 0..=1 {
-            for post in [(512, 0.25), (1024, 0.125)] {
-                let untriggered = |prior| Scene {
-                    prior,
-                    wake: false,
-                    vote: 63,
-                    post,
-                };
-                replay(active, untriggered(Some(31)), None, &[63]).await;
-                replay(active, untriggered(None), None, &[]).await;
-            }
             for vote in [63, W] {
-                let scene = Scene {
-                    prior: Some(31),
+                for post in [(512, 0.25), (1024, 0.125)] {
+                    let untriggered = |prior| Scene {
+                        prior,
+                        wake: false,
+                        vote,
+                        post,
+                    };
+                    replay(active, untriggered(Some(31)), None, &[63]).await;
+                    replay(active, untriggered(None), None, &[]).await;
+                }
+                let weak = |prior| Scene {
+                    prior,
                     wake: true,
                     vote,
                     post: (512, 0.125),
                 };
-                replay(active, scene, None, &[63, 96]).await;
+                replay(active, weak(Some(31)), None, &[63, 96]).await;
+                replay(active, weak(None), None, &[96]).await;
             }
         }
     })
@@ -344,6 +358,11 @@ async fn second_endpoint_straddles_both_post_trigger_evidence_thresholds() {
                 // 819 and 820 straddle .025 RMS in S16 at the same low VAD.
                 replay(active, scene((819, 0.125)), None, &[63, 96]).await;
                 replay(active, scene((820, 0.125)), Some(W), &[63]).await;
+
+                // Same published PCM on both sides of the background boundary.
+                for vad in [0.20_f32.next_down(), 0.20] {
+                    replay(active, scene((820, vad)), Some(W), &[63]).await;
+                }
             }
         }
     })
