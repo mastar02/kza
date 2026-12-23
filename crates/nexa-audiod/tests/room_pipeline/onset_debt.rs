@@ -1,6 +1,8 @@
 //! LP3. The additional veto must not reinsert a rejected frame or move a claim.
 use super::*;
 
+#[path = "onset_debt/paired.rs"]
+mod paired;
 #[path = "onset_debt/second_room.rs"]
 mod second_room;
 

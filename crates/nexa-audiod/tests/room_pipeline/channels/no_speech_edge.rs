@@ -147,6 +147,17 @@ impl WakeEngine for Crossings {
 }
 
 async fn replay(active: usize, scene: Scene, start: Option<usize>, rejections: &[usize]) {
+    // These trials count audio frames. A wall-clock watchdog belongs to
+    // one independent room worker, not all 24 or 32 workers in a matrix.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        replay_one(active, scene, start, rejections),
+    )
+    .await
+    .unwrap();
+}
+
+async fn replay_one(active: usize, scene: Scene, start: Option<usize>, rejections: &[usize]) {
     // All scenes have a single voice vote, outside the subsequent burst.
     assert!((0.0..0.5).contains(&scene.post.1));
     let (_, service) = services();
@@ -280,92 +291,80 @@ async fn replay(active: usize, scene: Scene, start: Option<usize>, rejections: &
 
 #[tokio::test]
 async fn last_rejected_frame_is_not_preroll_and_a_busy_crossing_is_not_replayed() {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        for active in 0..=1 {
-            for post in [(512, 0.25), (1024, 0.125)] {
-                for vote in [63, W] {
-                    // Prior 30, 31, 32 reaches 32 post-trigger frames at
-                    // 62, 63, 64. In the last case W is still in capture.
-                    for (prior, first, rejections) in [
-                        (None, Some(49), &[][..]),
-                        (Some(30), Some(63), &[62]),
-                        (Some(31), Some(W), &[63]),
-                        (Some(32), None, &[64]),
-                    ] {
-                        let scene = Scene {
-                            prior,
-                            wake: true,
-                            vote,
-                            post,
-                        };
-                        replay(active, scene, first, rejections).await;
-                    }
+    for active in 0..=1 {
+        for post in [(512, 0.25), (1024, 0.125)] {
+            for vote in [63, W] {
+                // Prior 30, 31, 32 reaches 32 post-trigger frames at
+                // 62, 63, 64. In the last case W is still in capture.
+                for (prior, first, rejections) in [
+                    (None, Some(49), &[][..]),
+                    (Some(30), Some(63), &[62]),
+                    (Some(31), Some(W), &[63]),
+                    (Some(32), None, &[64]),
+                ] {
+                    let scene = Scene {
+                        prior,
+                        wake: true,
+                        vote,
+                        post,
+                    };
+                    replay(active, scene, first, rejections).await;
                 }
             }
         }
-    })
-    .await
-    .unwrap();
+    }
 }
 
 #[tokio::test]
 async fn neither_an_untriggered_burst_nor_insufficient_evidence_produces_a_command() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        for active in 0..=1 {
-            for vote in [63, W] {
-                for post in [(512, 0.25), (1024, 0.125)] {
-                    let untriggered = |prior| Scene {
-                        prior,
-                        wake: false,
-                        vote,
-                        post,
-                    };
-                    replay(active, untriggered(Some(31)), None, &[63]).await;
-                    replay(active, untriggered(None), None, &[]).await;
-                }
-                let weak = |prior| Scene {
+    for active in 0..=1 {
+        for vote in [63, W] {
+            for post in [(512, 0.25), (1024, 0.125)] {
+                let untriggered = |prior| Scene {
                     prior,
-                    wake: true,
+                    wake: false,
                     vote,
-                    post: (512, 0.125),
+                    post,
                 };
-                replay(active, weak(Some(31)), None, &[63, 96]).await;
-                replay(active, weak(None), None, &[96]).await;
+                replay(active, untriggered(Some(31)), None, &[63]).await;
+                replay(active, untriggered(None), None, &[]).await;
             }
+            let weak = |prior| Scene {
+                prior,
+                wake: true,
+                vote,
+                post: (512, 0.125),
+            };
+            replay(active, weak(Some(31)), None, &[63, 96]).await;
+            replay(active, weak(None), None, &[96]).await;
         }
-    })
-    .await
-    .unwrap();
+    }
 }
 
 #[tokio::test]
 async fn second_endpoint_straddles_both_post_trigger_evidence_thresholds() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        for active in 0..=1 {
-            // The vote at W is in the clip but precedes the endpoint's
-            // post-trigger observations. Hold one factor fixed in each pair.
-            for vote in [63, W] {
-                let scene = |post| Scene {
-                    prior: Some(31),
-                    wake: true,
-                    vote,
-                    post,
-                };
-                let below = scene((512, 0.20_f32.next_down()));
-                replay(active, below, None, &[63, 96]).await;
-                replay(active, scene((512, 0.20)), Some(W), &[63]).await;
+    for active in 0..=1 {
+        // The vote at W is in the clip but precedes the endpoint's
+        // post-trigger observations. Hold one factor fixed in each pair.
+        for vote in [63, W] {
+            let scene = |post| Scene {
+                prior: Some(31),
+                wake: true,
+                vote,
+                post,
+            };
+            let below = scene((512, 0.20_f32.next_down()));
+            replay(active, below, None, &[63, 96]).await;
+            replay(active, scene((512, 0.20)), Some(W), &[63]).await;
 
-                // 819 and 820 straddle .025 RMS in S16 at the same low VAD.
-                replay(active, scene((819, 0.125)), None, &[63, 96]).await;
-                replay(active, scene((820, 0.125)), Some(W), &[63]).await;
+            // 819 and 820 straddle .025 RMS in S16 at the same low VAD.
+            replay(active, scene((819, 0.125)), None, &[63, 96]).await;
+            replay(active, scene((820, 0.125)), Some(W), &[63]).await;
 
-                // Same published PCM on both sides of the background boundary.
-                for vad in [0.20_f32.next_down(), 0.20] {
-                    replay(active, scene((820, vad)), Some(W), &[63]).await;
-                }
+            // Same published PCM on both sides of the background boundary.
+            for vad in [0.20_f32.next_down(), 0.20] {
+                replay(active, scene((820, vad)), Some(W), &[63]).await;
             }
         }
-    })
-    .await
-    .unwrap();
+    }
 }
