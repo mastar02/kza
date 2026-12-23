@@ -1,16 +1,15 @@
 """Synthetic S16LE only. The expected boundary values are literal IEEE-754 bits."""
 
+from collections import OrderedDict
 from copy import deepcopy
 from struct import pack, unpack
 
 import pytest
 
 from background_frames import measure
+from bridge_proof_inputs import FRAME as F
 from experiment import Invalid
-from test_bridge_proof import clip as native_clip
 from transfer_acoustics import Frame
-
-F = 1280
 
 
 def pcm(*levels, size=F):
@@ -22,12 +21,17 @@ def frames(*votes):
 
 
 def interval(start, end, kind=1):
-    return native_clip() | dict(
+    return dict(
         start=start,
         end=end,
         kind=kind,
         score=0.875 if kind == 1 else 0.625,
+        rms=0.125,
+        solo=True,
+        leading_speech_cut=False,
         shadow="" if kind == 1 else "synthetic",
+        shadow_ms=21,
+        command_tail="quiet",
     )
 
 
@@ -81,11 +85,26 @@ def test_digital_zero_has_no_implication_for_the_vad_counts():
     assert measure(raw, ticks, interval(2 * F, 3 * F)) == result(0, 1, 0)
 
 
-def test_earlier_half_frame_match_is_not_a_native_placement():
-    raw = pcm(1, -2, 3, 4, -2, 3, size=F // 2)
-    assert measure(raw, frames(0.5, 0.25, 0.0), interval(2 * F, 3 * F)) == result(
-        0, 0, 1
+@pytest.mark.parametrize(
+    "halves,start,expected",
+    [
+        ((1, -2, 3, 4, -2, 3), 2 * F, (0, 0, 1)),
+        ((-2, 3, 4, -2, 3, 1), 0, (1, 0, 0)),
+    ],
+)
+def test_half_frame_match_is_not_a_native_placement(halves, start, expected):
+    raw = pcm(*halves, size=F // 2)
+    assert measure(raw, frames(0.5, 0.25, 0.0), interval(start, start + F)) == result(
+        *expected
     )
+
+
+def test_distant_aligned_repeat_depends_on_the_last_sample():
+    ticks = frames(0.5, 0.25, 0.0, 1.0)
+    raw = pcm(-2, 1, 8, -2)
+    clip = interval(0, F)
+    assert measure(raw, ticks, clip) == result(None, None, None, ambiguous=True)
+    assert measure(raw[:-2] + pack("<h", -1), ticks, clip) == result(1, 0, 0)
 
 
 @pytest.mark.parametrize("partial", [False, True])
@@ -111,14 +130,25 @@ def test_exact_half_frame_tail_matters_for_ambiguity_and_silence():
     )
 
 
-def test_largest_aligned_wave_and_native_capture_bound():
-    raw = pcm(*range(312))
-    ticks = frames(*([0.0] * 312))
-    assert measure(raw, ticks, interval(0, 112_000)) == result(
+@pytest.mark.parametrize("start,expected", [(0, (1, 86, 0)), (F, (0, 87, 0))])
+def test_native_bound_depends_on_duration_and_counts_only_whole_frames(start, expected):
+    assert F == 1280
+    raw = pcm(*range(89))
+    ticks = frames(1.0, *([0.25] * 87), 0.0)
+    assert measure(raw, ticks, interval(start, start + 111_360)) == result(*expected)
+    assert measure(raw, ticks, interval(start, start + 112_000)) == result(
         None, None, None, partial=True
     )
     with pytest.raises(Invalid, match="^ac992_interval$"):
-        measure(raw, ticks, interval(0, 112_000 + F // 2))
+        measure(raw, ticks, interval(start, start + 112_640))
+
+
+def test_native_wave_requires_whole_frames_even_at_the_sample_cap():
+    raw = pcm(*range(312))
+    ticks = frames(*([0.0] * 312))
+    assert measure(raw, ticks, interval(311 * F, 312 * F)) == result(0, 0, 1)
+    with pytest.raises(Invalid, match="^ac992_wave$"):
+        measure(raw + pcm(312, size=F // 2), ticks, interval(0, F))
     with pytest.raises(Invalid, match="^ac992_wave$"):
         measure(raw + pcm(312), ticks + frames(0.0), interval(0, F))
 
@@ -154,32 +184,49 @@ def test_plain_tuple_cannot_replace_a_frame():
 
 
 @pytest.mark.parametrize(
+    "start,end",
+    [(-F, F), (F // 2, F), (0, 0), (F, F), (2 * F, F), (0, F - 1), (0, 2 * F + F // 2)],
+)
+def test_invalid_interval_has_a_distinct_error(start, end):
+    with pytest.raises(Invalid, match="^ac992_interval$"):
+        measure(pcm(1, 2), frames(0.0, 0.5), interval(start, end))
+
+
+@pytest.mark.parametrize(
     "change",
     [
         {"start": False},
-        {"start": -F},
-        {"start": F // 2},
         {"end": F * 1.0},
-        {"end": 0},
-        {"end": F - 1},
-        {"end": 2 * F + F // 2},
         {"kind": True},
         {"kind": 4},
         {"shadow_ms": True},
+        {"shadow_ms": -1},
         {"shadow_ms": 2**32},
         {"solo": 1},
         {"leading_speech_cut": 0},
         {"command_tail": "missing"},
+        {"command_tail": []},
         {"score": True},
         {"score": float("inf")},
+        {"score": float("nan")},
+        {"score": -0.01},
         {"rms": -0.01},
+        {"rms": 1.01},
+        {"rms": True},
+        {"rms": float("nan")},
         {"shadow": []},
         {"extra": 1},
     ],
 )
 def test_invalid_capture_contract_does_not_return_counts(change):
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match="^ac992_clip$"):
         measure(pcm(1, 2), frames(0.0, 0.5), interval(0, F) | change)
+
+
+@pytest.mark.parametrize("clip", [None, OrderedDict(interval(0, F))])
+def test_clip_requires_a_plain_dict(clip):
+    with pytest.raises(Invalid, match="^ac992_clip$"):
+        measure(pcm(1), frames(0.5), clip)
 
 
 def test_missing_field_is_not_supplied_by_default():

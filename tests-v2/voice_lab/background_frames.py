@@ -6,6 +6,7 @@ from measure import TAIL_STATES
 from name_cover import native_score
 from transfer_acoustics import Frame
 
+# nexa-audiod/src/channel_comparison.rs:132-142 (Frame::classify, f32).
 _BACKGROUND = native_score(0.20)
 _VOICE = native_score(0.50)
 
@@ -27,6 +28,8 @@ def _interval(clip, samples):
         ),
         "ac992_clip",
     )
+    # runtime.rs:98-115, endpoint.rs:8: up to 25 initial frames plus 5 s.
+    # guard_pressure.py:129-136 allows the last half-frame (640 samples).
     start, end = clip["start"], clip["end"]
     require(
         0 <= start < end <= samples
@@ -39,12 +42,15 @@ def _interval(clip, samples):
 
 
 def measure(raw: bytes, frames: tuple[Frame, ...], clip: dict) -> dict:
-    """Use [start, end) on authenticated mono S16LE, including the full prefix.
+    """Count [start, end), including the prefix. The caller authenticates
+    the 16 kHz mono S16LE source and binds all FT58 scores to GP789.
+    Only VAD determines these counts. Clip metadata provides neither
+    independent PCM nor an unambiguous wake position.
 
-    The caller binds the WAV and score traces. No independent clip bytes or
-    wake instant are present in this record. Every S16 code maps uniquely to
-    f32 under division by 32768, so aligned byte matches reproduce the native
-    PCM search, including overlapping placements and a possible half frame.
+    nexa-audiod/tests/voice_lab.rs:526-531,622-636 takes the first match
+    on the 1,280-sample grid. Dividing S16 by 32768 is injective in f32,
+    so byte equality suffices. The 400,000 sample cap (journey_crops.py:32) admits
+    at most 312 complete input frames, even for a partial publication.
     """
     require(
         type(raw) is bytes
