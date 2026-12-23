@@ -293,3 +293,107 @@ def test_independent_inventory_and_first_use_order(b, fault, reason):
         b.report["trace_sha256"] = sha(encode(b.trace))
     with pytest.raises(Invalid, match=f"^{reason}$"):
         masks.make(b.root, b.report, b.trace)
+
+
+@pytest.mark.parametrize(
+    "samples,raw",
+    [
+        (0, b""),
+        (1281, bytes(2562)),
+        (1280, bytes(2558)),
+        (1280, bytearray(2560)),
+        (1280 * 1025, bytes(2560 * 1025)),
+    ],
+    ids=["empty", "partial", "short", "mutable", "too_long"],
+)
+def test_exact_frame_count_before_replay(b, monkeypatch, samples, raw):
+    key = "tune-0-004-0"
+    b.cases[key]["samples"] = samples
+    b.waves[key] = raw
+    read = masks.fj.files._rows
+
+    def manifest(body):
+        return [dict(r, samples=samples) if r["id"] == key else r for r in read(body)]
+
+    monkeypatch.setattr(masks.fj.files, "_rows", manifest)
+
+    def check(vad, raw, target, row, seen):
+        seen.add(row["pcm"])
+
+    monkeypatch.setattr(masks.ssl_traces, "_check_wave", check)
+    with pytest.raises(Invalid, match="^hx858_wave$"):
+        masks.make(b.root, b.report, b.trace)
+
+
+@pytest.mark.parametrize(
+    "tick,score",
+    [(t, HIGH) for t in (0, 12, 39, 38.0, True, None)]
+    + [(38, s) for s in (None, True, math.nan, math.inf, -math.inf)],
+)
+def test_emitted_bounds_after_faulty_replay(b, monkeypatch, tick, score):
+    def check(vad, raw, target, row, seen):
+        seen.add(row["pcm"])
+        row.update(tick=tick, score=score)
+
+    monkeypatch.setattr(masks.ssl_traces, "_check_wave", check)
+    with pytest.raises(Invalid, match="^hx858_projection$"):
+        masks.make(b.root, b.report, b.trace)
+
+
+@pytest.mark.parametrize("fault", ["omission", "replacement"])
+def test_seen_covers_the_exact_pcm_set_including_the_last_wave(b, monkeypatch, fault):
+    last = b.refs["holdout-0-279-0"][0]
+
+    def check(vad, raw, target, row, seen):
+        if row["pcm"] != last:
+            seen.add(row["pcm"])
+        elif fault == "replacement":
+            seen.add(PIN)
+
+    monkeypatch.setattr(masks.ssl_traces, "_check_wave", check)
+    with pytest.raises(Invalid, match="^hx858_population$"):
+        masks.make(b.root, b.report, b.trace)
+
+
+def test_pcm_duplicate_across_splits_even_if_reference_and_trace_agree(b):
+    a, bad = "tune-0-004-0", "holdout-0-279-0"
+    b.waves[bad], b.refs[bad] = b.waves[a], b.refs[a]
+    b.trace["ba1"][bad] = dict(b.trace["ba1"][a])
+    b.report["trace_sha256"] = sha(encode(b.trace))
+    with pytest.raises(Invalid, match="^ks828_pcm$"):
+        masks.make(b.root, b.report, b.trace)
+
+
+@pytest.mark.parametrize("which", ["relative", "alias", "missing", "file"])
+def test_require_an_existing_canonical_directory_before_loading(b, tmp_path, which):
+    link = tmp_path.resolve() / "alias"
+    link.symlink_to(b.root, target_is_directory=True)
+    paths = dict(
+        relative=b.root.relative_to(b.root.parent),
+        alias=link,
+        missing=b.root / "missing",
+        file=b.root / "tune/manifest.jsonl",
+    )
+    with pytest.raises(Invalid, match="^hx858_root$"):
+        masks.make(paths[which], b.report, b.trace)
+    assert not b.vad.starts
+
+
+@pytest.mark.parametrize("fault", ["outside", "import", "native", "known"])
+def test_dependency_failures_preserve_closed_reasons(b, monkeypatch, fault):
+    def fail(*args):
+        if fault == "known":
+            raise Invalid("wn4_ort")
+        raise {"import": ImportError, "native": Exception, "outside": OSError}[fault](
+            "synthetic details"
+        )
+
+    if fault == "outside":
+        monkeypatch.setattr(masks.exp, "outside", fail)
+    else:
+        monkeypatch.setattr(masks.ssl_window.front, "engine", fail)
+    code = {"known": "wn4_ort", "outside": "hx858_input"}.get(fault, "hx858_engine")
+    with pytest.raises(Invalid, match=f"^{code}$") as exc:
+        masks.make(b.root, b.report, b.trace)
+    assert exc.value.__context__ is None or exc.value.__suppress_context__
+    assert not b.vad.starts
