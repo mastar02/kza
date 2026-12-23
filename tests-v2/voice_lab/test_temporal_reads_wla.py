@@ -91,6 +91,9 @@ def test_one_acquisition_and_replay_in_effective_order(trial, order):
     assert trial.calls == ["source", "load", order, "source"]
     assert doc == json.loads(encode(doc))
     assert doc["binding"] == trial.args[-1] and doc["order"] == order
+    assert doc["inventory_sha256"] == sha(
+        encode([[k, trial.pcm[k].size] for k in schedule])
+    )
     assert doc["arm"] == "wla1" and doc["model_sha256"] == "2" * 64
     assert (
         doc["synthetic_only"] is True
@@ -122,6 +125,21 @@ def test_two_cuts_and_every_s16_code_are_accepted_without_padding(trial):
     assert list(lab.verify(*trial.args, "forward", doc)) == list(trial.pcm)
 
 
+def test_maximum_inventory_and_one_extra_valid_cut(trial):
+    signals = np.arange(4609, dtype="<f4").reshape(-1, 1) / 32768
+    signals.flags.writeable = False
+    trial.pcm.clear()
+    trial.pcm.update((sha(x), x) for x in signals[:-1])
+    assert len(trial.pcm) == 4608
+    doc = lab.acquire(*trial.args, "reverse")
+    assert doc["all"]["n"] == 4608
+    assert list(lab.verify(*trial.args, "reverse", doc)) == list(reversed(trial.pcm))
+    trial.pcm[sha(signals[-1])] = signals[-1]
+    with pytest.raises(Invalid, match="^wt102_inventory$"):
+        lab.acquire(*trial.args, "reverse")
+    assert trial.calls.count("load") == 1
+
+
 def test_receipt_binds_schedule_and_direction_even_if_both_are_swapped(trial):
     root, binary, pcm, pin = trial.args
     doc = lab.acquire(*trial.args, "forward")
@@ -141,6 +159,7 @@ def test_receipt_requires_original_payload_and_rebuilt_statistics(trial):
     original = lab.acquire(*trial.args, "reverse")
     for edit in (
         lambda d: d.update(order="forward"),
+        lambda d: d.update(inventory_sha256=sha(encode(list(trial.pcm)))),
         lambda d: d.update(threads=4.0),
         lambda d: d.update(arm="base"),
         lambda d: d.update(model_sha256="1" * 64),
@@ -183,12 +202,23 @@ def test_even_rehashed_rows_must_pass_the_historical_validator(trial):
             lab.verify(*trial.args, "forward", altered)
 
 
-@pytest.mark.parametrize("value", [-0.0, 0.5 / 32768, 1.0, np.nan, np.inf])
-def test_even_rehashed_signals_must_preserve_exact_s16(trial, value):
+@pytest.mark.parametrize(
+    "value,code",
+    [
+        (-0.0, "hx905_s16"),
+        (0.5 / 32768, "hx905_s16"),
+        (1.0, "hx905_s16"),
+        (-1 - 1 / 32768, "wt102_pcm"),
+        (np.nan, "wt102_pcm"),
+        (np.inf, "wt102_pcm"),
+        (-np.inf, "wt102_pcm"),
+    ],
+)
+def test_even_rehashed_signals_must_preserve_exact_s16(trial, value, code):
     x = np.array([value], dtype="<f4")
     x.flags.writeable = False
     trial.pcm[sha(x)] = x
-    with pytest.raises(Invalid, match="hx905_s16|wt102_pcm"):
+    with np.errstate(all="raise"), pytest.raises(Invalid, match=f"^{code}$"):
         lab.acquire(*trial.args, "forward")
     assert not trial.calls
 
@@ -202,19 +232,19 @@ def test_invalid_inventory_and_arguments_precede_loading(trial):
         with pytest.raises(Invalid, match="hx905_args"):
             lab.acquire(root, binary, pcm, wrong, "forward")
     first = next(iter(pcm))
-    for invalid in (
-        {},
-        {first: pcm[first]},
-        {**pcm, "a" * 64: pcm[first]},
-        {str(i): None for i in range(4609)},
+    for invalid, code in (
+        ({}, "wt102_inventory"),
+        ({first: pcm[first]}, "hx905_count"),
+        ({**pcm, "a" * 64: pcm[first]}, "wt102_pcm"),
     ):
-        with pytest.raises(Invalid):
+        with pytest.raises(Invalid, match=f"^{code}$"):
             lab.acquire(root, binary, invalid, pin, "forward")
     writable = np.zeros(1, dtype="<f4")
     for x in (
         writable,
         np.zeros(1),
         np.zeros((1, 1), dtype="<f4"),
+        np.zeros(0, dtype="<f4"),
         np.zeros(112001, dtype="<f4"),
         np.zeros(4, dtype="<f4")[::2],
     ):
@@ -246,6 +276,34 @@ def test_missing_or_mixed_sources_precede_loading(trial, monkeypatch, mode):
     with pytest.raises(Invalid, match="hx905_(source|modules|plan|reader)"):
         lab.acquire(*trial.args, "forward")
     assert "load" not in trial.calls
+
+
+@pytest.mark.parametrize("module", [lab, lab.engine, lab.engine.inventory, lab.cap])
+def test_missing_module_origin_precedes_loading(trial, monkeypatch, module):
+    monkeypatch.setattr(module, "__file__", None)
+    with pytest.raises(Invalid, match="^hx905_modules$"):
+        lab.acquire(*trial.args, "forward")
+    assert not trial.calls
+
+
+def test_unreadable_input_is_closed_without_hiding_a_programming_error(
+    trial, monkeypatch
+):
+    def unreadable(_):
+        raise PermissionError("synthetic-file")
+
+    def defect(*_):
+        raise TypeError("internal")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lab.exp, "digest", unreadable)
+        with pytest.raises(Invalid, match="^hx905_source$") as exc:
+            lab.acquire(*trial.args, "forward")
+        assert exc.value.__suppress_context__ and exc.value.__cause__ is None
+    monkeypatch.setattr(lab.engine, "_source", defect)
+    with pytest.raises(TypeError, match="^internal$"):
+        lab.acquire(*trial.args, "forward")
+    assert not trial.calls
 
 
 @pytest.mark.parametrize("verify", [False, True])
