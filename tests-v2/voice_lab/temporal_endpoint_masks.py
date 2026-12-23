@@ -78,7 +78,13 @@ def _tables(root, order, trace, cut):
     # FJ1 visits holdout before guard. JSON objects may also be sorted.
     # Bind each output list to its own manifest, never to trace traversal.
     files = fj.files._Files()
-    vad = ssl_window.front.engine(root)
+    try:
+        vad = ssl_window.front.engine(root)
+    except Invalid:
+        raise
+    except Exception:
+        # The optional runtime can raise provider-specific exceptions on load.
+        raise Invalid("hx858_engine") from None
     tables, seen = {}, set()
     for split, n in BANKS.items():
         raw = files.read(root / split / "manifest.jsonl", fj.BANKS[split])
@@ -102,28 +108,55 @@ def _tables(root, order, trace, cut):
                 and pin == case["sha256"]
                 and type(samples) is type(case["samples"]) is int
                 and samples == case["samples"]
+                and 0 < samples <= ssl_window.FRAME * ssl_window.front.MAX_FRAMES
+                and samples % ssl_window.FRAME == 0
+                and type(pcm) is bytes
                 and len(pcm) == 2 * samples,
                 "hx858_wave",
             )
             ssl_traces._check_wave(vad, pcm, targets[key], row, seen)
             # Geometry needs the close even on a tie or a negative margin.
-            tick = row["tick"]
-            eligible = tick is not None and row["score"] > cut
-            rows.append([key, pin, samples // ssl_window.FRAME, tick, eligible])
+            frames = samples // ssl_window.FRAME
+            tick, score = row["tick"], row["score"]
+            require(
+                (tick is None and score is None)
+                or (
+                    type(tick) is int
+                    and ssl_window.AFTER < tick <= frames
+                    and type(score) is float
+                    and math.isfinite(score)
+                ),
+                "hx858_projection",
+            )
+            rows.append([key, pin, frames, tick, tick is not None and score > cut])
         tables[split] = dict(schema=SCHEMA, split=split, rows=rows)
-    require(len(seen) == len(cases), "hx858_population")
+    require(
+        len(seen) == len(cases) and seen == {pin for pin, _ in targets.values()},
+        "hx858_population",
+    )
     files.verify()
     return tables
 
 
 def make(root: Path, report: dict, trace: dict) -> dict:
     """Return manifest-order tables for the native synthetic capturer only."""
-    require(
-        isinstance(root, Path) and root.is_absolute() and exp.outside(root) == root,
-        "hx858_root",
-    )
     try:
+        require(
+            isinstance(root, Path)
+            and root.is_absolute()
+            and exp.outside(root) == root
+            and root.is_dir(),
+            "hx858_root",
+        )
         cut = _cut(root, report, trace)
         return _tables(root, report["order"], trace["ba1"], cut)
-    except (KeyError, TypeError, ValueError, OSError, OverflowError, RecursionError):
+    except (
+        KeyError,
+        TypeError,
+        ValueError,
+        OSError,
+        OverflowError,
+        RuntimeError,
+        ImportError,
+    ):
         raise Invalid("hx858_input") from None
