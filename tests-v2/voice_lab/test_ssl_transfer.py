@@ -49,27 +49,84 @@ def fit(corpus):
     )
 
 
-def test_frozen_fold_count_and_padded_exposure(monkeypatch):
+@pytest.fixture
+def learned(monkeypatch):
     ref = s.acq.ssl_probe.reference
-    training = [
-        (e, i.to_bytes(4, "little"), [])
-        for i, e in enumerate(ref._catalog())
-        if e.line.group not in ref.HOLD
+    rows = [
+        (e, (i + 1).to_bytes(4, "little"), []) for i, e in enumerate(ref._catalog())
     ]
-    exposures = {k for _, raw, _ in training for k in ref.dec.pairs._hashes(raw)}
+    # One frame-aligned wave has just one identity, including after padding.
+    e, raw, parts = rows[0]
+    rows[0] = (e, raw.ljust(2560, b"\0"), parts)
+    training = [row for row in rows if row[0].line.group not in ref.HOLD]
+    exposures = {sha(x) for _, wave, _ in rows for x in (wave, wave.ljust(2560, b"\0"))}
     monkeypatch.setattr(s.banks, "_learn", lambda root: (training, exposures))
+    return training, exposures
+
+
+def test_frozen_fold_count_and_padded_exposure(learned):
+    training, exposures = learned
     seen, folds, pin, sizes = s._corpus(None)
-    assert (
-        len(seen) == 5832
-        and len(folds) == 9
-        and len(pin) == 64
-        and sum(sizes.values()) == 2916
-    )
-    for digest in ref.dec.pairs._hashes(training[10][1]):
+    assert seen == exposures and len(seen) == 6479
+    assert len(folds) == 9 and len(pin) == 64
+    assert sizes == dict.fromkeys(s.acq.ssl_probe.reference._ROLES, 324)
+    raw = training[-1][1]
+    for digest in (sha(raw), sha(raw.ljust(2560, b"\0"))):
         exposures.remove(digest)
         with pytest.raises(Invalid, match="^ks825_exposures$"):
             s._corpus(None)
         exposures.add(digest)
+
+
+def test_training_only_does_not_cover_reserved_bank(learned):
+    training, exposures = learned
+    train_pins = {
+        k
+        for _, raw, _ in training
+        for k in s.acq.ssl_probe.reference.dec.pairs._hashes(raw)
+    }
+    exposures.intersection_update(train_pins)
+    with pytest.raises(Invalid, match="^ks825_count$"):
+        s._corpus(None)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "synthetic_only",
+        "physical_actions_measured",
+        "production_authorized_by_report",
+        "independent_validation",
+    ],
+)
+def test_scope_is_independent_of_mutable_producer(
+    tmp_path, fit, corpus, monkeypatch, key
+):
+    changed = not fit[key]
+    monkeypatch.setitem(s.acq.FLAGS, key, changed)
+    with pytest.raises(Invalid, match="^ks825_header$"):
+        s._fit(fit | {key: changed}, SOURCE, corpus)
+    s._fit(fit, SOURCE, corpus)
+    pins = _pair(tmp_path, fit)
+    with pytest.raises(Invalid, match="^ks825_header$"):
+        s._read(tmp_path, "rc824mh1", pins, "mh")
+
+
+@pytest.mark.parametrize("change", ["unknown", "missing", "redistributed"])
+def test_roles_bind_real_partition_even_if_counts_match_receipt(fit, corpus, change):
+    sizes = corpus[3]
+    if change == "unknown":
+        sizes["unknown"] = sizes.pop("off")
+    elif change == "missing":
+        sizes["off"] -= 1
+    else:
+        sizes["off"] -= 1
+        sizes["on"] += 1
+    fit["fitted"]["by_role"] = {
+        k: dict(n=n, strict=0, loose=3) for k, n in sizes.items()
+    }
+    with pytest.raises(Invalid, match="^ks825_roles$"):
+        s._fit(fit, SOURCE, corpus)
 
 
 @pytest.mark.parametrize(
@@ -85,6 +142,8 @@ def test_frozen_fold_count_and_padded_exposure(monkeypatch):
         (("feature_order",), M.upper(), "fit"),
         (("fitted", "width"), 768.0, "probe"),
         (("fitted", "n"), 2915, "probe"),
+        (("fitted", "positives"), 1944.0, "probe"),
+        (("fitted", "controls"), 971, "probe"),
         (("fitted", "loose"), False, "probe"),
         (("fitted", "loose"), 0.35, "probe"),
         (("fitted", "loose"), -0.1, "probe"),
@@ -194,17 +253,38 @@ def test_threshold_equality_and_no_window_abstain(monkeypatch):
         assert [p["union"] for p in panel.values()] == [18, 14, None, 13]
 
 
-@pytest.mark.parametrize("fault", [None, "repeat", "drift"])
+@pytest.mark.parametrize(
+    "fault",
+    [None, "flags", "repeat", "drift", "guard", "file_io", "guard_io", "raw", "padded"],
+)
 def test_both_traversals_and_only_strict_contributes(
-    tmp_path, fit, corpus, monkeypatch, fault
+    tmp_path, fit, learned, monkeypatch, fault
 ):
+    training, exposures = learned
+    _, folds, pin, _ = s._corpus(tmp_path)
+    fit["fitted"].update(
+        partitions_sha256=pin,
+        folds=[dict(**item, model_sha256=M) for item in folds],
+    )
+    fit["exposures"] = sha(encode(sorted(exposures)))
     pins = _pair(tmp_path, fit)
     indices = []
     monkeypatch.setattr(s.acq, "_source", lambda arm: SOURCE)
     monkeypatch.setattr(s.acq.net, "inventory", lambda root, arm: None)
-    monkeypatch.setattr(s, "_corpus", lambda root: corpus)
+
     monkeypatch.setattr(s.acq, "_targets", lambda root, exposures: {})
-    monkeypatch.setattr(s.ssl_guard, "prepare", lambda root: None)
+    guard_calls = []
+
+    def guard(root):
+        guard_calls.append(list(indices))
+        if indices and fault == "guard_io":
+            raise OSError("synthetic detail")
+        final = b"changed" if indices and fault == "guard" else b"same"
+        return s.ssl_guard._Prepared(
+            (("tune", b"same"), ("guard", b"same"), ("holdout", final))
+        )
+
+    monkeypatch.setattr(s.ssl_guard, "prepare", guard)
 
     def validate(root, targets, trace, order, reverse):
         indices.append(reverse)
@@ -214,6 +294,17 @@ def test_both_traversals_and_only_strict_contributes(
     monkeypatch.setattr(s.ssl_traces, "validate", validate)
 
     def sample(cases, trace, cut, guard):
+        if fault == "flags":
+            monkeypatch.setitem(s.acq.FLAGS, "production_authorized_by_report", True)
+        if indices[-1] and cut == 0.1:
+            if fault == "file_io":
+                (tmp_path / "rc824mh1-inverse.json").unlink()
+            if fault in ("raw", "padded"):
+                raw = training[-1][1]
+                digest = sha(raw if fault == "raw" else raw.ljust(2560, b"\0"))
+                monkeypatch.setattr(
+                    s.banks, "_learn", lambda root: (training, exposures - {digest})
+                )
         if fault == "drift":
             (tmp_path / "rc824mh1-inverse.json").write_bytes(b"{}")
         return dict(
@@ -230,12 +321,15 @@ def test_both_traversals_and_only_strict_contributes(
             veto=["ba1_all_p95"] if resources["cost"] == 2 else []
         ),
     )
-    if fault:
-        with pytest.raises(
-            Invalid,
-            match="^ks825_" + ("panels" if fault == "repeat" else "drift") + "$",
-        ):
+    if fault not in (None, "flags"):
+        reason = {"repeat": "panels", "raw": "exposures", "padded": "exposures"}.get(
+            fault, "drift"
+        )
+        with pytest.raises(Invalid, match=f"^ks825_{reason}$") as caught:
             s.compare(tmp_path, "mh", "rc824mh1", pins)
+        assert indices == [False, True]
+        if fault.endswith("_io"):
+            assert caught.value.__cause__ is None and caught.value.__suppress_context__
         return
     report = s.compare(tmp_path, "mh", "rc824mh1", pins)
     assert indices == [False, True]
@@ -243,3 +337,4 @@ def test_both_traversals_and_only_strict_contributes(
     assert report["diagnostic"]["veto"] == ["loose_block"]
     assert report["physical_actions_measured"] is False
     assert report["production_authorized_by_report"] is False
+    assert guard_calls == [[], [False, True]]

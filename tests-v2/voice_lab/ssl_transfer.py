@@ -2,13 +2,15 @@
 
 Use externally pinned bytes for the two fit receipts and both recordings.
 Recheck the corpus, exposures, fold identities, PCM, VAD and clocks. Compare
-the numeric and feature digests across processes. This pass does not infer
-the weights again or authenticate a historical measurement of resource use.
+the numeric and feature digests across processes. Agreement of the sealed
+receipts does not reproduce the fitted weights or predictions from PCM,
+or authenticate a historical measurement of resource use.
 """
 
 import math
 from pathlib import Path
 import re
+from types import MappingProxyType
 
 import experiment as exp
 from experiment import Invalid, require
@@ -20,9 +22,17 @@ import ssl_traces
 import template_prefix_run as banks
 
 _DIRECTIONS = ("forward", "inverse")
+_FLAGS = MappingProxyType(
+    dict(
+        synthetic_only=True,
+        physical_actions_measured=False,
+        production_authorized_by_report=False,
+        independent_validation=False,
+    )
+)
 _FIT_KEYS = {
     "schema",
-    *acq.FLAGS,
+    *_FLAGS,
     "source",
     "tones",
     "exposures",
@@ -31,7 +41,7 @@ _FIT_KEYS = {
 }
 _RUN_KEYS = {
     "schema",
-    *acq.FLAGS,
+    *_FLAGS,
     "arm",
     "reverse",
     "fit",
@@ -50,7 +60,7 @@ def _header(data, keys):
         type(data) is dict
         and data.keys() == keys
         and data["schema"] == acq.SCHEMA
-        and all(data[k] is v for k, v in acq.FLAGS.items()),
+        and all(data[k] is v for k, v in _FLAGS.items()),
         "ks825_header",
     )
 
@@ -64,7 +74,12 @@ def _corpus(root):
         pins = reference.dec.pairs._hashes(raw)
         require(pins <= exposures and seen.isdisjoint(pins), "ks825_exposures")
         seen.update(pins)
-    require(2916 <= len(seen) <= len(exposures) <= 6480, "ks825_count")
+    # _learn authenticates all 3,240 rows. Each of the 324 held rows
+    # contributes one distinct pin, or two if a frame pad changes the PCM.
+    require(
+        2916 <= len(seen) <= 2 * 2916 and 324 <= len(exposures) - len(seen) <= 2 * 324,
+        "ks825_count",
+    )
     return (
         exposures,
         folds,
@@ -128,7 +143,14 @@ def _fit(data, source, corpus):
             "ks825_folds",
         )
     by = f["by_role"]
-    require(type(by) is dict and by.keys() == sizes.keys(), "ks825_roles")
+    reference = acq.ssl_probe.reference
+    # _partition proves the full voice x group x profile grid for each role.
+    require(
+        type(by) is dict
+        and by.keys() == sizes.keys() == set(reference._ROLES)
+        and all(type(n) is int and n == 324 for n in sizes.values()),
+        "ks825_roles",
+    )
     for role, n in sizes.items():
         row = by[role]
         require(
@@ -138,9 +160,11 @@ def _fit(data, source, corpus):
             and 0 <= row["strict"] <= row["loose"] <= row["n"] == n,
             "ks825_oof",
         )
-    controls = [by[r] for r in acq.ssl_probe.reference._NEGATIVE]
+    controls = [by[r] for r in reference._NEGATIVE]
     require(
-        sum(r["n"] for r in controls) == 972
+        sum(r["n"] for r in controls) == f["controls"]
+        and sum(by[r]["n"] for r in by if r not in reference._NEGATIVE)
+        == f["positives"]
         and not any(r["strict"] for r in controls)
         and sum(r["loose"] for r in controls) <= 9
         and (
@@ -261,20 +285,26 @@ def compare(root: Path, arm: str, campaign: str, pins: dict):
             for tag, k in (("strict", "cut"), ("diagnostic", "loose"))
         }
     require(encode(panels["forward"]) == encode(panels["inverse"]), "ks825_panels")
-    require(
-        acq._source(arm) == source
-        and model == acq.net.inventory(root, arm)
-        and corpus == _corpus(root)
-        and targets == acq._targets(root, corpus[0])
-        and all(exp.digest(p) == v for p, v in _paths(root, campaign, pins).items()),
-        "ks825_drift",
-    )
+    try:
+        require(
+            acq._source(arm) == source
+            and model == acq.net.inventory(root, arm)
+            and corpus == _corpus(root)
+            and targets == acq._targets(root, corpus[0])
+            and guard == ssl_guard.prepare(root)
+            and all(
+                exp.digest(p) == v for p, v in _paths(root, campaign, pins).items()
+            ),
+            "ks825_drift",
+        )
+    except OSError:
+        raise Invalid("ks825_drift") from None
     veto = list(panels["forward"]["strict"]["veto"])
     for d, t in times.items():
         veto.extend(f"{d}_{item}" for item in t["veto"])
     return dict(
         schema="nexa-synthetic-ks825-v1",
-        **acq.FLAGS,
+        **_FLAGS,
         arm=arm,
         campaign=campaign,
         pins=pins,
