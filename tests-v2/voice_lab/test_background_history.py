@@ -245,3 +245,82 @@ def test_reopen_and_direction_are_both_checked(tmp_path, monkeypatch, mismatch):
         ):
             h.evaluate(tmp_path)
         assert calls == [False, True]
+
+
+@pytest.mark.parametrize(
+    "change", ["ok", "count", "total", "changed", "pcm", "collision", "group"]
+)
+def test_small_bank_reaches_the_real_pair_and_guards_each_seal(
+    change, replica, monkeypatch, tmp_path
+):
+    key = next(iter(replica.cases))
+    replica.events["normal"][key]["clips"].append(dict(start=F, end=2 * F, kind=5))
+
+    def step(self, session, inputs, stop):
+        inputs["state"] += 1
+        return float(inputs["state"][0, 0, 0]) / 32
+
+    monkeypatch.setattr(Recording, "_step", step)
+    # The double receives 2 blocks at cold start. With frame 1's 256
+    # pending samples it receives 3 blocks, or 5 with a full prefix.
+    monkeypatch.setattr(h, "_WAVES", 1, raising=False)
+    monkeypatch.setattr(h, "_FRAMES", 2 + int(change == "total"), raising=False)
+    monkeypatch.setattr(h, "_N", 2 + int(change == "count"))
+    reason = "inventory"
+    if change == "changed":
+        replica.binding = lambda: "0" * 64
+    if change == "pcm":
+        saved = h._measure
+
+        def corrupt(reader, pcm, *args):
+            out = saved(reader, pcm, *args)
+            pcm[0] = 0
+            return out
+
+        monkeypatch.setattr(h, "_measure", corrupt)
+        reason = "pcm"
+    if change in ("group", "collision"):
+        labels = ("all", "requests", "odd") if change == "collision" else ("controls",)
+        monkeypatch.setattr(h.bg.panel, "_groups", lambda *a: labels)
+        reason = "groups"
+    if change != "ok":
+        with pytest.raises(Invalid, match="cm1019_" + reason):
+            h.evaluate(tmp_path)
+    else:
+        report = h.evaluate(tmp_path)
+        assert report["frames"] == 2 and report["waves"] == 1
+        assert len(
+            report["observations_sha256"]
+        ) == 64 and key.encode() not in h.encode(report)
+        for arm in h._POLICIES:
+            assert report["groups"]["all"][arm]["clips"] == 2
+            for k in ("primary", "even", "odd", "multirate"):
+                assert report["groups"][k][arm]["clips"] == 1
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -0.01, 1.01])
+def test_worker_rejects_invalid_score_before_maximum(value):
+    voice = causal_voice._worker()
+
+    class Model:
+        def run(self, names, inputs):
+            assert inputs["sr"].shape == (1,)
+            return [np.asarray([value], dtype=np.float32), inputs["state"].copy()]
+
+    r = SimpleNamespace(_session=Model(), _voice=voice, _scalar=False)
+    with pytest.raises(ValueError):
+        h._history(r, samples(1), 0, F, "phase")
+
+
+@pytest.mark.parametrize("start,reason", [(1, "parity"), (2, "phase")])
+def test_grid_anchored_history_and_even_phase_are_checked(start, reason, monkeypatch):
+    r = Recording()
+    r._measure = lambda *a: SimpleNamespace(frames=1, voiced=0, strong=0, longest=0)
+    r.peaks = lambda _: (0.1,)
+
+    def fake(reader, pcm, a, b, arm):
+        return ((0.11 if arm == "pre1" else 0.1),) if start == 1 else (0.11,)
+
+    monkeypatch.setattr(h, "_history", fake)
+    with pytest.raises(Invalid, match="cm1019_" + reason):
+        h._measure(r, samples(4), (0.1,) * 4, start * F, (start + 1) * F, False)

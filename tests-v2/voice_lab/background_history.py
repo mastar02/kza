@@ -28,6 +28,8 @@ _PRE = {"phase": 0, "edge": 0, **{f"pre{k}": k for k in (1, 2, 4, 8, 16)}}
 _POLICIES = ("cold", *_PRE)
 _BANK = "d35d5cb6a74db129e6ed7aa3792d28dc5d41dd35d99e12e34694a19055b6abb9"
 _N = 312
+_WAVES = 1204
+_FRAMES = 156963
 
 
 def _history(reader, pcm, start, end, arm):
@@ -65,6 +67,7 @@ def _history(reader, pcm, start, end, arm):
             begin = max(pos - 64, floor)
             audio.fill(0)
             audio[0, begin - pos + 64 :] = pcm[begin : pos + 512]
+            # trial_voice._step rejects non-finite or out-of-range scores.
             peak = max(
                 peak, reader._voice._step(reader._session, inputs, causal._never_stop)
             )
@@ -161,6 +164,7 @@ def _pass(root, reverse):
         clips = bank.events["normal"][key]["clips"]
         for i in _ordered(range(len(clips)), reverse):
             clip = clips[i]
+            # measure checks the native clip shape, start, end and kind.
             census = bg.frames.measure(wave, bank.frames[key], clip)
             require(not census["partial"] and not census["ambiguous"], "cm1019_clip")
             a, b = clip["start"], clip["end"]
@@ -169,6 +173,9 @@ def _pass(root, reverse):
                 *bg.panel._groups(key, bank.cases[key]),
                 "odd" if a % 512 else "even",
                 "primary" if clip["kind"] == 1 else "multirate",
+            )
+            require(
+                labels[0] == "all" and len(set(labels)) == len(labels), "cm1019_groups"
             )
             for label in labels:
                 table = groups.setdefault(label, {k: Counter() for k in _POLICIES})
@@ -180,8 +187,8 @@ def _pass(root, reverse):
             "cm1019_pcm",
         )
     require(
-        len(bank.cases) == 1204
-        and total == 156963
+        len(bank.cases) == _WAVES
+        and total == _FRAMES
         and len(receipts) == _N
         and groups["all"]["cold"]["clips"] == _N
         and bank.binding() == _BANK,
@@ -206,7 +213,7 @@ def evaluate(root: Path) -> dict:
         reverse_equal=True,
         physical_actions_measured=False,
         production_authorized_by_report=False,
-        waves=1204,
-        frames=156963,
+        waves=_WAVES,
+        frames=_FRAMES,
         **first,
     )
