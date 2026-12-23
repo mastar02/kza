@@ -64,6 +64,70 @@ def _scope(root):
     }
 
 
+def _keys(row, *names):
+    return type(row) is dict and row.keys() == set(names)
+
+
+def _counts_shape(row, *, with_cut):
+    fields = ("initial", "controls", "requests")
+    columns = (*fields, "by_role")
+    if with_cut:
+        columns += ("cut",)
+    return (
+        _keys(row, *columns)
+        and _keys(row["by_role"], *ev.ROLES)
+        and all(_keys(row[k], "n", "crossings") for k in fields)
+        and all(_keys(c, "n", "crossings") for c in row["by_role"].values())
+    )
+
+
+def _fit_shape(report):
+    require(
+        _keys(
+            report,
+            "schema",
+            "synthetic_only",
+            "production_authorized_by_report",
+            "independent_validation",
+            "protocol_sha256",
+            "train",
+            "held",
+            "model",
+            "support",
+            "oof",
+            "calibration",
+        )
+        and _keys(
+            report["support"], "used", "no_window", "initial_under_three_quarters"
+        )
+        and _keys(
+            report["oof"],
+            "folds",
+            "nested",
+            "curve",
+            "controls_observed",
+            "controls_no_window",
+            "upper_controls",
+        )
+        and _counts_shape(report["calibration"], with_cut=True),
+        "wk276_fit",
+    )
+    oof = report["oof"]
+    require(
+        _counts_shape(oof["nested"], with_cut=False)
+        and type(oof["curve"]) is list
+        and len(oof["curve"]) == 2
+        and all(_counts_shape(c, with_cut=True) for c in oof["curve"])
+        and type(oof["upper_controls"]) is list
+        and all(
+            _keys(r, "rank", "margin", "n", "by_role")
+            and _keys(r["by_role"], *ev.NEGATIVE)
+            for r in oof["upper_controls"]
+        ),
+        "wk276_fit",
+    )
+
+
 def _fit(root):
     store = wk265.alignment
     for hold in (store.fit.model.HOLD, detector.wk262.HOLD, detector.HOLD, ev.HOLD):
@@ -74,11 +138,17 @@ def _fit(root):
             "wk276_origin",
         )
     bank, spans, info = store.load(root, wk265.TIMING, wk265.ORIGIN)
-    require(type(info["aligned"]) is int and info["aligned"] == 3240, "wk276_origin")
+    require(
+        type(info) is dict
+        and type(info.get("aligned")) is int
+        and info["aligned"] == 3240,
+        "wk276_origin",
+    )
     train, held = ev.partition(bank, spans)
     then = time.perf_counter_ns()
     model, report = detector.fit(bank, spans)
     elapsed = time.perf_counter_ns() - then
+    _fit_shape(report)
     digest = model.fingerprint()
     folds = report["oof"]["folds"]
     calibration = report["calibration"]
@@ -100,7 +170,8 @@ def _fit(root):
         and type(folds) is list
         and len(folds) == 9
         and all(
-            type(f["train"]) is type(f["test"]) is int
+            _keys(f, "train", "test", "cut")
+            and type(f["train"]) is type(f["test"]) is int
             and (f["train"], f["test"]) == (1296, 324)
             and type(f["cut"]) is float
             and 0 <= f["cut"] < math.inf
@@ -153,7 +224,12 @@ def _summary(identity, a, b, costs):
 
 
 def run(root, verify=None):
-    """Rebuild both fits, all decisions and all vetoes. Retain the original costs."""
+    """Replay both fits and decisions. Validate the pinned costs before loading.
+
+    The caller's external pin binds the original clock readings. Verification
+    checks their structure and resulting vetoes. Repeating the run cannot
+    recover historical timings, and fresh measurements never replace them.
+    """
     source = _scope(root)
     identity = encode(source)
     out = root / OUT
@@ -163,13 +239,34 @@ def run(root, verify=None):
         raw = wk265._read(out, verify)
         expected = stage.record(raw, "wk276_json")
         require(
-            type(expected) is dict
+            _keys(
+                expected,
+                "schema",
+                "columns",
+                "source",
+                "evidence",
+                "cost",
+                "slow",
+                "discard",
+                "synthetic_only",
+                "independent_validation",
+                "physical_actions_measured",
+                "production_authorized_by_report",
+                "repeated",
+            )
             and encode(expected) == raw
             and expected.get("schema") == SCHEMA
             and expected.get("columns") == COLUMNS
             and encode(expected.get("source")) == identity,
             "wk276_wire",
         )
+        costs = expected["cost"]
+        require(_keys(costs, *wk265.ORDERS), "wk276_cost")
+        try:
+            for order in wk265.ORDERS:
+                wk265._slow(costs[order])
+        except (KeyError, TypeError):
+            raise exp.Invalid("wk276_cost") from None
     left, forward = _pass(root, False)
     gc.collect()
     right, reverse = _pass(root, True)
@@ -193,18 +290,29 @@ def run(root, verify=None):
     return pin
 
 
+class _Parser(exp.Parser):
+    def error(self, message):
+        raise exp.Invalid("wk276_arguments")
+
+
+def _invalid():
+    print("wk276_invalid", file=sys.stderr)
+    return 2
+
+
 def main(argv=None):
-    cli = exp.Parser(description=__doc__, allow_abbrev=False)
-    cli.add_argument("root", type=Path)
-    cli.add_argument("--verify", action="append")
-    args = cli.parse_args(argv)
     try:
+        cli = _Parser(description=__doc__, allow_abbrev=False)
+        cli.add_argument("root", type=Path)
+        cli.add_argument("--verify", action="append")
+        args = cli.parse_args(argv)
         require(args.verify is None or len(args.verify) == 1, "wk276_verify")
         print(run(args.root, args.verify[0] if args.verify else None))
         return 0
-    except (Exception, KeyboardInterrupt):
-        print("wk276_invalid", file=sys.stderr)
-        return 2
+    except KeyboardInterrupt:
+        return _invalid()
+    except Exception:
+        return _invalid()
 
 
 if __name__ == "__main__":

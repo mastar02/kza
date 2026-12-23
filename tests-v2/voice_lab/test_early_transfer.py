@@ -45,6 +45,12 @@ class Probe:
 
 
 def _training():
+    counts = dict(
+        initial=dict(n=1944, crossings=0),
+        requests=dict(n=648, crossings=0),
+        controls=dict(n=972, crossings=0),
+        by_role={role: dict(n=324, crossings=0) for role in t.ev.ROLES},
+    )
     return dict(
         schema="nexa-synthetic-early-token-v1",
         protocol_sha256=t.PLAN,
@@ -54,8 +60,24 @@ def _training():
         model=dict(sha256=Probe.pin, parameter_bytes=2320),
         train=2916,
         held=324,
-        calibration=dict(cut=Probe.cut, controls=dict(n=972, crossings=0)),
-        oof=dict(folds=[dict(train=1296, test=324, cut=0.0) for _ in range(9)]),
+        support=dict(used=2916, no_window=0, initial_under_three_quarters=0),
+        calibration=dict(cut=Probe.cut, **deepcopy(counts)),
+        oof=dict(
+            folds=[dict(train=1296, test=324, cut=0.0) for _ in range(9)],
+            nested=deepcopy(counts),
+            controls_observed=972,
+            controls_no_window=0,
+            curve=[dict(cut=c, **deepcopy(counts)) for c in (0.0, Probe.cut)],
+            upper_controls=[
+                dict(
+                    rank=k,
+                    margin=Probe.cut,
+                    n=972,
+                    by_role=dict(rival=324, bare=324, quote=324),
+                )
+                for k in (1, 10, 50)
+            ],
+        ),
     )
 
 
@@ -68,6 +90,7 @@ def fake(root, monkeypatch):
         loads=[],
         banks=[],
         report=_training(),
+        info=dict(aligned=3240),
         costs=costs(),
         data=evidence(),
         mutate=None,
@@ -77,7 +100,7 @@ def fake(root, monkeypatch):
     def load(path, pin, producer):
         assert (path, pin, producer) == (root, t.wk265.TIMING, t.wk265.ORIGIN)
         state.loads.append(path)
-        return bank, spans, dict(aligned=3240)
+        return bank, spans, state.info
 
     def partition(b, s):
         assert b is bank and s is spans
@@ -300,6 +323,8 @@ def test_reverse_changes_only_margins_never_publishes(root, fake, monkeypatch):
     "damage",
     [
         lambda doc: doc.update(schema="nexa-synthetic-segmental-transfer-v1"),
+        lambda doc: doc.update(unexpected="never-echo-input"),
+        lambda doc: doc.pop("repeated"),
         lambda doc: doc["columns"].update(segmental="wk262"),
         lambda doc: doc["source"]["producer"].update(git="b" * 40),
         lambda doc: doc["source"]["producer"].update(dirty=0),
@@ -456,3 +481,102 @@ def test_individually_consistent_but_distinct_fits_veto_publication(
     with pytest.raises(Invalid, match="^wk265_reversal$"):
         t.run(root)
     assert len(fake.banks) == 8 and not (root / t.OUT).exists()
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda d: d.pop("cost"),
+        lambda d: d.update(cost=None),
+        lambda d: d["cost"].pop("forward"),
+        lambda d: d["cost"].pop("reverse"),
+        lambda d: d["cost"].update(extra=1),
+        lambda d: d["cost"]["reverse"].update(fit_ns=0),
+        lambda d: d["cost"]["forward"]["groups"]["ba1"].update(slow=True),
+        lambda d: d["cost"]["reverse"]["groups"]["wn4"]["wave"].update(warm_ns=None),
+        lambda d: d["cost"]["forward"]["groups"]["hf2"]["first_block"]["warm_ns"].pop(
+            "99"
+        ),
+    ],
+)
+def test_pinned_cost_preflight_runs_before_any_load(root, fake, capsys, damage):
+    t.run(root)
+    path = root / t.OUT / t.FILE
+    doc = t.stage.record(path.read_bytes(), "test")
+    damage(doc)
+    raw = encode(doc)
+    path.write_bytes(raw)
+    fake.loads.clear()
+    fake.models.clear()
+    fake.banks.clear()
+    assert t.main([str(root), "--verify", sha(raw)]) == 2
+    assert capsys.readouterr() == ("", "wk276_invalid\n")
+    assert not fake.loads and not fake.models and not fake.banks
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize(
+    "path,key",
+    [
+        ((), "support"),
+        (("support",), "no_window"),
+        (("model",), "sha256"),
+        (("oof",), "upper_controls"),
+        (("oof",), "controls_no_window"),
+        (("oof", "folds", 8), "cut"),
+        (("calibration",), "requests"),
+        (("calibration", "by_role", "quote"), "crossings"),
+        (("oof", "nested", "by_role"), "off"),
+        (("oof", "upper_controls", 0, "by_role"), "rival"),
+        (("oof", "curve", 1, "requests"), "n"),
+    ],
+)
+@pytest.mark.parametrize("extra", [False, True])
+def test_fit_shape_drift_is_opaque_and_never_published(
+    root, fake, capsys, path, key, extra
+):
+    item = fake.report
+    for part in path:
+        item = item[part]
+    if extra:
+        item["must-not-echo"] = "secret-sentinel"
+    else:
+        item.pop(key)
+    assert t.main([str(root)]) == 2
+    assert capsys.readouterr() == ("", "wk276_invalid\n")
+    assert len(fake.models) == 1 and not fake.banks and not (root / t.OUT).exists()
+
+
+@pytest.mark.parametrize(
+    "info", [None, {}, {"detail": "secret-sentinel"}, {"aligned": 3240.0}]
+)
+def test_missing_alignment_metadata_never_reaches_fit(root, fake, capsys, info):
+    fake.info = info
+    assert t.main([str(root)]) == 2
+    assert capsys.readouterr() == ("", "wk276_invalid\n")
+    assert len(fake.loads) == 1 and not fake.models and not (root / t.OUT).exists()
+
+
+@pytest.mark.parametrize(
+    "args", [[], ["--verify"], ["--bad=secret-sentinel"], ["a", "b"], ["a", "--verify"]]
+)
+def test_malformed_arguments_are_opaque(fake, capsys, args):
+    assert t.main(args) == 2
+    assert capsys.readouterr() == ("", "wk276_invalid\n")
+    assert not fake.loads
+
+
+@pytest.mark.parametrize("during_parse", [False, True])
+def test_keyboard_interrupt_returns_the_existing_error_status(
+    root, fake, monkeypatch, capsys, during_parse
+):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt("secret-sentinel")
+
+    if during_parse:
+        monkeypatch.setattr(t.exp.Parser, "parse_args", interrupted)
+    else:
+        monkeypatch.setattr(t.detector, "fit", interrupted)
+    assert t.main([str(root)]) == 2
+    assert capsys.readouterr() == ("", "wk276_invalid\n")
+    assert not fake.banks and not (root / t.OUT).exists()
