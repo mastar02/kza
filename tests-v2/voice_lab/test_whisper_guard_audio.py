@@ -25,21 +25,35 @@ def _current(helper):
     return dict(git="b" * 40, dirty=False, runners={g.SUPPORT: helper})
 
 
-def test_candidate_and_historical_bind_exactly_the_same_ft67_files(monkeypatch):
+@pytest.mark.parametrize(
+    "helper,basis",
+    [(g.ORIGINAL, g.reach.BASIS), (g.WIRE, g.WIRE_BASIS), (g.TIMED, g.TIMED_BASIS)],
+)
+def test_candidate_and_historical_bind_exactly_the_same_ft67_files(
+    monkeypatch, helper, basis
+):
     runners = {
         p.relative_to(g.exp.ROOT).as_posix(): g.exp.digest(p) for p in g.exp.RUNNERS
     }
-    assert runners[g.SUPPORT] in (g.ORIGINAL, g.WIRE)
-    current = dict(_current(g.WIRE), runners={**runners, g.SUPPORT: g.WIRE})
+    assert runners[g.SUPPORT] in (g.ORIGINAL, g.WIRE, g.TIMED)
+    current = dict(_current(helper), runners={**runners, g.SUPPORT: helper})
     before = deepcopy(current)
     monkeypatch.setattr(g.exp, "source", lambda: current)
     monkeypatch.setattr(g.ipa.ipa, "checked_models", lambda _: {})
     _, plan = g.ipa._source(None)
-    assert g._basis(plan) == g.WIRE_BASIS
+    assert g._basis(plan) == basis
     original = g._origin(current, g.reach.PRODUCER)
     assert original["runners"][g.SUPPORT] == g.ORIGINAL
     assert g._basis(dict(plan, source=original)) == g.reach.BASIS
     assert current == before
+    if helper == g.ORIGINAL:
+        return  # The unchanged FT75 loader checks the historical basis itself.
+    # Both seals remain in the registry. Swapping their bindings must fail.
+    with (
+        patch.multiple(g, WIRE_BASIS=g.TIMED_BASIS, TIMED_BASIS=g.WIRE_BASIS),
+        pytest.raises(Invalid, match="wla7a_basis"),
+    ):
+        g._ba1(None, current)
     current["runners"]["new"] = "0" * 64
     with pytest.raises(Invalid, match="wla7a_basis"):
         g._ba1(None, current)
@@ -54,24 +68,26 @@ def test_both_helpers_preserve_every_ft75_vote_and_asr_direction(
     monkeypatch.setattr(g, "BA_READERS", bank.pins)
     monkeypatch.setattr(g, "SUPPORT", "trial")
     monkeypatch.setattr(g, "ORIGINAL", previous["runners"]["trial"])
-    old = g._ba1(bank.root, previous)
-    current = _current(g.WIRE)
-    monkeypatch.setattr(g.exp, "source", lambda: deepcopy(current))
-    monkeypatch.setattr(g, "WIRE_BASIS", g._basis(g.ipa._source(bank.root)[1]))
     data, plan, runs, totals = panel
     plan = dict(plan, source=dict(previous, git=g.PRODUCER))
     monkeypatch.setattr(g, "PLAN", sha(encode(plan)))
     monkeypatch.setattr(ft.inputs, "load", lambda *_: data)
     pin = _store(SimpleNamespace(root=bank.root, plan=plan, runs=runs, totals=totals))
-    with patch.object(g.ipa, "_restore", wraps=g.ipa._restore) as read:
-        result = g.load(bank.root, pin)
-    assert [c.args[1] for c in read.call_args_list] == [bank.pin, bank.pin, pin]
-    assert result["ba1"] == (list(old[0].values()), *old[2:])
-    assert len(result["ba1"][0]) == 1204 and len(result["vd54"][0]) == 240
-    assert old[-1]["q17"][0] != old[-1]["q17"][1]
-    with pytest.raises(Invalid, match="wla7a_basis"):
-        monkeypatch.setattr(g.reach, "BASIS", "0" * 64)
-        g._ba1(bank.root, current)
+    old = g.load(bank.root, pin)
+    assert old["ba1"][-1]["q17"][0] != old["ba1"][-1]["q17"][1]
+    for helper, seal in ((g.WIRE, "WIRE_BASIS"), (g.TIMED, "TIMED_BASIS")):
+        current = _current(helper)
+        with monkeypatch.context() as bind:
+            bind.setattr(g.exp, "source", lambda: deepcopy(current))
+            bind.setattr(g, seal, g._basis(g.ipa._source(bank.root)[1]))
+            with patch.object(g.ipa, "_restore", wraps=g.ipa._restore) as read:
+                result = g.load(bank.root, pin)
+            assert [c.args[1] for c in read.call_args_list] == [bank.pin, bank.pin, pin]
+            assert result == old
+            assert len(result["ba1"][0]) == 1204 and len(result["vd54"][0]) == 240
+            bind.setattr(g.reach, "BASIS", "0" * 64)
+            with pytest.raises(Invalid, match="wla7a_basis"):
+                g._ba1(bank.root, current)
 
 
 @pytest.fixture(scope="module")
@@ -254,6 +270,27 @@ def test_unrelated_seal_or_modified_output(lab):
         g.load(lab.root, pin)
 
 
+@pytest.mark.parametrize(
+    "helper",
+    [
+        # Partial support trees at 923260f9 and f0831271 respectively.
+        "d448ddd98b0737883c0387edec2d835ed327c97c70d23765333f155b2db854a5",
+        "6e99b55f95d88ed8d5a8cd4f8ba02fca3e2e40e0903c4da848dd2e75693bf735",
+    ],
+)
+def test_partial_runner_cannot_reconstruct_a_historical_source(
+    helper, lab, monkeypatch
+):
+    with pytest.raises(Invalid, match="wla7a_runner"):
+        g._origin(_current(helper), g.PRODUCER)
+    pin = _store(lab)
+    monkeypatch.setattr(g.exp, "source", lambda: _current(helper))
+    with pytest.raises(Invalid, match="wla7a_runner"):
+        g.load(lab.root, pin)
+    lab.ba.assert_not_called()
+    lab.vd.assert_not_called()
+
+
 def test_unknown_runner_or_live_checkout_drift(lab, monkeypatch):
     pin = _store(lab)
     monkeypatch.setattr(g.exp, "source", lambda: _current("a" * 64))
@@ -263,6 +300,34 @@ def test_unknown_runner_or_live_checkout_drift(lab, monkeypatch):
     monkeypatch.setattr(g.exp, "source", lambda: next(versions))
     with pytest.raises(Invalid, match="wla7a_drift"):
         g.load(lab.root, pin)
+
+
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        (a, b)
+        for a in (g.ORIGINAL, g.WIRE, g.TIMED)
+        for b in (g.ORIGINAL, g.WIRE, g.TIMED)
+        if a != b
+    ],
+)
+def test_drift_between_known_helpers_during_panel_replay(
+    lab, monkeypatch, before, after
+):
+    pin = _store(lab)
+    source = _current(before)
+    monkeypatch.setattr(g.exp, "source", lambda: deepcopy(source))
+
+    # Isolate the outer receipt from the independent inner FT67 checks.
+    def read(root, current):
+        assert (root, current) == (lab.root, _current(before))
+        source["runners"][g.SUPPORT] = after
+        return lab.ba.return_value
+
+    monkeypatch.setattr(g, "_ba1", read)
+    with pytest.raises(Invalid, match="^wla7a_drift$"):
+        g.load(lab.root, pin)
+    assert lab.vd.called
 
 
 @pytest.mark.parametrize("index", [0, 1, 2, 3, 4])

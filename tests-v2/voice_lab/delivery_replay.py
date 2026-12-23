@@ -45,7 +45,7 @@ def _original(root, cases, pcm, ledger):
 def _producer_source(current):
     """Match the sealed FT59 reader, including its original binary registry."""
     source = dict(current, reader=dict(current["reader"], git=PRODUCER))
-    # WK475 split out a separate launcher. Replay reads sealed journeys without
+    # WK482 completes the WK475 launcher. Replay reads sealed journeys without
     # launching them. Only the complete 1c81a3f3 inventory maps back to V60.
     inventory = _digest(source)
     if inventory == "12b2a7b144f18b918c1a2abfdae0b61c4898e637d68c0a47055e7d120ee0fd0c":

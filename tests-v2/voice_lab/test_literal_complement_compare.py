@@ -16,6 +16,7 @@ import literal_complement_ba as ba
 import literal_complement_collect as f
 import literal_complement_compare as q
 import literal_complement_score as score
+from test_literal_complement_collect import ORIGINAL, WK482, _sources
 from test_literal_complement_score import _ba15, _give
 
 CANARY = "synthetic-private-marker"
@@ -97,11 +98,16 @@ def _bank(n, variant):
     return Bank(waves, reverse, slots, pcm, "b" * 64)
 
 
-def _fixture(root, monkeypatch, nblocks=16, variant=None):
+def _bound(bank, blocks, pair):
+    specs = f.inputs.lp5._specs(blocks)
+    return replace(bank, seal=f.inputs._seal(pair[1], specs, {}, bank))
+
+
+def _fixture(root, monkeypatch, nblocks=16, variant=None, *, pair=ORIGINAL):
     blocks = BLOCKS[:nblocks]
-    bank = _bank(q.SIZES[nblocks], variant)
+    bank = _bound(_bank(q.SIZES[nblocks], variant), blocks, pair)
     calls = []
-    monkeypatch.setattr(f.inputs, "source", lambda: f.INPUTS)
+    _sources(monkeypatch, *pair)
     monkeypatch.setattr(f.reader, "source", lambda: f.READER)
 
     def load(path, specs):
@@ -184,15 +190,21 @@ def test_no_ba15_arm_can_cancel_another(root, ba15):
     assert not doc["passes"]["forward"]["observe"]["score"]["discard"]
 
 
+@pytest.mark.parametrize("pair", [ORIGINAL, WK482])
 @pytest.mark.parametrize("size", [142, 222, 1204])
-def test_canonical_fj_receipts_per_wave_and_partial_veto(root, monkeypatch, ba15, size):
+def test_canonical_fj_receipts_per_wave_and_partial_veto(
+    root, monkeypatch, ba15, size, pair
+):
     n = {142: 2, 222: 3, 1204: 16}[size]
-    bank, kwargs, calls = _fixture(root, monkeypatch, n)
+    bank, kwargs, calls = _fixture(root, monkeypatch, n, pair=pair)
     pin = q.evaluate(root, **kwargs)
     path = root / f"wn15-fj1-{size}.json"
     doc = _open(path, pin)
     assert doc["discard"] is (size != 1204)
     assert ("partial_inventory" in doc["blockers"]) is (size != 1204)
+    assert doc["inputs"]["bank"] == bank.seal
+    assert doc["inputs"]["inputs_source"] == pair[1]
+    assert doc["inputs"]["reader_source"] == f.READER
     assert doc["inputs"]["reviews"] == kwargs["reviews"]
     assert doc["inputs"]["blocks"] == [b.split("=")[1] for b in BLOCKS[:n]]
     assert doc["changed_slots"] == 0 and all(
@@ -232,6 +244,35 @@ def test_canonical_fj_receipts_per_wave_and_partial_veto(root, monkeypatch, ba15
     assert q.discard(ref, doc) is (size != 1204)
     del doc["passes"]["reverse"]
     assert q.discard(ref, doc)
+
+
+@pytest.mark.parametrize("before,after", [(ORIGINAL, WK482), (WK482, ORIGINAL)])
+def test_receipts_cannot_be_relabelled(root, monkeypatch, before, after):
+    bank, kwargs, _ = _fixture(root, monkeypatch, 2, pair=before)
+    _sources(monkeypatch, *after)
+    updated = _bound(bank, kwargs["blocks"], after)
+    assert updated.seal != bank.seal
+    monkeypatch.setattr(f.inputs, "load", lambda *_: updated)
+    with pytest.raises(Invalid, match="^wn15r_rebuild$"):
+        q.evaluate(root, **kwargs)
+    assert not (root / "wn15-fj1-142.json").exists()
+
+
+@pytest.mark.parametrize("before,after", [(ORIGINAL, WK482), (WK482, ORIGINAL)])
+def test_switch_during_verification_never_publishes(root, monkeypatch, before, after):
+    _, kwargs, calls = _fixture(root, monkeypatch, 2, pair=before)
+    verify = f.reader.verified
+
+    def switch(*args, **options):
+        votes = verify(*args, **options)
+        _sources(monkeypatch, *after)
+        return votes
+
+    monkeypatch.setattr(f.reader, "verified", switch)
+    with pytest.raises(Invalid, match="^wn15f_version$"):
+        q.evaluate(root, **kwargs)
+    assert calls == ["load"]
+    assert not (root / "wn15-fj1-142.json").exists()
 
 
 @pytest.mark.parametrize(

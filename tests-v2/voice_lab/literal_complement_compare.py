@@ -82,7 +82,7 @@ def _fj_order(waves, vs):
 
 def _fj1(f, root, blocks, pins):
     require(f.reader.store is store, "wn15q_store")
-    bank = f.load(root, blocks)
+    bank, source = f.load(root, blocks)
     reader = f.reader
     votes = reader.verified(root, bank, pins, producer=f.READER)
     passes = {
@@ -91,7 +91,7 @@ def _fj1(f, root, blocks, pins):
             ORDERS, (bank.forward, bank.reverse), votes, strict=True
         )
     }
-    f.recheck(root, blocks, bank)
+    f.recheck(root, blocks, bank, source)
     timings = {}
     for n, (order, pin, vs) in enumerate(zip(ORDERS, pins, votes, strict=True), 1):
         # verified reconstructed these exact bytes, including all timing fields.
@@ -110,7 +110,7 @@ def _fj1(f, root, blocks, pins):
         bank=bank.seal,
         blocks=[b.split("=")[1] for b in blocks],
         reviews=pins,
-        inputs_source=f.INPUTS,
+        inputs_source=source,
         reader_source=f.READER,
         acquisition_git=f.inputs.lp5.PRODUCER,
     )

@@ -7,10 +7,27 @@ import pytest
 
 from experiment import Invalid
 import literal_complement_collect as f
+from test_delivery_replay import _without_wk475
 
 BLOCKS = ["a=" + "a" * 64, "b=" + "b" * 64]
 PINS = ["1" * 64, "2" * 64]
 ROOT = Path("/synthetic")
+ORIGINAL = (
+    "25bc106effe7fcaf2991d03947ac613107c9594d39746b564f7fbb4c145ad6fd",
+    "4c12e23e34d9df529500f5647890ede15c28d7eba60202154dad3b8262e0c5e0",
+)
+WK482 = (
+    "acfe452c13a26be3bf432a80ad534a5fb9ac55145094bde2470482341320f772",
+    "cb5b76e74d0afd380fdb8328d41a65944953301178282eece41ca7e9f42b5203",
+)
+
+
+def _sources(monkeypatch, leaf, closure):
+    digest = f.exp.digest
+    monkeypatch.setattr(
+        f.exp, "digest", lambda p: leaf if p.name == "journey_run.py" else digest(p)
+    )
+    monkeypatch.setattr(f.inputs, "source", lambda: closure)
 
 
 @pytest.fixture
@@ -22,7 +39,7 @@ def work(monkeypatch):
         "private",
         lambda root, folder: calls.append(("root", root, folder)),
     )
-    monkeypatch.setattr(f.inputs, "source", lambda: f.INPUTS)
+    _sources(monkeypatch, *ORIGINAL)
     monkeypatch.setattr(f.reader, "source", lambda: f.READER)
 
     def load(root, specs):
@@ -54,8 +71,87 @@ def work(monkeypatch):
     return calls, bank
 
 
-def test_registered_sources_and_bindings():
-    f._frozen()
+def test_registered_sources_and_bindings(monkeypatch):
+    assert f._frozen() == WK482[1]
+    read = Path.read_bytes
+    target = f.exp.LAB / "journey_run.py"
+    counts = []
+
+    def historical(path):
+        raw = read(path)
+        if path == target:
+            counts.append(path)
+            assert f.sha(raw) == WK482[0]
+            raw = _without_wk475(raw)
+            assert f.sha(raw) == ORIGINAL[0]
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", historical)
+    assert f.inputs.source() == ORIGINAL[1]
+    assert counts == [target]
+
+
+@pytest.mark.parametrize("missing", [None, "", 0, b""])
+def test_recheck_requires_the_acquisition_source(work, missing):
+    with pytest.raises(Invalid, match="^wn15f_version$"):
+        f.recheck(ROOT, BLOCKS, work[1], missing)
+    assert work[0] == []
+
+
+@pytest.mark.parametrize("pair", [ORIGINAL, WK482])
+def test_only_the_matching_closure_can_open(work, monkeypatch, pair):
+    _sources(monkeypatch, *pair)
+    assert f.collect(ROOT, BLOCKS, 1) == PINS[0]
+    work[0].clear()
+    other = WK482 if pair == ORIGINAL else ORIGINAL
+    _sources(monkeypatch, pair[0], other[1])
+    with pytest.raises(Invalid, match="^wn15f_version$"):
+        f.collect(ROOT, BLOCKS, 1)
+    assert "open" not in work[0]
+
+
+@pytest.mark.parametrize("phase", ["load", "produce", "verified", "recheck"])
+@pytest.mark.parametrize("before,after", [(ORIGINAL, WK482), (WK482, ORIGINAL)])
+def test_registered_switch_never_returns_a_pin(work, monkeypatch, phase, before, after):
+    _sources(monkeypatch, *before)
+    owner = f.reader if phase in ("produce", "verified") else f.inputs
+    run = getattr(owner, phase)
+
+    def switch(*args, **kwargs):
+        result = run(*args, **kwargs)
+        _sources(monkeypatch, *after)
+        return result
+
+    monkeypatch.setattr(owner, phase, switch)
+    with pytest.raises(Invalid, match="^wn15f_version$"):
+        if phase == "verified":
+            f.collect(ROOT, BLOCKS, verify=PINS)
+        else:
+            f.collect(ROOT, BLOCKS, 1)
+    assert (
+        work[0][-1]
+        == {"load": "open", "produce": 1, "verified": "verify", "recheck": "close"}[
+            phase
+        ]
+    )
+
+
+def test_single_byte_change_in_real_closure_is_rejected(monkeypatch):
+    read = Path.read_bytes
+    target = f.exp.LAB / "journey_run.py"
+    seen = []
+
+    def mutated(path):
+        raw = read(path)
+        if path == target:
+            seen.append(path)
+            return raw + b"\n"
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", mutated)
+    with pytest.raises(Invalid, match="^wn15f_version$"):
+        f._frozen()
+    assert seen == [target]
 
 
 @pytest.mark.parametrize("i", [1, 2])
