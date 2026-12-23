@@ -344,8 +344,8 @@ impl<W: WakeEngine, P: WakeEngine> WakeEngine for Measured<W, P> {
             ..
         } = self.input
         {
-            if matches!(self.cursor, Some(Observation::Cache(_))) {
-                assert_eq!(consumed, self.trace.lock().unwrap().len());
+            if let Some(Observation::Cache(cache)) = &self.cursor {
+                cache.observe_tick(consumed, value);
             }
             assert_eq!(value, if tick == Some(consumed) { 0.90 } else { 0.0 });
         }

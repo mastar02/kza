@@ -31,7 +31,8 @@ const PLANS: [(&str, &str); 3] = [
     ),
 ];
 const SOURCE: &str = "10202ed4300f6635f9275d8adcb4c8f058527b414b0c51eeaa276c108ab35f4b";
-const VARS: [&str; 8] = [
+const VARS: [&str; 9] = [
+    "NEXA_HX856_SOURCE",
     "NEXA_LAB_BANK",
     "NEXA_LAB_MODELS",
     "NEXA_LAB_CAPTURE",
@@ -129,11 +130,84 @@ fn lab(models: &Path, head: &Path, guard_rejections: u8) -> Lab {
     }
 }
 
+/// Delivery is observed at the native getter, after the bank and primary
+/// were consumed. Index belongs to the cache, not the pulse generator.
+#[derive(Default)]
+pub(super) struct Meter {
+    frames: usize,
+    first: Option<usize>,
+}
+
+impl Meter {
+    fn observe(&mut self, index: usize, score: f32) {
+        assert_eq!(index, self.frames + 1, "skipped or repeated probe read");
+        if score == 0.90 {
+            assert!(self.first.is_none(), "second probe pulse");
+            self.first = Some(index);
+        } else {
+            assert_eq!(score.to_bits(), 0.0_f32.to_bits());
+        }
+        self.frames = index;
+    }
+
+    fn check(&self, n: usize, tick: Option<usize>) -> u32 {
+        assert_eq!(self.frames, n);
+        assert_eq!(self.first, tick);
+        u32::try_from(self.first.unwrap_or_default()).unwrap()
+    }
+}
+
+impl super::Cursor {
+    fn begin_meter(&self) {
+        let mut stream = self.0.lock().unwrap();
+        assert!(stream.replay && stream.bank && !stream.probe);
+        assert_eq!(stream.phase, super::Phase::Start);
+        assert_eq!(stream.index, 0);
+        assert!(stream.meter.is_none());
+        stream.meter = Some(Meter::default());
+    }
+
+    pub(crate) fn observe_tick(&self, consumed: usize, value: f32) {
+        let mut stream = self.0.lock().unwrap();
+        assert_eq!(stream.phase, super::Phase::Vad);
+        assert_eq!(stream.index, consumed);
+        stream.meter.as_mut().unwrap().observe(consumed, value);
+    }
+
+    fn end_meter(&self, tick: Option<usize>) -> (usize, u32) {
+        let mut stream = self.0.lock().unwrap();
+        let meter = stream.meter.take().unwrap();
+        (
+            meter.frames,
+            meter.check(stream.wave.signal.frames.len(), tick),
+        )
+    }
+}
+
+fn source(path: &Path, table: &Path, pin: &str) -> String {
+    assert_eq!(path.canonicalize().unwrap(), path);
+    assert_eq!(path.parent(), table.parent());
+    assert!(path.metadata().unwrap().len() <= 8192);
+    let bytes = input(path);
+    let identity = sha(&bytes);
+    assert_eq!(identity, SOURCE);
+    let line = format!("{pin}  {}", table.to_str().unwrap());
+    assert_eq!(
+        std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .filter(|&s| s == line)
+            .count(),
+        1
+    );
+    identity
+}
+
 fn environment() {
     for (key, _) in env::vars_os() {
         if key.as_encoded_bytes().starts_with(b"NEXA_") {
             assert!(
-                VARS.contains(&key.to_str().unwrap()),
+                key.to_str().is_some_and(|v| VARS.contains(&v)),
                 "unexpected Nexa setting"
             );
         }
@@ -161,6 +235,8 @@ async fn temporal_capture() {
     let mut cache = Cache::open(&root, &models, &head, true, None, &out).unwrap();
     let rejections = cache.configure_guard_pressure(OsStr::new(&flag), 0.40, 0, false);
     let (mut plan, pin) = mask(&table, &cache.request.manifest, cache.count);
+    let inventory = path("NEXA_HX856_SOURCE");
+    let source_pin = source(&inventory, &table, &pin);
     // Verify every original WAV first. Reversal never changes sample time.
     let mut waves: Vec<_> = cases(root).collect();
     assert_eq!(waves.len(), plan.rows.len());
@@ -171,6 +247,9 @@ async fn temporal_capture() {
     }
     let mut room = lab(&models, &head, rejections);
     let mut pulses = 0_usize;
+    let mut truncated = 0_usize;
+    let mut observed_frames = 0_usize;
+    let mut ticks = Vec::with_capacity(4 * cache.count);
     let mut frames = 0_usize;
     for ((row, samples), (id, wav, n, tick, eligible)) in waves.into_iter().zip(plan.rows) {
         assert_eq!(row["id"], id);
@@ -179,10 +258,12 @@ async fn temporal_capture() {
         assert_eq!(n.checked_mul(FRAME_SAMPLES), Some(samples.len()));
         let pulse = arm.pulse(n, tick, eligible);
         frames += n;
-        pulses += usize::from(pulse.is_some());
+        let planned = tick.is_some() && (arm == Arm::Geometry || (arm != Arm::Silent && eligible));
+        truncated += usize::from(planned && pulse.is_none());
         room.input = Input::temporal(pulse, n);
         let pcm = Arc::<[f32]>::from(samples);
         let cursor = cache.start(&row, Arc::clone(&pcm));
+        cursor.begin_meter();
         let replay = room.replay(
             pcm,
             None,
@@ -197,6 +278,10 @@ async fn temporal_capture() {
         result["id"] = row["id"].clone();
         result["sha256"] = row["sha256"].clone();
         result["threshold"] = json!(room.threshold);
+        let (observed, delivered) = cursor.end_meter(pulse);
+        observed_frames += observed;
+        pulses += usize::from(delivered != 0);
+        ticks.extend_from_slice(&delivered.to_le_bytes());
         cache.complete(cursor, &result, None, None);
     }
 
@@ -209,18 +294,24 @@ async fn temporal_capture() {
     assert_eq!(sha(&input(&table)), pin);
     let loaded = cache.loaded_sha256().unwrap();
     assert_eq!(sha(&input(&cache.path)), loaded);
+    assert_eq!(source(&inventory, &table, &pin), source_pin);
+    assert_eq!(observed_frames, frames);
     let report = json!({
-        "schema": "nexa-synthetic-hx856-run-v1",
+        "schema": "nexa-synthetic-hx856-run-v2",
+        "observed_frames": observed_frames, "truncated": truncated,
+        "ticks_sha256": sha(&ticks),
         "synthetic_only": true, "production_authorized_by_report": false,
         "physical_actions_measured": false, "independent_validation": false,
-        "source_sha256": SOURCE, "plan_sha256": pin, "split": plan.split,
+        "source_sha256": source_pin, "plan_sha256": pin, "split": plan.split,
         "arm": name, "inverse": inverse, "guard_rejections": rejections,
         "cases": cache.count, "frames": frames, "pulses": pulses,
         "manifest_sha256": cache.request.manifest, "cache_sha256": loaded,
         "capture_sha256": sha(&cache.capture),
     });
-    publish(&out, &cache.capture);
+    // Publish the receipt first. Readers must validate the pair and the
+    // outer campaign seal, never process a stand-alone file.
     publish(&cache.report, &serde_json::to_vec(&report).unwrap());
+    publish(&out, &cache.capture);
 }
 
 #[test]
@@ -296,4 +387,51 @@ fn synthetic_plans_cannot_be_substituted_or_mixed_with_detectors() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("unexpected Nexa setting"));
     }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn marker_receipt_is_derived_from_complete_non_repeating_reads() {
+    fn observed(scores: &[(usize, f32)], n: usize, tick: Option<usize>) -> u32 {
+        let mut m = Meter::default();
+        for &(i, s) in scores {
+            m.observe(i, s);
+        }
+        m.check(n, tick)
+    }
+    let good = [(1, 0.), (2, 0.90)];
+    assert_eq!(observed(&good, 2, Some(2)), 2);
+    assert_eq!(observed(&[(1, 0.)], 1, None), 0);
+    for (r, n, t) in [
+        (&good[..], 2, None),
+        (&good[..], 2, Some(1)),
+        (&good[..1], 2, None),
+        (&good[1..], 1, Some(1)),
+        (&[(1, 0.9), (2, 0.9)][..], 2, Some(1)),
+        (&[(1, 0.), (1, 0.)][..], 2, None),
+        (&[(1, -0.)][..], 1, None),
+        (&[(1, 0.90_f32.next_down())][..], 1, Some(1)),
+        (&[(1, f32::NAN)][..], 1, None),
+    ] {
+        assert!(std::panic::catch_unwind(|| observed(r, n, t)).is_err());
+    }
+}
+
+#[test]
+fn only_an_authenticated_plan_and_its_source_are_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let table = path.join("mask.json");
+    let inventory = path.join("inventory");
+    let link = path.join("linked");
+    std::fs::write(&table, b"invalid").unwrap();
+    std::os::unix::fs::symlink(&table, &link).unwrap();
+    let pin = sha(b"invalid");
+    std::fs::write(&inventory, format!("{pin}  {}\n", table.display())).unwrap();
+    assert!(std::panic::catch_unwind(|| source(&inventory, &table, &pin)).is_err());
+    assert!(std::panic::catch_unwind(|| mask(&link, BANKS[0].0, BANKS[0].1)).is_err());
+    std::fs::File::create(&table)
+        .unwrap()
+        .set_len(256 * 1024 + 1)
+        .unwrap();
+    assert!(std::panic::catch_unwind(|| mask(&table, BANKS[0].0, BANKS[0].1)).is_err());
 }
