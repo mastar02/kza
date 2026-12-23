@@ -8,6 +8,8 @@ mod cut_follow_window;
 mod grant_prefix;
 #[path = "channels/quiet_context.rs"]
 mod quiet_context;
+#[path = "channels/voice_threshold.rs"]
+mod voice_threshold;
 
 struct StereoSource {
     active: usize,
