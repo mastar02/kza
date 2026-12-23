@@ -318,3 +318,68 @@ def test_execution_with_changed_agenda_cannot_return_results(small):
 
     with pytest.raises(Invalid, match="^hx923_changed$"):
         sim.evaluate(cases, scripts, changed)
+
+
+def test_resealed_substitution_between_identical_attempts_is_not_the_sent_input(bank):
+    k = "tune-0-001-0"
+    case = bank[k]
+    p, row = _entry(case)
+    scripts = {_occ(i): (k, p) for i in range(2)}
+    original, body = deepcopy(p), encode(p)
+    sent = []
+
+    def substitute(actual):
+        assert actual == body
+        sent.append(actual)
+        if len(sent) == 1:
+            p["reads"][0]["text"] = ""
+            replacement = row.copy()
+            rig._seal(case, p, replacement)
+            assert replacement["input_sha256"] != sha(body[:-1])
+            return encode(replacement)
+        # A final stamp alone allowed a substituted score and failed on replay.
+        p.update(original)
+        return encode(row)
+
+    with pytest.raises(Invalid, match="^ft63_row$"):
+        sim.evaluate({k: case}, scripts, substitute)
+    assert sent == [body]
+
+
+@pytest.mark.parametrize("change", ["case", "read"])
+@pytest.mark.parametrize("restore", [True, False])
+def test_scoring_uses_preflight_snapshot_and_rechecks_the_caller(bank, change, restore):
+    k = "tune-0-001-0"
+    cases = _cases_with_labels({k: bank[k]})
+    p, row = _entry(cases[k])
+    scripts = {_occ(i): (k, p) for i in range(2)}
+    body, reply = encode(p), encode(row)
+    expected = sim.evaluate(cases, scripts, lambda _: reply)
+    target, field = (cases[k], "id") if change == "case" else (p["reads"][0], "text")
+    value = target[field]
+    sent = []
+
+    def execute(actual):
+        sent.append(actual)
+        if len(sent) == 1:
+            target[field] = ""
+        elif restore:
+            target[field] = value
+        return reply
+
+    if restore:
+        result = sim.evaluate(cases, scripts, execute)
+        assert (
+            result == expected == sim.evaluate(cases, scripts, pytest.fail, result[0])
+        )
+    else:
+        with pytest.raises(Invalid, match="^hx923_changed$"):
+            sim.evaluate(cases, scripts, execute)
+    assert sent == [body, body]
+
+
+@pytest.mark.parametrize("convert", [bytearray, memoryview])
+def test_execution_requires_immutable_receipt_bytes(small, convert):
+    cases, scripts, execute, _ = small
+    with pytest.raises(Invalid, match="^ft63_frame$"):
+        sim.evaluate(cases, scripts, lambda body: convert(execute(body)))
