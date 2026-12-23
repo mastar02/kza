@@ -124,3 +124,125 @@ def test_no_report_if_reordering_changes_cases_or_counts(monkeypatch, tmp_path):
     monkeypatch.setattr(c, "_pass", lambda root, reverse: ("b" if reverse else "a", {}))
     with pytest.raises(Invalid, match="hc1067_order"):
         c.evaluate(tmp_path)
+
+
+@pytest.mark.parametrize("value,level", [(0.0, 0), (0.19, 190), (0.33, 100)])
+def test_inconclusive_preceding_block_changes_only_the_sensitivity_count(value, level):
+    ticks, raw = signal(lost=1)
+    i = 15 + 31
+    ticks = ticks[:i] + (ticks[i]._replace(vad=value),) + ticks[i + 1 :]
+    pcm = np.frombuffer(raw, "<i2").copy().reshape(-1, c.FRAME)
+    pcm[i].fill(level)
+    r = measure(ticks, pcm.tobytes())
+    assert r["last_active"] == 1 and r["onset"] == 0 and r["weak_onset"] == 0
+
+
+@pytest.mark.parametrize("n", [31, 32, 50, 51])
+def test_opportunity_denominators_at_frame_boundaries(n):
+    ticks, raw = signal()
+    ticks = tuple(
+        t._replace(primary=float(i in (0, 15, 31, 46))) for i, t in enumerate(ticks[:n])
+    )
+    r = measure(ticks, raw[: n * c.FRAME * 2])
+    assert r["two_crossings"] == 1
+    assert r["pair"] == r["long_for_pair"] == int(n >= 32)
+    assert r["pair_with_margin"] == r["long_for_onset"] == int(n >= 51)
+
+
+@pytest.fixture
+def sealed(monkeypatch):
+    # Reuse just two silent buffers. Each identity, label, partition and
+    # publication still has to survive both passes and the final reopen.
+    counts, words, frames, events = {}, {}, {}, {}
+    pcm = {n: bytes(n * 2 * c.FRAME) for n in (130, 131)}
+    ticks = {n: (Frame(0.0, 0.0, 0.0, 0.0),) * n for n in pcm}
+
+    def groups(key, case):
+        i = int(key)
+        if i < 28:
+            return ("all", "requests", "f02")
+        if i < 48:
+            return ("all", "requests", "f04")
+        if i < 222:
+            return ("all", "requests")
+        return ("all", "controls")
+
+    for i in range(1204):
+        n = 131 if i < 443 else 130
+        k = str(i)
+        counts[k] = dict(split=c.SPLITS[i % 3])
+        words[k] = pcm[n]
+        frames[k] = ticks[n]
+        events[k] = dict(
+            frames=n, clips=[{}] if i < 132 or 222 <= i < 402 else [], no_speech=0
+        )
+    obj = c.inputs.Bank(counts, words, frames, {"normal": events})
+    calls = []
+
+    def open_bank(root):
+        calls.append(root)
+        return obj
+
+    monkeypatch.setattr(c.inputs.Bank, "binding", lambda self: c.BANK)
+    monkeypatch.setattr(c.inputs, "prepare", open_bank)
+    monkeypatch.setattr(c.panel, "_groups", groups)
+    return obj, calls
+
+
+def test_full_partitions_and_seals_are_checked_on_three_opens(sealed, tmp_path):
+    _, calls = sealed
+    out = c.evaluate(tmp_path)
+    assert calls == [tmp_path] * 3
+    assert (
+        out["source"]["BACKGROUND_CROSSINGS.md"] == out["protocol_sha256"] == c.PROTOCOL
+    )
+    assert not out["production_authorized_by_report"] and out["synthetic_only"]
+    assert not out["independent_validation"] and out["reverse_equal"]
+    t = out["groups"]["total"]
+    assert (
+        t["requests"]["absent_neither"] == 90
+        and t["controls"]["published_neither"] == 180
+    )
+    assert t["all"]["two_crossings"] == 0 and t["all"]["long_for_onset"] == 1204
+    assert len(out["observations_sha256"]) == 64
+
+
+@pytest.mark.parametrize(
+    "cause,code",
+    [
+        ("split", "split"),
+        ("missing", "census"),
+        ("coverage", "census"),
+        ("label", "groups"),
+        ("wrong", "source"),
+        ("last", "final"),
+        ("protocol", "protocol"),
+        ("source", "final"),
+        ("module", "modules"),
+    ],
+)
+def test_no_partial_or_unsealed_results(sealed, tmp_path, monkeypatch, cause, code):
+    obj, calls = sealed
+    if cause == "split":
+        obj.cases["0"]["split"] = "pool"
+    elif cause == "missing":
+        del obj.cases["0"]
+    elif cause == "coverage":
+        obj.events["normal"]["0"]["clips"] = []
+    elif cause == "label":
+        monkeypatch.setattr(c.panel, "_groups", lambda *args: ("requests", "requests"))
+    elif cause in {"wrong", "last"}:
+        monkeypatch.setattr(
+            c.inputs.Bank,
+            "binding",
+            lambda self: "changed" if cause == "wrong" or len(calls) == 3 else c.BANK,
+        )
+    elif cause == "protocol":
+        monkeypatch.setattr(c, "PROTOCOL", "0" * 64)
+    elif cause == "module":
+        monkeypatch.setattr(c.panel, "__file__", str(tmp_path / "background_panel.py"))
+    else:
+        source = c._source
+        monkeypatch.setattr(c, "_source", lambda: source() | dict(changed=bool(calls)))
+    with pytest.raises(Invalid, match="^hc1067_" + code + "$"):
+        c.evaluate(tmp_path)
