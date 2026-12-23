@@ -139,7 +139,7 @@ async def test_close_during_initial_or_replacement_loader(number, fail):
     assert len(lane.models) == (0 if fail else number)
 
 
-async def test_close_during_old_model_unload_releases_any_replacement():
+async def test_close_during_old_model_unload_prevents_a_replacement():
     lane = _Lane(("unload", 1))
     await lane.slot.load()
     task = asyncio.create_task(lane.slot.reload())
@@ -152,9 +152,11 @@ async def test_close_during_old_model_unload_releases_any_replacement():
     async with asyncio.timeout(GATE_TIMEOUT_S):
         with pytest.raises((SlotUnavailableError, asyncio.CancelledError)):
             await task
-    # The swap may stop before loading a replacement or finish building it.
+    # close() returned before the existing unload finished. The second
+    # open check must prevent even starting another native load.
     await lane.drained()
-    assert len(lane.models) in (1, 2)
+    assert lane.calls == [("load", 1), ("unload", 1)]
+    assert len(lane.models) == 1
 
 
 @pytest.mark.parametrize("reload_waiting", [False, True])

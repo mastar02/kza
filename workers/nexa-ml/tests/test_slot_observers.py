@@ -132,3 +132,29 @@ async def test_native_cancellation_preserves_failure_count(kind, prior):
         assert slot.snapshot().consecutive_failures == 0
     finally:
         slot.close()
+
+
+@pytest.mark.parametrize("failure", [concurrent.futures.InvalidStateError, concurrent.futures.CancelledError])
+async def test_native_future_errors_match_event_loop_delivery(kind, failure):
+    reference = concurrent.futures.Future()
+    reference.set_exception(failure("fixture", 3))
+    with pytest.raises((asyncio.InvalidStateError, asyncio.CancelledError)) as expected:
+        await asyncio.wrap_future(reference)
+
+    def call(_model):
+        raise failure("fixture", 3)
+
+    slot = ModelSlot("observer", "fake", "cpu", object, executor_kind=kind)
+    try:
+        async with asyncio.timeout(GATE_TIMEOUT_S):
+            await slot.load()
+            with pytest.raises(type(expected.value)) as actual:
+                await slot.run(call)
+            assert type(actual.value) is type(expected.value)
+            assert actual.value.args == expected.value.args
+            assert slot.inflight == 0 and slot.state is SlotState.READY
+            assert slot.snapshot().consecutive_failures == int(
+                failure is concurrent.futures.InvalidStateError
+            )
+    finally:
+        slot.close()
