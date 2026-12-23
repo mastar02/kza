@@ -1,16 +1,19 @@
 use super::*;
 use crate::command_tail::CommandTails;
 
+mod pulse;
 mod screen;
 
 const CROSS: u64 = 39;
 const DETECTION: u64 = 47;
 
 struct Tick {
+    primary: f32,
     bank: Option<f32>,
     probe: Option<f32>,
     available: bool,
     voice: bool,
+    level: Option<f32>,
     blank: bool,
     lost: bool,
     revoked: bool,
@@ -20,6 +23,7 @@ struct Tick {
 impl Tick {
     fn at(i: u64) -> Self {
         Self {
+            primary: 0.01,
             bank: Some(0.01),
             probe: Some(match i {
                 CROSS => PROBE_MIN,
@@ -29,6 +33,7 @@ impl Tick {
             }),
             available: true,
             voice: (29..=53).contains(&i),
+            level: None,
             blank: false,
             lost: false,
             revoked: false,
@@ -43,10 +48,26 @@ struct Result {
     probe: Probe,
 }
 
-fn simulate(count: u64, mut edit: impl FnMut(u64, &mut Tick)) -> Option<Result> {
+fn simulate(count: u64, edit: impl FnMut(u64, &mut Tick)) -> Option<Result> {
+    let (probe, out, _) = simulate_until(count, edit);
+    out.map(|(at, rec)| Result { at, rec, probe })
+}
+
+fn simulate_until(
+    count: u64,
+    edit: impl FnMut(u64, &mut Tick),
+) -> (Probe, Option<(u64, Recording)>, AmbientStamp) {
+    simulate_probe(Probe::default(), false, count, edit)
+}
+
+fn simulate_probe(
+    mut probe: Probe,
+    enqueue: bool,
+    count: u64,
+    mut edit: impl FnMut(u64, &mut Tick),
+) -> (Probe, Option<(u64, Recording)>, AmbientStamp) {
     let mut history = VecDeque::new();
     let mut prefix = PrefixGuard::default();
-    let mut probe = Probe::default();
     let arbiter = WakeArbiter::default();
     let guard = AmbientGuard::default();
     let registry = CommandTails::default();
@@ -71,6 +92,8 @@ fn simulate(count: u64, mut edit: impl FnMut(u64, &mut Tick)) -> Option<Result> 
         });
         let rms = if t.blank {
             0.
+        } else if let Some(level) = t.level {
+            level
         } else if t.voice {
             0.04
         } else {
@@ -87,7 +110,7 @@ fn simulate(count: u64, mut edit: impl FnMut(u64, &mut Tick)) -> Option<Result> 
         tails.frame(speech, rms, !t.available);
         if let Some(rec) = probe.step(Frame {
             available: t.available,
-            primary: 0.01,
+            primary: t.primary,
             bank_pending: false,
             score: t.probe,
             bank: t.bank,
@@ -105,6 +128,9 @@ fn simulate(count: u64, mut edit: impl FnMut(u64, &mut Tick)) -> Option<Result> 
             tails: &tails,
         }) {
             assert!(tails.lab_quiet(rec.id));
+            if enqueue {
+                probe.enqueued(i + 1);
+            }
             assert!(
                 out.replace((i, rec)).is_none(),
                 "second supplemental submission"
@@ -116,7 +142,7 @@ fn simulate(count: u64, mut edit: impl FnMut(u64, &mut Tick)) -> Option<Result> 
         history.push_back((samples, t.voice, origin));
         prefix.push(t.voice, rms);
     }
-    out.map(|(at, rec)| Result { at, rec, probe })
+    (probe, out, base)
 }
 
 fn baseline() -> Result {
