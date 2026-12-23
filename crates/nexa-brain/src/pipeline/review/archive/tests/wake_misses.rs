@@ -20,7 +20,28 @@ fn snapshot(a: &Archive) -> CommandReviewStatus {
     status
 }
 
+fn only_row<'a>(page: &'a Value, room: &str, at: u64, first: &str, command: bool) -> &'a Value {
+    let [row] = page["rows"].as_array().unwrap().as_slice() else {
+        panic!("expected exactly one private row")
+    };
+    assert_eq!(row["older"], false);
+    assert_eq!(row["room_id"], room);
+    assert_eq!(row["at_ms"], at);
+    assert_eq!(row["text"], first);
+    if command {
+        assert_eq!(row["kind"], "command");
+        assert_eq!(row["evaluation"]["origin"], "direct");
+        assert_eq!(row["admitted"], false);
+    } else {
+        assert_eq!(row["kind"], "conversation");
+        assert_eq!(row["evaluation"]["origin"], "ambient");
+        assert_eq!(row.get("admitted"), Some(&Value::Null));
+    }
+    row
+}
+
 fn check_overlap(ambient: (u64, u64), attempt: (u64, u64), suppressed: bool) {
+    let texts = [NAMED, "Nexa, ¿qué hora es?", "Otra frase"];
     for order in [[0, 1, 2], [0, 2, 1], [2, 0, 1]] {
         let mut a = Archive::new().unwrap();
         for room in order {
@@ -41,10 +62,9 @@ fn check_overlap(ambient: (u64, u64), attempt: (u64, u64), suppressed: bool) {
                     assert_eq!(snapshot(&a).possible_wake_misses, 2);
                 }
                 assert!(a.insert(room, 1_000, &u, NOW, None));
-                a.annotate(room, &u, "Otra frase", false);
+                a.annotate(room, &u, texts[room], false);
             } else {
-                let text = [NAMED, "Nexa, ¿qué hora es?"][room];
-                assert!(a.insert(room, 1_000, &u, NOW, Some(heard(text))));
+                assert!(a.insert(room, 1_000, &u, NOW, Some(heard(texts[room]))));
             }
         }
         let s = snapshot(&a);
@@ -54,15 +74,23 @@ fn check_overlap(ambient: (u64, u64), attempt: (u64, u64), suppressed: bool) {
             if suppressed { 0 } else { 2 },
             "ambient={ambient:?}, attempt={attempt:?}, order={order:?}"
         );
+        let work = s.archive_work.unwrap().retained.unwrap();
+        assert_eq!(
+            (work.rows, work.recheck_pending, work.comparison_pending),
+            (3, 3, 3)
+        );
+        let mut indices = HashSet::new();
+        let mut leads = [false; 3];
         for (room, name) in ROOMS.iter().enumerate() {
-            let row = &a.page(room, name, 0, NOW).unwrap()["rows"][0];
-            assert_eq!(row["evaluation"]["possible_miss"], room != 2 && !suppressed);
-            if room == 2 {
-                assert_eq!(row["admitted"], false);
-            } else {
-                assert_eq!(row.get("admitted"), Some(&Value::Null));
-            }
+            let page = a.page(room, name, 0, NOW).unwrap();
+            let at = if room == 2 { attempt.1 } else { ambient.1 };
+            let row = only_row(&page, name, at, texts[room], room == 2);
+            assert!(indices.insert(row["index"].as_u64().unwrap()));
+            assert_eq!(row["check"], "pending");
+            assert_eq!(row["evaluation"]["status"], "pending");
+            leads[room] = row["evaluation"]["possible_miss"].as_bool().unwrap();
         }
+        assert_eq!(leads, [!suppressed, !suppressed, false]);
     }
 }
 
@@ -80,87 +108,199 @@ fn one_rejected_attempt_can_mask_two_simultaneous_leads_across_rooms() {
     }
 }
 
-fn after_second_read(initial: &str) -> (Archive, AudioUtterance) {
+const SAMPLES: usize = 32_000;
+
+fn after_second_read(initial: &str, alternative: Option<&str>) -> (Archive, AudioUtterance) {
     let mut a = Archive::new().unwrap();
-    let u = clip(1, 12_000, K::Ambient);
+    let u = AudioUtterance {
+        room_id: ROOMS[0].into(),
+        pcm_f32le: 0.0625_f32.to_le_bytes().repeat(SAMPLES),
+        ..clip(1, 12_000, K::Ambient)
+    };
     assert!(a.insert(0, 1_000, &u, NOW, Some(heard(initial))));
     assert!(a.comparison(NOW).is_none());
     let (id, second) = a.next("es").unwrap();
     assert_eq!(second.mode(), SttMode::Ambient);
     assert!(second.hotwords.is_empty());
-    a.finish(id, Ok(&response(NAMED)));
-    assert_eq!(snapshot(&a).rechecked, 1);
+    let result = alternative.map(response);
+    a.finish(id, result.as_ref().ok_or(Failure::Operation));
     (a, u)
 }
 
-fn check_lead(a: &mut Archive, expected: bool, stage: &str) {
+fn independent(a: &mut Archive, u: &AudioUtterance, finish_by: u64) -> u64 {
+    let (id, request) = a.comparison(finish_by).unwrap();
+    assert_eq!(request.mode(), SttMode::Review);
+    assert_eq!((request.language.as_str(), request.beam_size), ("es", 1));
+    assert!(request.hotwords.is_empty() && request.initial_prompt.is_empty());
+    assert!(request.include_wake_rates && request.include_literal_probe);
+    assert!(!request.include_trial_voice);
+    assert_eq!(
+        request.spanish_pair_recipe,
+        nexa_proto::v1::SpanishPairRecipe::Off as i32
+    );
+    assert_eq!(request.sample_rate, u.sample_rate);
+    assert!(request.pcm_f32le == u.pcm_f32le);
+    id
+}
+
+fn reply(text: &str) -> TranscribeResponse {
+    TranscribeResponse {
+        text: text.into(),
+        ..wake_rates::literal_answer(SAMPLES as u32)
+    }
+}
+
+fn check_lead(
+    a: &mut Archive,
+    initial: &str,
+    second: Option<&str>,
+    (stage, third): (&str, Option<&str>),
+    expected: bool,
+) -> Value {
     let s = snapshot(a);
     assert_eq!((s.saved_segments, s.saved_requests), (1, 0));
     assert_eq!(s.possible_wake_misses, u32::from(expected));
     let work = s.archive_work.unwrap().retained.unwrap();
+    assert_eq!((work.rows, work.recheck_pending), (1, 0));
+    assert_eq!(s.rechecked, u32::from(second.is_some()));
+    assert_eq!(s.recheck_failed, u32::from(second.is_none()));
+    assert_eq!(work.recheck_failed, s.recheck_failed);
     assert_eq!(work.comparison_pending, u32::from(stage == "pending"));
     assert_eq!(s.comparison_failed, u32::from(stage == "unavailable"));
+    assert_eq!(work.comparison_failed, s.comparison_failed);
     assert_eq!(s.comparison_completed, u32::from(stage == "done"));
-    let row = &a.page(0, "fixture", 0, NOW).unwrap()["rows"][0];
-    assert_eq!(row["evaluation"]["status"], stage);
-    assert_eq!(row["evaluation"]["possible_miss"], expected);
-    assert_eq!(row.get("admitted"), Some(&Value::Null));
+    let page = a
+        .private_page(0, ROOMS[0], 0, NOW, Detail::LiteralProbe)
+        .unwrap();
+    let row = only_row(&page, ROOMS[0], 12_000, initial, false);
+    assert_eq!(
+        row["check"],
+        if second.is_some() {
+            "done"
+        } else {
+            "unavailable"
+        }
+    );
+    assert_eq!(row.get("alternative"), Some(&json!(second)));
+    let evaluation = &row["evaluation"];
+    assert_eq!(evaluation["status"], stage);
+    assert_eq!(evaluation.get("text"), Some(&json!(third)));
+    assert_eq!(evaluation["possible_miss"], expected);
+    assert_eq!(evaluation["literal_probe"].is_object(), third.is_some());
+    let changed = |text: Option<&str>| text.is_some_and(|t| t != initial);
+    assert_eq!(row["changed"], changed(second));
+    assert_eq!(evaluation["changed"], changed(third));
+    assert_eq!(s.recheck_changed, u32::from(changed(second)));
+    assert_eq!(s.comparison_changed, u32::from(changed(third)));
+    let coverage = a.read_coverage_page(0, ROOMS[0], 0, NOW).unwrap();
+    let [entry] = coverage["rows"].as_array().unwrap().as_slice() else {
+        panic!("expected exactly one coverage row")
+    };
+    assert_eq!(entry["index"], row["index"]);
+    assert_eq!(
+        entry["read_coverage"],
+        json!({"second": row["check"], "third": stage})
+    );
+    assert!(a.visible(&page));
+    page
 }
 
 #[test]
 fn only_the_live_or_independent_read_can_supply_the_initial_name() {
-    for (initial, third, expected) in [
-        (MENTION, None, false),
-        (MENTION, Some(MENTION), false),
-        (MENTION, Some(NAMED), true),
-        (NAMED, None, true),
-        (NAMED, Some(MENTION), true),
+    for (initial, second, third, expected) in [
+        (MENTION, Some(NAMED), None, false),
+        (MENTION, Some(NAMED), Some(MENTION), false),
+        (MENTION, Some(NAMED), Some(NAMED), true),
+        (NAMED, Some(NAMED), None, true),
+        (NAMED, Some(NAMED), Some(MENTION), true),
+        (NAMED, Some(MENTION), Some(MENTION), true),
+        (MENTION, None, Some(MENTION), false),
+        (MENTION, None, Some(NAMED), true),
     ] {
-        let (mut a, _) = after_second_read(initial);
-        check_lead(&mut a, initial == NAMED, "pending");
-        let (id, _) = a.comparison(NOW).unwrap();
-        check_lead(&mut a, initial == NAMED, "pending");
-        let result = third.map(|text| TranscribeResponse {
-            model_id: comparison::MODEL.into(),
-            ..response(text)
-        });
+        let (mut a, u) = after_second_read(initial, second);
+        let pending = ("pending", None);
+        check_lead(&mut a, initial, second, pending, initial == NAMED);
+        let id = independent(&mut a, &u, NOW);
+        let running = check_lead(&mut a, initial, second, pending, initial == NAMED);
+        assert_eq!(running["rows"][0]["index"], id);
+        let result = third.map(reply);
         a.finish_comparison(id, result.as_ref().ok_or(Failure::Operation));
-        check_lead(
-            &mut a,
-            expected,
-            if third.is_some() {
-                "done"
-            } else {
-                "unavailable"
-            },
-        );
+        let stage = if third.is_some() {
+            "done"
+        } else {
+            "unavailable"
+        };
+        check_lead(&mut a, initial, second, (stage, third), expected);
     }
 }
 
+fn removed(a: &mut Archive, old: &Value, expired: ArchiveWorkRows) {
+    assert!(!a.visible(old));
+    assert_eq!(a.used, 0);
+    // The old time deliberately still permits the row. A query at expiry alone
+    // would hide it behind the page margin even if the purge had failed.
+    let empty = Some(json!({"rows":[]}));
+    assert_eq!(a.page(0, ROOMS[0], 0, NOW), empty);
+    assert_eq!(
+        a.private_page(0, ROOMS[0], 0, NOW, Detail::LiteralProbe),
+        empty
+    );
+    assert_eq!(a.read_coverage_page(0, ROOMS[0], 0, NOW), empty);
+    assert!(a.next("es").is_none() && a.comparison(NOW).is_none());
+    assert_eq!(
+        snapshot(a),
+        CommandReviewStatus {
+            archive_work: Some(ArchiveWork {
+                retained: Some(Default::default()),
+                evicted: Some(Default::default()),
+                expired: Some(expired),
+            }),
+            ..Default::default()
+        }
+    );
+}
+
 #[test]
-fn an_ineligible_comparison_expires_pending_and_forgetting_discards_a_late_name() {
-    let (mut a, u) = after_second_read(MENTION);
+fn a_comparison_that_cannot_finish_before_expiry_retires_pending_once() {
+    let (mut a, u) = after_second_read(MENTION, Some(NAMED));
     let expiry = u.audio_start_bound_unix_ms + LIFETIME.as_millis() as u64;
     assert!(a.comparison(expiry).is_none());
-    check_lead(&mut a, false, "pending");
-    let _ = a.purge(expiry);
-    let expired = snapshot(&a);
-    assert_eq!(expired.saved_segments, 0);
-    let work = expired.archive_work.unwrap().expired.unwrap();
-    assert_eq!((work.rows, work.comparison_pending), (1, 1));
+    let page = check_lead(&mut a, MENTION, Some(NAMED), ("pending", None), false);
+    let work = snapshot(&a).archive_work.unwrap().retained.unwrap();
+    assert!(!a.purge(expiry - 1));
+    assert!(a.purge(expiry));
+    assert!(!a.purge(expiry));
+    removed(&mut a, &page, work);
+}
 
-    let (mut a, u) = after_second_read(MENTION);
-    let (id, _) = a.comparison(expiry - 1).unwrap();
-    a.forget(&u.utterance_id);
-    a.finish_comparison(
-        id,
-        Ok(&TranscribeResponse {
-            model_id: comparison::MODEL.into(),
-            ..response(NAMED)
-        }),
-    );
-    let forgotten = snapshot(&a);
-    assert_eq!(forgotten.saved_segments, 0);
-    assert_eq!(forgotten.comparison_completed, 0);
-    assert_eq!(forgotten.possible_wake_misses, 0);
+#[test]
+fn expiry_and_forget_discard_in_flight_names_and_probe_results() {
+    for expire in [true, false] {
+        for initial in [MENTION, NAMED] {
+            let (mut a, u) = after_second_read(initial, Some(NAMED));
+            let expiry = u.audio_start_bound_unix_ms + LIFETIME.as_millis() as u64;
+            let id = independent(&mut a, &u, expiry - 1);
+            let page = check_lead(
+                &mut a,
+                initial,
+                Some(NAMED),
+                ("pending", None),
+                initial == NAMED,
+            );
+            assert_eq!(page["rows"][0]["index"], id);
+            let work = snapshot(&a).archive_work.unwrap().retained.unwrap();
+            let expired = if expire {
+                assert!(a.purge(expiry));
+                work
+            } else {
+                a.forget(&u.utterance_id);
+                assert!(!a.insert(0, 1_000, &u, NOW, Some(heard(initial))));
+                Default::default()
+            };
+            removed(&mut a, &page, expired);
+            a.finish_comparison(id, Ok(&reply(NAMED)));
+            removed(&mut a, &page, expired);
+            assert!(!a.purge(if expire { expiry } else { NOW }));
+        }
+    }
 }
