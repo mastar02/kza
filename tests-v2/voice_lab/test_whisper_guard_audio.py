@@ -21,22 +21,31 @@ synthetic = vd.bank
 ft = g.ft77
 
 
-def _current(helper):
-    return dict(git="b" * 40, dirty=False, runners={g.SUPPORT: helper})
+def _current(helper, audio=None):
+    if audio is None:
+        audio = g.FROZEN
+    return dict(git="b" * 40, dirty=False, runners={g.SUPPORT: helper, g.AUDIO: audio})
 
 
 @pytest.mark.parametrize(
-    "helper,basis",
-    [(g.ORIGINAL, g.reach.BASIS), (g.WIRE, g.WIRE_BASIS), (g.TIMED, g.TIMED_BASIS)],
+    "helper,audio,basis",
+    [
+        (g.ORIGINAL, g.FROZEN, g.reach.BASIS),
+        (g.WIRE, g.FROZEN, g.WIRE_BASIS),
+        (g.TIMED, g.FROZEN, g.TIMED_BASIS),
+        (g.TIMED, g.TEMPORAL, g.TEMPORAL_BASIS),
+    ],
 )
 def test_candidate_and_historical_bind_exactly_the_same_ft67_files(
-    monkeypatch, helper, basis
+    monkeypatch, helper, audio, basis
 ):
     runners = {
         p.relative_to(g.exp.ROOT).as_posix(): g.exp.digest(p) for p in g.exp.RUNNERS
     }
-    assert runners[g.SUPPORT] in (g.ORIGINAL, g.WIRE, g.TIMED)
-    current = dict(_current(helper), runners={**runners, g.SUPPORT: helper})
+    assert (runners[g.SUPPORT], runners[g.AUDIO]) == (g.TIMED, g.TEMPORAL)
+    current = dict(
+        _current(helper), runners={**runners, g.SUPPORT: helper, g.AUDIO: audio}
+    )
     before = deepcopy(current)
     monkeypatch.setattr(g.exp, "source", lambda: current)
     monkeypatch.setattr(g.ipa.ipa, "checked_models", lambda _: {})
@@ -44,13 +53,19 @@ def test_candidate_and_historical_bind_exactly_the_same_ft67_files(
     assert g._basis(plan) == basis
     original = g._origin(current, g.reach.PRODUCER)
     assert original["runners"][g.SUPPORT] == g.ORIGINAL
+    assert original["runners"][g.AUDIO] == g.FROZEN
     assert g._basis(dict(plan, source=original)) == g.reach.BASIS
     assert current == before
     if helper == g.ORIGINAL:
         return  # The unchanged FT75 loader checks the historical basis itself.
-    # Both seals remain in the registry. Swapping their bindings must fail.
+    # Rotating known seals between different runner pairs must fail.
     with (
-        patch.multiple(g, WIRE_BASIS=g.TIMED_BASIS, TIMED_BASIS=g.WIRE_BASIS),
+        patch.multiple(
+            g,
+            WIRE_BASIS=g.TIMED_BASIS,
+            TIMED_BASIS=g.TEMPORAL_BASIS,
+            TEMPORAL_BASIS=g.WIRE_BASIS,
+        ),
         pytest.raises(Invalid, match="wla7a_basis"),
     ):
         g._ba1(None, current)
@@ -67,6 +82,8 @@ def test_both_helpers_preserve_every_ft75_vote_and_asr_direction(
     monkeypatch.setattr(g, "IPA", bank.pin)
     monkeypatch.setattr(g, "BA_READERS", bank.pins)
     monkeypatch.setattr(g, "SUPPORT", "trial")
+    monkeypatch.setattr(g, "AUDIO", "audio")
+    monkeypatch.setattr(g, "FROZEN", previous["runners"]["audio"])
     monkeypatch.setattr(g, "ORIGINAL", previous["runners"]["trial"])
     data, plan, runs, totals = panel
     plan = dict(plan, source=dict(previous, git=g.PRODUCER))
@@ -75,8 +92,12 @@ def test_both_helpers_preserve_every_ft75_vote_and_asr_direction(
     pin = _store(SimpleNamespace(root=bank.root, plan=plan, runs=runs, totals=totals))
     old = g.load(bank.root, pin)
     assert old["ba1"][-1]["q17"][0] != old["ba1"][-1]["q17"][1]
-    for helper, seal in ((g.WIRE, "WIRE_BASIS"), (g.TIMED, "TIMED_BASIS")):
-        current = _current(helper)
+    for helper, audio, seal in (
+        (g.WIRE, g.FROZEN, "WIRE_BASIS"),
+        (g.TIMED, g.FROZEN, "TIMED_BASIS"),
+        (g.TIMED, g.TEMPORAL, "TEMPORAL_BASIS"),
+    ):
+        current = _current(helper, audio)
         with monkeypatch.context() as bind:
             bind.setattr(g.exp, "source", lambda: deepcopy(current))
             bind.setattr(g, seal, g._basis(g.ipa._source(bank.root)[1]))
@@ -302,26 +323,27 @@ def test_unknown_runner_or_live_checkout_drift(lab, monkeypatch):
         g.load(lab.root, pin)
 
 
+_PAIRS = (
+    (g.ORIGINAL, g.FROZEN),
+    (g.WIRE, g.FROZEN),
+    (g.TIMED, g.FROZEN),
+    (g.TIMED, g.TEMPORAL),
+)
+
+
 @pytest.mark.parametrize(
     "before,after",
-    [
-        (a, b)
-        for a in (g.ORIGINAL, g.WIRE, g.TIMED)
-        for b in (g.ORIGINAL, g.WIRE, g.TIMED)
-        if a != b
-    ],
+    [(a, b) for a in _PAIRS for b in _PAIRS if a != b],
 )
-def test_drift_between_known_helpers_during_panel_replay(
-    lab, monkeypatch, before, after
-):
+def test_drift_between_known_pairs_during_panel_replay(lab, monkeypatch, before, after):
     pin = _store(lab)
-    source = _current(before)
+    source = _current(*before)
     monkeypatch.setattr(g.exp, "source", lambda: deepcopy(source))
 
     # Isolate the outer receipt from the independent inner FT67 checks.
     def read(root, current):
-        assert (root, current) == (lab.root, _current(before))
-        source["runners"][g.SUPPORT] = after
+        assert (root, current) == (lab.root, _current(*before))
+        source["runners"][g.SUPPORT], source["runners"][g.AUDIO] = after
         return lab.ba.return_value
 
     monkeypatch.setattr(g, "_ba1", read)

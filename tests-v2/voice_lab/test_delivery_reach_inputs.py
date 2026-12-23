@@ -52,7 +52,7 @@ def bank(tmp_path_factory, request):
 
     with pytest.MonkeyPatch.context() as bind:
         bind.setitem(sys.modules, "onnxruntime", None)
-        source = dict(dirty=False, runners={"trial": "a" * 64})
+        source = dict(dirty=False, runners={"trial": "a" * 64, "audio": "c" * 64})
         bind.setattr(ipa.exp, "source", lambda: dict(source, git="b" * 40))
         bind.setattr(edges.bank, "_wave", readonly)
         for module in (edges.observation, reach.veto):

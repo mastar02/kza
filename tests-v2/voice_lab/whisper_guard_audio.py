@@ -5,9 +5,11 @@ ballots independently of either grammar, preserving separate traversals.
 No labels select clips and no route, wake, permission or room is imputed.
 """
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
+import threading
 
 import alternate_run as ft77
 import delivery_causal_inputs as causal
@@ -16,6 +18,8 @@ import delivery_reach_inputs as reach
 import experiment as exp
 from experiment import Invalid, require
 from hybrid_run import encode, sha
+import initial_pair
+import voice_design_adapter as adapter
 import journey_identity as identity
 import journey_run as journey
 import profile_stage as stage
@@ -52,14 +56,35 @@ TIMED = "0d09269337e0ffc56765808dcca7cb6f3bb9b3e48f606dd9d14f93948181264b"
 TIMED_BASIS = "90f0ba82a6f18fcdac952c4ae17727c35ae41d682c51ea346992d0696f4992a8"
 
 
-def _origin(current, producer):
-    require(
-        identity.revision(current["git"])
-        and current["dirty"] is False
-        and current["runners"][SUPPORT] in (ORIGINAL, WIRE, TIMED),
-        "wla7a_runner",
+# FT67 and FT77 recorded the audio test executable's source too. These
+# readers only authenticate saved synthetic inputs. They never run audiod.
+AUDIO = "crates/nexa-audiod/tests/voice_lab.rs"
+FROZEN = "82d057c1bda001dc3b32ca256b80f4589aa572c34d61ca3953108c9328988a96"
+TEMPORAL = "7aa083f74f2ebffa4e496a5ec5ae5103eab15a70bb1e4695c9611f4eaff1c777"
+TEMPORAL_BASIS = "50cdfc9d1aa785ea22825cf2222d8286333e7f74beb94641acbbbcdfe4c38e10"
+
+
+def _binding(current):
+    runners = current["runners"]
+    pair = runners.get(SUPPORT), runners.get(AUDIO)
+    choices = (
+        ((ORIGINAL, FROZEN), reach.BASIS),
+        ((WIRE, FROZEN), WIRE_BASIS),
+        ((TIMED, FROZEN), TIMED_BASIS),
+        ((TIMED, TEMPORAL), TEMPORAL_BASIS),
     )
-    runners = {**current["runners"], SUPPORT: ORIGINAL}
+    require(
+        identity.revision(current["git"]) and current["dirty"] is False, "wla7a_runner"
+    )
+    for allowed, basis in choices:
+        if pair == allowed:
+            return basis
+    raise Invalid("wla7a_runner")
+
+
+def _origin(current, producer):
+    _binding(current)
+    runners = {**current["runners"], SUPPORT: ORIGINAL, AUDIO: FROZEN}
     return dict(current, git=producer, runners=runners)
 
 
@@ -70,16 +95,16 @@ def _basis(plan):
 
 
 def _ba1(root, current):
-    helper = current["runners"][SUPPORT]
-    if helper == ORIGINAL:
+    basis = _binding(current)
+    if current["runners"][SUPPORT] == ORIGINAL:
         return causal.load(root, IPA, BA_READERS)
-    # FT75-I for the two later helper versions. Preserve both preflights,
+    # FT75-I for known later runner pairs. Preserve both preflights,
     # the sealed FT67 plan and every inventory, vote and final drift check.
     paths, live = ipa._source(root)
     plan = dict(live, source=_origin(current, reach.PRODUCER))
     require(
         live["source"] == current
-        and (helper, _basis(live)) in ((WIRE, WIRE_BASIS), (TIMED, TIMED_BASIS))
+        and _basis(live) == basis
         and _basis(plan) == reach.BASIS,
         "wla7a_basis",
     )
@@ -221,6 +246,46 @@ def _rows(slots, tape):
     return rows
 
 
+_VD_LOCK = threading.Lock()
+
+
+@contextmanager
+def _vd_source(current):
+    """Scope the producer identity to the pinned VD54-E replay on this thread.
+
+    The adapter includes its own source digest in the frozen index. Keep the
+    adapter and its on-disk checks unchanged. Each recipe must independently
+    observe the approved live runner before reconstructing the producer.
+    """
+    _binding(current)
+    if current["runners"][AUDIO] == FROZEN:
+        yield
+        return
+    owner = threading.get_ident()
+    forward, reverse, bank, _ = initial_pair.PINS
+    with _VD_LOCK:
+        original = adapter._recipe
+
+        def historical(pins, bank_pin):
+            value = original(pins, bank_pin)
+            if threading.get_ident() != owner:
+                return value
+            require(
+                pins == dict(forward=forward, reverse=reverse)
+                and bank_pin == bank
+                and value["source"][AUDIO] == TEMPORAL,
+                "wla7a_vd_source",
+            )
+            return dict(value, source={**value["source"], AUDIO: FROZEN})
+
+        adapter._recipe = historical
+        try:
+            yield
+            require(adapter._recipe is historical, "wla7a_drift")
+        finally:
+            adapter._recipe = original
+
+
 def _vd54(root, pin, plan):
     # Same alternate_inputs.load, S16 and inventory digests as FT77. No
     # binaries, model sessions or second router run are needed for replay.
@@ -259,7 +324,8 @@ def load(root: Path, vd_pin: str) -> dict:
             require(len(cases) == 1204 and list(cases) == list(tape), "wla7a_ba1")
             _readers(views, readings)
             ba1 = list(cases.values()), tape, views, clock, tails, readings
-            vd54 = _vd54(root, vd_pin, plan)
+            with _vd_source(current):
+                vd54 = _vd54(root, vd_pin, plan)
             require(
                 current == exp.source()
                 and os.path.samestat(node, stage.private(root, folder=True)),
