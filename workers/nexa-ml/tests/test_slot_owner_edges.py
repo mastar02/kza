@@ -62,7 +62,10 @@ async def test_foreign_close_after_transition_notifies_owner_once(kind, edge):
                 assert closed_by == [closer]
                 assert self.state is SlotState.UNAVAILABLE
 
-    slot = WatchedSlot("edge", "fake", "cpu", load, executor_kind=kind, unloader=unload)
+    # The production constructor runs before asyncio.run().
+    slot = await asyncio.to_thread(
+        WatchedSlot, "edge", "fake", "cpu", load, executor_kind=kind, unloader=unload
+    )
     before_close = [(owner, SlotState.LOADING, 0, "capacity")] if edge is SlotState.READY else []
     try:
         async with asyncio.timeout(2 * GATE_TIMEOUT_S):
@@ -81,11 +84,43 @@ async def test_foreign_close_after_transition_notifies_owner_once(kind, edge):
             assert loaded == dropped == ([] if edge is SlotState.LOADING else [model])
             with pytest.raises(SlotUnavailableError):
                 slot.submit(lambda _: None)
-            # reload shields an internal task that close() may cancel.
-            rejected = isinstance(result, SlotUnavailableError) or (
-                edge is SlotState.RELOADING and isinstance(result, asyncio.CancelledError)
-            )
+            # Stop at the transition, before reload can install a shielded swap.
+            rejected = isinstance(result, SlotUnavailableError)
             expected = before_close + [(owner, SlotState.UNAVAILABLE, 0, "state")]
             assert rejected and changes == expected, (result, changes)
+    finally:
+        slot.close()
+
+
+@pytest.mark.parametrize("kind", [ExecutorKind.DEDICATED, ExecutorKind.TO_THREAD])
+@pytest.mark.parametrize("edge", [SlotState.READY, SlotState.RELOADING])
+async def test_close_from_state_observer_cannot_announce_success(kind, edge):
+    loop = asyncio.get_running_loop()
+    disposed = asyncio.Event()
+    slot = ModelSlot(
+        "observer",
+        "fake",
+        "cpu",
+        object,
+        executor_kind=kind,
+        unloader=lambda _: loop.call_soon_threadsafe(disposed.set),
+    )
+    changes = []
+
+    def observe():
+        changes.append(slot.state)
+        if slot.state is edge:
+            slot.close()
+
+    try:
+        async with asyncio.timeout(GATE_TIMEOUT_S):
+            if edge is SlotState.RELOADING:
+                await slot.load()
+            slot.on_change = observe
+            with pytest.raises(SlotUnavailableError):
+                await (slot.reload() if edge is SlotState.RELOADING else slot.load())
+            await disposed.wait()
+            assert changes[-2:] == [edge, SlotState.UNAVAILABLE]
+            assert (slot.state, slot.inflight) == (SlotState.UNAVAILABLE, 0)
     finally:
         slot.close()
