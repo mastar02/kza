@@ -16,7 +16,7 @@ import literal_complement_ba as ba
 import literal_complement_collect as f
 import literal_complement_compare as q
 import literal_complement_score as score
-from test_literal_complement_collect import ORIGINAL, WK482, _sources
+from test_literal_complement_collect import ORIGINAL, TRANSITIONS, VERSIONS, _sources
 from test_literal_complement_score import _ba15, _give
 
 CANARY = "synthetic-private-marker"
@@ -100,7 +100,7 @@ def _bank(n, variant):
 
 def _bound(bank, blocks, pair):
     specs = f.inputs.lp5._specs(blocks)
-    return replace(bank, seal=f.inputs._seal(pair[1], specs, {}, bank))
+    return replace(bank, seal=f.inputs._seal(pair.source, specs, {}, bank))
 
 
 def _fixture(root, monkeypatch, nblocks=16, variant=None, *, pair=ORIGINAL):
@@ -190,7 +190,7 @@ def test_no_ba15_arm_can_cancel_another(root, ba15):
     assert not doc["passes"]["forward"]["observe"]["score"]["discard"]
 
 
-@pytest.mark.parametrize("pair", [ORIGINAL, WK482])
+@pytest.mark.parametrize("pair", VERSIONS)
 @pytest.mark.parametrize("size", [142, 222, 1204])
 def test_canonical_fj_receipts_per_wave_and_partial_veto(
     root, monkeypatch, ba15, size, pair
@@ -203,7 +203,7 @@ def test_canonical_fj_receipts_per_wave_and_partial_veto(
     assert doc["discard"] is (size != 1204)
     assert ("partial_inventory" in doc["blockers"]) is (size != 1204)
     assert doc["inputs"]["bank"] == bank.seal
-    assert doc["inputs"]["inputs_source"] == pair[1]
+    assert doc["inputs"]["inputs_source"] == pair.source
     assert doc["inputs"]["reader_source"] == f.READER
     assert doc["inputs"]["reviews"] == kwargs["reviews"]
     assert doc["inputs"]["blocks"] == [b.split("=")[1] for b in BLOCKS[:n]]
@@ -246,7 +246,7 @@ def test_canonical_fj_receipts_per_wave_and_partial_veto(
     assert q.discard(ref, doc)
 
 
-@pytest.mark.parametrize("before,after", [(ORIGINAL, WK482), (WK482, ORIGINAL)])
+@pytest.mark.parametrize("before,after", TRANSITIONS)
 def test_receipts_cannot_be_relabelled(root, monkeypatch, before, after):
     bank, kwargs, _ = _fixture(root, monkeypatch, 2, pair=before)
     _sources(monkeypatch, *after)
@@ -258,7 +258,7 @@ def test_receipts_cannot_be_relabelled(root, monkeypatch, before, after):
     assert not (root / "wn15-fj1-142.json").exists()
 
 
-@pytest.mark.parametrize("before,after", [(ORIGINAL, WK482), (WK482, ORIGINAL)])
+@pytest.mark.parametrize("before,after", TRANSITIONS)
 def test_switch_during_verification_never_publishes(root, monkeypatch, before, after):
     _, kwargs, calls = _fixture(root, monkeypatch, 2, pair=before)
     verify = f.reader.verified

@@ -17,26 +17,38 @@ INPUTS = "4c12e23e34d9df529500f5647890ede15c28d7eba60202154dad3b8262e0c5e0"
 READER = "16ea57a30a9771a8c2a83d1a0ca2c17c600e1d2f4a9fcb789849920b11a85d1e"
 
 
-# The only changed leaf of the 274-module input closure is journey_run.
-# WK482 completes the WK475 launcher. LP5 rechecks existing receipts without launching.
-# The reader is common to both, and the actual closure stays in the bank seal.
+# WN15 validates existing LP5 receipts and never launches new trials. Only
+# two modules in the 274-module closure changed: the WK475/WK482 P12
+# launcher and the subsequent IN614 switch launcher. Never accept their
+# digests independently or substitute the current seal on older receipts.
+_CHILD = "811dd8780ddfd48038a369883f096c38cbe855b853e1380e661cf436504ce136"
+_P12 = "acfe452c13a26be3bf432a80ad534a5fb9ac55145094bde2470482341320f772"
 _INVENTORIES = (
     (
         "25bc106effe7fcaf2991d03947ac613107c9594d39746b564f7fbb4c145ad6fd",
+        _CHILD,
         INPUTS,
     ),
     (
-        "acfe452c13a26be3bf432a80ad534a5fb9ac55145094bde2470482341320f772",
+        _P12,
+        _CHILD,
         "cb5b76e74d0afd380fdb8328d41a65944953301178282eece41ca7e9f42b5203",
+    ),
+    (
+        _P12,
+        "e896a07f1045d48e783f574e987fcef8f94714ef0e73e82163a54cdd30ea8554",
+        "eb297666d2230f7f2e809f433d4763fed54199b1c0d6b9fc1877542d38d5facf",
     ),
 )
 
 
 def _frozen():
     source = inputs.source()
+    runner = exp.digest(exp.LAB / "journey_run.py")
+    child = exp.digest(exp.LAB / "journey_child.py")
     require(
-        type(source) is str
-        and (exp.digest(exp.LAB / "journey_run.py"), source) in _INVENTORIES
+        type(runner) is type(child) is type(source) is str
+        and (runner, child, source) in _INVENTORIES
         and reader.source() == READER
         and reader.store is inputs.lp5.storage
         and inputs.Bank is reader.Bank,
