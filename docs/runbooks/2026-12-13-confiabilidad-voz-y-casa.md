@@ -2496,6 +2496,40 @@ pendientes de una escena, aunque el acceso vuelva antes de liberarse el disposit
 Los efectos ya enviados pueden haberse producido. Una actualización posterior
 no vuelve a emitir la orden.
 
+### Distinguir una pérdida de voz de una denegación de HA
+
+Desde el checkout de KZA, consultar el último estado que recibió el cerebro
+de Nexa. La sonda sólo usa `BrainControlService/GetHealth` por el socket
+local. No inicia sesión en HA, solicita nuevos estados ni repite órdenes.
+
+```bash
+bash deploy/nexa/watch-audiod-arch.sh --home-health --once
+bash deploy/nexa/watch-audiod-arch.sh --home-health --samples 13 --interval 10
+```
+
+Cada línea JSON tiene `v=home-health-v1`. La primera lectura es inmediata.
+`ms` mide el tiempo desde el inicio de la sonda y `brain_ms` la antigüedad del
+proceso. Si esta última retrocede, separar los intervalos. Varias muestras
+pueden corresponder a una misma lectura de HA. Usar `consecutive_failures`
+para conocer la racha de errores de actualización, sin sumar sus valores.
+
+- `ha=forbidden`, `unauthorized` o `credentials_paused` producen
+  `access_denied=true`. Revisar el rechazo antes de ajustar la captura.
+- `voice_stream=offline` o `connecting` indica que falta la conexión de voz
+  aunque `ha=ok`. Verificar audiod y la suscripción de Brain.
+- `healthy=true` requiere Brain sano, flujo de voz conectado, `ha=ok` y cero
+  fallos consecutivos. Comprobar también la disponibilidad del destino en
+  Casa. La sonda no mide audibilidad, activaciones ni acciones físicas.
+- `cause=payload` indica una respuesta incompatible o incompleta.
+  `brain_rpc` indica un fallo al consultar el socket. No inferir que HA
+  rechazó credenciales a partir de estos errores.
+
+El código de salida es 0 si todas las muestras están sanas, 3 si se leyó
+algún estado pero hubo degradación o datos incompletos, 1 si no se obtuvo
+ningún estado y 2 para argumentos inválidos. Un fallo de SSH puede producir
+su propio código. Conservar estas líneas separadas de las muestras de audio
+de `--samples` y verificar una lectura completa nueva después de recuperarse.
+
 ## Interpretar los recibos
 
 | Estado | Qué significa |

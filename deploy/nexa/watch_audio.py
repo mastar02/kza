@@ -519,7 +519,7 @@ def observe(audio_health, microphones, brain_health):
     )
 
 
-def series(n, interval, read, *, now=time.monotonic_ns, wait=time.sleep):
+def series(n, interval, read, *, now=time.monotonic_ns, wait=time.sleep, version=1):
     start = now()
     good = 0
     for index in range(n):
@@ -543,7 +543,7 @@ def series(n, interval, read, *, now=time.monotonic_ns, wait=time.sleep):
             good += 1
         print(
             json.dumps(
-                dict(v=1, ms=(tick - start) // 1_000_000, **values),
+                dict(v=version, ms=(tick - start) // 1_000_000, **values),
                 allow_nan=False,
                 separators=(",", ":"),
             ),
@@ -580,6 +580,79 @@ def collect(count, interval, connect):
             )
 
     return series(count, interval, read)
+
+
+# HealthResponse.detail is not an export format. This projection recognizes
+# only the current Brain prefix and never copies its free-form contents.
+_HA_DENIED = frozenset(("unauthorized", "credentials_paused", "forbidden"))
+_HA_CODES = {
+    value.encode(): value
+    for value in (
+        "ok",
+        "disabled",
+        "starting",
+        "stale",
+        "transport",
+        "invalid_response",
+        "http_error",
+        *_HA_DENIED,
+    )
+}
+_VOICE_STREAM = {key.encode(): key for key in ("connected", "connecting", "offline")}
+
+
+def _home_snapshot(data: bytes) -> dict:
+    if type(data) is not bytes or len(data) > 4096:
+        raise ValueError()
+    row = singular(fields(data, {1: 2, 2: 2, 3: 0, 4: 0, 5: 2}))
+    if row[1] != b"nexa-brain" or row[3] not in (1, 2, 3):
+        raise ValueError()
+    parts = {}
+    for segment in row[5].split(b"; "):
+        key, sep, value = segment.partition(b"=")
+        if not sep or key in parts or not re.fullmatch(rb"[a-z][a-z0-9_]*", key):
+            raise ValueError()
+        if key not in (b"ha", b"voice_stream"):
+            if not re.fullmatch(rb"0|[1-9][0-9]{0,19}", value):
+                raise ValueError()
+            value = number(int(value))
+        parts[key] = value
+    if tuple(parts)[:3] != (b"ha", b"consecutive_failures", b"voice_stream"):
+        raise ValueError()
+    ha = _HA_CODES[parts[b"ha"]]
+    stream = _VOICE_STREAM[parts[b"voice_stream"]]
+    failures = parts[b"consecutive_failures"]
+    return dict(
+        brain_state=row[3],
+        brain_ms=number(row.get(4, 0)),
+        ha=ha,
+        consecutive_failures=failures,
+        access_denied=ha in _HA_DENIED,
+        voice_stream=stream,
+        healthy=(
+            row[3] == 1 and stream == "connected" and ha == "ok" and failures == 0
+        ),
+    )
+
+
+def collect_home(count: int, interval: int, connect) -> int:
+    """Sample only Brain's cached integration status over its local socket."""
+    degraded = False
+
+    def read():
+        nonlocal degraded
+        try:
+            with connect("brain") as brain:
+                call = brain.unary_unary("/nexa.v1.BrainControlService/GetHealth")
+                data = call(b"", timeout=1, wait_for_ready=False)
+        except Exception:
+            raise PollFailure("brain_rpc") from None
+        snapshot = _home_snapshot(data)
+        degraded |= not snapshot["healthy"]
+        return snapshot
+
+    result = series(count, interval, read, version="home-health-v1")
+    return result or (3 if degraded else 0)
 
 
 # One local, explicitly requested aggregate. Not used in human or soak
@@ -1224,12 +1297,13 @@ def local_channel(grpc, path):
 
 
 if __name__ == "__main__":
+    home_mode = sys.argv[1:2] == ["home-health"]
     if len(sys.argv) != 2 and any(arg.startswith("private-") for arg in sys.argv[1:]):
         raise SystemExit(2)
     try:
         import grpc
     except Exception:
-        if sys.argv[1:] in (
+        if home_mode or sys.argv[1:] in (
             ["private-floor"],
             ["private-peer-voice"],
             ["private-early-voice"],
@@ -1272,11 +1346,12 @@ if __name__ == "__main__":
                 for fn in (release, soak, units, process, health, microphones, journal)
             ]
             raise SystemExit(0 if all(checks) else 1)
-    if len(sys.argv) != 3 or not all(
-        re.fullmatch("[1-9][0-9]{0,3}", x) for x in sys.argv[1:]
-    ):
+    args = sys.argv[2:] if home_mode else sys.argv[1:]
+    if len(args) != 2 or not all(re.fullmatch("[1-9][0-9]{0,3}", x) for x in args):
         raise SystemExit(2)
-    samples, interval_s = map(int, sys.argv[1:])
+    samples, interval_s = map(int, args)
     if samples > 8641 or interval_s > 3600:
         raise SystemExit(2)
+    if home_mode:
+        raise SystemExit(collect_home(samples, interval_s, client))
     raise SystemExit(collect(samples, interval_s, client))
