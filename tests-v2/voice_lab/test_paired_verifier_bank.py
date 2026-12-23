@@ -367,6 +367,7 @@ def test_reinterpreting_the_same_pcm_bytes_is_invalid(
         ("shadow", "hp1038_item"),
         ("continued", "hp1038_item"),
         ("trace", "ft64w_original"),
+        ("nonempty", "ft64w_original"),
         ("kind", "ft64w_delivery"),
         ("orders", "hp1038_item"),
         ("order_list", "hp1038_item"),
@@ -398,6 +399,8 @@ def test_prepare_checks_semantics_before_opening_waves(
         ] = tail
     elif change == "trace":
         item["trace"]["unrepresentable"] = 0
+    elif change == "nonempty":
+        item["trace"]["unrepresentable"] = ["clock"]
     elif change == "kind":
         row["entry"]["kind"] = 1
     elif change == "orders":

@@ -10,6 +10,7 @@ from experiment import Invalid
 from hybrid_run import encode
 import paired_verifier_bank as bank
 import paired_verifier_score as score
+import test_paired_verifier_bank as source_fixture
 from paired_verifier_source import ORDERS, VIEWS
 
 
@@ -42,6 +43,11 @@ def test_agreement_is_word_based_and_distinct_from_a_house_hit(
 
 @pytest.fixture
 def fixture():
+    def read(text):
+        return dict(
+            text=text, avg_logprob=-0.25, compression_ratio=1.0, no_speech_prob=0.0625
+        )
+
     rows = []
     answers = {o: {} for o in ORDERS}
     columns = {t: {} for t in product(ORDERS, VIEWS, VIEWS)}
@@ -56,11 +62,11 @@ def fixture():
     ):
         key = f"private-{n}"
         text = "Nexa synthetic " + str(n)
-        primary = {o: {a: dict(text=text) for a in VIEWS} for o in ORDERS}
+        primary = {o: {a: read(text) for a in VIEWS} for o in ORDERS}
         case = dict(id=key, split=split, request=goal is not None, text=text, goal=goal)
         item = dict(
             shadow=text,
-            reads=[dict(text=text)],
+            reads=[read(text)],
             command_tail="unknown" if n == 4 else "quiet",
         )
         row = dict(position=n + 2, case=case, item=item, primary=primary)
@@ -117,6 +123,9 @@ def test_expiry_exact_boundary_either_pass_and_only_on_gain(fixture, ms, late):
         report = score._report(*fixture)
         assert ("late_gain" in report["veto"]) == (n == 1 and late)
         timing = report["cells"]["review_hp100+review_hp100"]["all"]["timing"]
+        assert ("lost_deadline" in report["veto"]) == late
+        assert report["lost_deadlines"]["q300"] == int(late)
+        assert report["lost_deadlines"]["q0"] == int(ms >= 1800)
         assert timing["forward"]["q300"] == 5
         assert timing["reverse"]["q300"] == 5 - int(late) * (n + 1)
     assert answers["reverse"][key][1] == ms
@@ -152,7 +161,10 @@ def test_named_error_is_not_cancelled_by_a_different_repair(fixture):
             r["primary"][o][VIEWS[j]]["text"] = "Nexa wrong"
             answers[o][bank._id(r, j)] = ("nexa wrong", 600.0)
             if j == 0:
-                r["item"].update(shadow="nexa wrong", reads=[{"text": "Nexa wrong"}])
+                r["item"].update(
+                    shadow="nexa wrong",
+                    reads=[dict(r["item"]["reads"][0], text="Nexa wrong")],
+                )
     report = score._report(*fixture)
     cell = report["cells"]["review_hp100+review_hp100"]["requests"]
     assert cell["after"]["named_wrong"] == cell["before"]["named_wrong"] == 1
@@ -236,9 +248,18 @@ def complete(fixture):
     return rows, answers, columns
 
 
-def test_full_grid_commits_to_one_candidate_and_does_not_duplicate_cases(fixture):
+def source(monkeypatch, rows):
+    return source_fixture._seal(
+        monkeypatch, encode(dict(source_fixture._document([]), rows=rows))
+    )
+
+
+def test_full_grid_commits_to_one_candidate_and_does_not_duplicate_cases(
+    fixture, monkeypatch
+):
     data = complete(fixture)
-    report = score.report(*data)
+    raw = source(monkeypatch, data[0])
+    report = score.report(*data, source=raw)
     assert report["n"] == 65
     assert report["candidate"] == "review_hp100+review_hp100"
     assert report["gains"] == 26
@@ -246,6 +267,11 @@ def test_full_grid_commits_to_one_candidate_and_does_not_duplicate_cases(fixture
     assert report["cells"][report["candidate"]]["controls"]["n"] == 30
     assert report["cells"][report["candidate"]]["quiet"]["n"] == 12
     assert b"private" not in encode(report)
+    with pytest.raises(Invalid, match="hp1038_seal"):
+        score.report(*data, source=raw + b" ")
+    data[0][-1]["position"] += 1
+    with pytest.raises(Invalid, match="hp1050_origin"):
+        score.report(*data, source=raw)
 
 
 @pytest.mark.parametrize(
@@ -261,7 +287,7 @@ def test_full_grid_commits_to_one_candidate_and_does_not_duplicate_cases(fixture
         "type",
     ],
 )
-def test_incomplete_projections_cannot_be_scored(fixture, change):
+def test_incomplete_projections_cannot_be_scored(fixture, change, monkeypatch):
     rows, answers, columns = complete(fixture)
     a = next(iter(columns))
     col = columns[a]
@@ -282,6 +308,42 @@ def test_incomplete_projections_cannot_be_scored(fixture, change):
         col.rows[key]["transcript"] = "private-example"
     else:
         col.rows[key]["bad_gate"] = 0
-    with pytest.raises(Invalid) as rejected:
-        score.report(rows, answers, columns)
-    assert "private" not in str(rejected.value)
+    if change != "duplicate":
+        columns["reverse", a[1], a[2]] = deepcopy(col)
+    reason = dict(
+        census="census",
+        missing="shape",
+        column="column",
+        projection="column",
+        collision="collision",
+        duplicate="effect_drift",
+        private="values",
+        type="fields",
+    )[change]
+    with pytest.raises(Invalid, match="^hp1050_" + reason + "$"):
+        score.report(rows, answers, columns, source=source(monkeypatch, rows))
+
+
+@pytest.mark.parametrize(
+    "failure", ["id", "non_map", "timing", "string", "quality", "huge", "infinite"]
+)
+def test_overlapping_invalid_data_are_not_independent_agreement(fixture, failure):
+    rows, answers, _ = fixture
+    r = rows[-1]
+    key = bank._id(r, 2)
+    if failure == "id":
+        r["case"]["id"] = []
+    elif failure == "non_map":
+        rows[-1] = None
+    elif failure in ("quality", "string", "huge"):
+        for o in ORDERS:
+            a = r["primary"][o]["review_peak"]
+            if failure == "string":
+                a["text"] = None
+            else:
+                a["avg_logprob"] = None if failure == "quality" else -1e220
+    else:
+        for o in ORDERS:
+            answers[o][key] = ("a", math.inf if failure == "infinite" else -4)
+    with pytest.raises(Invalid):
+        score.replay.drift(rows, answers)

@@ -6,7 +6,6 @@ replicates of a second pass. The ASR timer does not include capture or TTS.
 """
 
 from itertools import product
-import math
 
 import delivery_signal_effects as effects
 from experiment import Invalid, require
@@ -83,23 +82,7 @@ def lexical(reference, text, shadow):
 
 def _check(rows, answers, columns):
     keys = tuple(r["case"]["id"] for r in rows)
-    wanted = {bank._id(r, i) for r in rows for i in range(len(VIEWS))}
-    require(
-        len(set(keys)) == len(rows) > 0
-        and len(wanted) == len(rows) * len(VIEWS)
-        and set(answers) == set(ORDERS)
-        and all(set(values) == wanted for values in answers.values())
-        and all(
-            type(text) is str
-            and type(delay) in (int, float)
-            and math.isfinite(delay)
-            and delay > 0
-            for values in answers.values()
-            for text, delay in values.values()
-        )
-        and not any(replay.drift(rows, answers).values()),
-        "hp1050_receipts",
-    )
+    require(not any(replay.drift(rows, answers).values()), "hp1050_receipts")
     require(set(columns) == set(product(ORDERS, VIEWS, VIEWS)), "hp1050_grid")
     for column in columns.values():
         require(
@@ -206,7 +189,7 @@ def _cell(keys, before, after, delays):
 def _report(rows, answers, columns):
     _check(rows, answers, columns)
     groups = _groups(rows)
-    before, _ = _arm(rows, answers, columns, BASE, BASE)
+    before, base_delays = _arm(rows, answers, columns, BASE, BASE)
     cells = {}
     for a, b in product(VIEWS, repeat=2):
         after, delays = _arm(rows, answers, columns, a, b)
@@ -221,6 +204,20 @@ def _report(rows, answers, columns):
         if after[k]["success"] and not before[k]["success"]
     ]
     late = sum(any(delays[k][o] >= 1500 for o in ORDERS) for k in gains)
+
+    def eligible(clock, k, wait):
+        return all(clock[k][o] < 1800 - wait for o in ORDERS)
+
+    lost_deadlines = {
+        f"q{w}": sum(
+            before[k]["success"]
+            and after[k]["success"]
+            and eligible(base_delays, k, w)
+            and not eligible(delays, k, w)
+            for k in groups["requests"]
+        )
+        for w in WAITS
+    }
     result = cells[pair]
     all_rows = result["all"]
     reasons = dict(
@@ -232,23 +229,26 @@ def _report(rows, answers, columns):
         few_gains=len(gains) < 3,
         missing_off=not result["f02"]["gain"]["success"],
         late_gain=late,
+        lost_deadline=bool(lost_deadlines["q0"] or lost_deadlines["q300"]),
     )
     return dict(
-        schema="nexa-hp1050-v1",
+        schema="nexa-hp1050-v2",
         synthetic_only=True,
         production_authorized=False,
         candidate=pair,
         n=len(rows),
         gains=len(gains),
         late_gains=late,
+        lost_deadlines=lost_deadlines,
         veto=[k for k, v in reasons.items() if v],
         cells=cells,
     )
 
 
-def report(rows, answers, columns):
+def report(rows, answers, columns, *, source):
     """Accept only replay() output. An invalid pair has no promotable score."""
     try:
+        require(encode(bank._decode(source)) == encode(rows), "hp1050_origin")
         require(bank.src._census(rows), "hp1050_census")
         data = {}
         for arm, col in columns.items():

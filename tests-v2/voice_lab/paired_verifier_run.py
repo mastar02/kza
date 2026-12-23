@@ -9,10 +9,11 @@ timings are independent observations. No acoustic parameters are re-estimated.
 """
 
 from itertools import product
+import sys
 
 import delivery_echo_run as echo
 import delivery_signal_effects as effects
-from experiment import require
+from experiment import Invalid, require
 import function_journey as fj
 from hybrid_run import encode, sha
 import paired_verifier_bank as bank
@@ -27,7 +28,20 @@ def _keys(mapping, names):
 def _coverage(rows, answers):
     # The bank authenticates the population. Bind its actual observations to
     # both passes so a shared omission cannot look like perfect agreement.
-    require(rows and len({r["case"]["id"] for r in rows}) == len(rows), "hp1043_ids")
+    require(
+        type(rows) is list
+        and rows
+        and all(
+            type(r) is dict
+            and type(r.get("case")) is dict
+            and type(r["case"].get("id")) is str
+            and type(r["case"].get("split")) is str
+            and type(r.get("position")) is int
+            for r in rows
+        )
+        and len({r["case"]["id"] for r in rows}) == len(rows),
+        "hp1043_ids",
+    )
     ids = {bank._id(r, i) for r in rows for i in range(len(VIEWS))}
     require(
         len(ids) == len(rows) * len(VIEWS)
@@ -88,11 +102,20 @@ def drift(rows, answers):
             and len(pair) == 2
             and type(pair[0]) is str
             and type(pair[1]) in (int, float)
+            and 0 < pair[1] <= sys.float_info.max
             for arm in answers.values()
             for pair in arm.values()
         ),
         "hp1043_grid",
     )
+    try:
+        for r in rows:
+            bank.words._read(r["item"]["reads"][0])
+            for arm in r["primary"].values():
+                for read in arm.values():
+                    bank.words._read(read)
+    except (OverflowError, ValueError, TypeError):
+        raise Invalid("hp1043_values") from None
     native = VIEWS.index("native")
 
     def reference(o):
@@ -136,7 +159,11 @@ def _trials(root, binary, stamp, rows, answers, stored):
     expected = {k: fj.oracle(c) for k, c in cases.items()}
     series = {pair: "-".join(pair) + ".jsonl" for pair in product(ORDERS, VIEWS, VIEWS)}
     require(
-        stored is None or _keys(stored, series.values()),
+        stored is None
+        or (
+            _keys(stored, series.values())
+            and all(type(v) is bytes for v in stored.values())
+        ),
         "hp1043_files",
     )
     files, inputs, results = {}, {}, {}

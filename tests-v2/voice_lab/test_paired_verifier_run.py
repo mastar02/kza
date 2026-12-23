@@ -31,6 +31,8 @@ def small(matrix):
             if k not in ("key", "model", "initial", "schema")
         }
         item["trace"] = {"unrepresentable": []}
+        # Unlike the FT63 wire double, FT64 stores exact f32 values.
+        item["reads"][0].update(compression_ratio=1.25, no_speech_prob=0.015625)
         baseline = dict(
             condition={"model": "silent", "id": k, "initial": initial},
             bits={"coverage": True, "detected": True, "ambiguous": False},
