@@ -190,8 +190,23 @@ async fn run_source(
     service: Arc<AudioService<Ma1260, Simulation>>,
     slot: Arc<Slot>,
     enabled: bool,
-    mut inspect: impl FnMut(&AudioUtterance),
+    inspect: impl FnMut(&AudioUtterance),
 ) -> Value {
+    run_seeded(source, service, slot, enabled, 0, inspect)
+        .await
+        .0
+}
+
+// Keep the original replay schema unchanged. Only the guard experiment
+// needs to inspect the final per-state counts after the last frame.
+async fn run_seeded(
+    source: impl CaptureSource,
+    service: Arc<AudioService<Ma1260, Simulation>>,
+    slot: Arc<Slot>,
+    enabled: bool,
+    rejections: u8,
+    mut inspect: impl FnMut(&AudioUtterance),
+) -> (Value, nexa_proto::v1::WakeCounters) {
     let mut events = service
         .subscribe_utterances(Request::new(SubscribeUtterancesRequest {
             include_ambient: false,
@@ -208,6 +223,10 @@ async fn run_source(
         completed,
     });
     let pipe = RoomPipeline::new(&room("escritorio"), source, vad, bank, 0.4);
+    #[cfg(feature = "voice-lab")]
+    let pipe = pipe.with_lab_guard_rejections(rejections);
+    #[cfg(not(feature = "voice-lab"))]
+    assert_eq!(rejections, 0);
     let pipe = if enabled {
         pipe.with_quiet_context()
     } else {
@@ -323,12 +342,13 @@ async fn run_source(
     expected.guard_strict_voice_frames = closed.guard_strict_voice_frames;
     expected.guard_cooldown_voice_frames = closed.guard_cooldown_voice_frames;
     assert_eq!(closed, expected, "late decision");
-    json!({
+    let result = json!({
         "enabled":enabled,
         "detected":counts.detected, "selected":counts.selected, "published":counts.published,
         "dropped":counts.dropped,"no_speech":counts.no_speech, "incomplete":counts.incomplete,
         "guard":counts.guard_blocked_frames,"followups":replies.len(),"clips":clips,"replies":replies,
-    })
+    });
+    (result, closed)
 }
 
 #[path = "frozen_levels/delivery.rs"]

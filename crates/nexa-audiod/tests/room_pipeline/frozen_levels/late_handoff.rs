@@ -115,6 +115,10 @@ impl<S: tracing::Subscriber> Layer<S> for Witness {
 }
 
 fn scene(primary: Option<i16>, bank: bool, last_vote: f32) -> Arc<Slot> {
+    scored_scene(primary.map(|i| (i, 0.9)), bank, last_vote)
+}
+
+fn scored_scene(primary: Option<(i16, f32)>, bank: bool, last_vote: f32) -> Arc<Slot> {
     let frames: Vec<_> = (0..76)
         .map(|i| {
             // Frame 27 tests an extra VAD vote at the same quiet magnitude.
@@ -123,7 +127,9 @@ fn scene(primary: Option<i16>, bank: bool, last_vote: f32) -> Arc<Slot> {
                 27 => (32, last_vote),
                 _ => (if i % 2 == 0 { 32 } else { -32 }, 0.01),
             };
-            let score = if primary == Some(i) { 0.9 } else { 0. };
+            let score = primary
+                .filter(|(at, _)| *at == i)
+                .map_or(0., |(_, score)| score);
             let extra = if bank && i == 21 { 0.7 } else { 0. };
             (level, vad, score, extra)
         })
@@ -159,6 +165,16 @@ fn check_pcm(slot: &Slot, u: &AudioUtterance) {
 }
 
 async fn observe(slot: Arc<Slot>, quiet_context: bool) -> (Value, Vec<Mark>) {
+    let (result, seen, _) = observe_guard(slot, quiet_context, 0).await;
+    assert_eq!(result["guard"], 0);
+    (result, seen)
+}
+
+async fn observe_guard(
+    slot: Arc<Slot>,
+    quiet_context: bool,
+    rejections: u8,
+) -> (Value, Vec<Mark>, nexa_proto::v1::WakeCounters) {
     // replay owns a current-thread runtime. The processing and publishing
     // futures are polled together. Attach only during their polls, never to
     // unrelated tasks or the blocking verifier (bound separately by clip).
@@ -170,21 +186,29 @@ async fn observe(slot: Arc<Slot>, quiet_context: bool) -> (Value, Vec<Mark>) {
     let marks = Arc::new(Mutex::new(Vec::new()));
     let reporter = tracing_subscriber::registry().with(Witness(marks.clone()));
     let mut inspected = 0;
-    let run = run_inspected(slot.clone(), quiet_context, |u| {
-        check_pcm(&slot, u);
-        inspected += 1;
-    });
-    let result = tokio::time::timeout(Duration::from_secs(6), run.with_subscriber(reporter))
-        .await
-        .unwrap();
+    let (_, service) = services();
+    let run = run_seeded(
+        Feed(slot.clone()),
+        service,
+        slot.clone(),
+        quiet_context,
+        rejections,
+        |u| {
+            check_pcm(&slot, u);
+            inspected += 1;
+        },
+    );
+    let (result, counts) =
+        tokio::time::timeout(Duration::from_secs(6), run.with_subscriber(reporter))
+            .await
+            .unwrap();
     assert_eq!(result["enabled"], quiet_context);
-    assert_eq!(result["guard"], 0);
     assert_eq!(result["incomplete"], 0);
     assert_eq!(result["followups"], 0);
     assert_eq!(result["replies"], json!([]));
     assert_eq!(result["published"], inspected);
     let seen = std::mem::take(&mut *marks.lock().unwrap());
-    (result, seen)
+    (result, seen, counts)
 }
 
 fn published(result: &Value, kind: UtteranceKind, start: usize, end: usize, score: f32) {
@@ -290,6 +314,118 @@ fn the_third_preroll_vote_expires_at_takeover_on_identical_input() {
                     assert_eq!(result["clips"], json!([]));
                 }
                 assert_eq!(marks, expected);
+            }
+        }
+    });
+}
+
+// HF776. Characterize the order of two decisions without changing either
+// veto. The bank opens at 31. Only the primary score at 32 changes.
+// Seed the guard without an earlier claim or playback.
+#[cfg(feature = "voice-lab")]
+#[test]
+fn strict_guard_can_lose_both_routes_at_takeover() {
+    use Outcome::*;
+    enum Outcome {
+        BankOnly,
+        BothLost,
+        PrimaryOnly,
+    }
+
+    replay(async {
+        tokio::time::pause();
+        let baseline = scene(None, true, 0.01);
+        // Expected publication with zero and three prior rejections.
+        for (score, routes) in [
+            (0.39, [BankOnly, BankOnly]),
+            (0.40_f32.next_down(), [BankOnly, BankOnly]),
+            (0.40, [PrimaryOnly, BothLost]),
+            (0.40_f32.next_up(), [PrimaryOnly, BothLost]),
+            (0.42, [PrimaryOnly, BothLost]),
+            (0.45_f32.next_down(), [PrimaryOnly, BothLost]),
+            (0.45, [PrimaryOnly, PrimaryOnly]),
+            (0.45_f32.next_up(), [PrimaryOnly, PrimaryOnly]),
+        ] {
+            let slot = scored_scene(Some((32, score)), true, 0.01);
+            assert!(slot.pcm == baseline.pcm);
+            for (rejects, expected) in [0, 3].into_iter().zip(routes) {
+                let (result, marks, w) = observe_guard(slot.clone(), true, rejects).await;
+                let context = format!("score={score:?} rejects={rejects}");
+                let (detected, dropped, selected, blocked) = match expected {
+                    BankOnly => {
+                        assert_eq!(marks, [Secondary(24, 7), Complete(40 * 80)], "{context}");
+                        published(&result, UtteranceKind::MultiRateWake, 7, 47, 0.7);
+                        (1, 0, 1, 0)
+                    }
+                    BothLost => {
+                        // Superseded requires provisional / primary_threshold_met.
+                        // No primary trigger or endpoint follows the veto.
+                        assert_eq!(marks, [Secondary(24, 7), Superseded], "{context}");
+                        assert_eq!(result["clips"], json!([]), "{context}");
+                        (1, 1, 0, 1)
+                    }
+                    PrimaryOnly => {
+                        assert_eq!(
+                            marks,
+                            [
+                                Secondary(24, 7),
+                                Superseded,
+                                Primary(15, 7, false),
+                                Complete(31 * 80),
+                            ],
+                            "{context}"
+                        );
+                        published(&result, UtteranceKind::Command, 17, 48, score);
+                        (2, 1, 1, 0)
+                    }
+                };
+                let (normal, strict) = if rejects == 0 { (76, 0) } else { (0, 76) };
+                assert_eq!(
+                    w,
+                    nexa_proto::v1::WakeCounters {
+                        detected,
+                        dropped,
+                        selected,
+                        published: selected,
+                        guard_normal_frames: normal,
+                        guard_strict_frames: strict,
+                        guard_normal_voice_frames: if rejects == 0 { 7 } else { 0 },
+                        guard_strict_voice_frames: if rejects == 0 { 0 } else { 7 },
+                        guard_blocked_frames: blocked,
+                        guard_strict_blocked_frames: blocked,
+                        ..Default::default()
+                    },
+                    "{context}"
+                );
+            }
+        }
+    });
+}
+
+#[cfg(feature = "voice-lab")]
+#[test]
+fn strict_guard_block_only_preempts_a_still_open_secondary() {
+    replay(async {
+        tokio::time::pause();
+        // Same blocked primary at the last frame needed by the secondary
+        // endpoint, then one frame later, with the same PCM, VAD and bank.
+        let baseline = scene(None, true, 0.01);
+        for at in [46, 47] {
+            let slot = scored_scene(Some((at, 0.42)), true, 0.01);
+            assert!(slot.pcm == baseline.pcm);
+            let (result, marks, w) = observe_guard(slot, true, 3).await;
+            assert_eq!(w.guard_strict_frames, 76);
+            assert_eq!(w.guard_strict_blocked_frames, 1);
+            assert_eq!(w.guard_strict_blocked_voice_frames, 0);
+            assert_eq!(w.detected, 1);
+            if at == 46 {
+                assert_eq!(marks, [Secondary(24, 7), Superseded]);
+                assert_eq!((w.dropped, w.selected, w.published), (1, 0, 0));
+                assert_eq!(result["clips"], json!([]));
+            } else {
+                assert_eq!(marks, [Secondary(24, 7), Complete(40 * 80)]);
+                assert_eq!(w.dropped, 0);
+                published(&result, UtteranceKind::MultiRateWake, 7, 47, 0.7);
             }
         }
     });
