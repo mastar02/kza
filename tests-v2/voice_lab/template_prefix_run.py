@@ -79,6 +79,8 @@ def _waves(root, name, reverse):
         clips = []
 
         def collect(pcm):
+            # grid._fresh checks the range and the exact round trip through
+            # signed S16 before invoking us with its immutable float32 view.
             clips.append((pcm * 32768).astype("<i2").tobytes())
             return None
 
@@ -191,21 +193,41 @@ def _score(name, cases, audio, targets, seen, gallery, cut, vad):
     )
 
 
-def evaluate(root: Path, reverse: bool):
-    require(
-        type(reverse) is bool and exp.outside(root) == root and root.is_absolute(),
-        "dt751_inputs",
-    )
+def _prepare(root):
     targets = _sealed(root)
     training, seen = _learn(root)
     before = sha(encode(sorted(seen)))
     allpins = [p for bank in targets.values() for p, _ in bank.values()]
     require(
-        len(set(allpins)) == 2100 and not seen.intersection(allpins), "dt751_leakage"
+        len(set(allpins)) == len(allpins) == sum(_SIZES.values())
+        and not seen.intersection(allpins),
+        "dt751_leakage",
     )
     vad = dt.front.engine(root)
     gallery, cut, fitted = dt.fit(training, vad)
     del training
+
+    return targets, seen, before, vad, gallery, cut, fitted
+
+
+def _unchanged(root, before, targets, gallery, fitted):
+    require(
+        sha(encode(sorted(_learn(root)[1]))) == before
+        and _sealed(root) == targets
+        and gallery.digest() == fitted["template_sha256"],
+        "dt751_drift",
+    )
+
+
+def evaluate(root: Path, reverse: bool):
+    require(
+        type(reverse) is bool
+        and isinstance(root, Path)
+        and exp.outside(root) == root
+        and root.is_absolute(),
+        "dt751_inputs",
+    )
+    targets, seen, before, vad, gallery, cut, fitted = _prepare(root)
     reports, diagnostics, traces, times, schedules = {}, {}, {}, {}, {}
     for name in _SIZES:
         cases, audio = _waves(root, name, reverse)
@@ -215,12 +237,7 @@ def evaluate(root: Path, reverse: bool):
         traces[name] = rows
         schedules[name] = sha(encode(list(rows.items())))
         del audio
-    require(
-        sha(encode(sorted(_learn(root)[1]))) == before
-        and _sealed(root) == targets
-        and gallery.digest() == fitted["template_sha256"],
-        "dt751_drift",
-    )
+    _unchanged(root, before, targets, gallery, fitted)
     return dict(
         schema="nexa-synthetic-dt751-v1",
         **_FLAGS,
@@ -238,72 +255,126 @@ def evaluate(root: Path, reverse: bool):
     )
 
 
-def compare(root: Path, direct: dict, inverse: dict):
-    """Validate both complete trace orders even after sorted JSON serialization."""
-    targets = _sealed(root)
-    for reverse, report in ((False, direct), (True, inverse)):
+_STABLE = ("exposures", "fit", "reports", "diagnostics", "trace", "blockers")
+
+
+def _timing(t, n):
+    """Validate the structure only. Past durations cannot be replayed."""
+    require(type(t) is dict and set(t) == {"wall", "cpu"}, "dt751_clock")
+    for vals in t.values():
         require(
-            report["reverse"] is reverse
-            and report["plan"] == dt.PLAN
-            and report["base"] == _BASE
-            and report["schema"] == "nexa-synthetic-dt751-v1"
-            and all(report[k] is v for k, v in _FLAGS.items())
-            and report["blockers"] == policy.blockers(report["reports"]),
-            "dt751_contract",
+            type(vals) is dict and set(vals) == {"total_ns", "maximum_ns", "ms"},
+            "dt751_clock",
         )
-    stable = ("exposures", "fit", "reports", "diagnostics", "trace", "blockers")
+        total, maximum, ms = vals["total_ns"], vals["maximum_ns"], vals["ms"]
+        require(
+            type(total) is type(maximum) is int
+            and 0 <= maximum <= total <= maximum * n
+            and type(ms) is dict
+            and set(ms) == {"n", "p50", "p95", "p99"}
+            and type(ms["n"]) is int
+            and ms["n"] == n
+            and all(type(ms[k]) in (int, float) for k in ("p50", "p95", "p99"))
+            and 0 <= ms["p50"] <= ms["p95"] <= ms["p99"] <= round(maximum / 1e6, 2),
+            "dt751_clock",
+        )
+
+
+def _check_dump(d, reverse):
+    extra = {"schema", "reverse", "plan", "base", "timings", "schedules"}
     require(
-        all(encode(direct[k]) == encode(inverse[k]) for k in stable), "dt751_repeat"
+        type(d) is dict
+        and set(d) == set(_STABLE) | set(_FLAGS) | extra
+        and d["schema"] == "nexa-synthetic-dt751-v1"
+        and d["plan"] == dt.PLAN
+        and d["base"] == _BASE
+        and d["reverse"] is reverse
+        and all(d[k] is v for k, v in _FLAGS.items())
+        and all(
+            type(d[k]) is dict and d[k].keys() == _SIZES.keys()
+            for k in ("reports", "diagnostics", "trace", "timings", "schedules")
+        ),
+        "dt751_contract",
     )
     for name, n in _SIZES.items():
-        cases, raws = _waves(root, name, False)
-        rows = direct["trace"][name]
-        require(len(rows) == n and set(rows) == set(cases), "dt751_population")
-        first, pins = {}, {}
-        for key, raw in raws.items():
-            r = rows[key]
-            pin, p12 = targets[name][key]
-            hits = r["first"]
-            tick = hits["segmental"]
-            onset = r["vad"]
-            frames = len(raw) // 2560
+        _timing(d["timings"][name], n)
+
+
+class _Closed:
+    """At each possible decision time, physically truncate the PCM before scoring."""
+
+    def __init__(self, gallery):
+        self.gallery = gallery
+        self.checks = 0
+
+    def score(self, raw, vad):
+        f, curve = self.gallery.score(raw, vad)
+        # After f + 12 the score is fixed at the floor by construction.
+        end = len(curve) if f is None else min(f + 13, len(curve))
+        for n in range(1, end + 1):
+            onset, short = self.gallery.score(raw[: 2560 * n], vad)
             require(
-                sha(raw) == pin == r["pcm"]
-                and encode(hits) == encode(grid._first(p12, tick))
-                and (onset is None or type(onset) is int and 0 <= onset < frames)
-                and (
-                    tick is None
-                    or onset is not None
-                    and type(tick) is int
-                    and onset < tick <= min(frames, onset + 13)
-                ),
-                "dt751_recheck",
+                onset == (f if f is not None and n > f else None)
+                and short.shape == (n,)
+                and short.tobytes() == curve[:n].tobytes(),
+                "dt751_prefix",
             )
-            pins[key] = pin
-            first[key] = hits
-        rebuilt = (
-            ba._summarize(cases, first, pins)
-            if name == "ba1"
-            else grid._report(name, cases, first)
+            self.checks += 1
+        require((curve[end:] == -1.0).all(), "dt751_tail")
+        return f, curve
+
+
+def compare(root: Path, direct: dict, inverse: dict):
+    """Refit and replay both reports against sealed audio in a fresh process.
+
+    Timings are observations, not deterministic values. They are excluded
+    from verified hashes and are never used to approve a candidate.
+    """
+    require(
+        isinstance(root, Path) and root.is_absolute() and exp.outside(root) == root,
+        "dt751_inputs",
+    )
+    _check_dump(direct, False)
+    _check_dump(inverse, True)
+    require(
+        all(encode(direct[k]) == encode(inverse[k]) for k in _STABLE), "dt751_repeat"
+    )
+    targets, seen, before, vad, gallery, cut, fitted = _prepare(root)
+    require(
+        direct["exposures"] == before and encode(fitted) == encode(direct["fit"]),
+        "dt751_refit",
+    )
+    closed = _Closed(gallery)
+    reports = {}
+    for name in _SIZES:
+        cases, audio = _waves(root, name, False)
+        rebuilt, panels, rows, _ = _score(
+            name, cases, audio, targets[name], seen, closed, cut, vad
         )
         require(
             encode(rebuilt) == encode(direct["reports"][name])
-            and encode(_boundaries(name, cases, first, rows))
-            == encode(direct["diagnostics"][name]),
+            and encode(panels) == encode(direct["diagnostics"][name])
+            and encode(rows) == encode(direct["trace"][name]),
             "dt751_report",
         )
-        for reverse, d in ((False, direct), (True, inverse)):
+        for rev, d in ((False, direct), (True, inverse)):
             require(
                 d["schedules"][name]
-                == sha(encode([(k, rows[k]) for k in _order(cases, reverse)])),
+                == sha(encode([(k, rows[k]) for k in _order(cases, rev)])),
                 "dt751_schedule",
             )
-        del raws
+        reports[name] = rebuilt
+        del audio
+    # The common policy already includes no_f02_gain_holdout,
+    # fewer_than_five_new (HF2) and no_direct_gain (WN4).
+    require(policy.blockers(reports) == direct["blockers"], "dt751_blockers")
+    _unchanged(root, before, targets, gallery, fitted)
     return dict(
-        schema="nexa-synthetic-dt751-pair-v1",
+        schema="nexa-synthetic-dt751-pair-v2",
         **_FLAGS,
         direct=sha(encode(direct)),
         inverse=sha(encode(inverse)),
-        verified={k: sha(encode(direct[k])) for k in stable},
+        verified={k: sha(encode(direct[k])) for k in _STABLE},
+        prefixes=closed.checks,
         blockers=direct["blockers"],
     )

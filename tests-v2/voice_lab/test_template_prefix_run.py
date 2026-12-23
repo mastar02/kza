@@ -12,14 +12,17 @@ import template_prefix_run as run
 
 
 class Fake:
+    def digest(self):
+        return "b" * 64
+
     def score(self, raw, vad):
         n = len(raw) // 2560
         i = raw[0]
         # First case is absent, last is false on a control.
         curve = np.full(n, -1.0)
-        if i in (2, 3):
+        if i in (2, 3) and n >= 5:
             curve[4] = 0.21
-        return (None if i == 1 else 1), curve
+        return (None if i == 1 or n == 1 else 1), curve
 
 
 def _inputs():
@@ -42,6 +45,13 @@ def _stubs(monkeypatch):
 
     monkeypatch.setattr(run.grid, "_report", report)
     monkeypatch.setattr(run, "_SIZES", {"hf2": 3})
+    monkeypatch.setattr(run, "_learn", lambda _: ([], set()))
+    monkeypatch.setattr(run.dt.front, "engine", lambda _: None)
+    monkeypatch.setattr(
+        run.dt,
+        "fit",
+        lambda *_: (Fake(), 0.2, dict(example=1, template_sha256="b" * 64)),
+    )
     monkeypatch.setattr(run.policy, "blockers", lambda _: ["control"])
     monkeypatch.setattr(run, "_sealed", lambda _: {"hf2": _inputs()[2]})
     monkeypatch.setattr(run, "_waves", lambda *_: _inputs()[:2])
@@ -64,8 +74,8 @@ def _make(reverse=False):
                 blockers=["control"],
                 base=run._BASE,
                 plan=run.dt.PLAN,
-                fit=dict(example=1),
-                exposures="a" * 64,
+                fit=dict(example=1, template_sha256="b" * 64),
+                exposures=sha(encode([])),
                 trace=dict(hf2=rows),
                 reports=dict(hf2=report),
                 diagnostics=dict(hf2=panels),
@@ -77,7 +87,7 @@ def _make(reverse=False):
     )
 
 
-def test_count_abstention_and_do_not_erase_control(monkeypatch):
+def test_count_abstention_and_do_not_erase_control(monkeypatch, tmp_path):
     _stubs(monkeypatch)
     r, p, rows, t = _score()
     assert p["requests"] == dict(
@@ -99,7 +109,8 @@ def test_count_abstention_and_do_not_erase_control(monkeypatch):
     assert t["wall"]["ms"]["n"] == r["n"] == 3
     direct, inverse = _make(), _make(True)
     assert direct["schedules"] != inverse["schedules"]
-    verdict = run.compare(None, direct, inverse)
+    verdict = run.compare(tmp_path.resolve(), direct, inverse)
+    assert verdict["prefixes"] == 24 + 2 * (1 + 13)
     assert (
         verdict["blockers"] == ["control"]
         and not verdict["production_authorized_by_report"]
@@ -145,7 +156,7 @@ def test_reference_and_coverage(monkeypatch, attack):
         "physical_actions_measured",
     ],
 )
-def test_report_parity_and_reconstruction(monkeypatch, field):
+def test_report_parity_and_reconstruction(monkeypatch, field, tmp_path):
     _stubs(monkeypatch)
     a, b = _make(), _make(True)
     if field == "reverse":
@@ -169,4 +180,87 @@ def test_report_parity_and_reconstruction(monkeypatch, field):
     else:
         b[field] = "f" * 64
     with pytest.raises(Invalid):
-        run.compare(None, a, b)
+        run.compare(tmp_path.resolve(), a, b)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "absent_clock",
+        "timing_count",
+        "negative",
+        "backwards",
+        "extra_trace",
+        "extra_schedule",
+        "same_fit",
+        "same_exposure",
+        "same_curve",
+        "extra_field",
+        "extra_row",
+        "bad_clock",
+        "leaked",
+    ],
+)
+def test_reject_same_damage_in_two_runs(monkeypatch, tmp_path, field):
+    _stubs(monkeypatch)
+    direct, inverse = _make(), _make(True)
+    for rev, q in ((False, direct), (True, inverse)):
+        bank = q["trace"]["hf2"]
+        t = q["timings"]["hf2"]["wall"]
+        if field == "absent_clock":
+            del q["timings"]
+        elif field == "timing_count":
+            t["ms"]["n"] = 4
+        elif field == "negative":
+            t["total_ns"] = -1
+        elif field == "backwards":
+            t["ms"]["p95"] = -1
+        elif field == "extra_trace":
+            q["trace"]["wn4"] = {}
+        elif field == "extra_schedule":
+            q["schedules"]["ba1"] = "d" * 64
+        elif field == "same_fit":
+            q["fit"]["example"] = True
+        elif field == "same_exposure":
+            q["exposures"] = "a" * 64
+        elif field == "extra_field":
+            q["message"] = True
+        elif field == "leaked":
+            leaked = bank["1"]["pcm"]
+            monkeypatch.setattr(run, "_learn", lambda _: ([], {leaked}))
+            q["exposures"] = sha(encode([leaked]))
+        else:
+            if field == "extra_row":
+                bank["2"]["debug"] = True
+            elif field == "bad_clock":
+                bank["2"]["vad"] = 0
+            else:
+                bank["2"]["curve"] = "0" * 64
+            q["schedules"]["hf2"] = sha(
+                encode([(k, bank[k]) for k in run._order(_inputs()[0], rev)])
+            )
+    with pytest.raises(Invalid):
+        run.compare(tmp_path.resolve(), direct, inverse)
+
+
+def test_pair_requires_external_root(monkeypatch):
+    _stubs(monkeypatch)
+    for path in (None, run.exp.LAB):
+        with pytest.raises(Invalid):
+            run.compare(path, _make(), _make(True))
+
+
+def test_prefix_replay_rejects_one_lookahead(monkeypatch, tmp_path):
+    _stubs(monkeypatch)
+    direct, inverse = _make(), _make(True)
+    original = Fake.score
+
+    def dishonest(self, b, vad):
+        f, curve = original(self, b, vad)
+        if len(b) == 5 * 2560 and b[0] == 2:
+            curve[4] = 0.0
+        return f, curve
+
+    monkeypatch.setattr(Fake, "score", dishonest)
+    with pytest.raises(Invalid):
+        run.compare(tmp_path.resolve(), direct, inverse)
