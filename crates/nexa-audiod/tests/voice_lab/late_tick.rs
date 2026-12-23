@@ -220,6 +220,16 @@ fn environment() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "HX856 synthetic BA14 read cache and sealed KS840 plans only"]
 async fn temporal_capture() {
+    run(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "HX894 synthetic geometry with pulse and publication diagnostics only"]
+async fn temporal_diagnostics() {
+    run(true).await;
+}
+
+async fn run(observe: bool) {
     environment();
     let path = |name| PathBuf::from(env::var_os(name).unwrap());
     let root = path("NEXA_LAB_BANK");
@@ -231,6 +241,8 @@ async fn temporal_capture() {
     assert!(flag.starts_with("ba14/"));
     let name = env::var("NEXA_HX856_ARM").unwrap();
     let arm = Arm::parse(&name);
+    assert!(!observe || arm == Arm::Geometry);
+    let mut stages = Vec::new();
     let inverse = reverse(&env::var("NEXA_HX856_ORDER").unwrap());
     let mut cache = Cache::open(&root, &models, &head, true, None, &out).unwrap();
     let rejections = cache.configure_guard_pressure(OsStr::new(&flag), 0.40, 0, false);
@@ -264,13 +276,20 @@ async fn temporal_capture() {
         let pcm = Arc::<[f32]>::from(samples);
         let cursor = cache.start(&row, Arc::clone(&pcm));
         cursor.begin_meter();
+        let screen = observe.then(|| {
+            Arc::new(nexa_audiod::runtime::LabProbeScreen::diagnostic(
+                crate::live_words::accepts,
+            ))
+        });
         let replay = room.replay(
             pcm,
             None,
             None,
             Some(Observation::Cache(cursor.clone())),
             None,
-            None,
+            screen
+                .as_ref()
+                .map(|s| crate::live_screen::Trial::Screen(s.clone())),
         );
         let mut result = tokio::time::timeout(Duration::from_secs(12), replay)
             .await
@@ -282,6 +301,12 @@ async fn temporal_capture() {
         observed_frames += observed;
         pulses += usize::from(delivered != 0);
         ticks.extend_from_slice(&delivered.to_le_bytes());
+        // replay has joined both workers. Never wait for an additional
+        // verification, nor infer a particular clip from its score or text.
+        if let Some(log) = screen {
+            let log = Arc::try_unwrap(log).unwrap();
+            stages.push((id, log.snapshot().unwrap()));
+        }
         cache.complete(cursor, &result, None, None);
     }
 
@@ -308,6 +333,17 @@ async fn temporal_capture() {
         "manifest_sha256": cache.request.manifest, "cache_sha256": loaded,
         "capture_sha256": sha(&cache.capture),
     });
+    let report = if observe {
+        assert_eq!(stages.len(), cache.processed);
+        json!({
+            "schema": "nexa-synthetic-hx894-run-v1",
+            "base": report,
+            "stages": stages,
+        })
+    } else {
+        assert!(stages.is_empty());
+        report
+    };
     // Publish the receipt first. Readers must validate the pair and the
     // outer campaign seal, never process a stand-alone file.
     publish(&cache.report, &serde_json::to_vec(&report).unwrap());
