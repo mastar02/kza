@@ -1,6 +1,8 @@
 """AC994. Count observed GP789 publications on synthetic BA1 waves.
 
-The caller checks the inventory, event traces, PCM identity and VAD alignment.
+The caller checks the inventory, event traces, PCM identity and VAD alignment,
+including the binding of each observation to its publication in delivery order.
+Lengths alone cannot distinguish two observations of equal duration.
 Coverage uses the recorded start (first match), even when location is uncertain.
 Only measured intervals contribute frame counts or hypothetical exclusions.
 Digital silence is independent of both the VAD and interval uniqueness.
@@ -14,7 +16,8 @@ _FIELDS = ("voice", "middle", "background")
 _FLAGS = ("partial", "ambiguous", "silent")
 _ROUTES = {"all": None, "primary": 1, "multirate": 5}
 _RULES = ("no_voice", "all_background")
-_GROUPS = ("all", "requests", "f02", "f04", "controls")
+_FOCUS = ("f02", "f04")
+_GROUPS = ("all", "requests", *_FOCUS, "controls")
 
 
 def _groups(key, case):
@@ -38,7 +41,11 @@ def _groups(key, case):
         and (not case["request"] or case["named"]),
         "ac994_annotation",
     )
-    return ("all", "requests", tags["goal"]) if case["request"] else ("all", "controls")
+    if not case["request"]:
+        return ("all", "controls")
+    # F02 and F04 are subsets. Every other FJ1 request still enters the veto.
+    goal = tags["goal"]
+    return ("all", "requests", goal) if goal in _FOCUS else ("all", "requests")
 
 
 def _clip(case, clip, obs):
@@ -68,8 +75,9 @@ def _clip(case, clip, obs):
             all(type(x) is int and x >= 0 for x in counts) and sum(counts) == frames,
             "ac994_frames",
         )
-    onset = clip["start"] <= case["onset"] + HZ // 10
-    end = clip["end"] >= case["end"]
+    overlaps = clip["start"] < case["end"] and case["onset"] < clip["end"]
+    onset = overlaps and clip["start"] <= case["onset"] + HZ // 10
+    end = overlaps and clip["end"] >= case["end"]
     cut = clip["leading_speech_cut"]
     return dict(
         obs,
@@ -132,7 +140,9 @@ def report(cases: dict, events: dict, observations: dict) -> dict:
     The first publication alone tests each exclusion. A partial or ambiguous
     first clip stays unknown even if a later one is measurable. Losing a fully
     covered request blocks that rule. Removing no controls is reported separately.
-    These are diagnostics only. No prior veto is cleared.
+    removed_controls counts excluded first clips, regardless of later deliveries.
+    blocked is only the observed loss veto. It gives no approval, including when
+    no fully covered requests were measurable. Prior vetoes remain with the caller.
     """
     require(
         type(cases) is type(events) is type(observations) is dict
@@ -155,12 +165,17 @@ def report(cases: dict, events: dict, observations: dict) -> dict:
         clips = [_clip(case, c, o) for c, o in zip(event["clips"], obs, strict=True)]
         splits[case["split"]].append((groups, clips))
     total = _summary([row for part in splits.values() for row in part])
+    first = total["requests"]["first"]["all"]
+    measured = first["full"] - first["full_unknown"]
     veto = {}
     for rule in _RULES:
-        lost = total["requests"]["first"]["all"]["full_" + rule]
+        lost = first["full_" + rule]
         removed = total["controls"]["first"]["all"][rule]
         veto[rule] = dict(
             lost_full_requests=lost,
+            measured_full_requests=measured,
+            unknown_full_requests=first["full_unknown"],
+            no_measured_full_requests=measured == 0,
             removed_controls=removed,
             blocked=lost > 0,
             no_observed_gain=removed == 0,
