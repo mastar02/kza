@@ -292,3 +292,12 @@ def test_strict_snapshot_shape_and_labels():
         _bad(IDLE, None, frames)
     for tick in (0, True, 1.0, 111, [], "44"):
         _bad(ENQUEUED, tick)
+
+
+def test_a_first_stamped_pulse_cannot_be_preceded_by_a_missing_stamp():
+    # At tick 2 a veto in frame 1 is possible. At tick 1 the same
+    # frame could not have been both stamped and unstamped.
+    _ok(IDLE | dict(pulse=2, terminal="missing_origin"), 2, 2)
+    _ok(IDLE | dict(terminal="missing_origin"), 1, 1)
+    _bad(IDLE | dict(pulse=1, terminal="missing_origin"), 1, 1)
+    _bad(IDLE | dict(pulse=1, terminal="missing_origin"), 1, 17)

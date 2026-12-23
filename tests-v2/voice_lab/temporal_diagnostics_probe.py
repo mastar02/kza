@@ -154,6 +154,9 @@ def _opening(p, tick, frames):
             require(pulse is not None and at == pulse, "hx902_vote")
         else:
             _stopped(p, frames, 0, tick if tick is not None else frames + 1)
+            # A recorded first-frame pulse proves that frame had an
+            # origin. There is no earlier frame on which it could be absent.
+            require(why != "missing_origin" or pulse != 1, "hx902_origin")
             require(
                 pulse is None
                 or at != pulse
