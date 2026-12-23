@@ -378,6 +378,16 @@ fn synthetic_cost_per_eighty_ms_of_both_capture_paths() {
 }
 
 impl OtherRing {
+    /// Shift only the producer reference. Leave the actual validity
+    /// decision to the next snapshot or read, without a probe of our own.
+    pub(crate) fn backdate_refresh_for_test(&self, monotonic: Duration, wall: Duration) {
+        let mut state = self.0.state.lock().unwrap();
+        assert!(state.key.is_some());
+        let refresh = &mut state.window.as_mut().unwrap().1;
+        refresh.age_monotonic(monotonic);
+        refresh.wall -= wall;
+    }
+
     /// Expire only the producer credential while an already opened read
     /// is in flight. Let snapshot perform the actual retirement.
     pub(crate) fn expire_producer_for_test(&self) {
