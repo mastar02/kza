@@ -30,7 +30,11 @@ def _run(s, reverse=False):
 def _series(count=0, tick=39, frames=144):
     cases = {gp.ID: gp._case()}
     arm = {0: "normal", 3: "strict", 9: "cooldown"}[count]
-    base = gp._version(cases, added=True)[arm]
+    # Keep the primary at its 15-frame lead, or after the bank clip in
+    # Strict. A rejected raw primary still preempts an open bank clip.
+    base = gp._version(cases, added=True, at=32 if not count else 52)[arm]
+    if not count:
+        base[gp.ID]["clips"][0]["start"] = 17 * F
     case = cases[KEY] = gp._case(KEY) | dict(samples=frames * F, sha256="e" * 64)
     base[KEY] = fixture.capture(case, "current") | dict(
         frames=frames,
@@ -56,7 +60,7 @@ def _hit(s, at, lane, value):
     for rows in (s.events, s.base):
         e = rows[KEY]
         e["trace"][at][lane] = value
-        e[("peak", "secondary")[lane]] = value
+        e[("peak", "secondary")[lane]] = max(t[lane] for t in e["trace"])
 
 
 @pytest.mark.parametrize("count", [0, 3, 9])
@@ -345,3 +349,159 @@ def test_observed_rejections_can_tighten_normal_within_an_unpaced_wave():
     s.events[KEY] = e
     s.base[KEY] = deepcopy(e)
     assert _run(s)[KEY]["guard"] == 1
+
+
+def test_late_bank_peak_inside_the_clip_cannot_rescue_a_mistimed_pulse():
+    s = _series(tick=34)
+    _hit(s, 100, 1, binder.PROBE_MIN)
+    s.events[KEY]["clips"][0].update(
+        end=101 * F, solo=False, leading_speech_cut=True, command_tail="continued"
+    )
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+def _ordinary(lane, *, count=0):
+    s = _series(tick=34, count=count)
+    c = s.events[KEY]["clips"][0]
+    if lane == 0:
+        c.update(kind=1, shadow="")
+    return s
+
+
+@pytest.mark.parametrize("lane", [0, 1])
+def test_one_crossing_cannot_cover_two_publications_despite_an_unrelated_hit(lane):
+    s = _ordinary(lane)
+    _hit(s, 39, lane, binder.PROBE_MIN)
+    _hit(s, 118, lane, gp.f32(0.65))
+    e = s.events[KEY]
+    e.update(detected=2, selected=2)
+    e["clips"].append(deepcopy(e["clips"][0]))
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+    # A second independent crossing with identical score is valid.
+    _hit(s, 99, lane, binder.PROBE_MIN)
+    e["clips"][1].update(start=80 * F, end=122 * F, command_tail="unknown")
+    assert _run(s)[KEY] == e
+    e["clips"].reverse()
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+@pytest.mark.parametrize("lane", [0, 1])
+@pytest.mark.parametrize("post", [13 * F, 62 * F + F // 2])
+def test_ordinary_post_trigger_minimum_and_partial_cap(lane, post):
+    # W=44 zero-based. The bank starts its wait at W-5.
+    s = _ordinary(lane)
+    _hit(s, 44 - 5 * lane, lane, binder.PROBE_MIN)
+    c = s.events[KEY]["clips"][0]
+    c.update(end=45 * F + post)
+    assert _run(s)[KEY] == s.events[KEY]
+    c["end"] += -F if post == 13 * F else F // 2
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+    # No partial frame before the five-second cap.
+    c.update(end=58 * F + F // 2)
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+def test_primary_score_is_fixed_at_open_and_never_promoted_from_later_frames():
+    s = _ordinary(0)
+    _hit(s, 44, 0, binder.THRESHOLD)
+    _hit(s, 45, 0, binder.PROBE_MIN)
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+    s.events[KEY]["clips"][0].update(score=binder.THRESHOLD)
+    assert _run(s)[KEY] == s.events[KEY]
+
+
+@pytest.mark.parametrize("wait", [3, 10])
+def test_bank_uses_the_entire_wait_including_its_last_tick(wait):
+    s = _ordinary(1)
+    _hit(s, 44 - wait, 1, BANK_MIN)
+    _hit(s, 44, 1, binder.PROBE_MIN)
+    assert _run(s)[KEY] == s.events[KEY]
+    s.events[KEY]["clips"][0]["score"] = BANK_MIN
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+@pytest.mark.parametrize("wait", [2, 11])
+def test_lone_bank_crossing_cannot_be_too_early_or_late(wait):
+    s = _ordinary(1)
+    _hit(s, 44 - wait, 1, binder.PROBE_MIN)
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+@pytest.mark.parametrize("at", [39, 44, 61])
+def test_raw_primary_preempts_bank_despite_strict_guard(at):
+    s = _ordinary(1, count=3)
+    _hit(s, 39, 1, binder.PROBE_MIN)
+    _hit(s, at, 0, binder.THRESHOLD)
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+    _hit(s, at, 0, gp.f32(binder.THRESHOLD - 2**-25))
+    assert _run(s)[KEY] == s.events[KEY]
+
+
+def test_published_cannot_exceed_selected_even_with_a_pulse():
+    s = _series()
+    s.events[KEY]["selected"] = 0
+    with pytest.raises(Invalid, match="^bad_capture$"):
+        _run(s)
+
+
+@pytest.mark.parametrize("previous", ["published", "dropped", "not_selected", "absent"])
+def test_only_a_previous_submission_can_retire_a_bank_prefix(previous):
+    s = _ordinary(1)
+    e = s.events[KEY]
+    if previous != "absent":
+        _hit(s, 39, 1, binder.PROBE_MIN)
+        e.update(detected=2, selected=2)
+    first = e["clips"].pop()
+    if previous == "published":
+        e["clips"].append(first | dict(command_tail="continued"))
+    elif previous in ("dropped", "not_selected"):
+        e["dropped"] = 1
+        if previous == "not_selected":
+            e["selected"] = 1
+    # Closed through frame 61. A fresh vote at 62 allows a five-frame
+    # wait at 75, opening at 80 with only 18 unspent frames of history.
+    _hit(s, 75, 1, BANK_MIN)
+    e["clips"].append(first | dict(start=62 * F, end=94 * F, score=BANK_MIN))
+    if previous in ("absent", "not_selected"):
+        with pytest.raises(Invalid, match="^hx860_unanchored$"):
+            _run(s)
+    else:
+        assert _run(s)[KEY] == e
+
+
+def test_cooldown_uses_bank_peak_at_expiry_without_rounding_a_changed_score():
+    s = _ordinary(1, count=9)
+    _hit(s, 34, 1, BANK_MIN)
+    _hit(s, 44, 1, binder.PROBE_MIN)
+    _hit(s, 45, 1, 1.0)
+    assert _run(s)[KEY] == s.events[KEY]
+    c = s.events[KEY]["clips"][0]
+    for value in [binder.PROBE_MIN + 2**-53, 1.0]:
+        c["score"] = value
+        with pytest.raises(Invalid, match="^hx860_unanchored$"):
+            _run(s)
+
+
+def test_a_short_bank_prefix_still_needs_a_prior_vote_and_its_own_wait():
+    s = _ordinary(1)
+    _hit(s, 39, 1, binder.PROBE_MIN)
+    _hit(s, 63, 1, BANK_MIN)
+    e = s.events[KEY]
+    e.update(detected=2, selected=2)
+    # First unspent vote at 62, only one frame before the new crossing.
+    # A full ten-frame wait makes 73 the earliest possible trigger.
+    second = fixture.clip() | dict(start=62 * F, end=87 * F, score=BANK_MIN)
+    e["clips"].append(second)
+    assert _run(s)[KEY] == e
+    second["end"] = 86 * F
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
