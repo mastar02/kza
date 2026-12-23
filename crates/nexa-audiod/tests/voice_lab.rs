@@ -388,6 +388,62 @@ fn room() -> RoomDefinition {
     }
 }
 
+// Only the temporal experiment needs a unique, byte-exact witness.
+// Ordinary replay keeps the first matching frame boundary, even on repeats.
+fn replay_interval(
+    pcm: &[f32],
+    bytes: &[u8],
+    #[cfg(feature = "voice-lab")] input: probe_input::Input,
+) -> (usize, usize) {
+    #[cfg(feature = "voice-lab")]
+    if matches!(input, probe_input::Input::Temporal { .. }) {
+        return ambient::interval(pcm, bytes);
+    }
+
+    let samples: Vec<_> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    let start = (0..=pcm.len() - samples.len())
+        .step_by(FRAME_SAMPLES)
+        .find(|&n| pcm[n..n + samples.len()] == samples)
+        .unwrap();
+    (start, start + samples.len())
+}
+
+#[test]
+fn replay_interval_keeps_the_first_aligned_match() {
+    let mut pcm = vec![0.25; 3 * FRAME_SAMPLES];
+    pcm[0] = 0.0; // The first sample match is off the frame grid.
+    let bytes = 0.25_f32.to_le_bytes().repeat(FRAME_SAMPLES);
+    let expected = (FRAME_SAMPLES, 2 * FRAME_SAMPLES);
+    assert_eq!(
+        replay_interval(
+            &pcm,
+            &bytes,
+            #[cfg(feature = "voice-lab")]
+            probe_input::Input::Mixed,
+        ),
+        expected
+    );
+    #[cfg(feature = "voice-lab")]
+    assert_eq!(
+        replay_interval(&pcm, &bytes, probe_input::Input::Subordinate(None)),
+        expected
+    );
+}
+
+#[cfg(feature = "voice-lab")]
+#[test]
+#[should_panic(expected = "ambiguous delivery in the synthetic WAV")]
+fn replay_interval_requires_a_unique_temporal_match() {
+    let pcm = vec![0.25; 2 * FRAME_SAMPLES];
+    let bytes = 0.25_f32.to_le_bytes().repeat(FRAME_SAMPLES);
+    replay_interval(&pcm, &bytes, probe_input::Input::temporal(None, 2));
+}
+
 impl<W: WakeEngine + 'static> Lab<W> {
     async fn replay(
         &self,
@@ -543,18 +599,12 @@ impl<W: WakeEngine + 'static> Lab<W> {
                         clips.push(json!({}));
                         continue;
                     }
-                    #[cfg(feature = "voice-lab")]
-                    let exact = matches!(self.input, probe_input::Input::Temporal { .. })
-                        .then(|| ambient::interval(&pcm, &u.pcm_f32le));
-                    #[cfg(not(feature = "voice-lab"))]
-                    let exact: Option<(usize, usize)> = None;
-                    let (start, end) = exact.unwrap_or_else(|| {
-                        let samples: Vec<_> = u.pcm_f32le.as_chunks::<4>().0.iter()
-                            .map(|b| f32::from_le_bytes(*b)).collect();
-                        let start = (0..=pcm.len()-samples.len()).step_by(FRAME_SAMPLES)
-                            .find(|&n| pcm[n..n+samples.len()] == samples).unwrap();
-                        (start, start+samples.len())
-                    });
+                    let (start, end) = replay_interval(
+                        &pcm,
+                        &u.pcm_f32le,
+                        #[cfg(feature = "voice-lab")]
+                        self.input,
+                    );
                     clips.push(json!({
                         "start":start, "end":end, "kind":u.kind,
                         "score":u.wake_score, "rms":u.rms, "solo":u.uncontested_wake,
