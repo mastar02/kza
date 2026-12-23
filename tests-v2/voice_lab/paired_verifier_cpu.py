@@ -116,7 +116,7 @@ def verify(raw: bytes, jobs: tuple) -> dict:
     return _read(raw, _inputs(jobs))
 
 
-def _assets(root, binary, *, hashes=True):
+def _assets(root, binary, *, launching=False):
     pins = {
         binary: VERIFIER,
         root / "assets/lib/libonnxruntime.so": ep.ORT,
@@ -126,17 +126,23 @@ def _assets(root, binary, *, hashes=True):
     try:
         require(
             len(pins) == 2 + len(tdt.FILES)
+            and all(
+                p.is_absolute() and ".." not in p.parts and not p.is_symlink()
+                for p in pins
+            )
             and all(p.resolve(strict=True) == p and p.is_file() for p in pins),
             "hp1035_paths",
         )
         runner._stamp(binary)
         stamps = exp.stamps(paths)
-        if hashes:
-            require(
-                all(exp.digest(p) == pin for p, pin in pins.items())
-                and exp.stamps(paths) == stamps,
-                "hp1035_assets",
-            )
+        # The two native components must still match immediately before use.
+        # Hash all assets both before staging and before accepting a result.
+        check = (binary, root / "assets/lib/libonnxruntime.so") if launching else pins
+        require(
+            all(exp.digest(p) == pins[p] for p in check)
+            and exp.stamps(paths) == stamps,
+            "hp1035_assets",
+        )
         return stamps
     except (FileNotFoundError, NotADirectoryError):
         reason = "hp1035_assets_missing"
@@ -200,9 +206,7 @@ def _batch(root, binary, jobs, expected, assets, base, scratch):
     try:
         require(_inputs(jobs, publish) == expected, "hp1035_changed")
         before = check(False)
-        # Recheck metadata immediately before launch without hashing the weights
-        # a third time. The complete digest check below is mandatory for success.
-        require(_assets(root, binary, hashes=False) == assets, "hp1035_changed")
+        require(_assets(root, binary, launching=True) == assets, "hp1035_changed")
         reason = "hp1035_launch"
         _invoke(root, binary, folder, out)
         reason = "hp1035_read"
@@ -224,17 +228,27 @@ def _batch(root, binary, jobs, expected, assets, base, scratch):
 def run(root: Path, binary: Path, jobs: tuple) -> bytes:
     """Validate the whole batch before staging. A cleanup error vetoes any result."""
     require(isinstance(root, Path) and isinstance(binary, Path), "hp1035_paths")
-    base = stage.private(root, folder=True)
-    expected = _inputs(jobs)
-    assets = _assets(root, binary)
-    reason = "hp1035_scratch"
+    reason = "hp1035_root"
+    stop = None
     try:
+        base = stage.private(root, folder=True)
+        expected = _inputs(jobs)
+        assets = _assets(root, binary)
+        reason = "hp1035_scratch"
         with stage.ks._directory(root) as parent:
             require(os.path.samestat(base, os.fstat(parent)), "hp1035_root")
             with stage._scratch(root, parent) as scratch:
                 # _batch translates its own I/O failures before unwinding.
                 reason = "hp1035_cleanup"
-                return _batch(root, binary, jobs, expected, assets, base, scratch)
+                try:
+                    return _batch(root, binary, jobs, expected, assets, base, scratch)
+                except (KeyboardInterrupt, SystemExit) as interrupted:
+                    # I/O during teardown must not turn a stop into a retriable job.
+                    stop = interrupted
+                    raise
     except (OSError, RuntimeError):
         pass
+    if stop is not None:
+        stop.add_note("hp1035_cleanup")
+        raise stop from None
     raise Invalid(reason)

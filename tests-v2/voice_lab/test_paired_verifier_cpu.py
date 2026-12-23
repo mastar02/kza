@@ -216,6 +216,7 @@ def test_invalid_identifier(bad):
 
 
 def test_no_partial_batch_on_bad_late_job(batch, jobs, monkeypatch):
+    monkeypatch.setattr(cpu.stage, "_scratch", lambda *_: pytest.fail("empty batch"))
     monkeypatch.setattr(cpu.stage, "publish", lambda *_: pytest.fail("partial batch"))
     invoke, _, calls, _ = batch
     for bad in (
@@ -486,8 +487,20 @@ def test_reject_paths_and_colliding_artifacts(batch, jobs):
     root = ort.parents[2]
     link = root.with_name("alias")
     link.symlink_to(root)
-    ort.chmod(0o700)  # Isolate the collision from an executable-mode refusal.
-    for base, exe in ((str(root), binary), (root, str(binary)), (root, ort)):
+    dangling = binary.with_name("absent")
+    dangling.symlink_to(binary.with_name("missing"))
+    loop = binary.with_name("loop")
+    loop.symlink_to(loop)
+    for base, exe in (
+        (str(root), binary),
+        (root, str(binary)),
+        (root, ort),
+        (root, binary.relative_to(binary.anchor)),
+        (root, dangling),
+        (root, loop),
+        (root, root / ".." / binary.name),
+        (root, next(cpu.tdt.directory(root).iterdir())),
+    ):
         with pytest.raises(Invalid, match="^hp1035_paths$"):
             cpu.run(base, exe, jobs)
     for base in (link, root.relative_to(root.anchor)):
@@ -514,7 +527,12 @@ def test_hashes_checked_before_staging_and_again_after_the_batch(batch, monkeypa
         ort,
         *(cpu.tdt.directory(root) / name for name in cpu.tdt.FILES),
     ]
-    assert digest_calls == [(path, n, bool(n)) for n in (0, 1) for path in expected]
+    assert digest_calls == [
+        *((p, 0, False) for p in expected),
+        (binary, 0, True),
+        (ort, 0, True),
+        *((p, 1, True) for p in expected),
+    ]
 
 
 def test_missing_after_inference_discards_batch_and_cleans_up(batch):
@@ -525,7 +543,8 @@ def test_missing_after_inference_discards_batch_and_cleans_up(batch):
 
     with pytest.raises(Invalid, match="^hp1035_assets_missing$") as error:
         invoke(remove)
-    assert len(calls) == 1 and error.value.__context__ is None
+    assert len(calls) == 1 and not calls[0].exists()
+    assert error.value.__cause__ is error.value.__context__ is None
 
 
 @pytest.mark.parametrize("phase", ["assets_io", "scratch", "stage", "read"])
@@ -564,6 +583,63 @@ def test_binary_drift_while_staging_blocks_launch(batch, monkeypatch):
             files[0].write_bytes(b"changed executable")
 
     monkeypatch.setattr(cpu.stage, "publish", swap)
-    with pytest.raises(Invalid, match="^hp1035_changed$"):
+    with pytest.raises(Invalid, match="^hp1035_assets$"):
+        invoke()
+    assert not calls
+
+
+@pytest.mark.parametrize("op", ["root", "stamp", "stamps", "open"])
+def test_extra_io_boundaries(batch, monkeypatch, op):
+    invoke, _, calls, _ = batch
+
+    def fail(*args, **kwargs):
+        raise OSError("synthetic-private-path")
+
+    target, key, code = {
+        "root": (cpu.stage, "private", "root"),
+        "stamp": (cpu.runner, "_stamp", "assets_io"),
+        "stamps": (cpu.exp, "stamps", "assets_io"),
+        "open": (cpu.stage.ks, "_directory", "scratch"),
+    }[op]
+    monkeypatch.setattr(target, key, fail)
+    with pytest.raises(Invalid) as e:
+        invoke()
+    assert str(e.value) == "hp1035_" + code
+    assert e.value.__cause__ is e.value.__context__ is None
+    assert not calls
+
+
+@pytest.mark.parametrize("signal", [KeyboardInterrupt, SystemExit])
+def test_stop_even_if_teardown_fails(batch, monkeypatch, signal):
+    invoke, _, calls, _ = batch
+    cleanup = cpu.stage.shutil.rmtree
+
+    def late_failure(path, *, dir_fd):
+        cleanup(path, dir_fd=dir_fd)
+        raise OSError("late failure")
+
+    def stop(*args):
+        raise signal(2)
+
+    monkeypatch.setattr(cpu.stage.shutil, "rmtree", late_failure)
+    with pytest.raises(signal) as interrupted:
+        invoke(stop)
+    assert interrupted.value.args == (2,)
+    assert interrupted.value.__notes__ == ["hp1035_cleanup"]
+    assert len(calls) == 1 and not calls[0].exists()
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_launch_binds_native_code_independently_of_metadata(batch, monkeypatch, index):
+    invoke, _, calls, paths = batch
+    original = cpu.exp.digest
+
+    def changed(path):
+        if path == paths[index] and list(paths[1].parents[2].glob(".ac7-*")):
+            return "0" * 64
+        return original(path)
+
+    monkeypatch.setattr(cpu.exp, "digest", changed)
+    with pytest.raises(Invalid, match="^hp1035_assets$"):
         invoke()
     assert not calls
