@@ -10,6 +10,8 @@ mod grant_prefix;
 mod no_speech_edge;
 #[path = "channels/quiet_context.rs"]
 mod quiet_context;
+#[path = "channels/voice_threshold.rs"]
+mod voice_threshold;
 
 struct StereoSource {
     active: usize,
