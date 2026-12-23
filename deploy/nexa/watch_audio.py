@@ -629,18 +629,35 @@ def _home_snapshot(data: bytes) -> dict:
         consecutive_failures=failures,
         access_denied=ha in _HA_DENIED,
         voice_stream=stream,
+        stream_losses=parts[b"stream_losses"],
+        subscribe_failures=parts[b"subscribe_failures"],
         healthy=(
             row[3] == 1 and stream == "connected" and ha == "ok" and failures == 0
         ),
     )
 
 
+def _continuity(previous, current):
+    """Compare two valid Brain samples. Old accumulated failures are not new losses."""
+    counters = ("stream_losses", "subscribe_failures")
+    if any(current[key] == (1 << 64) - 1 for key in counters):
+        return "saturated"
+    if previous is None:
+        return "initial"
+    if any(current[key] < previous[key] for key in ("brain_ms", *counters)):
+        return "reset"
+    if any(current[key] > previous[key] for key in counters):
+        return "loss"
+    return "stable"
+
+
 def collect_home(count: int, interval: int, connect) -> int:
     """Sample only Brain's cached integration status over its local socket."""
     degraded = False
+    previous = None
 
     def read():
-        nonlocal degraded
+        nonlocal degraded, previous
         try:
             with connect("brain") as brain:
                 call = brain.unary_unary("/nexa.v1.BrainControlService/GetHealth")
@@ -648,10 +665,14 @@ def collect_home(count: int, interval: int, connect) -> int:
         except Exception:
             raise PollFailure("brain_rpc") from None
         snapshot = _home_snapshot(data)
+        continuity = _continuity(previous, snapshot)
+        snapshot["continuity"] = continuity
+        snapshot["healthy"] &= continuity in ("initial", "stable")
         degraded |= not snapshot["healthy"]
+        previous = snapshot
         return snapshot
 
-    result = series(count, interval, read, version="home-health-v1")
+    result = series(count, interval, read, version="home-health-v2")
     return result or (3 if degraded else 0)
 
 
@@ -1296,8 +1317,19 @@ def local_channel(grpc, path):
     )
 
 
+def _bounds(args):
+    if len(args) != 2 or not all(re.fullmatch("[1-9][0-9]{0,3}", x) for x in args):
+        raise SystemExit(2)
+    samples, interval_s = map(int, args)
+    if samples > 8641 or interval_s > 3600:
+        raise SystemExit(2)
+    return samples, interval_s
+
+
 if __name__ == "__main__":
     home_mode = sys.argv[1:2] == ["home-health"]
+    if home_mode:
+        samples, interval_s = _bounds(sys.argv[2:])
     if len(sys.argv) != 2 and any(arg.startswith("private-") for arg in sys.argv[1:]):
         raise SystemExit(2)
     try:
@@ -1346,12 +1378,7 @@ if __name__ == "__main__":
                 for fn in (release, soak, units, process, health, microphones, journal)
             ]
             raise SystemExit(0 if all(checks) else 1)
-    args = sys.argv[2:] if home_mode else sys.argv[1:]
-    if len(args) != 2 or not all(re.fullmatch("[1-9][0-9]{0,3}", x) for x in args):
-        raise SystemExit(2)
-    samples, interval_s = map(int, args)
-    if samples > 8641 or interval_s > 3600:
-        raise SystemExit(2)
     if home_mode:
         raise SystemExit(collect_home(samples, interval_s, client))
+    samples, interval_s = _bounds(sys.argv[1:])
     raise SystemExit(collect(samples, interval_s, client))

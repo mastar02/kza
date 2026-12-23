@@ -2507,7 +2507,8 @@ bash deploy/nexa/watch-audiod-arch.sh --home-health --once
 bash deploy/nexa/watch-audiod-arch.sh --home-health --samples 13 --interval 10
 ```
 
-Cada línea JSON tiene `v=home-health-v1`. La primera lectura es inmediata.
+Sin `--samples`, `--home-health` toma una sola muestra. La primera es
+inmediata y cada línea JSON tiene `v=home-health-v2`.
 `ms` mide el tiempo desde el inicio de la sonda y `brain_ms` la antigüedad del
 proceso. Si esta última retrocede, separar los intervalos. Varias muestras
 pueden corresponder a una misma lectura de HA. Usar `consecutive_failures`
@@ -2518,11 +2519,27 @@ para conocer la racha de errores de actualización, sin sumar sus valores.
 - `voice_stream=offline` o `connecting` indica que falta la conexión de voz
   aunque `ha=ok`. Verificar audiod y la suscripción de Brain.
 - `healthy=true` requiere Brain sano, flujo de voz conectado, `ha=ok` y cero
-  fallos consecutivos. Comprobar también la disponibilidad del destino en
+  fallos consecutivos, sin señales de pérdida de continuidad desde la lectura
+  válida anterior. Comprobar también la disponibilidad del destino en
   Casa. La sonda no mide audibilidad, activaciones ni acciones físicas.
 - `cause=payload` indica una respuesta incompatible o incompleta.
   `brain_rpc` indica un fallo al consultar el socket. No inferir que HA
   rechazó credenciales a partir de estos errores.
+
+Brain conserva los contadores `stream_losses` y `subscribe_failures`. La
+primera lectura válida establece la referencia (`continuity=initial`).
+Si aumentan los contadores aparece `loss`, aun cuando el flujo ya se haya
+recuperado. Si la antigüedad del proceso o un contador retrocede aparece
+`reset` y la comparación vuelve a empezar desde esa lectura. El máximo
+de un contador produce `saturated`. En los demás casos figura `stable`.
+La sonda marca degradación por pérdida, reinicio detectado o saturación.
+Una lectura inválida no borra la última referencia válida.
+
+Una serie sana sólo describe lo observado. Un rechazo transitorio de HA
+que se resuelve antes de la siguiente lectura puede pasar inadvertido. Lo
+mismo ocurre con reinicios sin retroceso visible de tiempos o contadores.
+Las pérdidas corresponden al flujo entre servicios y no identifican por sí
+solas un micrófono ni cuántos pedidos se perdieron.
 
 El código de salida es 0 si todas las muestras están sanas, 3 si se leyó
 algún estado pero hubo degradación o datos incompletos, 1 si no se obtuvo

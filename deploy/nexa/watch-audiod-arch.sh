@@ -8,6 +8,7 @@ samples=
 host=nexa
 usage() {
     echo "Uso: $0 [--home-health] [--once | --samples cantidad] [--interval segundos] [--host alias-ssh]" >&2
+    echo "Con --home-health, sin --samples se toma una sola muestra." >&2
     exit 2
 }
 

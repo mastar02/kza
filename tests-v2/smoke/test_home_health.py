@@ -20,6 +20,9 @@ def reply(
     state=1,
     extra=b"",
     service=b"nexa-brain",
+    age=2048,
+    losses=b"2",
+    subscriptions=b"3",
 ):
     detail = (
         b"ha="
@@ -28,14 +31,18 @@ def reply(
         + failures
         + b"; voice_stream="
         + stream
-        + b"; stream_losses=2; subscribe_failures=3; voice_admitted=4"
+        + b"; stream_losses="
+        + losses
+        + b"; subscribe_failures="
+        + subscriptions
+        + b"; voice_admitted=4"
         + extra
     )
     return (
         field(1, service)
         + field(2, b"private_version")
         + field(3, state)
-        + field(4, 2048)
+        + field(4, age)
         + field(5, detail)
     )
 
@@ -73,7 +80,7 @@ def run(capsys, *values):
     rows = [json.loads(line) for line in captured.out.splitlines()]
     assert len(rows) == len(values)
     for row in rows:
-        assert row.pop("v") == "home-health-v1"
+        assert row.pop("v") == "home-health-v2"
         assert row.pop("ms") >= 0
     return status, rows
 
@@ -88,6 +95,9 @@ def test_denial_is_not_audio_failure_and_cannot_be_erased_by_recovery(capsys, co
     assert rows == [
         dict(
             brain_state=2,
+            stream_losses=2,
+            subscribe_failures=3,
+            continuity="initial",
             brain_ms=2048,
             ha=code,
             consecutive_failures=135,
@@ -97,6 +107,9 @@ def test_denial_is_not_audio_failure_and_cannot_be_erased_by_recovery(capsys, co
         ),
         dict(
             brain_state=1,
+            stream_losses=2,
+            subscribe_failures=3,
+            continuity="stable",
             brain_ms=2048,
             ha="ok",
             consecutive_failures=0,
@@ -143,6 +156,14 @@ def test_degraded_does_not_imply_denied(capsys, status):
         reply(ha=b"ok\nprivate"),
         reply(stream=b"offline\nprivate"),
         reply(stream=b"private"),
+        reply(losses=b"-1"),
+        reply(subscriptions=b"00"),
+        reply(losses=str(2**64).encode()),
+        reply(subscriptions=str(2**64).encode()),
+        reply().replace(b"stream_losses=", b"voice_lossesx="),
+        reply().replace(b"subscribe_failures=", b"subscribe_xxxxxxxx="),
+        reply(extra=b"; stream_losses=2"),
+        reply(extra=b"; subscribe_failures=2"),
         reply(failures=b"-1"),
         reply(failures=b"00"),
         reply(failures=b"0\n"),
@@ -240,3 +261,60 @@ def test_shell_mode_opens_only_one_bounded_probe(args, expected, tmp_path):
         assert result.stdout.rstrip().endswith("/python -IB - " + expected)
     else:
         assert result.returncode == 2 and not result.stdout
+
+
+@pytest.mark.parametrize(
+    ("change", "continuity"),
+    [
+        (dict(losses=b"3"), "loss"),
+        (dict(subscriptions=b"5"), "loss"),
+        (dict(losses=b"5", subscriptions=b"9"), "loss"),
+        (dict(age=23), "reset"),
+        (dict(losses=b"0", subscriptions=b"5"), "reset"),
+        (dict(subscriptions=b"1"), "reset"),
+        (dict(losses=str(2**64 - 1).encode()), "saturated"),
+        (dict(subscriptions=str(2**64 - 1).encode()), "saturated"),
+    ],
+)
+def test_failure_between_healthy_polls_survives_recovery(capsys, change, continuity):
+    rc, rows = run(capsys, reply(), reply(**change), reply(**change))
+    assert rc == 3
+    assert rows[0]["continuity"] == "initial" and rows[0]["healthy"]
+    assert rows[1]["ha"] == "ok" and rows[1]["voice_stream"] == "connected"
+    assert not rows[1]["healthy"] and rows[1]["continuity"] == continuity
+    assert rows[1]["stream_losses"] == int(change.get("losses", 2))
+    assert rows[1]["subscribe_failures"] == int(change.get("subscriptions", 3))
+    assert rows[2]["continuity"] == (
+        "saturated" if continuity == "saturated" else "stable"
+    )
+    assert rows[2]["healthy"] is (continuity != "saturated")
+    assert not any(row["access_denied"] for row in rows)
+
+
+def test_transport_error_does_not_clear_the_last_good_counters(capsys):
+    rc, rows = run(
+        capsys, reply(), RuntimeError("private"), b"malformed", reply(losses=b"9")
+    )
+    assert rc == 3
+    assert rows[1]["cause"] == "brain_rpc" and rows[2]["cause"] == "payload"
+    assert rows[3]["continuity"] == "loss" and not rows[3]["healthy"]
+
+
+def test_missing_baseline_cannot_hide_saturation(capsys):
+    rc, (row,) = run(capsys, reply(losses=str(2**64 - 1).encode()))
+    assert rc == 3 and row["continuity"] == "saturated" and not row["healthy"]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"), [(["0", "1"], 2), (["1", "0"], 2), (["1", "1"], 1)]
+)
+def test_bad_bounds_and_missing_grpc_have_distinct_exit_codes(
+    monkeypatch, capsys, args, expected
+):
+    monkeypatch.setitem(sys.modules, "grpc", None)
+    monkeypatch.setattr(sys, "argv", ["watch_audio.py", "home-health", *args])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(SCRIPTS / "watch_audio.py"), run_name="__main__")
+    assert exc.value.code == expected
+    out = capsys.readouterr()
+    assert not out.out and not out.err
