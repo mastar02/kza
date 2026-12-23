@@ -35,12 +35,12 @@ to blobs. The worker reuses these files across restarts with network access disa
 | `__main__.py` | `python -m nexa_ml --socket %t/nexa/ml.sock --config /etc/nexa/nexa.toml` |
 | `server.py` | `grpc.aio` `MlService` on `unix:<socket>` (umask 077 + `chmod 0600`), fixed status mapping, lifecycle |
 | `runtime.py` | Slot composition root (DI of model loaders), startup loads, health, reload routing |
-| `slot.py` | `ModelSlot`: one model, own `ThreadPoolExecutor(1)` (or `to_thread` for CPU), drain → unload → `del`+`gc` → recreate |
+| `slot.py` | `ModelSlot`: one model, one bounded FIFO per slot, own `ThreadPoolExecutor(1)` (shared pool for CPU embeddings), drain → unload → `del`+`gc` → recreate |
 | `whisper_slot.py` | `stt-command` (shared with AMBIENT in production) or a separate AMBIENT pool `stt-ambient-{0..N-1}`. VAD defaults to off for COMMAND and on for AMBIENT. |
 | `review.py` | Private comparisons on a dedicated CPU worker, excluded from startup, health and reload |
 | `tts_slot.py` | Kokoro-82M, one `TtsAudioChunk` per `KPipeline` Result, stop at next Result on cancel |
 | `speaker_slot.py` | Single ECAPA-TDNN, raw 192-d vector only (voice ≠ person ≠ account ≠ role) |
-| `embed_slot.py` | BGE-M3 on CPU, 1024-d, `asyncio.to_thread` |
+| `embed_slot.py` | BGE-M3 on CPU, 1024-d, default executor with per-call context |
 | `notify.py` | Native `sd_notify` (`READY=1`, `WATCHDOG=1` every 15 s, `STOPPING=1`; no-op without `NOTIFY_SOCKET`) |
 | `pb/` | Generated stubs — regenerate with `scripts/gen_pb.py`, never edit |
 
