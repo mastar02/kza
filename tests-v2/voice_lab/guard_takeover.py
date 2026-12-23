@@ -10,6 +10,7 @@ from guard_pressure_score import observation
 import live_inputs as live
 import rebind_reads as binder
 from experiment import Invalid, require
+from name_cover import native_score
 
 _ARMS = ("normal", "strict", "cooldown")
 _GROUPS = ("all", "requests", "f02", "controls", "unnamed")
@@ -117,7 +118,7 @@ def _supported(event, clip):
     lo, hi = clip["start"] // size, (clip["end"] + size - 1) // size
     seen = False
     for primary, secondary, _ in event["trace"][lo:hi]:
-        if seen and gp.FLOOR[0] <= primary < gp.FLOOR[3]:
+        if seen and gp.FLOOR[0] <= native_score(primary) < gp.FLOOR[3]:
             return True
         seen |= secondary == clip["score"]
     return False
@@ -189,7 +190,12 @@ def _takeover_balance(delta):
 
 
 def _check(cases, base, run):
-    require(type(run) is dict and run.keys() == gp.ARMS.keys(), "gp787_arms")
+    require(
+        type(run) is dict
+        and run.keys() == gp.ARMS.keys()
+        and binder.same(gp.ARMS, dict(original=0, normal=0, strict=3, cooldown=9)),
+        "gp787_arms",
+    )
     # The original supplies the common trace, regardless of insertion order.
     for arm in ("original", *_ARMS):
         events = run[arm]
@@ -197,6 +203,9 @@ def _check(cases, base, run):
         gp.inputs.validate_events(events, cases)
         for k, e in events.items():
             require(e["id"] == k == cases[k]["id"], "gp787_id")
+            # Each GP1 wave has its own single RoomPipeline. A terminal
+            # drop consumes one detection, sometimes before selection.
+            require(e["dropped"] <= e["detected"], "gp815_dropped")
             trace = base["original"][k]["trace"]
             require(
                 binder.same([t[:2] for t in e["trace"]], [t[:2] for t in trace]),

@@ -73,6 +73,17 @@ def _totals(panel):
         assert observation["multiple"] <= states["published"]
 
 
+def _same_population(cases, run, groups):
+    prior = gt.report(cases, run, run)["groups"]
+    sizes = {k: p["n"] for k, p in groups.items()}
+    for arm, panels in prior.items():
+        assert {k: p["n"] for k, p in panels.items()} == sizes
+        for key, panel in panels.items():
+            view = groups[key]["arms"][arm]
+            assert view["states"]["published"] == panel["published_before"]
+            assert view["multiple"] == panel["multiple_before"]
+
+
 def test_common_misses_and_attrition_never_cancel_against_gains():
     cases, run = _mix()
     saved = deepcopy((cases, run))
@@ -80,6 +91,7 @@ def test_common_misses_and_attrition_never_cancel_against_gains():
     assert saved == (cases, run)
     assert result["historical_drift"] == 0
     groups = result["groups"]
+    _same_population(cases, run, groups)
     assert {k: p["n"] for k, p in groups.items()} == dict(
         all=7, requests=5, f02=2, controls=2, unnamed=1
     )
@@ -309,3 +321,73 @@ def test_corrupted_pair_never_removes_a_position(mutation, code):
     changes[mutation]()
     with pytest.raises(Invalid, match=f"^{code}$"):
         study.report(cases, run)
+
+
+@pytest.mark.parametrize("index,unnamed", [(17, 1), (56, 0)])
+def test_control_loader_preserves_marks_and_gp800_denominators(
+    tmp_path, monkeypatch, index, unnamed
+):
+    cases, run = gt.load(*fake._inputs(tmp_path, monkeypatch, index=index))
+    groups = study.report(cases, run)["groups"]
+    _same_population(cases, run, groups)
+    assert {k: p["n"] for k, p in groups.items()} == dict(
+        all=1, requests=0, f02=0, controls=1, unnamed=unnamed
+    )
+    first = groups["controls"]["arms"]["strict"]["first"]
+    assert first["disjoint"] == first["secondary"] == 1
+
+
+def test_incomplete_is_detected_but_not_selected_or_published():
+    cases, run = _batch([(1, "off", "PDS")])
+    run["strict"][fake.ID].update(no_speech=0, incomplete=1)
+    p = study.report(cases, run)["groups"]["f02"]["vs_normal"]["strict"]
+    lost = p["lost"]["arms"]["strict"]
+    assert lost["incomplete"] == lost["states"]["detected_only"] == 1
+    assert lost["no_speech"] == lost["dropped"] == 0
+
+
+@pytest.mark.parametrize(
+    "arm,p,b",
+    [
+        ("normal", 0.4, 0.0),
+        ("strict", 0.44999998, 0.0),
+        ("strict", 0.0, 0.55),
+        ("cooldown", 0.85, 0.0),
+        ("cooldown", 0.0, 0.85),
+    ],
+)
+def test_native_counts_and_bands_agree_for_short_json(arm, p, b):
+    cases, run = _batch([(1, "off", "000")])
+    for events in run.values():
+        e = events[fake.ID]
+        e["trace"][25][0] = 0.0
+        e["trace"][32][:2] = [p, b]
+        e["trace"][21][1] = 0.0
+        e.update(peak=p, secondary=b, guard=0)
+    run[arm][fake.ID].update(detected=1, incomplete=1)
+    raw = json.loads(json.dumps(run))
+    expected = deepcopy(run)
+    for events in expected.values():
+        e = events[fake.ID]
+        e["trace"][32][:2] = [f32(p), f32(b)]
+        e.update(peak=f32(p), secondary=f32(b))
+    assert study.report(cases, raw) == study.report(cases, expected)
+
+
+@pytest.mark.parametrize("p", [0.4, 0.85])
+def test_native_guard_count_obeys_both_edges_on_short_json(p):
+    cases, run = _batch([(1, "off", "000")])
+    for events in run.values():
+        e = events[fake.ID]
+        e["trace"][25][0] = 0.0
+        e["trace"][32][0] = p
+        e.update(peak=p, guard=0)
+    run["cooldown"][fake.ID]["guard"] = 1
+    if p == 0.85:
+        with pytest.raises(Invalid, match="^gp803_counts$"):
+            study.report(cases, run)
+    else:
+        assert (
+            study.report(cases, run)["groups"]["all"]["arms"]["cooldown"]["guarded"]
+            == 1
+        )

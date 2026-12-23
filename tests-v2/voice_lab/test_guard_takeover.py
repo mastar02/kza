@@ -79,27 +79,28 @@ def _version(cases, added=False, crossing=f32(0.42), at=32):
     return streams
 
 
-def _inputs(tmp_path, monkeypatch):
+def _inputs(tmp_path, monkeypatch, *, index=1):
     """Exercise the sealed BA14 comparison, clocks and original GP1 reader."""
     root = tmp_path.resolve()
-    bank = fake.bank(root / "tune", "tune", index=1)
-    wav = bank / f"{ID}.wav"
+    bank = fake.bank(root / "tune", "tune", index=index)
+    item = f"tune-0-{index:03}-0"
+    wav = bank / f"{item}.wav"
     with wave.open(str(wav), "wb") as out:
         out.setparams((1, 2, 16000, 0, "NONE", ""))
         out.writeframes(bytes(N * F * 2))
     manifest = bank / "manifest.jsonl"
-    case = exp.read_json(manifest) | _case() | {"sha256": exp.digest(wav)}
+    case = exp.read_json(manifest) | {"samples": N * F, "sha256": exp.digest(wav)}
     fake.write(manifest, case)
     digest = exp.digest(manifest)
-    monkeypatch.setattr(exp, "expected_grid", lambda *_: {ID})
+    monkeypatch.setattr(exp, "expected_grid", lambda *_: {item})
     monkeypatch.setitem(gp.binder.BANKS, "tune", digest)
     monkeypatch.setattr(live.cache, "BANKS", {"tune": 1})
     folder = root / live.cache.NATIVE
     cache.files(monkeypatch, folder)
-    streams = _version({ID: case}, added=True)
+    streams = _version({item: case}, added=True)
     paths, pins = {}, {}
     for arm, count in gp.ARMS.items():
-        event = streams[arm][ID]
+        event = streams[arm][item]
         side = fixture.sidecar("current", digest, N)
         if arm == "original":
             for field in ("requested", "stored"):
@@ -118,7 +119,7 @@ def _inputs(tmp_path, monkeypatch):
                 for a, b, t in event["trace"]
             ]
             signal = dict(
-                id=ID, frames=["d" * 64] * N, wav=case["sha256"], pcm="e" * 64
+                id=item, frames=["d" * 64] * N, wav=case["sha256"], pcm="e" * 64
             )
             raw = cache.archive(
                 dict(key=key, waves=[dict(signal=signal, scores=scores)])
@@ -451,3 +452,40 @@ def test_malformed_original_fails_closed(value, reason):
     run["original"][ID] = value
     with pytest.raises(exp.Invalid, match=f"^{reason}$"):
         study.report(cases, run, run)
+
+
+@pytest.mark.parametrize("arm,count", [("extra", 0), ("strict", 9), ("normal", False)])
+def test_arm_contract_is_closed_even_if_producer_enum_drifts(monkeypatch, arm, count):
+    cases = {ID: _case()}
+    run = _version(cases)
+    monkeypatch.setitem(gp.ARMS, arm, count)
+    run.setdefault(arm, {})
+    with pytest.raises(exp.Invalid, match="^gp787_arms$"):
+        study.report(cases, run, run)
+
+
+@pytest.mark.parametrize("detected", [0, 1])
+def test_single_room_drops_can_precede_selection_but_need_a_detection(
+    tmp_path, detected
+):
+    cases = {ID: _case()}
+    run = _version(cases)
+    event = run["strict"][ID]
+    event.update(detected=detected, dropped=detected)
+    assert study.report(cases, run, run)["veto"] == {}
+    event["dropped"] += 1
+    path = tmp_path / "strict.jsonl"
+    path.write_bytes(cache.encoded(event) + b"\n")
+    assert gp.read_events(path, cases, 3) == run["strict"]
+    with pytest.raises(exp.Invalid, match="^gp815_dropped$"):
+        study.report(cases, run, run)
+
+
+@pytest.mark.parametrize("value,ok", [(0.4, True), (0.44999998, False)])
+def test_takeover_uses_native_primary_gate_on_short_json(value, ok):
+    cases = {ID: _case()}
+    run = _version(cases, crossing=value)
+    after = _version(cases, True, crossing=value)
+    assert study.report(cases, run, after)["veto"] == (
+        {} if ok else {"strict_unsupported": 1}
+    )

@@ -44,13 +44,18 @@ def _view(case, event, arm):
     # in-memory counters used for staging. Further rejections can tighten gates.
     primary = gp.FLOOR[gp.ARMS[arm]]
     bank = max(primary, BANK_MIN)
+    # Short decimal traces use the same native comparisons as _bands.
+    possible = blockable = 0
+    for p, b, _ in event["trace"]:
+        score = native_score(p)
+        possible += score >= primary or native_score(b) >= bank
+        blockable += gp.FLOOR[0] <= score < gp.FLOOR[9]
     require(
         event["selected"] <= len(clips) + event["dropped"]
         and event["selected"] + event["no_speech"] + event["incomplete"]
         <= event["detected"]
-        <= sum(p >= primary or b >= bank for p, b, _ in event["trace"])
-        and event["guard"]
-        <= sum(gp.FLOOR[0] <= p < gp.FLOOR[9] for p, _, _ in event["trace"]),
+        <= possible
+        and event["guard"] <= blockable,
         "gp803_counts",
     )
     if clips:
