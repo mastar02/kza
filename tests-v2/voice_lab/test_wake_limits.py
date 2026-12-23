@@ -29,6 +29,31 @@ def test_exhaustive_ties_and_repeated_observations(width):
             assert study._frontier(rows, shield, width) == expected
 
 
+@pytest.mark.parametrize("width", [2, 3])
+def test_many_bank_ranks_after_coalescing_frames(width):
+    # Six frames per wave, each with simultaneous measurements. Keep ties within and across
+    # the two sets, with bank ranks on both sides of powers of two.
+    rows = {
+        str(i): tuple(
+            (
+                (3 * i + 7 * j) % 17 / 16,
+                (5 * i + 11 * j) % 65 / 64,
+                (13 * i + 5 * j) % 33 / 32,
+            )
+            for j in range(6)
+        )
+        for i in range(41)
+    }
+    shield = {str(i) for i in range(1, 41, 4)}
+    for samples in (rows, study._peaks(rows)):
+        assert len({p[1] for points in samples.values() for p in points}) >= 8
+        expected = direct(samples, shield, width)
+        assert 0 < len(expected) < len(samples) - len(shield)
+        assert study._frontier(samples, shield, width) == expected
+        reverse = {k: samples[k][::-1] for k in reversed(samples)}
+        assert study._frontier(reverse, shield, width) == expected
+
+
 def test_joint_rules_have_different_witnesses_and_include_the_or():
     rows = {
         "p": ((0.75, 0.0, 0.0), (0.0, 0.75, 0.0)),
