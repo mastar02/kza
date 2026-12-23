@@ -133,7 +133,9 @@ def test_tenth_largest_is_a_strict_threshold_with_abstentions_and_ties():
         dt._calibrate(x, roles)
 
 
-def test_folds_exclude_both_axes_and_vad_abstentions_stay_in_denominator(monkeypatch):
+@pytest.fixture
+def calibration(monkeypatch):
+    # Fix the gallery, leaving all calibration signals to fit and Gallery.score.
     examples = [e for e in dt.reference._catalog() if e.line.group in dt._FAMILIES]
     training = [(e, i.to_bytes(4, "little"), []) for i, e in enumerate(examples)]
     cells = {}
@@ -145,6 +147,82 @@ def test_folds_exclude_both_axes_and_vad_abstentions_stay_in_denominator(monkeyp
     samples = np.zeros((180, 24, 24))
     samples[:, 0, 0] = np.asarray(indices) / 4096
     monkeypatch.setattr(dt.bank, "select", lambda _: (indices, samples))
+    return examples, training, indices
+
+
+class _Bytes(bytes):
+    pass
+
+
+@pytest.mark.parametrize(
+    "role,raw",
+    [
+        *((role, b"\x01\x02\x03") for role in dt.reference._ROLES),
+        ("payment", b""),
+        ("negative", bytearray(2)),
+        ("retract_on", memoryview(b"\x00\x00")),
+        ("retract_off", None),
+        ("retract_off", _Bytes(2)),
+        pytest.param(
+            "retract_off", bytes(2560 * dt.front.MAX_FRAMES + 2), id="oversize"
+        ),
+    ],
+)
+def test_reject_unselected_pcm_before_any_vad(calibration, monkeypatch, role, raw):
+    examples, training, indices = calibration
+    i = max(i for i, e in enumerate(examples) if e.line.role == role)
+    assert i not in indices
+    training[i] = (examples[i], raw, [])
+    calls = 0
+
+    def first(_vad, _pcm):
+        nonlocal calls
+        calls += 1
+        return None
+
+    monkeypatch.setattr(dt.front, "_first", first)
+    with pytest.raises(Invalid, match="^dt751_signal$"):
+        dt.fit(training, None)
+    assert calls == 0
+
+
+def test_selected_pcm_is_checked_before_template_extraction(calibration, monkeypatch):
+    examples, training, indices = calibration
+    i = indices[-1]
+    training[i] = (examples[i], bytes(2560 * dt.front.MAX_FRAMES + 2), [])
+
+    def unexpected(_):
+        pytest.fail("oversize PCM reached template extraction")
+
+    monkeypatch.setattr(dt.bank, "select", unexpected)
+    with pytest.raises(Invalid, match="^dt751_signal$"):
+        dt.fit(training, None)
+
+
+def test_only_complete_samples_padded_to_the_next_frame(calibration, monkeypatch):
+    examples, training, _ = calibration
+    lengths = (2, 2558, 2560, 2562, 2560 * dt.front.MAX_FRAMES)
+    for i, length in enumerate(lengths):
+        training[i] = (examples[i], b"\xff\xff" * (length // 2), [])
+    seen = []
+
+    def first(_vad, samples):
+        if samples[0] == -1:
+            n = int(np.count_nonzero(samples))
+            assert np.all(samples[:n] == -1) and not samples[n:].any()
+            assert len(samples) == n + (-n % 1280)
+            seen.append(2 * n)
+        return None
+
+    monkeypatch.setattr(dt.front, "_first", first)
+    dt.fit(training, None)
+    assert sorted(seen) == list(lengths)
+
+
+def test_folds_exclude_both_axes_and_vad_abstentions_stay_in_denominator(
+    calibration, monkeypatch
+):
+    examples, training, indices = calibration
     by_digest = {}
     touched = set()
 

@@ -23,13 +23,17 @@ def _immutable(array):
     return np.frombuffer(array.tobytes(), dtype=array.dtype).reshape(array.shape)
 
 
-def _inputs(raw):
+def _check_pcm(raw, *, unit):
     require(
         type(raw) is bytes
         and 0 < len(raw) <= 2560 * front.MAX_FRAMES
-        and len(raw) % 2560 == 0,
+        and len(raw) % unit == 0,
         "dt751_signal",
     )
+
+
+def _inputs(raw):
+    _check_pcm(raw, unit=2560)
     return np.frombuffer(raw, dtype="<i2")
 
 
@@ -165,6 +169,11 @@ def _calibrate(peaks, roles):
 
 
 def fit(training, vad):
+    # Calibration visits every role. Padding may finish a frame, never a sample.
+    require(type(training) is list and len(training) == 2916, "dt753_population")
+    for row in training:
+        require(type(row) is tuple and len(row) == 3, "dt753_order")
+        _check_pcm(row[1], unit=2)
     indices, templates = bank.select(training)
     voices, families, roles = _partition(training, indices)
     idx = np.asarray(indices)
