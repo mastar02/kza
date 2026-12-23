@@ -97,13 +97,23 @@ async def test_foreign_close_after_transition_notifies_owner_once(kind, edge):
 async def test_close_from_state_observer_cannot_announce_success(kind, edge):
     loop = asyncio.get_running_loop()
     disposed = asyncio.Event()
+    made, released = [], []
+
+    def load():
+        made.append(object())
+        return made[-1]
+
+    def unload(model):
+        released.append(model)
+        loop.call_soon_threadsafe(disposed.set)
+
     slot = ModelSlot(
         "observer",
         "fake",
         "cpu",
-        object,
+        load,
         executor_kind=kind,
-        unloader=lambda _: loop.call_soon_threadsafe(disposed.set),
+        unloader=unload,
     )
     changes = []
 
@@ -120,6 +130,7 @@ async def test_close_from_state_observer_cannot_announce_success(kind, edge):
             with pytest.raises(SlotUnavailableError):
                 await (slot.reload() if edge is SlotState.RELOADING else slot.load())
             await disposed.wait()
+            assert len(made) == 1 and released == made
             assert changes[-2:] == [edge, SlotState.UNAVAILABLE]
             assert (slot.state, slot.inflight) == (SlotState.UNAVAILABLE, 0)
     finally:

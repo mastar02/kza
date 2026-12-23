@@ -156,7 +156,7 @@ async def test_failed_bind_releases_only_installed_handlers(short_dir, fakes, mo
 
 
 @pytest.mark.parametrize("service", ["loading", "watchdog"])
-async def test_unexpected_background_crash_withdraws_listener(short_dir, fakes, monkeypatch, service):
+async def test_unexpected_background_crash_withdraws_listener(short_dir, fakes, monkeypatch, service, caplog):
     # load_all handles a model that fails to initialize. This test is for
     # losing the supervisor itself, including after a degraded startup.
     loop = asyncio.get_running_loop()
@@ -194,6 +194,8 @@ async def test_unexpected_background_crash_withdraws_listener(short_dir, fakes, 
             assert done == {task}
             with pytest.raises(RuntimeError, match=f"^ML {service} task failed$"):
                 task.result()
+            assert f"ML {service} supervisor failed kind=RuntimeError" in caplog.text
+            assert "synthetic task failure" not in caplog.text
             assert notices[-1] == "STOPPING=1"
             assert not sock.exists()
             assert runtime.aggregate()[0] == "unavailable"

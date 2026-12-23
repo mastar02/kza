@@ -822,8 +822,13 @@ async def serve(
         # observes the error and exits unsuccessfully for Restart=on-failure.
         try:
             await run()
-        except Exception:
+        except Exception as exc:
             stop.set()
+            # Keep a bounded diagnosis. No input, path, model error text or
+            # third-party exception name may reach the service journal.
+            known = (TimeoutError, MemoryError, OSError, ValueError, TypeError, RuntimeError)
+            kind = next((cls.__name__ for cls in known if isinstance(exc, cls)), "Other")
+            logger.error("ML %s supervisor failed kind=%s", name, kind)
             raise RuntimeError(f"ML {name} task failed") from None
 
     async def cancel(task: asyncio.Task) -> None:
