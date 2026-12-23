@@ -10,6 +10,7 @@ the complete receipt. No receipt, including an empty reading, authorizes action.
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 import numpy as np
 
@@ -36,13 +37,20 @@ def _pin(value):
     return type(value) is str and re.fullmatch("[0-9a-f]{64}", value) is not None
 
 
+def _module_path(module):
+    origin = getattr(module, "__file__", None)
+    require(type(origin) is str and origin, "hx905_modules")
+    return Path(origin)
+
+
 def _source(root, binary):
-    here = Path(__file__).parent
+    driver = _module_path(sys.modules[__name__])
+    here = driver.parent
     files = {
-        "temporal_reads_wla.py": Path(__file__),
-        "lost_replay.py": Path(engine.__file__),
-        "lost_inventory.py": Path(engine.inventory.__file__),
-        "read_capacity.py": Path(cap.__file__),
+        "temporal_reads_wla.py": driver,
+        "lost_replay.py": _module_path(engine),
+        "lost_inventory.py": _module_path(engine.inventory),
+        "read_capacity.py": _module_path(cap),
         "TEMPORAL_READS.md": here / "TEMPORAL_READS.md",
     }
     try:
@@ -89,8 +97,9 @@ def _context(root, binary, pcm, binding, order):
     require(len(plan) >= 2, "hx905_count")
     scale = np.float32(32768)
     for _, x in plan:
-        # WT102 allows arbitrary normalized f32. HX904 requires the exact
-        # S16 conversion, including a positive zero and a maximum below 1.
+        # WT102 _plan enforces finite [-1, 1]. Exclude +1 before casting
+        # (32768 is not int16), then check every bit including signed zero.
+        require(x.max() < 1, "hx905_s16")
         restored = (x * scale).astype("<i2").astype("<f4") / scale
         require(np.array_equal(restored.view("<u4"), x.view("<u4")), "hx905_s16")
     stamps, source = _source(root, binary)
@@ -100,7 +109,7 @@ def _context(root, binary, pcm, binding, order):
         queue_cost_measured=False,
         **source,
         binding=binding,
-        inventory_sha256=sha(encode(list(pcm))),
+        inventory_sha256=sha(encode([[k, x.size] for k, x in pcm.items()])),
         arm="wla1",
         order=order,
         threads=4,
