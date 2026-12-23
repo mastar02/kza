@@ -297,9 +297,8 @@ impl<W: WakeEngine, P: WakeEngine> WakeEngine for Measured<W, P> {
 
     fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
         #[cfg(feature = "voice-lab")]
-        if self.input.subordinate() {
-            // An inference error must not expose evidence from the prior frame.
-            self.input.clear();
+        if !matches!(self.input, probe_input::Input::Mixed) {
+            self.input.begin_frame();
             self.additional = None;
         }
         #[cfg(feature = "voice-lab")]
@@ -338,6 +337,18 @@ impl<W: WakeEngine, P: WakeEngine> WakeEngine for Measured<W, P> {
 
     #[cfg(feature = "voice-lab")]
     fn lab_probe_score(&self) -> Option<f32> {
+        if let probe_input::Input::Temporal {
+            tick,
+            consumed,
+            value: Some(value),
+            ..
+        } = self.input
+        {
+            if matches!(self.cursor, Some(Observation::Cache(_))) {
+                assert_eq!(consumed, self.trace.lock().unwrap().len());
+            }
+            assert_eq!(value, if tick == Some(consumed) { 0.90 } else { 0.0 });
+        }
         self.input.score()
     }
 }
@@ -523,12 +534,20 @@ impl<W: WakeEngine + 'static> Lab<W> {
                         clips.push(json!({}));
                         continue;
                     }
-                    let samples: Vec<_> = u.pcm_f32le.as_chunks::<4>().0.iter()
-                        .map(|b| f32::from_le_bytes(*b)).collect();
-                    let start = (0..=pcm.len()-samples.len()).step_by(FRAME_SAMPLES)
-                        .find(|&n| pcm[n..n+samples.len()] == samples).unwrap();
+                    #[cfg(feature = "voice-lab")]
+                    let exact = matches!(self.input, probe_input::Input::Temporal { .. })
+                        .then(|| ambient::interval(&pcm, &u.pcm_f32le));
+                    #[cfg(not(feature = "voice-lab"))]
+                    let exact: Option<(usize, usize)> = None;
+                    let (start, end) = exact.unwrap_or_else(|| {
+                        let samples: Vec<_> = u.pcm_f32le.as_chunks::<4>().0.iter()
+                            .map(|b| f32::from_le_bytes(*b)).collect();
+                        let start = (0..=pcm.len()-samples.len()).step_by(FRAME_SAMPLES)
+                            .find(|&n| pcm[n..n+samples.len()] == samples).unwrap();
+                        (start, start+samples.len())
+                    });
                     clips.push(json!({
-                        "start":start, "end":start+samples.len(), "kind":u.kind,
+                        "start":start, "end":end, "kind":u.kind,
                         "score":u.wake_score, "rms":u.rms, "solo":u.uncontested_wake,
                         "leading_speech_cut":u.leading_speech_cut,
                         "shadow":u.parakeet_shadow_text, "shadow_ms":u.parakeet_latency_ms,

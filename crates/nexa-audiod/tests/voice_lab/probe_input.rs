@@ -55,8 +55,8 @@ impl Input {
     }
 
     pub(super) fn subordinate(self) -> bool {
-        // Measured clears a real P12 input before each inference. The temporal
-        // clock spans the whole replay and resets only at a wave boundary.
+        // Only a real P12 head can opt into the existing subordinate trials.
+        // HX856 has its own sealed entry point and requires a BA14 read cache.
         matches!(self, Self::Subordinate(_))
     }
 
@@ -64,6 +64,15 @@ impl Input {
         match self {
             Self::Mixed => None,
             Self::Subordinate(raw) | Self::Temporal { value: raw, .. } => raw,
+        }
+    }
+
+    /// Clear evidence on entry, including when the model fails. The clock
+    /// restarts only on a wave reset, never on a rejected frame.
+    pub(super) fn begin_frame(&mut self) {
+        match self {
+            Self::Mixed => (),
+            Self::Subordinate(value) | Self::Temporal { value, .. } => *value = None,
         }
     }
 
@@ -361,6 +370,50 @@ mod tests {
                 },
                 None,
             );
+        }
+    }
+
+    #[test]
+    fn measured_failures_clear_both_scores_and_do_not_advance_the_clock() {
+        for tick in [None, Some(1), Some(2)] {
+            let mut m = Measured::<_, Detector> {
+                input: Input::temporal(tick, 2),
+                delay: delayed_probe::Delay::new(0),
+                engine: Arc::new(Mutex::new(Detector(0.31, Some(0.57)))),
+                probe: None,
+                additional: None,
+                trace: Arc::default(),
+                cursor: None,
+            };
+            let check_empty = |m: &Measured<Detector, Detector>, n| {
+                assert_eq!(m.additional_score(), None);
+                assert_eq!(m.lab_probe_score(), None);
+                assert_eq!(m.trace.lock().unwrap().len(), n);
+            };
+            for n in 0..2 {
+                assert!(m.wake_score(&[]).is_err());
+                check_empty(&m, n);
+                m.engine.lock().unwrap().1 = None;
+                assert!(m.wake_score(&[0.]).is_err());
+                check_empty(&m, n);
+                m.engine.lock().unwrap().1 = Some(0.57);
+                assert_eq!(m.wake_score(&[0.]).unwrap(), 0.31);
+                assert_eq!(
+                    m.lab_probe_score(),
+                    Some(if tick == Some(n + 1) { 0.9 } else { 0. })
+                );
+            }
+            assert!(m.wake_score(&[0.]).is_err());
+            check_empty(&m, 2);
+            for n in 2..4 {
+                m.reset();
+                check_empty(&m, n);
+                assert_eq!(m.wake_score(&[0.]).unwrap(), 0.31);
+                assert_eq!(
+                    m.lab_probe_score(),
+                    Some(if tick == Some(1) { 0.9 } else { 0. })
+                );
+            }
         }
     }
 
