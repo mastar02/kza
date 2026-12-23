@@ -1,12 +1,15 @@
 //! BA14. A single synthetic wave. Neither the callback nor the counters
 //! provide a way to submit a recording, hold a permit or replay a verdict.
-use std::sync::Arc;
+use super::lab_probe::LabPulseStages;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
+use uuid::Uuid;
 
 /// A fixed predicate over the verifier's complete, unmodified reading.
 pub struct LabProbeScreen {
     accepts: fn(&str) -> bool,
     enforce: bool,
+    passage: Option<Arc<Passage>>,
     checked: AtomicU64,
     matched: AtomicU64,
     published: AtomicU64,
@@ -29,6 +32,7 @@ impl LabProbeScreen {
         Self {
             accepts,
             enforce,
+            passage: None,
             checked: AtomicU64::new(0),
             matched: AtomicU64::new(0),
             published: AtomicU64::new(0),
@@ -75,5 +79,66 @@ impl Checked {
         if self.matched {
             self.screen.matched_and_published.fetch_add(1, Relaxed);
         }
+    }
+}
+
+/// One synthetic opportunity. The receipt joins on the recording's existing
+/// identifier in memory, never on a shared wake kind, text or confidence.
+#[derive(Default)]
+pub(super) struct Passage {
+    pub(super) stages: Arc<LabPulseStages>,
+    id: OnceLock<Uuid>,
+    result: OnceLock<&'static str>,
+    receipt: OnceLock<usize>,
+}
+
+impl Passage {
+    pub(super) fn identify(&self, id: Uuid) {
+        assert!(self.id.set(id).is_ok(), "reused diagnostic opportunity");
+    }
+
+    pub(super) fn finish(&self, reason: &'static str) {
+        assert!(self.result.set(reason).is_ok(), "repeated terminal state");
+    }
+}
+
+impl LabProbeScreen {
+    /// HX894 observes one opportunity without enforcing the literal predicate.
+    #[must_use]
+    pub fn diagnostic(accepts: fn(&str) -> bool) -> Self {
+        Self {
+            passage: Some(Arc::default()),
+            ..Self::new(accepts, false)
+        }
+    }
+
+    pub(super) fn passage(&self) -> Option<Arc<Passage>> {
+        self.passage.clone()
+    }
+
+    /// Called at the synthetic subscriber before the identifier is moved.
+    /// An unrelated publication never counts, even if its payload is identical.
+    pub fn received(&self, id: &str, ordinal: usize) {
+        if let Some(log) = &self.passage
+            && let Some(expected) = log.id.get()
+            && Uuid::parse_str(id).ok().as_ref() == Some(expected)
+        {
+            assert!(
+                ordinal > 0 && log.receipt.set(ordinal).is_ok(),
+                "bad receipt"
+            );
+        }
+    }
+
+    /// Consumed after join. A null result means no terminal outcome was seen.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<serde_json::Value> {
+        let log = self.passage.as_ref()?;
+        Some(serde_json::json!({
+            "probe":log.stages.snapshot(),
+            "handoff":log.result.get(),
+            "literal":self.counts(),
+            "receipt":log.receipt.get(),
+        }))
     }
 }

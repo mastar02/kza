@@ -2360,6 +2360,12 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut secondary = SecondaryWake::default();
     #[cfg(feature = "voice-lab")]
     let mut probe = lab_probe::Probe::new(lab_rearm.take());
+    #[cfg(feature = "voice-lab")]
+    let passage = lab_screen.as_ref().and_then(|screen| screen.passage());
+    #[cfg(feature = "voice-lab")]
+    if let Some(log) = &passage {
+        probe.observe_stages(log.stages.clone());
+    }
     let mut provisional: Option<(PostWakeEndpoint, Recording)> = None;
     let mut preroll: VecDeque<PrerollFrame> = VecDeque::with_capacity(WAKE_LOOKBACK_FRAMES);
     let mut voice_times = prefix_time::VoiceTimes::default();
@@ -2924,11 +2930,16 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             tails: &tails,
         }) {
             recording.lab_screen.clone_from(lab_screen);
+            if let Some(log) = &passage {
+                log.identify(recording.id);
+            }
             onset.clear();
             service.record_wake(&room.room_id, WakeEvent::Detected);
             service.record_wake(&room.room_id, WakeEvent::Selected);
             if enqueue_optional(service, &utterances, recording, &room.room_id) {
                 probe.enqueued(ambient_clock.frame);
+            } else if let Some(log) = &passage {
+                log.finish("queue_rejected");
             }
         }
         if let Some(cause) = provisional.as_ref().and_then(|(_, rec)| {
@@ -3776,6 +3787,18 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             }
         };
         let verify = recording.kind == UtteranceKind::MultiRateWake;
+        #[cfg(feature = "voice-lab")]
+        let passage = recording
+            .lab_permit
+            .as_ref()
+            .and(recording.lab_screen.as_ref())
+            .and_then(|screen| screen.passage());
+        #[cfg(feature = "voice-lab")]
+        let note = |cause: &'static str| {
+            if let Some(log) = &passage {
+                log.finish(cause);
+            }
+        };
         let inference = shadow.resolve(gate.clone(), epoch, recording);
         #[cfg(feature = "voice-lab")]
         let inference = async {
@@ -3792,10 +3815,14 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             tokio::select! {
                 biased;
                 _ = gate.closed(epoch) => {
+                    #[cfg(feature = "voice-lab")]
+                    note("capture_closed");
                     tracing::info!(room_id, cause = "capture_closed", "additional wake verification cancelled");
                     return;
                 }
                 next = pending.recv() => {
+                    #[cfg(feature = "voice-lab")]
+                    note(if next.is_some() { "next_turn" } else { "verification_queue_closed" });
                     service.drop_command(room_id, if next.is_some() {
                         WakeDrop::NextTurn
                     } else {
@@ -3818,6 +3845,8 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             Ok(Some(result)) => result,
             Ok(None) => {
                 if verify {
+                    #[cfg(feature = "voice-lab")]
+                    note("capture_closed");
                     tracing::info!(
                         room_id,
                         cause = "capture_closed",
@@ -3827,6 +3856,8 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 return;
             }
             Err(error) if verify => {
+                #[cfg(feature = "voice-lab")]
+                note(error.cause());
                 service.drop_command(room_id, WakeDrop::Verification(error));
                 continue;
             }
@@ -3873,10 +3904,13 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 .as_ref()
                 .is_some_and(|p| p.strong_count() == 0)
             {
+                note("permit_expired");
                 service.drop_command(room_id, WakeDrop::LabPermitExpired);
                 continue;
             }
             let Some(proof) = recording.quiet_proof.take() else {
+                #[cfg(feature = "voice-lab")]
+                note(ShadowFailure::MissingProof.cause());
                 service.drop_command(room_id, WakeDrop::Verification(ShadowFailure::MissingProof));
                 continue;
             };
@@ -3892,6 +3926,13 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 }
             };
             if let Some(cause) = veto {
+                #[cfg(feature = "voice-lab")]
+                note(match &cause {
+                    WakeDrop::InvalidProof => "invalid_proof",
+                    WakeDrop::PlaybackActive => "playback_active",
+                    WakeDrop::PlaybackState => "playback_state_error",
+                    _ => "other_veto",
+                });
                 service.drop_command(room_id, cause);
                 continue;
             }
@@ -3903,6 +3944,7 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                 && let Some(screen) = recording.lab_screen.take()
             {
                 let Some(checked) = screen.check(&text) else {
+                    note("literal_veto");
                     service.drop_command(room_id, WakeDrop::LabLiteralVeto);
                     continue;
                 };
@@ -3910,6 +3952,7 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             }
             #[cfg(feature = "voice-lab")]
             let Some(alone) = proof.secondary_publication_for(room_id, Instant::now()) else {
+                note("secondary_yield");
                 service.drop_command(room_id, WakeDrop::LabSecondaryYield);
                 continue;
             };
@@ -3943,12 +3986,22 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
                     if let Some(checked) = screened {
                         checked.published();
                     }
+                    #[cfg(feature = "voice-lab")]
+                    note("published");
                 }
+                #[cfg(feature = "voice-lab")]
+                Ok(false) => note("not_published"),
+                #[cfg(not(feature = "voice-lab"))]
                 Ok(false) => (),
                 Err(error) => {
+                    #[cfg(feature = "voice-lab")]
+                    note("publication_error");
                     tracing::warn!(room_id, code = ?error.code(), "utterance publication failed")
                 }
             }
+        } else {
+            #[cfg(feature = "voice-lab")]
+            note("room_closed");
         }
     }
 }

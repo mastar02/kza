@@ -85,7 +85,7 @@ async fn run(case: Case, text: &'static str, screen: Option<Arc<LabProbeScreen>>
         mut rec, mut probe, ..
     } = baseline();
     let end = rec.sample_span.unwrap().1.index;
-    rec.lab_screen = screen;
+    rec.lab_screen.clone_from(&screen);
     // The accelerated fixture has future timestamps. Use a mature proof
     // and a real lab election to detect a reservation made before a veto.
     let arbiter = WakeArbiter::synthetic_secondary();
@@ -112,6 +112,11 @@ async fn run(case: Case, text: &'static str, screen: Option<Arc<LabProbeScreen>>
         _ => (),
     }
     let kind = rec.kind;
+    if rec.lab_permit.is_some()
+        && let Some(log) = screen.as_ref().and_then(|s| s.passage())
+    {
+        log.identify(rec.id);
+    }
     let shadow = SharedShadow::new(Reply(text));
     let delivered = SecondaryDelivery::default();
     let (sender, pending) = mpsc::channel(1);
@@ -144,6 +149,11 @@ async fn run(case: Case, text: &'static str, screen: Option<Arc<LabProbeScreen>>
         if sent {
             let msg = receiver.next().now_or_never().unwrap().unwrap().unwrap();
             assert_eq!(msg.kind(), kind);
+            if let Some(log) = &screen {
+                // One ordinary publication before this one.
+                log.received(&uuid::Uuid::new_v4().to_string(), 1);
+                log.received(&msg.utterance_id, 2);
+            }
             assert_eq!(msg.parakeet_shadow_text, text);
         }
         assert!(receiver.next().now_or_never().is_none());
@@ -211,5 +221,50 @@ async fn primary_and_ordinary_tempo_keep_the_same_route_without_a_probe_permit()
         let screen = Arc::new(LabProbeScreen::new(unexpected, true));
         run(case, MISS, Some(screen.clone()), true).await;
         assert_eq!(screen.counts(), [0; 4]);
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_join_receipts_only_after_this_probes_own_delivery() {
+    for (case, text, outcome, counts, sent) in [
+        (Case::Probe, HIT, Some("published"), [1, 1, 1, 1], true),
+        (Case::Probe, MISS, Some("published"), [1, 0, 1, 0], true),
+        (Case::Probe, " ", Some("empty_text"), [0; 4], false),
+        (Case::Revoked, HIT, Some("permit_expired"), [0; 4], false),
+        (Case::Superseded, HIT, Some("invalid_proof"), [0; 4], false),
+        (
+            Case::Contested,
+            HIT,
+            Some("secondary_yield"),
+            [1, 1, 0, 0],
+            false,
+        ),
+        (
+            Case::NoSubscriber,
+            HIT,
+            Some("not_published"),
+            [1, 1, 0, 0],
+            false,
+        ),
+        (
+            Case::WrongEpoch,
+            HIT,
+            Some("not_published"),
+            [1, 1, 0, 0],
+            false,
+        ),
+        (Case::Tempo, HIT, None, [0; 4], true),
+        (Case::Primary, HIT, None, [0; 4], true),
+    ] {
+        let screen = Arc::new(LabProbeScreen::diagnostic(literal));
+        run(case, text, Some(screen.clone()), sent).await;
+        let observation = screen.snapshot().unwrap();
+        assert_eq!(observation["handoff"], serde_json::json!(outcome));
+        assert_eq!(observation["literal"], serde_json::json!(counts));
+        assert_eq!(
+            observation["receipt"],
+            serde_json::json!((outcome == Some("published")).then_some(2))
+        );
+        assert!(!observation.to_string().contains("synthetic"));
     }
 }
