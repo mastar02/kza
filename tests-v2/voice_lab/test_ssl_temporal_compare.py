@@ -7,19 +7,178 @@ import pytest
 from experiment import Invalid
 from hybrid_run import encode, sha
 import ssl_temporal_compare as lab
+import test_ssl_temporal_deltas as fake
+
+ba1 = fake.ba1
+cases = fake.cases
+traces = fake.traces
 
 
-def _inputs():
-    old = dict(n=10, reference=4, union=5)
-    new = dict(n=10, reference=4, union=7)
-    pair = dict(n=10, both=4, lost=1, gained=3, neither=2)
-    return [dict(ba1={"requests": row}) for row in (old, new, pair)]
+@pytest.fixture
+def observed(cases, traces, monkeypatch):
+    # KS845 clock fixtures plus the voice and role metadata required by KS825.
+    bank = deepcopy(cases)
+    for e in fake.grid.hf2.fw.grid():
+        bank["hf2"][e.key].update(
+            profile=e.profile, voice=e.voice, pair=e.pair, name_onset=26 * fake.F
+        )
+    for key, row in bank["wn4"].items():
+        row.update(
+            profile=key.split("-")[-1],
+            addressed=row["role"] in ("direct", "negated", "cancel"),
+        )
+    for key in [*(f"tune-{i}-001-0" for i in range(3)), "holdout-0-000-0"]:
+        fake._read(traces, "ba1", key, 31, 0.51, fake.PLUS)
+    fake._read(traces, "ba1", fake.HELD, 31, fake.OLD, fake.PLUS)
+    fake._read(traces, "ba1", "holdout-0-003-0", 66, 0.51, fake.NEW)
+    fake._read(traces, "hf2", "hf2-0-00-0", 33, 0.51, fake.PLUS)
+    rival = next(k for k, c in bank["hf2"].items() if c["role"] == "phonetic")
+    fake._read(traces, "hf2", rival, 32, 0.51, fake.PLUS)
+    fake._read(traces, "ba1", "guard-0-000-0", 30, fake.OLD, fake.PLUS)
+    for voice, args in enumerate(
+        (
+            (26, fake.OLD, fake.PLUS, None),
+            (45, 0.51, fake.NEW, 55),
+            (34, fake.OLD, fake.PLUS, 36),
+            (46, 0.51, fake.NEW, None),
+        )
+    ):
+        fake._read(traces, "wn4", f"wn-{voice}-off-negated-near", *args)
+    monkeypatch.setattr(lab.transfer.ssl_guard, "report", lambda *_: {"veto": []})
+    return (
+        lab.transfer._score(bank, traces[0], fake.OLD, None),
+        lab.transfer._score(bank, traces[1], fake.NEW, None),
+        fake._check(bank, traces),
+    )
 
 
-def test_paired_masks_allow_an_extra_slice():
-    a, b, p = _inputs()
-    p["ba1"]["f02"] = {}
+@pytest.fixture
+def inputs(observed):
+    old, new, pairs = observed
+    return old["coverage"], new["coverage"], pairs
+
+
+def test_paired_masks_include_only_the_extra_ba1_slice(inputs):
+    a, b, p = inputs
+    assert p["ba1"]["f02"]["n"] == 28 and p["ba1"]["f02_holdout"]["n"] == 16
+    c = p["wn4"]["negated"]
+    assert c["control_both"] == 2 and c["both"] == 1
+    assert c["control_advanced"] == c["control_delayed"] == 1
+    assert c["control_gained"] == c["control_lost"] == 1
+    snapshot = encode(inputs)
     lab._crosscheck(a, b, p)
+    assert encode(inputs) == snapshot
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["empty", "missing", "blank", "unknown", "extra", "misplaced", "absent", "hollow"],
+)
+def test_reject_even_matching_bad_masks(inputs, fault):
+    _, _, p = inputs
+    if fault in ("empty", "missing", "blank", "unknown"):
+        for table in inputs:
+            if fault == "empty":
+                table.clear()
+            elif fault == "missing":
+                del table["wn4"]
+            elif fault == "blank":
+                table["hf2"].clear()
+            else:
+                table["hf2"]["unknown"] = table["hf2"].pop("off")
+    elif fault == "extra":
+        p["ba1"]["other"] = p["ba1"]["requests"]
+    elif fault == "misplaced":
+        p["hf2"]["f02"] = p["ba1"]["f02"]
+    elif fault == "absent":
+        del p["ba1"]["f02"]
+    else:
+        p["ba1"]["f02"] = {}
+    with pytest.raises(Invalid):
+        lab._crosscheck(*inputs)
+
+
+def test_negative_cells_with_matching_denominators_and_marginals(inputs):
+    old, new, pairs = inputs
+    for name in ("all", "requests"):
+        p = pairs["ba1"][name]
+        p.update(both=12, lost=-7, gained=-7, neither=p["n"] + 2)
+        assert sum(p[k] for k in ("both", "lost", "gained", "neither")) == p["n"]
+        assert old["ba1"][name]["union"] == new["ba1"][name]["union"] == 5
+    with pytest.raises(Invalid, match="ks849_counts"):
+        lab._crosscheck(*inputs)
+
+
+@pytest.mark.parametrize(
+    "index,key,value",
+    [
+        (0, "lost", False),
+        (0, "reference", 0.0),
+        (1, "union", 5.0),
+        (2, "lost", True),
+        (2, "control_n", False),
+        (2, "n", 222.0),
+    ],
+)
+def test_numeric_aliases_do_not_count(inputs, index, key, value):
+    row = inputs[index]["ba1"]["requests"]
+    assert row[key] == value
+    row[key] = value
+    with pytest.raises(Invalid, match="ks849_counts"):
+        lab._crosscheck(*inputs)
+
+
+@pytest.mark.parametrize(
+    "bank,group,step",
+    [
+        ("hf2", "off", -1),
+        ("ba1", "f02_holdout", 1),
+        ("ba1", "f02", 1),
+        ("ba1", "off_tune", -1),
+        ("ba1", "requests", 1),
+    ],
+)
+def test_matching_marginals_cannot_move_a_transition_outside_its_parent(
+    inputs, bank, group, step
+):
+    row = inputs[2][bank][group]
+    for field in ("both", "neither"):
+        row[field] += step
+    for field in ("lost", "gained"):
+        row[field] -= step
+    assert min(row.values()) >= 0
+    with pytest.raises(Invalid, match="ks849_partition"):
+        lab._crosscheck(*inputs)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"control_advanced": 0},
+        {"control_delayed": 0},
+        {"control_advanced": 2, "control_delayed": 0},
+        {"control_both": 1, "control_neither": 61},
+        {"control_gained": 0, "control_neither": 61},
+        {"control_lost": 0, "control_neither": 61},
+        {"control_gained": 0, "control_lost": 0, "control_neither": 62},
+    ],
+)
+def test_exposure_counts_bind_both_timing_shifts_even_when_totals_balance(
+    inputs, changes
+):
+    for label in ("all", "controls", "negated"):
+        inputs[2]["wn4"][label].update(changes)
+    with pytest.raises(Invalid, match="ks849_exposure"):
+        lab._crosscheck(*inputs)
+
+
+def test_no_exposures_on_request_only_groups_even_if_totals_match(inputs):
+    for name in ("all", "requests"):
+        row = inputs[2]["ba1"][name]
+        row["control_n"] += 1
+        row["control_neither"] += 1
+    with pytest.raises(Invalid, match="ks849_exposure"):
+        lab._crosscheck(*inputs)
 
 
 @pytest.mark.parametrize(
@@ -35,16 +194,15 @@ def test_paired_masks_allow_an_extra_slice():
         (2, "neither"),
     ],
 )
-def test_pair_cannot_silently_disagree_with_published_coverage(index, key):
-    args = _inputs()
-    args[index]["ba1"]["requests"][key] += 1
+def test_pair_cannot_silently_disagree_with_published_coverage(inputs, index, key):
+    inputs[index]["ba1"]["requests"][key] += 1
     with pytest.raises(Invalid, match="counts"):
-        lab._crosscheck(*args)
+        lab._crosscheck(*inputs)
 
 
 @pytest.mark.parametrize("missing", ["group", "bank"])
-def test_omission_is_not_an_empty_cell(missing):
-    a, b, p = _inputs()
+def test_omission_is_not_an_empty_cell(inputs, missing):
+    a, b, p = inputs
     (p if missing == "bank" else p["ba1"]).clear()
     with pytest.raises(Invalid, match=missing):
         lab._crosscheck(a, b, p)
@@ -55,10 +213,23 @@ def test_never_relabel_an_old_acquisition(tmp_path):
         lab.compare(tmp_path.resolve(), lab.run._BASE, {})
 
 
-@pytest.mark.parametrize("mutation", ["order", "previous", "neither", "original"])
-def test_rebuild_previous_panel_and_bind_every_pair(monkeypatch, mutation):
-    a, b, p = _inputs()
-    old = dict(threshold=1.0, coverage=a)
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "order",
+        "previous",
+        "neither",
+        "absolute",
+        "f02",
+        "off_tune",
+        "hf_off",
+        "missing_summary",
+        "original",
+    ],
+)
+def test_rebuild_previous_panel_and_bind_every_pair(monkeypatch, observed, mutation):
+    old, new, p = observed
+    old["threshold"] = 1.0
     actions = []
     prior = dict(order={"a": "a"}, trace="previous")
     obs = dict(order={"a": "a"}, trace="new", reverse=True)
@@ -68,6 +239,29 @@ def test_rebuild_previous_panel_and_bind_every_pair(monkeypatch, mutation):
     if mutation == "neither":
         p["ba1"]["requests"]["neither"] = 0
 
+    if mutation == "missing_summary":
+        del new["reports"]["wn4"]["summary"]
+    if mutation == "absolute":
+        # Relative to P12 the shifts still add up. Absolute exposure does not.
+        for group in ("negated", "controls", "all"):
+            p["wn4"][group]["control_both"] += 1
+            p["wn4"][group]["control_neither"] -= 1
+    if mutation == "f02":
+        p["ba1"]["f02"]["both"] -= 1
+        p["ba1"]["f02"]["neither"] += 1
+
+    if mutation in ("off_tune", "hf_off"):
+        # Remove a silent member from *both* coverages and the pairs. The
+        # smaller subset still fits requests, but not the verified reports.
+        bank = "hf2" if mutation == "hf_off" else "ba1"
+        for group in ("off",) if bank == "hf2" else ("off", "off_tune"):
+            for report in (old, new):
+                counts = report["coverage"][bank][group]
+                counts["n"] -= 1
+                counts["no_vad"] -= 1
+            p[bank][group]["n"] -= 1
+            p[bank][group]["neither"] -= 1
+
     def validate(root, targets, trace, order, reverse):
         assert trace == "new" and reverse
         actions.append("validate")
@@ -76,11 +270,7 @@ def test_rebuild_previous_panel_and_bind_every_pair(monkeypatch, mutation):
     def score(cases, trace, threshold, guard):
         assert cases == {"a": "b"}
         actions.append(threshold)
-        out = (
-            deepcopy(old)
-            if trace == "previous"
-            else dict(threshold=threshold, coverage=b)
-        )
+        out = deepcopy(old) if trace == "previous" else dict(new, threshold=threshold)
         if mutation == "previous" and trace == "previous":
             out["threshold"] = 1
         return out
@@ -99,7 +289,10 @@ def test_rebuild_previous_panel_and_bind_every_pair(monkeypatch, mutation):
         assert actions == ["validate", 1.0, 2.0, 0.5, "pair"]
     else:
         with pytest.raises(
-            Invalid, match={"neither": "counts"}.get(mutation, mutation)
+            Invalid,
+            match={"order": "order", "previous": "previous", "neither": "counts"}.get(
+                mutation, "reports"
+            ),
         ):
             lab._panel(*args)
 

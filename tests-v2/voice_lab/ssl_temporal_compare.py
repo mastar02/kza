@@ -17,6 +17,14 @@ import ssl_temporal_seals as seals
 import ssl_transfer as transfer
 
 _REPORT = "e9061cd9a9f5edc1bd06bf9e7c2f9c0372ac5d43994da3f5f8d5714b09cbf133"
+_STATES = {"no_vad", "vad_no_cross", "premature", "late", "timely"}
+_COVERAGE = _STATES | {"n", "reference", "union", "gained", "lost", "added", "advanced"}
+_MATRIX = {"both", "lost", "gained", "neither"}
+_PAIR = (
+    _MATRIX
+    | {"n", "control_n", "control_advanced", "control_delayed"}
+    | {"control_" + k for k in _MATRIX}
+)
 
 
 def _previous(root, reference):
@@ -33,23 +41,151 @@ def _previous(root, reference):
     return report, observations
 
 
-def _crosscheck(old, new, pairs):
-    # An extra F02 slice is permitted, but the original masks are obligatory.
-    require(old.keys() == new.keys() == pairs.keys(), "ks849_banks")
-    for bank, groups in old.items():
-        require(groups.keys() == new[bank].keys() <= pairs[bank].keys(), "ks849_groups")
-        for group, a in groups.items():
-            b, p = new[bank][group], pairs[bank][group]
+def _counts(row, fields):
+    require(
+        type(row) is dict
+        and row.keys() == fields
+        and all(type(v) is int and v >= 0 for v in row.values())
+        and row["n"] > 0
+        and max(row.values()) <= row["n"],
+        "ks849_counts",
+    )
+
+
+def _coverage(row):
+    _counts(row, _COVERAGE)
+    require(
+        sum(row[k] for k in _STATES) == row["n"]
+        and row["union"] == row["reference"] + row["gained"] - row["lost"]
+        and row["lost"] <= row["reference"]
+        and row["gained"] <= row["timely"]
+        and row["added"] + row["advanced"]
+        <= row["n"] - row["no_vad"] - row["vad_no_cross"],
+        "ks849_counts",
+    )
+
+
+def _exposure(a, b, p):
+    # Both arms use the same P12 and single optional window. Exposure can
+    # change only if P12 never crossed. A shift in either direction needs
+    # a P12 crossing and exactly one of the two arms advancing it.
+    earlier, later = p["control_advanced"], p["control_delayed"]
+    added = a["added"] - p["control_lost"]
+    advanced = a["advanced"] - later
+    require(
+        0 <= added == b["added"] - p["control_gained"]
+        and 0 <= advanced == b["advanced"] - earlier
+        and added + advanced + earlier + later <= p["control_both"]
+        and p["both"] <= p["control_both"]
+        and p["control_neither"] <= p["neither"]
+        and sum(max(0, p[k] - p["control_" + k]) for k in ("lost", "gained"))
+        <= earlier + later,
+        "ks849_exposure",
+    )
+
+
+def _partitions(bank, rows, roles):
+    require(rows["all"]["n"] == run.banks._SIZES[bank], "ks849_partition")
+    for field in rows["all"]:
+        c = {group: row[field] for group, row in rows.items()}
+        require(
+            c["all"] == c["requests"] + c["controls"]
+            and c["controls"] == sum(c[role] for role in roles)
+            and c["off"] <= c["requests"],
+            "ks849_partition",
+        )
+        if bank == "ba1":
             require(
-                a["n"]
-                == b["n"]
-                == p["n"]
-                == sum(p[k] for k in ("both", "lost", "gained", "neither"))
+                c["off"] == c["off_tune"] + c["off_holdout"]
+                and c["f02_holdout"] <= c["off_holdout"]
+                and (
+                    "f02" not in c or 0 <= c["f02"] - c["f02_holdout"] <= c["off_tune"]
+                ),
+                "ks849_partition",
+            )
+
+
+def _crosscheck(old, new, pairs):
+    """Audit KS825 coverage against KS845 transitions on the same waves."""
+    require(
+        all(
+            type(d) is dict and d.keys() == run.banks._SIZES.keys()
+            for d in (old, new, pairs)
+        ),
+        "ks849_banks",
+    )
+    for bank, groups in old.items():
+        now, cells = new[bank], pairs[bank]
+        masks = run.banks.scopes._groups(bank, {}).keys()
+        roles = run.banks.scopes._CONTROLS[bank]
+        require(
+            type(groups) is type(now) is type(cells) is dict
+            and groups.keys() == now.keys() == masks
+            and cells.keys() == masks | ({"f02"} if bank == "ba1" else set()),
+            "ks849_groups",
+        )
+        for group, p in cells.items():
+            _counts(p, _PAIR)
+            require(p["n"] == sum(p[k] for k in _MATRIX), "ks849_counts")
+            control = group == "controls" or group in roles
+            require(
+                p["control_n"] == sum(p["control_" + k] for k in _MATRIX)
+                and p["control_advanced"] + p["control_delayed"] <= p["control_both"]
+                and (group == "all" or p["control_n"] == (p["n"] if control else 0)),
+                "ks849_exposure",
+            )
+            if group == "f02":
+                continue  # Only the paired matrix has this global BA1 slice.
+            a, b = groups[group], now[group]
+            _coverage(a)
+            _coverage(b)
+            require(
+                a["n"] == b["n"] == p["n"]
                 and a["reference"] == b["reference"]
+                and a["no_vad"] == b["no_vad"]
                 and a["union"] == p["both"] + p["lost"]
                 and b["union"] == p["both"] + p["gained"],
                 "ks849_counts",
             )
+            if control:
+                _exposure(a, b, p)
+        for rows in (groups, now, cells):
+            _partitions(bank, rows, roles)
+
+
+def _marginals(reports, pairs, side):
+    # Coverage omits global F02 and the absolute any-time exposure counts.
+    # WK266 and WK264 both report them independently of the paired matrices.
+    def check(value, expected):
+        require(type(value) is int and value == expected, "ks849_reports")
+
+    def timely(row, n, hits):
+        check(n, row["n"])
+        check(hits, row["both"] + row[side])
+
+    ba = reports["ba1"]
+    for label, panel in (
+        ("f02", ba["groups"]["f02"]),
+        ("f02_holdout", ba["splits"]["holdout"]["f02"]),
+        ("off", ba["groups"]["off"]),
+        ("off_holdout", ba["splits"]["holdout"]["off"]),
+        ("off_tune", ba["splits"]["tune"]["off"]),
+    ):
+        timely(pairs["ba1"][label], panel["n"], panel["union"]["timely"])
+    for bank, roles in run.banks.scopes._CONTROLS.items():
+        if bank != "ba1":
+            grid = reports[bank]["summary"]
+            timely(pairs[bank]["off"], grid["off"], grid["arms"]["union"]["timely_off"])
+        for role in roles:
+            row = pairs[bank][role]
+            if bank == "ba1":
+                panel = ba["by_control"][role]
+                exposed = panel["union"]["any"]
+            else:
+                panel = reports[bank]["groups"][role]
+                exposed = panel["arms"]["union"]["control_exposures"]
+            check(panel["n"], row["control_n"])
+            check(exposed, row["control_both"] + row["control_" + side])
 
 
 def _panel(root, prior, obs, fit, old, targets, guard):
@@ -69,6 +205,11 @@ def _panel(root, prior, obs, fit, old, targets, guard):
         cases, prior["trace"], obs["trace"], base_cut, primary["threshold"]
     )
     _crosscheck(reference["coverage"], primary["coverage"], pairs)
+    try:
+        _marginals(reference["reports"], pairs, "lost")
+        _marginals(primary["reports"], pairs, "gained")
+    except (KeyError, TypeError):
+        raise Invalid("ks849_reports") from None
     return dict(**results, paired=pairs)
 
 
