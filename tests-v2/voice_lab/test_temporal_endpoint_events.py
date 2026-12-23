@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import json
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -663,5 +664,105 @@ def test_primary_inside_a_short_bank_prefix_must_have_been_guarded():
     e["guard"] = 1
     assert _run(s)[KEY] == e
     e["guard"] = 0
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+def test_no_auxiliary_fallback_for_an_unsupported_short_bank_prefix():
+    s = _series()
+    _hit(s, 86, 1, binder.PROBE_MIN)  # First frame after the 24-frame tail.
+    assert _run(s)[KEY] == s.events[KEY]
+    # A vote at 31 can only support an ordinary trigger up to 41, never
+    # the full prefix at 44. That same vote rules out the auxiliary lane.
+    _hit(s, 31, 1, binder.PROBE_MIN)
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+@pytest.mark.parametrize(
+    "count,lane,floor",
+    [
+        (0, 0, binder.THRESHOLD),
+        (0, 1, BANK_MIN),
+        (3, 0, gp.f32(0.45)),
+        (9, 0, gp.f32(0.85)),
+        (9, 1, gp.f32(0.85)),
+    ],
+)
+def test_clip_score_must_match_the_native_f32_floor_without_repair(count, lane, floor):
+    s = _ordinary(lane, count=count)
+    _hit(s, 39 if lane else 35, lane, floor)
+    clip = s.events[KEY]["clips"][0]
+    clip["score"] = floor
+    assert _run(s)[KEY] == s.events[KEY]
+    for toward, reason in [(0.0, "hx860_clip"), (1.0, "hx860_unanchored")]:
+        clip["score"] = math.nextafter(floor, toward)
+        assert gp.f32(clip["score"]) == floor
+        with pytest.raises(Invalid, match=f"^{reason}$"):
+            _run(s)
+
+
+@pytest.mark.parametrize("lane", [0, 1])
+def test_two_disjoint_prefixes_cannot_reuse_a_single_guard(lane):
+    s = _ordinary(lane, count=3)
+    e = s.events[KEY]
+    e["clips"].append(e["clips"][0] | dict(start=80 * F, end=122 * F))
+    for offset in (0, 60):
+        _hit(s, offset + 29, 0, binder.THRESHOLD)
+        _hit(s, offset + (39 if lane else 35), lane, binder.PROBE_MIN)
+    e.update(selected=2, detected=2, guard=2)
+    assert _run(s)[KEY] == e
+    e["guard"] = 1
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+def test_same_guard_frame_in_bank_and_pending_receipt_preroll_counts_once():
+    s = _ordinary(1, count=3)
+    _hit(s, 40, 0, binder.THRESHOLD)
+    _hit(s, 41, 1, binder.PROBE_MIN)
+    _hit(s, 58, 0, binder.PROBE_MIN)
+    e = s.events[KEY]
+    e.update(selected=2, detected=2, guard=1)
+    e["clips"][0]["end"] = 58 * F
+    e["clips"].append(
+        fixture.clip() | dict(kind=1, shadow="", start=34 * F, end=78 * F)
+    )
+    assert _run(s)[KEY] == e
+
+
+def test_primary_before_unseen_bank_vote_drains_the_required_history():
+    s = _short_after_drop(62)
+    _hit(s, 45, 1, binder.PROBE_MIN)  # Only possible trigger 48.
+    assert _run(s)[KEY] == s.events[KEY]
+    _hit(s, 40, 0, binder.PROBE_MIN)
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+def test_unseen_and_published_banks_must_account_for_both_guards():
+    s = _short_after_drop(62, count=3)
+    _hit(s, 40, 0, binder.THRESHOLD)
+    _hit(s, 45, 1, binder.PROBE_MIN)
+    _hit(s, 68, 0, binder.THRESHOLD)
+    e = s.events[KEY]
+    e["guard"] = 2
+    assert _run(s)[KEY] == e
+    e["guard"] = 1
+    with pytest.raises(Invalid, match="^hx860_unanchored$"):
+        _run(s)
+
+
+def test_later_unseen_trigger_can_need_one_fewer_guard():
+    s = _short_after_drop(97, count=3)
+    _hit(s, 26, 0, binder.PROBE_MIN)
+    _hit(s, 58, 0, binder.THRESHOLD)
+    _hit(s, 74, 1, binder.PROBE_MIN)
+    e = s.events[KEY]
+    e.update(detected=3, no_speech=1)
+    # Frame 58 can be the last of 32 post-trigger frames of NoSpeech.
+    # An opening at 83 can use history [59,83) and close through 96.
+    assert _run(s)[KEY] == e
+    _hit(s, 59, 0, binder.THRESHOLD)
     with pytest.raises(Invalid, match="^hx860_unanchored$"):
         _run(s)

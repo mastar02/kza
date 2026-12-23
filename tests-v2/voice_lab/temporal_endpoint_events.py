@@ -49,25 +49,45 @@ def _bank_scores(trace, trigger, stop, after, start):
             yield max(t[1] for t in trace[hit : trigger + 1])
 
 
-def _prior_bank(trace, stop, after, previous, floor):
-    """Could an unpublished bank submission have spent through stop - 1?"""
+def _prefix_guards(trace, start, trigger, score, ceiling):
+    """Return the primary frames that must have been blocked, or None if impossible."""
+    # An admitted primary would drain the history. With no playback and
+    # only 12 s of replay, even Cooldown cannot expire before this trigger.
+    limit = max(f for f in FLOOR.values() if f <= min(score, ceiling))
+    blocked = set()
+    for i in range(start, trigger):
+        primary = native_score(trace[i][0])
+        if primary >= limit:
+            return None
+        if primary >= FLOOR[0]:
+            blocked.add(i)
+    return blocked
+
+
+def _prior_bank(trace, stop, after, previous, floor, ceiling):
+    """Minimum guards for an unseen bank ending at stop, or None if impossible."""
     # Primaries empty the deque. Banks keep it but exclude spent speech.
     # A cap at 62.5 post-trigger frames spends its entire last frame.
     earliest = _HISTORY + (after if previous == 1 else 0)
-    for trigger in range(max(earliest, stop - _MAX_POST - 2), stop - _MIN_POST):
+    # Later possible triggers need a subset of the same guard frames:
+    # _bank_scores excludes every raw primary from the hit through stop.
+    first = max(earliest, stop - _MAX_POST - 2)
+    for trigger in reversed(range(first, stop - _MIN_POST)):
         start = max(trigger - _HISTORY, after if previous == 5 else 0)
         scores = _bank_scores(trace, trigger, stop, after, start)
-        if any(native_score(score) >= max(floor, BANK_MIN) for score in scores):
-            return True
-    return False
+        peak = native_score(max(scores, default=0))
+        if peak >= max(floor, BANK_MIN):
+            blocked = _prefix_guards(trace, start, trigger, peak, ceiling)
+            if blocked is not None:
+                return blocked
+    return None
 
 
-def _ordinary(trace, clip, after, guard, ceiling):
-    """Find a possible zero-based trigger, preferring a full bank prefix."""
+def _ordinary(trace, clip, after, ceiling):
+    """Find a possible zero-based trigger and its guards, preferring a full prefix."""
     start, end = clip["start"] // FRAME, clip["end"]
     stop = (end + FRAME - 1) // FRAME
     score = clip["score"]
-    limit = max(f for f in FLOOR.values() if f <= min(score, ceiling))
     for trigger in range(start + _HISTORY, max(start, after) - 1, -1):
         # Both ordinary endpoints start *after* the trigger. Their only
         # possible partial frame exhausts the five-second capture budget.
@@ -85,12 +105,9 @@ def _ordinary(trace, clip, after, guard, ceiling):
             trace, trigger, stop, after, start
         ):
             continue
-        # No playback here. An admitted earlier primary would drain either
-        # prefix, so earlier raw hits must fit the guard. During the 12 s
-        # replay even Cooldown cannot expire (30 s).
-        prior = [native_score(t[0]) for t in trace[start:trigger]]
-        if max(prior, default=0) < limit and sum(p >= FLOOR[0] for p in prior) <= guard:
-            return trigger
+        blocked = _prefix_guards(trace, start, trigger, score, ceiling)
+        if blocked is not None:
+            return trigger, blocked
     return None
 
 
@@ -99,6 +116,7 @@ def _clips(event, tick, clear, floor, ceiling):
     trace = event["trace"]
     extra = after = 0
     previous = None
+    required_guards = set()
     unreported = event["selected"] - len(event["clips"])
     for c in event["clips"]:
         start, end = c["start"], c["end"]
@@ -117,8 +135,10 @@ def _clips(event, tick, clear, floor, ceiling):
         begin = start // FRAME
         if previous == 1 or (previous == 5 and not primary):
             require(begin >= after, "hx860_unanchored")
-        trigger = _ordinary(trace, c, after, event["guard"], ceiling)
-        if trigger is not None:
+        ordinary = _ordinary(trace, c, after, ceiling)
+        if ordinary is not None:
+            trigger, blocked = ordinary
+            required_guards.update(blocked)
             if (
                 not primary
                 and trigger - begin < _HISTORY
@@ -127,12 +147,13 @@ def _clips(event, tick, clear, floor, ceiling):
                 # A selection alone says neither which lane nor when.
                 # Each otherwise unexplained retirement needs a distinct
                 # possible bank submission ending at exactly this boundary.
-                require(
-                    unreported > 0
-                    and _prior_bank(trace, begin, after, previous, floor),
-                    "hx860_unanchored",
-                )
+                require(unreported > 0, "hx860_unanchored")
+                prior = _prior_bank(trace, begin, after, previous, floor, ceiling)
+                require(prior is not None, "hx860_unanchored")
+                required_guards.update(prior)
                 unreported -= 1
+            # A shared preroll can contain the same blocked frame twice.
+            require(len(required_guards) <= event["guard"], "hx860_unanchored")
             after = (end + FRAME - 1) // FRAME
             previous = c["kind"]
             continue
