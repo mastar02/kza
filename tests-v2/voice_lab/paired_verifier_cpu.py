@@ -50,7 +50,7 @@ def _wave(pcm):
 
 
 def _inputs(jobs, publish=None):
-    """Regenerate both hashes in memory, staging at most one WAV at a time."""
+    """Build both hashes in memory. Only the optional scratch holds all WAVs."""
     require(type(jobs) is tuple and 1 <= len(jobs) <= 936, "hp1035_batch")
     manifest, bounds, expected = [], [], {}
     for job in jobs:
@@ -116,26 +116,33 @@ def verify(raw: bytes, jobs: tuple) -> dict:
     return _read(raw, _inputs(jobs))
 
 
-def _assets(root, binary):
-    runner._stamp(binary)
+def _assets(root, binary, *, hashes=True):
     pins = {
         binary: VERIFIER,
         root / "assets/lib/libonnxruntime.so": ep.ORT,
         **{tdt.directory(root) / k: v for k, v in tdt.FILES.items()},
     }
-    require(
-        len(pins) == 2 + len(tdt.FILES)
-        and all(p.resolve(strict=True) == p and p.is_file() for p in pins),
-        "hp1035_paths",
-    )
     paths = {p: p for p in pins}
-    stamps = exp.stamps(paths)
-    require(
-        all(exp.digest(p) == pin for p, pin in pins.items())
-        and exp.stamps(paths) == stamps,
-        "hp1035_assets",
-    )
-    return stamps
+    try:
+        require(
+            len(pins) == 2 + len(tdt.FILES)
+            and all(p.resolve(strict=True) == p and p.is_file() for p in pins),
+            "hp1035_paths",
+        )
+        runner._stamp(binary)
+        stamps = exp.stamps(paths)
+        if hashes:
+            require(
+                all(exp.digest(p) == pin for p, pin in pins.items())
+                and exp.stamps(paths) == stamps,
+                "hp1035_assets",
+            )
+        return stamps
+    except (FileNotFoundError, NotADirectoryError):
+        reason = "hp1035_assets_missing"
+    except (OSError, RuntimeError):
+        reason = "hp1035_assets_io"
+    raise Invalid(reason)
 
 
 def _invoke(root, binary, folder, out):
@@ -168,47 +175,66 @@ def _invoke(root, binary, folder, out):
     )
 
 
-def run(root: Path, binary: Path, jobs: tuple) -> bytes:
-    """Acquire once in a private scratch directory. Never install any artifacts."""
-    require(isinstance(root, Path) and isinstance(binary, Path), "hp1035_paths")
+def _batch(root, binary, jobs, expected, assets, base, scratch):
+    folder, node = scratch
+    files = {}
+    out = folder / "reading.jsonl"
+
+    def publish(name, body):
+        path = folder / name
+        files[path] = sha(body)
+        stage.publish(path, body)
+
+    def check(done):
+        require(
+            os.path.samestat(base, stage.private(root, folder=True))
+            and os.path.samestat(node, stage.private(folder, folder=True))
+            and set(folder.iterdir()) == set(files) | ({out} if done else set()),
+            "hp1035_changed",
+        )
+        for path, pin in files.items():
+            stage.locked(path, pin)
+        return exp.stamps({p: p for p in files})
+
+    reason = "hp1035_stage"
     try:
-        base = stage.private(root, folder=True)
-        with stage.ks._directory(root) as parent:
-            require(os.path.samestat(base, os.fstat(parent)), "hp1035_root")
-            with stage._scratch(root, parent) as (folder, node):
-                files = {}
-                out = folder / "reading.jsonl"
-
-                def publish(name, body):
-                    path = folder / name
-                    files[path] = sha(body)
-                    stage.publish(path, body)
-
-                expected = _inputs(jobs, publish)
-
-                def check(done):
-                    require(
-                        os.path.samestat(base, stage.private(root, folder=True))
-                        and os.path.samestat(node, stage.private(folder, folder=True))
-                        and set(folder.iterdir())
-                        == set(files) | ({out} if done else set()),
-                        "hp1035_changed",
-                    )
-                    for path, pin in files.items():
-                        stage.locked(path, pin)
-                    return exp.stamps({p: p for p in files})
-
-                assets = _assets(root, binary)
-                before = check(False)
-                _invoke(root, binary, folder, out)
-                require(
-                    check(True) == before and _assets(root, binary) == assets,
-                    "hp1035_changed",
-                )
-                raw = stage.locked(out)
-                _read(raw, expected)
-                require(_inputs(jobs) == expected, "hp1035_changed")
-                return raw
+        require(_inputs(jobs, publish) == expected, "hp1035_changed")
+        before = check(False)
+        # Recheck metadata immediately before launch without hashing the weights
+        # a third time. The complete digest check below is mandatory for success.
+        require(_assets(root, binary, hashes=False) == assets, "hp1035_changed")
+        reason = "hp1035_launch"
+        _invoke(root, binary, folder, out)
+        reason = "hp1035_read"
+        require(
+            check(True) == before and _assets(root, binary) == assets,
+            "hp1035_changed",
+        )
+        raw = stage.locked(out)
+        _read(raw, expected)
+        require(_inputs(jobs) == expected, "hp1035_changed")
+        return raw
+    except subprocess.TimeoutExpired:
+        reason = "hp1035_timeout"
     except (OSError, RuntimeError, subprocess.SubprocessError):
         pass
-    raise Invalid("hp1035_launch")
+    raise Invalid(reason)
+
+
+def run(root: Path, binary: Path, jobs: tuple) -> bytes:
+    """Validate the whole batch before staging. A cleanup error vetoes any result."""
+    require(isinstance(root, Path) and isinstance(binary, Path), "hp1035_paths")
+    base = stage.private(root, folder=True)
+    expected = _inputs(jobs)
+    assets = _assets(root, binary)
+    reason = "hp1035_scratch"
+    try:
+        with stage.ks._directory(root) as parent:
+            require(os.path.samestat(base, os.fstat(parent)), "hp1035_root")
+            with stage._scratch(root, parent) as scratch:
+                # _batch translates its own I/O failures before unwinding.
+                reason = "hp1035_cleanup"
+                return _batch(root, binary, jobs, expected, assets, base, scratch)
+    except (OSError, RuntimeError):
+        pass
+    raise Invalid(reason)
