@@ -1,5 +1,7 @@
 //! HC1065. Locate the exact crop of an uninterrupted synthetic onset
-//! with and without a quiet trigger 31–48 blocks before the real peak.
+//! with and without a quiet trigger 31–48 blocks before a second
+//! scripted one-frame peak. Compare the default and the optional quiet
+//! history used in the service. One room, without cross-room arbitration.
 //! Probabilities are scripted, not predictions of a voice model.
 use super::*;
 use futures_util::FutureExt;
@@ -13,6 +15,7 @@ struct Scene {
     vote: f32,
     peak: f32,
     gap: usize,
+    quiet_history: bool,
 }
 
 impl Scene {
@@ -84,20 +87,23 @@ async fn capture(s: Scene, prior: bool) -> Option<Crop> {
         .into_inner();
     let (tx, source) = mpsc::channel(16);
     let (stop, shutdown) = watch::channel(false);
-    let task = tokio::spawn(
-        RoomPipeline::new(
-            &room("living"),
-            FrameSource(source),
-            s,
-            Peaks(s, prior),
-            0.40,
-        )
-        .run(
-            service.clone(),
-            Arc::new(SharedShadow::new(SilentShadowStub)),
-            shutdown,
-        ),
+    let pipeline = RoomPipeline::new(
+        &room("living"),
+        FrameSource(source),
+        s,
+        Peaks(s, prior),
+        0.40,
     );
+    let pipeline = if s.quiet_history {
+        pipeline.with_quiet_context()
+    } else {
+        pipeline
+    };
+    let task = tokio::spawn(pipeline.run(
+        service.clone(),
+        Arc::new(SharedShadow::new(SilentShadowStub)),
+        shutdown,
+    ));
     let n = s.last() + 37;
     for i in 0..n {
         frames(&tx, 1, s.sample(i)).await;
@@ -154,19 +160,27 @@ async fn capture(s: Scene, prior: bool) -> Option<Crop> {
 // Only the score at EARLY changes. Both trials must return consecutive
 // samples from the *same* input, with exactly the documented right edge.
 async fn compare(s: Scene) -> (Crop, Option<Crop>) {
-    let (full, prior) = tokio::time::timeout(Duration::from_secs(12), async {
+    let result = tokio::time::timeout(Duration::from_secs(12), async {
         (capture(s, false).await.unwrap(), capture(s, true).await)
     })
-    .await
-    .unwrap();
+    .await;
+    assert!(result.is_ok(), "pair timed out: {s:?}");
+    let (full, prior) = result.unwrap();
 
-    // A long burst can already outgrow the normal 15-frame history.
-    // With 17 active frames before this last peak the earlier onset
-    // also establishes a quiet boundary. Measure against that crop.
-    let reference = if s.old == 2 && s.gap == 48 {
+    // At -17 a sustained onset gets a quiet boundary even by default.
+    // At -16 the default already loses one block in the reference.
+    // The optional three blocks cover -16, and sustained strong votes
+    // at -12 through -15 can also qualify for the extra quiet history.
+    let peak = EARLY + s.gap;
+    // The second peak may precede the first high-energy frame by one.
+    let before = peak.saturating_sub(s.first());
+    let extra = before == 16 || (s.vote >= 0.50 && (12..=15).contains(&before));
+    let reference = if before == 17 {
         s.first() - 4
+    } else if s.quiet_history && extra {
+        peak - 18
     } else {
-        EARLY + s.gap - 15
+        peak - 15
     };
     assert_eq!(
         full,
@@ -211,6 +225,7 @@ async fn compare(s: Scene) -> (Crop, Option<Crop>) {
 #[tokio::test]
 async fn same_pcm_on_either_side_of_rejection() {
     for (old, vote, peak, gap) in [
+        (1, 0.50, 0.85, 31),
         (1, 0.50, 0.84, 32),
         (1, 0.50, 0.85, 32),
         (2, 0.50, 0.85, 31),
@@ -223,35 +238,78 @@ async fn same_pcm_on_either_side_of_rejection() {
         (2, 0.50, 0.85, 33),
         (2, 0.50, 0.85, 45),
         (2, 0.50, 0.85, 46),
+        (2, 0.50, 0.84, 43),
+        (2, 0.35, 0.85, 47),
         (1, 0.50, 0.84, 48),
         (2, 0.50, 0.84, 48),
     ] {
-        compare(Scene {
-            old,
-            vote,
-            peak,
-            gap,
-        })
-        .await;
+        for quiet_history in [false, true] {
+            compare(Scene {
+                old,
+                vote,
+                peak,
+                gap,
+                quiet_history,
+            })
+            .await;
+        }
     }
 }
 
-#[tokio::test]
-#[ignore = "HC1065: exhaustive 288 paired synthetic captures"]
-async fn paired_onset_grid() {
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Counts {
+    missing: u16,
+    rescued: u16,
+    marked: u16,
+    unmarked: u16,
+    no_extra: u16,
+    control_cropped: u16,
+    extra_blocks: usize,
+}
+
+impl Counts {
+    fn observe(&mut self, start: usize, control: Crop, prior: Option<Crop>) {
+        self.control_cropped += u16::from(control.first > start);
+        let Some(got) = prior else {
+            self.missing += 1;
+            return;
+        };
+        if got.rescued {
+            self.rescued += 1;
+            return;
+        }
+        // Count only active blocks. Adding quiet history does not count
+        // as restoring an onset, even though the raw PCM span grows.
+        let delta = got.first - control.first.max(start);
+        self.extra_blocks += delta;
+        if delta == 0 {
+            self.no_extra += 1;
+        } else if got.cut {
+            self.marked += 1;
+        } else {
+            self.unmarked += 1;
+        }
+    }
+}
+
+async fn grid(quiet_history: bool) -> Counts {
+    let mut counts = Counts::default();
+    let tag = if quiet_history { "HC1070" } else { "HC1065" };
     for old in 1..=2 {
         for vote in [0.34, 0.35, 0.49, 0.50] {
             for peak in [0.84, 0.85] {
                 for gap in 31..=48 {
-                    let (full, prior) = compare(Scene {
+                    let scene = Scene {
                         old,
                         vote,
                         peak,
                         gap,
-                    })
-                    .await;
+                        quiet_history,
+                    };
+                    let (full, prior) = compare(scene).await;
+                    counts.observe(scene.first(), full, prior);
                     println!(
-                        "HC1065,{old},{vote},{peak},{gap},{},{},{},{},{}",
+                        "{tag},{old},{vote},{peak},{gap},{},{},{},{},{}",
                         full.first,
                         full.cut,
                         prior.map_or(0, |p| p.first),
@@ -262,4 +320,39 @@ async fn paired_onset_grid() {
             }
         }
     }
+    counts
+}
+
+#[tokio::test]
+#[ignore = "HC1065: exhaustive 288 paired synthetic captures"]
+async fn paired_onset_grid() {
+    assert_eq!(
+        grid(false).await,
+        Counts {
+            missing: 30,
+            rescued: 2,
+            marked: 52,
+            unmarked: 196,
+            no_extra: 8,
+            control_cropped: 16,
+            extra_blocks: 368,
+        }
+    );
+}
+
+#[tokio::test]
+#[ignore = "HC1070: 288 paired synthetic captures with optional quiet history"]
+async fn paired_onset_with_quiet_history() {
+    assert_eq!(
+        grid(true).await,
+        Counts {
+            missing: 30,
+            rescued: 2,
+            marked: 52,
+            unmarked: 204,
+            no_extra: 0,
+            control_cropped: 0,
+            extra_blocks: 384,
+        }
+    );
 }
