@@ -386,3 +386,68 @@ def test_guard_is_required_even_with_an_in_range_score():
     for run in (before, after):
         run["strict"][ID]["guard"] = 0
     assert study.report(cases, before, after)["veto"] == {"strict_unsupported": 1}
+
+
+@pytest.mark.parametrize(
+    "added,change",
+    [
+        (0, dict(dropped=1, no_speech=1)),
+        (0, dict(dropped=1, incomplete=1)),
+        (0, dict(detected=3, dropped=3)),
+        (0, dict(selected=1, dropped=1)),
+        (1, dict(dropped=2)),
+        (1, dict(dropped=0)),
+        (1, dict(detected=3)),
+        (1, dict(selected=2)),
+        (1, dict(no_speech=1)),
+        (1, dict(incomplete=1)),
+        (2, dict(selected=2, dropped=0)),
+    ],
+)
+def test_strict_debits_unexplained_changes_even_in_valid_inputs(
+    tmp_path, added, change
+):
+    cases = {ID: _case()}
+    base = _version(cases)
+    for stream in base.values():
+        trace = stream[ID]["trace"]
+        trace[55][1] = trace[71][1] = f32(0.7)
+        trace[60][0] = f32(0.42)
+    base["strict"][ID].update(guard=2, detected=2, dropped=2)
+    candidate = deepcopy(base)
+    event = candidate["strict"][ID]
+    if added:
+        event.update(selected=1, dropped=1, clips=[_clip()])
+    assert study.report(cases, base, candidate)["veto"] == {}
+    if added == 2:
+        event["clips"].append(_clip() | dict(start=48 * F, end=75 * F))
+    event.update(change)
+    for run in (base, candidate):
+        path = tmp_path / "strict.jsonl"
+        path.write_bytes(cache.encoded(run["strict"][ID]) + b"\n")
+        assert gp.read_events(path, cases, 3) == run["strict"]
+    result = study.report(cases, base, candidate)
+    assert result["groups"]["strict"]["requests"]["added_clips"] == added
+    assert result["veto"] == {"strict_unexplained": 1}
+    assert result["first"]["strict_unexplained"] == [ID]
+
+
+def test_reversed_arm_order_validates_the_original_before_using_its_trace():
+    cases = {ID: _case()}
+    run = dict(reversed(_version(cases).items()))
+    assert study.report(cases, run, run, run)["veto"] == {}
+    run["original"].pop(ID)
+    with pytest.raises(exp.Invalid, match="^case_order$"):
+        study.report(cases, run, run)
+
+
+@pytest.mark.parametrize(
+    "value,reason",
+    [(None, "gp787_input"), ({}, "gp787_input"), ({"frames": []}, "bad_capture")],
+)
+def test_malformed_original_fails_closed(value, reason):
+    cases = {ID: _case()}
+    run = dict(reversed(_version(cases).items()))
+    run["original"][ID] = value
+    with pytest.raises(exp.Invalid, match=f"^{reason}$"):
+        study.report(cases, run, run)

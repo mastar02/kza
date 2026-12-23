@@ -174,9 +174,26 @@ def _delta(a, b):
     )
 
 
+def _takeover_balance(delta):
+    # Detected was counted when the provisional opened. A publication
+    # replaces one provisional drop with one selection on that same wave.
+    return (
+        delta["added_clips"] == delta["added_secondary"] == 1
+        and delta["selected_after"] == delta["selected_before"] + 1
+        and delta["dropped_after"] == delta["dropped_before"] - 1
+        and not any(
+            delta[f"{k}_changed"]
+            for k in ("detected", "guard", "no_speech", "incomplete")
+        )
+    )
+
+
 def _check(cases, base, run):
     require(type(run) is dict and run.keys() == gp.ARMS.keys(), "gp787_arms")
-    for arm, events in run.items():
+    # The original supplies the common trace, regardless of insertion order.
+    for arm in ("original", *_ARMS):
+        events = run[arm]
+        require(type(events) is dict, "gp787_input")
         gp.inputs.validate_events(events, cases)
         for k, e in events.items():
             require(e["id"] == k == cases[k]["id"], "gp787_id")
@@ -199,24 +216,34 @@ def report(
 ) -> dict:
     """Compare one split after load(). The optional replica repeats the candidate.
 
+    The caller verifies sources, pins and independence of the runs.
+    synthetic_only describes the scope of the study. A self-comparison is
+    valid for testing and supplies no independent replication evidence.
+
     Counters count waves, except *_clips, added_* and unsupported (clips)
     and GP1 counter totals (*_before, *_after, in their original units).
     A repeated interval cannot establish an independent new publication.
     The Rust recorder uses the first matching PCM slice, so this is a
     comparability veto, not proof of a duplicate in the microphone.
+    strict_unexplained flags changes without a more specific debit unless
+    exactly one supported secondary replaces one provisional drop.
     Vetoes count affected waves independently. Historical GP1 drift blocks
     attribution to that historical control, separate from the two-version test.
     Only the first five synthetic IDs per discrepancy are returned.
     """
-    require(
-        type(cases) is dict and len({c["split"] for c in cases.values()}) == 1,
-        "gp787_split",
-    )
     runs = dict(base=base, candidate=candidate)
     if replica is not None:
         runs["replica"] = replica
-    for run in runs.values():
-        _check(cases, base, run)
+    try:
+        require(
+            type(cases) is dict and len({c["split"] for c in cases.values()}) == 1,
+            "gp787_split",
+        )
+        for run in runs.values():
+            _check(cases, base, run)
+        annotations = {k: fj._annotation(c) for k, c in cases.items()}
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, IndexError):
+        raise Invalid("gp787_input") from None
     historical = {k: _drift(r["original"], r["normal"]) for k, r in runs.items()}
     repeat = (
         {}
@@ -229,10 +256,11 @@ def report(
     panels = {arm: {name: Counter() for name in _GROUPS} for arm in _ARMS}
     first = {}
     for k, case in cases.items():
-        annotation = fj._annotation(case)
+        annotation = annotations[k]
         request = annotation["cohort"] != "control"
         require(
-            case["request"] is request and type(case["named"]) is bool, "gp787_class"
+            case.get("request") is request and type(case.get("named")) is bool,
+            "gp787_class",
         )
         groups = ["all", "requests" if request else "controls"]
         if annotation["goal"] == "f02":
@@ -266,6 +294,8 @@ def report(
                 ]
                 if not request:
                     reasons.append("strict_control_changed")
+                if not reasons and not _takeover_balance(delta):
+                    reasons.append("strict_unexplained")
             veto.update(reasons)
             for reason in dict.fromkeys(reasons + [f"{arm}_changed"]):
                 keys = first.setdefault(reason, [])
