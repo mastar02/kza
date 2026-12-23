@@ -200,3 +200,49 @@ def test_job_requires_private_canonical_index(published, readers, alter):
     with pytest.raises(Invalid):
         lab.run(root, "t1", index, "nano-000")
     assert not readers[1]
+
+
+@pytest.mark.parametrize("value", [None, "/tmp/impostor/temporal_reads_pcm.py"])
+def test_refuse_foreign_pcm_before_a_job(published, readers, monkeypatch, value):
+    root, _, pin = published
+    monkeypatch.setattr(lab.pcm, "__file__", value)
+    with pytest.raises(Invalid, match="^hx963_modules$"):
+        lab.run(root, "t1", pin, "nano-000")
+    assert not readers[1]
+
+
+@pytest.mark.parametrize("role", ["wla", "nano", "bank"])
+def test_current_reader_and_bank_paths_are_checked(monkeypatch, inventory, role):
+    import importlib
+
+    other = importlib.import_module("temporal_reads_" + role)
+    root, bank = inventory
+    monkeypatch.setattr(other, "__file__", str(root / "unrelated.py"))
+    with pytest.raises(Invalid, match="^hx963_modules$"):
+        if role == "bank":
+            lab.publish(root, "t2", bank)
+        else:
+            lab._engine(
+                "nano-000" if role == "nano" else "wla-forward",
+                root / "fake" if role == "wla" else None,
+            )
+    assert not (root / "hx904-t2").exists()
+
+
+@pytest.mark.parametrize("bad", [[], {"x": (1,)}, {7: 1}, {"x": float("nan")}])
+def test_bad_reader_return_is_not_published(published, readers, bad):
+    root, _, index = published
+    engine, _ = readers
+    engine.acquire = lambda *args: bad
+    engine.verify = lambda *args: pytest.fail("bad shape reached verifier")
+    with pytest.raises(Invalid, match="^hx963_document$"):
+        lab.run(root, "t1", index, "nano-000")
+    assert not lab._path(root, "t1", "nano-000").exists()
+
+
+def test_publication_is_owned_by_the_current_checkout(inventory, monkeypatch):
+    root, bank = inventory
+    monkeypatch.setattr(lab.exp, "LAB", root)
+    with pytest.raises(Invalid, match="^hx963_modules$"):
+        lab.publish(root, "t2", bank)
+    assert not (root / "hx904-t2").exists()

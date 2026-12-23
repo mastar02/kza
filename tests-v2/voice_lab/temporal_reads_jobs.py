@@ -29,14 +29,21 @@ def _pin(value):
     return type(value) is str and re.fullmatch("[0-9a-f]{64}", value)
 
 
-def _source():
+def _owned(module, name):
+    path = getattr(module, "__file__", None)
     require(
-        _HERE.resolve(strict=True) == _HERE
-        and Path(pcm.__file__).absolute() == _HERE / "temporal_reads_pcm.py",
+        type(path) is str
+        and Path(path) == _HERE / name
+        and Path(path).resolve(strict=True) == Path(path),
         "hx963_modules",
     )
+
+
+def _source():
+    _owned(pcm, "temporal_reads_pcm.py")
     files = (
         "TEMPORAL_READS.md",
+        "temporal_reads_bank.py",
         "temporal_reads_pcm.py",
         "temporal_reads_jobs.py",
         "temporal_reads_nano.py",
@@ -126,9 +133,11 @@ def _load(root, doc):
 
 
 def _document(tag, bank):
-    from temporal_reads_bank import Bank
+    import temporal_reads_bank as current
 
-    require(type(bank) is Bank, "hx963_bank")
+    require(exp.LAB == _HERE, "hx963_modules")
+    _owned(current, "temporal_reads_bank.py")
+    require(type(bank) is current.Bank, "hx963_bank")
     return encode(_schedule(tag, bank.manifest(), bank.binding(), bank.rows))
 
 
@@ -168,10 +177,12 @@ def _engine(job, binary):
     if job.startswith("wla-"):
         import temporal_reads_wla as adapter
 
+        _owned(adapter, "temporal_reads_wla.py")
         require(isinstance(binary, Path), "hx963_binary")
         return adapter, (binary,), job[4:]
     import temporal_reads_nano as adapter
 
+    _owned(adapter, "temporal_reads_nano.py")
     require(binary is None, "hx963_binary")
     return adapter, (), int(job[5:])
 
@@ -189,10 +200,18 @@ def run(root, tag, index, job, *, binary=None, verify=None):
     signals = _load(root, doc)
     args = root, *options, signals, index, order
     item = engine.acquire(*args) if verify is None else receipt(root, tag, job, verify)
-    raw = encode(item)
-    result = engine.verify(*args, item)
+    try:
+        raw = encode(item)
+    except (ValueError, TypeError, RecursionError):
+        raise Invalid("hx963_document") from None
+    reopened = stage.record(raw, "hx963_document")
     require(
-        raw == encode(item) and doc == schedule(root, tag, index),
+        type(item) is dict and item == reopened and encode(reopened) == raw,
+        "hx963_document",
+    )
+    result = engine.verify(*args, reopened)
+    require(
+        raw == encode(item) == encode(reopened) and doc == schedule(root, tag, index),
         "hx963_changed",
     )
     # Both the source WAVs and the actual arrays used by the adapter must
