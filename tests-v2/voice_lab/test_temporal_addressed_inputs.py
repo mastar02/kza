@@ -13,8 +13,18 @@ from test_live_cache import archive
 from test_rearm_proof import bits
 from wake_sequence_pairs import _hashes
 
-lab = tiny.lab
+tiny_lab = tiny.lab
 TRAINING = {sha(b"synthetic training")}
+
+
+@pytest.fixture
+def lab(tiny_lab):
+    # The generic BA15 fixture has nonzero dummy scores throughout. Each
+    # native P12 stream instead begins with eleven exact f32 zeros.
+    for wave in tiny_lab.bank["waves"]:
+        for row in wave["scores"][:11]:
+            row["probe"] = bits(0.0)
+    return tiny_lab
 
 
 def _seal(lab, monkeypatch):
@@ -73,19 +83,28 @@ def test_probe_only_and_current_publication_are_independent(lab, monkeypatch):
     assert all(type(f["published"]) is bool for f in facts.values())
 
 
+@pytest.mark.parametrize(
+    ("frame", "value"),
+    [(1, bits(0.9)), (11, bits(1.0)), (11, bits(0.9) - 1), (1, bits(-0.0))],
+)
+def test_every_wave_must_start_with_raw_p12_warmup(lab, monkeypatch, frame, value):
+    # Even with a later valid hit and fresh seals, never skip a bad prefix.
+    lab.bank["waves"][-1]["scores"][frame - 1]["probe"] = value
+    with pytest.raises(Invalid, match="^hx877_warmup$"):
+        hx.load(_seal(lab, monkeypatch), TRAINING)
+
+
 def test_first_and_last_inclusive_with_one_based_frame_numbers(lab, monkeypatch):
     first, last = lab.bank["waves"]
-    first["scores"][0]["probe"] = bits(0.9)
+    first["scores"][11]["probe"] = bits(0.9)
     last["scores"][24]["probe"] = bits(0.9) - 1
     last["scores"][-1]["probe"] = bits(0.9)
     _, _, facts = hx.load(_seal(lab, monkeypatch), TRAINING)
-    assert [row["p12"] for row in facts.values()] == [1, tiny.N]
+    assert [row["p12"] for row in facts.values()] == [12, tiny.N]
 
 
-def _trailing_zero(lab, monkeypatch, key):
-    # Make one real frame-padded collision in the last synthetic wave.
-    raw = _pcm(lab.root, key)[:-2] + bytes(2)
-    wav = hx.ba.bank.io.to_wave(raw)
+def _replace_last_wav(lab, monkeypatch, key, wav):
+    raw = wav[44:]
     lab.cases[key]["sha256"] = sha(wav)
     manifest = b"".join(map(encode, lab.cases.values()))
     for folder in ("ba15-bank-a", "ba15-bank-b"):
@@ -101,11 +120,45 @@ def _trailing_zero(lab, monkeypatch, key):
         events[key]["sha256"] = sha(wav)
 
 
+@pytest.mark.parametrize("bad", ["header", "samples"])
+def test_ba15_rechecks_canonical_wav_even_when_resealed(lab, monkeypatch, bad):
+    key = next(reversed(lab.cases))
+    raw = _pcm(lab.root, key)
+    wav = hx.ba.bank.io.to_wave(raw)
+    if bad == "header":
+        wav = wav[:22] + b"\x02" + wav[23:]  # Stereo declared over the same bytes.
+    else:
+        wav = hx.ba.bank.io.to_wave(raw[:-2])  # Valid WAV, one sample short.
+    _replace_last_wav(lab, monkeypatch, key, wav)
+    with pytest.raises(Invalid, match="^ba15_wav$"):
+        hx.load(_seal(lab, monkeypatch), TRAINING)
+
+
+@pytest.mark.parametrize(
+    ("bad", "reason"),
+    [("type", "bad_capture"), ("kind", "bad_clip"), ("end", "bad_clip")],
+)
+def test_publication_flag_requires_valid_current_clips(lab, monkeypatch, bad, reason):
+    key = next(iter(lab.cases))
+    for run in lab.runs:
+        event = run["current"][key] = deepcopy(run["observe"][key])
+        clip = event["clips"][0]
+        if bad == "type":
+            event["clips"] = clip
+        elif bad == "kind":
+            clip["kind"] = True
+        else:
+            clip["end"] = lab.cases[key]["samples"] + 1
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        hx.load(_seal(lab, monkeypatch), TRAINING)
+
+
 @pytest.mark.parametrize("padded", [False, True])
 def test_training_collision_covers_s16_and_frame_padding(lab, monkeypatch, padded):
     key = next(reversed(lab.cases))
     if padded:
-        _trailing_zero(lab, monkeypatch, key)
+        raw = _pcm(lab.root, key)[:-2] + bytes(2)
+        _replace_last_wav(lab, monkeypatch, key, hx.ba.bank.io.to_wave(raw))
     root = _seal(lab, monkeypatch)
     raw = _pcm(root, key)
     training = raw[:-2] if padded else raw

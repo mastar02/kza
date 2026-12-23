@@ -57,6 +57,12 @@ def _read(root, exposures):
         # Rebind current against every native frame, even after the first hit.
         # Its trace contains primary, bank and timing, never the P12 score.
         ticks, _ = evidence.signal(record, event, raw)
+        # Measured resets OpenWakeWord per wave. The native cache stores
+        # to_bits() before any policy, so P12 emits +0.0 until embedding 12.
+        require(
+            all(row["probe"] == 0 for row in record["scores"][:11]),
+            "hx877_warmup",
+        )
         first = next((i for i, t in enumerate(ticks, 1) if t.probe >= PROBE_MIN), None)
         waves[key] = raw
         facts[key] = dict(pcm=pcm, p12=first, published=bool(event["clips"]))
