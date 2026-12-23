@@ -8,6 +8,7 @@ const CROSS: u64 = 39;
 const DETECTION: u64 = 47;
 
 struct Tick {
+    primary: f32,
     bank: Option<f32>,
     probe: Option<f32>,
     available: bool,
@@ -22,6 +23,7 @@ struct Tick {
 impl Tick {
     fn at(i: u64) -> Self {
         Self {
+            primary: 0.01,
             bank: Some(0.01),
             probe: Some(match i {
                 CROSS => PROBE_MIN,
@@ -53,11 +55,19 @@ fn simulate(count: u64, edit: impl FnMut(u64, &mut Tick)) -> Option<Result> {
 
 fn simulate_until(
     count: u64,
+    edit: impl FnMut(u64, &mut Tick),
+) -> (Probe, Option<(u64, Recording)>, AmbientStamp) {
+    simulate_probe(Probe::default(), false, count, edit)
+}
+
+fn simulate_probe(
+    mut probe: Probe,
+    enqueue: bool,
+    count: u64,
     mut edit: impl FnMut(u64, &mut Tick),
 ) -> (Probe, Option<(u64, Recording)>, AmbientStamp) {
     let mut history = VecDeque::new();
     let mut prefix = PrefixGuard::default();
-    let mut probe = Probe::default();
     let arbiter = WakeArbiter::default();
     let guard = AmbientGuard::default();
     let registry = CommandTails::default();
@@ -100,7 +110,7 @@ fn simulate_until(
         tails.frame(speech, rms, !t.available);
         if let Some(rec) = probe.step(Frame {
             available: t.available,
-            primary: 0.01,
+            primary: t.primary,
             bank_pending: false,
             score: t.probe,
             bank: t.bank,
@@ -118,6 +128,9 @@ fn simulate_until(
             tails: &tails,
         }) {
             assert!(tails.lab_quiet(rec.id));
+            if enqueue {
+                probe.enqueued(i + 1);
+            }
             assert!(
                 out.replace((i, rec)).is_none(),
                 "second supplemental submission"
