@@ -98,10 +98,18 @@ def _prior(root):
 
 
 def _cost(log, raw):
+    # libtest emits an optional progress line after 60 seconds. The
+    # ignored test, measured count and terminal line are part of HX869.
     require(
-        log.count(b"test inference_cache::late_tick::temporal_capture ... ok\n") == 1
-        and log.count(b"test result:") == 1
-        and b"test result: ok. 1 passed; 0 failed; 0 ignored;" in log,
+        re.fullmatch(
+            rb"\nrunning 1 test\n"
+            rb"(?:test inference_cache::late_tick::temporal_capture has been running for over 60 seconds\n)?"
+            rb"test inference_cache::late_tick::temporal_capture \.\.\. ok\n\n"
+            rb"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
+            rb"119 filtered out; finished in [0-9]+\.[0-9][0-9]s\n\n",
+            log,
+        )
+        is not None,
         "hx885_test",
     )
     match = re.fullmatch(rb"(\d+\.\d\d) (\d+\.\d\d) (\d+\.\d\d) ([1-9]\d*)\n", raw)
@@ -370,13 +378,5 @@ def compare(root: Path, campaigns: dict, pins: dict, *, progress=None):
             sensitivity=shifts,
             veto=dict(budget=_gates(panels), ks840=external),
         )
-    except (
-        OSError,
-        ValueError,
-        KeyError,
-        AttributeError,
-        TypeError,
-        RecursionError,
-        OverflowError,
-    ):
+    except (OSError, json.JSONDecodeError, UnicodeError):
         raise Invalid("hx885_input") from None

@@ -9,7 +9,7 @@ from hybrid_run import encode, sha
 import temporal_endpoint_compare as r
 import test_temporal_endpoint_score as f
 
-LOG = b"test inference_cache::late_tick::temporal_capture ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 119 filtered out; finished in 49.51s\n"
+LOG = b"\nrunning 1 test\ntest inference_cache::late_tick::temporal_capture ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 119 filtered out; finished in 49.51s\n\n"
 TIME = b"49.54 19.47 1.98 2921456\n"
 
 
@@ -175,3 +175,94 @@ def test_repeat_does_not_double_count_and_keeps_no_verifier_text(monkeypatch):
 def test_replay_disagreement_cannot_be_averaged_away(monkeypatch, mutate):
     with pytest.raises(Invalid, match="hx885_repeat"):
         _call(monkeypatch, mutate)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        LOG + b"aborted\n",
+        b"test foo ... FAILED\n" + LOG,
+        LOG.replace(b"0 measured", b"1 measured"),
+        LOG.replace(b"119 filtered", b"118 filtered"),
+        LOG.replace(b"running 1", b"running 2"),
+        LOG.replace(b"test result", b"atest result"),
+        LOG.replace(b"49.51s", b"49.5s"),
+    ],
+)
+def test_closed_native_run_grammar(bad):
+    with pytest.raises(Invalid, match="hx885_test"):
+        r._cost(bad, TIME)
+
+
+@pytest.mark.parametrize(
+    "bad", [b"0.00 1.00 0.00 3\n", b"1.00 0.00 0.01 12\n", b"1.00 1.00 0.01 0\n"]
+)
+def test_native_run_must_show_cpu_memory_and_elapsed(bad):
+    with pytest.raises(Invalid):
+        r._cost(LOG, bad)
+
+
+def test_one_slow_annotation_is_supported():
+    progress = b"test inference_cache::late_tick::temporal_capture has been running for over 60 seconds\n"
+    log = LOG.replace(b"running 1 test\n", b"running 1 test\n" + progress)
+    assert r._cost(log, b"61.03 19.47 1.98 2921456\n")["wall_ms"] == 61030
+    with pytest.raises(Invalid, match="hx885_test"):
+        r._cost(log.replace(progress, progress * 2), TIME)
+
+
+@pytest.mark.parametrize("kind", ["hard", "soft", "empty", "directory"])
+def test_observation_must_be_a_single_nonempty_regular_file(tmp_path, kind):
+    p = tmp_path.resolve() / "entry"
+    other = p.with_name("fixture")
+    other.write_bytes(TIME)
+    if kind == "hard":
+        p.hardlink_to(other)
+    elif kind == "soft":
+        p.symlink_to(other)
+    elif kind == "empty":
+        p.write_bytes(b"")
+    else:
+        p.mkdir()
+    with pytest.raises(Invalid, match="hx885_file"):
+        r._read(p, sha(TIME))
+
+
+def test_internal_exception_is_not_mistaken_for_a_bad_capture(monkeypatch, tmp_path):
+    def defect(*args):
+        raise KeyError("internal")
+
+    monkeypatch.setattr(r, "_inventories", defect)
+    with pytest.raises(KeyError, match="internal"):
+        r.compare(tmp_path.resolve(), {}, {})
+
+
+def test_boundaries_of_one_signed_capture_are_exercised(monkeypatch, tmp_path):
+    folder = tmp_path.resolve() / "acquire"
+    folder.mkdir()
+    stem = "silent-tune-g0"
+    log = folder.parent / f"{folder.name}-{stem}.log"
+    meta = {log: LOG}
+    raw, receipt, plan = b"obs", b"side", b"mask"
+    for ext, v in [(".jsonl", raw), (".time", TIME), (".jsonl.cache.json", receipt)]:
+        meta[folder / (stem + ext)] = v
+    for p, v in meta.items():
+        p.write_bytes(v)
+    inv = {p: sha(v) for p, v in meta.items()}
+    cases, base, _, _ = f._rows(f.OFF)
+    pulses = {f.OFF: None}
+
+    def verify(*args):
+        assert args == (raw, receipt, plan, "tune", "silent", 0, True)
+        return pulses
+
+    def read(*args):
+        assert args == (raw, cases, base, pulses, 0, True)
+        return base
+
+    monkeypatch.setattr(r.receipts, "verify", verify)
+    monkeypatch.setattr(r.events, "read", read)
+    args = (folder, inv, stem, "tune", "silent", 0, True, plan, cases, base)
+    assert r._capture(*args) == (base, pulses, r._cost(LOG, TIME))
+    (folder / (stem + ".jsonl.cache.json")).write_bytes(b"wrong")
+    with pytest.raises(Invalid, match="hx885_digest"):
+        r._capture(*args)
