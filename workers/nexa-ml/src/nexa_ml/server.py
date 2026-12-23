@@ -811,33 +811,59 @@ async def serve(
     """
     stop = stop_event or asyncio.Event()
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
+
+    def detach(sig: signal.Signals) -> None:
         with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
-            loop.add_signal_handler(sig, stop.set)
-    server = await start_server(runtime, socket_path)
-    watchdog = asyncio.create_task(notifier.watchdog_loop())
-    loading = asyncio.create_task(runtime.load_all())
-    try:
+            loop.remove_signal_handler(sig)
+
+    async def cancel(task: asyncio.Task) -> None:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    # Register each cleanup immediately. A failed bind, load or shutdown
+    # callback must not leave a listener or signal hook behind.
+    async with contextlib.AsyncExitStack() as cleanup:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+                loop.add_signal_handler(sig, stop.set)
+                cleanup.callback(detach, sig)
+        cleanup.push_async_callback(runtime.review.wait_closed)
+        cleanup.callback(runtime.close)
+        if stop.is_set():
+            notifier.notify("STOPPING=1")
+            return
+
+        server = await start_server(runtime, socket_path)
+        cleanup.push_async_callback(server.stop, STOP_GRACE_S)
+        if stop.is_set():
+            notifier.notify("STOPPING=1")
+            return
+
+        watchdog = asyncio.create_task(notifier.watchdog_loop())
+        cleanup.push_async_callback(cancel, watchdog)
+        loading = asyncio.create_task(runtime.load_all())
+        cleanup.push_async_callback(cancel, loading)
+        stopping = asyncio.create_task(stop.wait())
+        cleanup.push_async_callback(cancel, stopping)
+        cleanup.callback(runtime.review.close)
+        cleanup.callback(notifier.notify, "STOPPING=1")
         notifier.notify("STATUS=loading models")
-        try:
-            # Shield: a slow load keeps running and flips its slot READY later.
-            await asyncio.wait_for(asyncio.shield(loading), timeout=runtime.config.startup_timeout_s)
-        except TimeoutError:
+
+        # A timeout leaves slow native loads running. A stop takes priority
+        # even if loading completes in the same event loop turn.
+        await asyncio.wait(
+            {loading, stopping},
+            timeout=runtime.config.startup_timeout_s,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if stop.is_set():
+            return
+        if loading.done():
+            loading.result()
+        else:
             logger.error("Model loading exceeded %.0f s; serving degraded", runtime.config.startup_timeout_s)
         level, detail = runtime.aggregate()
         notifier.notify("READY=1", f"STATUS={level}: {detail}")
         logger.info("nexa-ml ready (%s: %s)", level, detail)
-        await stop.wait()
-    finally:
-        notifier.notify("STOPPING=1")
-        runtime.review.close()
-        for task in (watchdog, loading):
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-        await server.stop(STOP_GRACE_S)
-        runtime.close()
-        await runtime.review.wait_closed()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
-                loop.remove_signal_handler(sig)
+        await stopping

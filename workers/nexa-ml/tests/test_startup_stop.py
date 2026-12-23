@@ -104,3 +104,51 @@ async def test_stop_during_startup_vs_degraded_ready(short_dir, fakes, monkeypat
         assert (notices, withdrawn, loaded.is_set()) == ([("STOPPING=1", True, False)], True, False)
     else:
         assert notices == [("READY=1", False, False), ("STOPPING=1", True, True)]
+
+
+async def test_already_stopped_does_not_bind_or_load(short_dir, fakes, monkeypatch):
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda *_: None)
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda *_: False)
+    notices = []
+
+    class Notifier(SdNotifier):
+        def notify(self, *states):
+            notices.extend(states)
+            return True
+
+    cfg = MlConfig()
+    runtime = MlRuntime(cfg, fakes.loaders(cfg.ambient_stt_workers))
+    stop = asyncio.Event()
+    stop.set()
+    sock = short_dir / "never" / "ml.sock"
+    async with asyncio.timeout(GATE_TIMEOUT_S):
+        await serve(runtime, sock, Notifier(env={}), stop)
+    assert notices == ["STOPPING=1"]
+    assert not sock.parent.exists()
+    assert fakes.command.loads == 0
+
+
+async def test_failed_bind_releases_only_installed_handlers(short_dir, fakes, monkeypatch):
+    loop = asyncio.get_running_loop()
+    installed, removed = [], []
+
+    def attach(sig, callback):
+        if installed:
+            raise NotImplementedError
+        installed.append(sig)
+
+    monkeypatch.setattr(loop, "add_signal_handler", attach)
+    monkeypatch.setattr(loop, "remove_signal_handler", removed.append)
+    cfg = MlConfig()
+    runtime = MlRuntime(cfg, fakes.loaders(cfg.ambient_stt_workers))
+    sock = short_dir / "ml.sock"
+    sock.write_text("untouched")
+    try:
+        with pytest.raises(ValueError, match="not an owned socket"):
+            await serve(runtime, sock, SdNotifier(env={}), asyncio.Event())
+        assert len(installed) == 1 and installed == removed
+        assert sock.read_text() == "untouched"
+        assert fakes.command.loads == 0
+    finally:
+        runtime.close()
