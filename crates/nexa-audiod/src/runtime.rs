@@ -2359,9 +2359,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     seed_lab_guard(&mut guard, lab_guard_rejections);
     let mut secondary = SecondaryWake::default();
     #[cfg(feature = "voice-lab")]
-    let mut probe = lab_probe::Probe::new(lab_rearm.take());
+    let passage = lab_screen
+        .as_ref()
+        .and_then(|screen| screen.begin(lab_rearm.is_some()));
     #[cfg(feature = "voice-lab")]
-    let passage = lab_screen.as_ref().and_then(|screen| screen.passage());
+    let mut probe = lab_probe::Probe::new(lab_rearm.take());
     #[cfg(feature = "voice-lab")]
     if let Some(log) = &passage {
         probe.observe_stages(log.stages.clone());
@@ -3793,6 +3795,14 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             .as_ref()
             .and(recording.lab_screen.as_ref())
             .and_then(|screen| screen.passage());
+        // A timed-out blocking verifier may keep the recording past join.
+        // Keep only the diagnostic observer here. Leave the permit in place.
+        #[cfg(feature = "voice-lab")]
+        let (recording, diagnostic) = {
+            let mut recording = recording;
+            let diagnostic = passage.as_ref().and_then(|_| recording.lab_screen.take());
+            (recording, diagnostic)
+        };
         #[cfg(feature = "voice-lab")]
         let note = |cause: &'static str| {
             if let Some(log) = &passage {
@@ -3941,10 +3951,9 @@ async fn publish_utterances<A: AmpTransport, P: PlaybackOutput, S: ShadowStt + '
             // the optional lab election below may consume a reservation.
             #[cfg(feature = "voice-lab")]
             if recording.lab_permit.is_some()
-                && let Some(screen) = recording.lab_screen.take()
+                && let Some(screen) = diagnostic.or_else(|| recording.lab_screen.take())
             {
                 let Some(checked) = screen.check(&text) else {
-                    note("literal_veto");
                     service.drop_command(room_id, WakeDrop::LabLiteralVeto);
                     continue;
                 };

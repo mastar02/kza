@@ -304,6 +304,7 @@ async fn run(observe: bool) {
         // replay has joined both workers. Never wait for an additional
         // verification, nor infer a particular clip from its score or text.
         if let Some(log) = screen {
+            let log = Arc::try_unwrap(log).unwrap();
             stages.push((id, log.snapshot().unwrap()));
         }
         cache.complete(cursor, &result, None, None);

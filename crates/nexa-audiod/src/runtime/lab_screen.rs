@@ -1,7 +1,7 @@
 //! BA14. A single synthetic wave. Neither the callback nor the counters
 //! provide a way to submit a recording, hold a permit or replay a verdict.
 use super::lab_probe::LabPulseStages;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
@@ -87,6 +87,8 @@ impl Checked {
 #[derive(Default)]
 pub(super) struct Passage {
     pub(super) stages: Arc<LabPulseStages>,
+    started: AtomicBool,
+    invalid: AtomicBool,
     id: OnceLock<Uuid>,
     result: OnceLock<&'static str>,
     receipt: OnceLock<usize>,
@@ -94,11 +96,15 @@ pub(super) struct Passage {
 
 impl Passage {
     pub(super) fn identify(&self, id: Uuid) {
-        assert!(self.id.set(id).is_ok(), "reused diagnostic opportunity");
+        if self.id.set(id).is_err() {
+            self.invalid.store(true, Relaxed);
+        }
     }
 
     pub(super) fn finish(&self, reason: &'static str) {
-        assert!(self.result.set(reason).is_ok(), "repeated terminal state");
+        if self.result.set(reason).is_err() {
+            self.invalid.store(true, Relaxed);
+        }
     }
 }
 
@@ -112,6 +118,17 @@ impl LabProbeScreen {
         }
     }
 
+    /// One capture epoch and one opportunity, even when no recording arrives.
+    /// An incompatible observer invalidates only the report, never the stream.
+    pub(super) fn begin(&self, rearm: bool) -> Option<Arc<Passage>> {
+        let log = self.passage.as_ref()?;
+        if log.started.swap(true, Relaxed) || rearm {
+            log.invalid.store(true, Relaxed);
+            return None;
+        }
+        Some(log.clone())
+    }
+
     pub(super) fn passage(&self) -> Option<Arc<Passage>> {
         self.passage.clone()
     }
@@ -122,22 +139,27 @@ impl LabProbeScreen {
         if let Some(log) = &self.passage
             && let Some(expected) = log.id.get()
             && Uuid::parse_str(id).ok().as_ref() == Some(expected)
+            && (ordinal == 0 || log.receipt.set(ordinal).is_err())
         {
-            assert!(
-                ordinal > 0 && log.receipt.set(ordinal).is_ok(),
-                "bad receipt"
-            );
+            log.invalid.store(true, Relaxed);
         }
     }
 
-    /// Consumed after join. A null result means no terminal outcome was seen.
+    /// Consume after both workers have joined and the subscriber has finished.
+    /// None means absent, ambiguous or still shared diagnostics. A valid report
+    /// keeps handoff or receipt null when that event was not observed.
     #[must_use]
-    pub fn snapshot(&self) -> Option<serde_json::Value> {
-        let log = self.passage.as_ref()?;
+    pub fn snapshot(self) -> Option<serde_json::Value> {
+        let literal = self.counts();
+        let log = Arc::try_unwrap(self.passage?).ok()?;
+        if !log.started.into_inner() || log.invalid.into_inner() || literal[0] > 1 {
+            return None;
+        }
+        let stages = Arc::try_unwrap(log.stages).ok()?;
         Some(serde_json::json!({
-            "probe":log.stages.snapshot(),
+            "probe":stages.snapshot(),
             "handoff":log.result.get(),
-            "literal":self.counts(),
+            "literal":literal,
             "receipt":log.receipt.get(),
         }))
     }
