@@ -538,3 +538,6 @@ async fn stronger_primary_after_commit_cannot_replace_the_winner() {
 async fn stronger_primary_yields_once_then_publishes_a_fresh_episode() {
     check(Schedule::NewAfterYield, [1, 1]).await;
 }
+
+#[path = "secondary_commit/silent_peer.rs"]
+mod silent_peer;

@@ -62,3 +62,32 @@ prueba. No se publicarán muestras ni identificadores. Si se confirma la
 brecha, se deberá ensayar por separado una exclusión entre salas que
 considere capturas pendientes sin alterar la admisión, el veto primario
 ni los pedidos posteriores.
+
+## Cruce sin voz de una segunda sala
+
+La prueba `secondary_commit::silent_peer` mantiene fijas las dos señales
+sintéticas en cada repetición. La sala A llega hasta el verificador
+secundario. La sala B sólo tiene silencio medible en este episodio. Se
+inyecta en B una puntuación primaria alta en un cuadro elegido. El ensayo
+se ejecuta con y sin contexto de silencio. Se varían el orden de avance
+y, en el último control, la respuesta del verificador.
+
+| Estado de B al resolver la verificación de A | Entregas A, B | Descarte de A |
+| --- | --- | --- |
+| Sin cruce | 1, 0 | Ninguno |
+| Primaria aún abierta | 0, 0 | `secondary_publication/quiet_proof_invalid` |
+| Primaria ya cerrada sin voz | 0, 0 | `secondary_publication/quiet_proof_invalid` |
+| Cruce posterior a la entrega de A | 1, 0 | Ninguno |
+| Primaria abierta y lectura vacía en A | 0, 0 | `secondary_verification/empty_text` |
+
+La prueba caracteriza el comportamiento actual. Comprueba los contadores,
+la causa exacta, el recorte cuando existe y el cierre de la suscripción.
+Un cruce de B basta para invalidar la prueba de silencio, incluso si B ya
+cerró sin voz. El descarte por sí solo admite otras causas. Con cuadros
+acelerados y puntuaciones inyectadas no se puede estimar la frecuencia
+en una vivienda ni atribuir una intención a una captura.
+
+```sh
+cargo test -p nexa-audiod --test room_pipeline -- secondary_commit::silent_peer
+cargo test -p nexa-audiod --features voice-lab --test room_pipeline -- secondary_commit::silent_peer
+```
