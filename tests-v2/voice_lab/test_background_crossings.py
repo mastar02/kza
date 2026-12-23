@@ -246,3 +246,58 @@ def test_no_partial_or_unsealed_results(sealed, tmp_path, monkeypatch, cause, co
         monkeypatch.setattr(c, "_source", lambda: source() | dict(changed=bool(calls)))
     with pytest.raises(Invalid, match="^hc1067_" + code + "$"):
         c.evaluate(tmp_path)
+
+
+def test_full_census_distinguishes_adjacent_frames_from_separate_peaks(
+    sealed, tmp_path
+):
+    obj, calls = sealed
+    for key, primary, secondary in (
+        ("0", {15, 46}, False),
+        ("28", {15, 16}, True),
+        ("132", set(), True),
+        ("222", {15, 63}, False),
+    ):
+        obj.frames[key] = tuple(
+            t._replace(
+                primary=c.PRIMARY_MIN if i in primary else 0.0,
+                bank=c.BANK_MIN if secondary and i == 3 else 0.0,
+            )
+            for i, t in enumerate(obj.frames[key])
+        )
+    g = c.evaluate(tmp_path)["groups"]
+    assert calls == [tmp_path] * 3
+    assert g["tune"]["f02"]["published_primary"] == 1
+    assert g["guard"]["f04"]["published_both"] == 1
+    assert g["guard"]["f04"]["two_crossings"] == 1
+    assert g["guard"]["f04"]["pair"] == 0
+    assert g["tune"]["requests"]["absent_bank"] == 1
+    assert g["tune"]["controls"]["pair"] == 1
+    assert g["total"]["all"]["two_crossings"] == 3
+    assert g["total"]["all"]["pair"] == 2
+
+
+def test_disagreeing_margins_stop_the_census(sealed, tmp_path, monkeypatch):
+    measure_wave = c._measure
+
+    def invalid(*args):
+        # The total published and the four arms still balance.
+        return measure_wave(*args) | dict(pair_with_margin=1)
+
+    monkeypatch.setattr(c, "_measure", invalid)
+    with pytest.raises(Invalid, match="^hc1067_counts$"):
+        c.evaluate(tmp_path)
+
+
+def test_cannot_issue_receipt_if_one_source_disappears(sealed, tmp_path, monkeypatch):
+    read = c.Path.read_bytes
+
+    def missing(path):
+        if path.name == "BACKGROUND_CROSSINGS.md":
+            raise FileNotFoundError
+        return read(path)
+
+    monkeypatch.setattr(c.Path, "read_bytes", missing)
+    with pytest.raises(Invalid, match="^hc1067_path$"):
+        c.evaluate(tmp_path)
+    assert not sealed[1]

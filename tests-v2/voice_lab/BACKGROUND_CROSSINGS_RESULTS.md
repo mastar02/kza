@@ -1,9 +1,11 @@
 # HC1067 · Dónde se pierden las primeras entregas en BA1
 
-El 23 de diciembre de 2026 se repitió el [protocolo de cruces](BACKGROUND_CROSSINGS.md)
+El 23 de diciembre de 2026 se aplicó el [protocolo de cruces](BACKGROUND_CROSSINGS.md)
 en Linux sobre el banco sintético ya expuesto. De 222 pedidos, la configuración
-normal publicó 132. En 84 de los 90 que faltan ningún detector alcanzó su
-umbral en toda la onda. En los otros seis sólo lo alcanzó el banco secundario.
+normal publicó 132. En 84 de los 90 que faltan ninguno de los dos detectores evaluados
+alcanzó su umbral en toda la onda. En los otros seis sólo lo alcanzó el
+banco secundario. Un pico del banco por sí solo no garantiza que la señal
+sea apta para verificar el nombre.
 Cualquier cambio que conserve esos umbrales como condición necesaria y las
 mismas salidas acústicas seguirá sin alcanzar esos 84 pedidos.
 
@@ -23,13 +25,16 @@ separación buscada**. Por eso tanto el criterio estricto como su variante
 sensible al último cuadro dan cero. No hay casos para estimar la pérdida
 condicional a esa pareja. Tampoco hubo marcas `no_speech` en estos registros.
 La prueba dirigida sigue mostrando un fallo posible. Quedan sin medir otras
-distancias, la continuidad entre ondas y el habla doméstica.
+distancias, la continuidad entre ondas, la interacción de varias habitaciones
+y el habla doméstica.
 
 ## Primera entrega por onda
 
 Cada celda muestra entregas sobre ondas de esa clase. Los cruces se computan
 a precisión nativa en toda la onda, con umbrales de 0,40 para el primario y
-0,55 para el banco. Dos cruces pueden ocurrir en instantes distintos. El cruce
+0,55 para el banco. Cada cuadro que alcanza o supera el umbral cuenta como
+un cruce. Dos cuadros contiguos de un único pico alcanzan para entrar en el
+grupo de 190. Tampoco se exige simultaneidad entre detectores. El cruce
 puede ser posterior al inicio de la captura, por lo que esta tabla no atribuye
 la apertura a un detector. F02 y F04 son subconjuntos de pedidos, según
 [el recorrido funcional](FUNCTION_JOURNEY.md).
