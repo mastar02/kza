@@ -220,13 +220,18 @@ def _changes(change, prior_crossed, n):
     # The first-hit union can recover only missing or previously late waves.
     from_late = change["timely_requests"]["gained"] - timely
     off_from_late = change["timely_off"]["gained"] - new_off
+    # After new timely requests and late crossings, only this many new
+    # crossings can be premature. Some may instead be in-window controls.
+    max_new_early = added - timely - change["late"]["gained"]
     require(
         not any(
             change[k]["lost"] for k in ("crossed", "control_exposures", "premature")
         )
         # Each first crossing has one old and one new timing class.
         and lost <= min(unsafe, change["premature"]["gained"])
-        and timely + change["late"]["gained"] <= added
+        and max_new_early >= 0
+        # Becoming premature from any previous crossing is an unsafe advance.
+        and change["premature"]["gained"] <= max_new_early + unsafe
         and lost + change["late"]["lost"] <= advanced <= prior_crossed
         and unsafe <= advanced + added
         and timely
@@ -253,7 +258,14 @@ def _grid(name, report):
         for k, n in quotas.items()
     }
     _partition(positions, *roles.values())
-    if name == "wn4":
+    if name == "hf2":
+        # HF2 counts premature additions as unsafe too, even without P12.
+        for role in quotas:
+            pair = groups[role]["paired"]["union"]
+            require(
+                pair["premature"]["gained"] <= pair["unsafe_advance"], "nv713_union"
+            )
+    else:
         _partition(
             _panel(groups["directed_veto"], 128, 0, 0),
             roles["negated"],

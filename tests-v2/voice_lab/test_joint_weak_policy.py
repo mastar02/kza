@@ -152,6 +152,9 @@ def test_saturated_holdout_still_requires_f02_and_cannot_erase_losses(valid, gri
         ("hf2", {OFF: (46, 45)}, ["no_new_timely_off"]),
         ("hf2", {"hf2-0-04-0": (None, None)}, ["fewer_than_five_new"]),
         ("hf2", {"hf2-0-12-0": (36, 35)}, ["advanced_control"]),
+        # A control may move from late to in-window without a request gain.
+        ("hf2", {"hf2-0-24-0": (46, 45)}, ["advanced_control"]),
+        ("wn4", {"negated-0": (46, 45)}, ["advanced_control"]),
         ("hf2", {"hf2-0-28-0": (None, 31)}, ["new_mention", "new_control"]),
         ("hf2", {"hf2-0-28-0": (31, 32)}, []),
         ("wn4", {"direct-0": (26, 27)}, ["no_direct_gain", "no_off_gain"]),
@@ -371,6 +374,42 @@ def test_disjoint_grid_transitions(valid, name, role, field):
     for panel in (report["summary"], report["groups"][role]):
         panel["paired"]["union"][field] += 1 if field == "new_timely" else -1
     if field == "unsafe_advance":
+        report["blockers"]["union"].remove("unsafe_advance")
+    with pytest.raises(Invalid, match="^nv713_union$"):
+        blockers(reports)
+
+
+@pytest.mark.parametrize(
+    "name, unsafe, updates",
+    [
+        ("hf2", 1, {"hf2-0-05-0": (46, 26)}),
+        ("wn4", 1, {"direct-2": (46, 26)}),
+        # Only HF2 also includes a newly premature crossing in unsafe.
+        ("hf2", 2, {"hf2-0-05-0": (46, 26), "hf2-0-06-0": (None, 26)}),
+        ("wn4", 1, {"direct-2": (46, 26), "direct-4": (None, 26)}),
+        ("wn4", 0, {"direct-2": (46, 45), "direct-4": (None, 26)}),
+    ],
+)
+def test_premature_crossing_origin(valid, name, unsafe, updates):
+    report = _other(name, updates)
+    reports = {**valid, name: report}
+    prior = ["unsafe_advance"] if unsafe else []
+    assert blockers(reports) == [name + "_" + r for r in (*prior, "new_premature")]
+    # Either hide the late-to-premature advance, or count the new premature
+    # wave as a new timely request too. Keep every containing panel aligned.
+    for panel in (
+        report["summary"],
+        *report["groups"].values(),
+        *report["by_profile"].values(),
+    ):
+        pair = panel["paired"]["union"]
+        if pair["premature"]["gained"]:
+            assert pair["unsafe_advance"] == unsafe
+            if unsafe:
+                pair["unsafe_advance"] -= 1
+            else:
+                pair["new_timely"] += 1
+    if unsafe == 1:
         report["blockers"]["union"].remove("unsafe_advance")
     with pytest.raises(Invalid, match="^nv713_union$"):
         blockers(reports)
