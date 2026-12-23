@@ -1,4 +1,4 @@
-//! AC968. One-room primary captures with fixed stereo S16 and scripted VAD.
+//! AC968/977. One-room primary captures with fixed stereo S16 and scripted VAD.
 //! Count channel labels across the actual published samples, independently
 //! of the post-wake endpoint. No model, playback, admission or device.
 
@@ -19,7 +19,7 @@ struct Scene {
 impl Scene {
     fn new() -> Self {
         let mut pairs = std::array::from_fn(|i| [64, -2000 - i as i16]);
-        pairs[W][0] = -64; // Trigger at the same RMS as the background.
+        pairs[W][0] = -64; // Preserve the post-wake trials' original marker.
         pairs[W + 8][0] = 0; // Genuine digital silence, never an echo mask.
         Self {
             pairs,
@@ -41,20 +41,29 @@ impl Scene {
         for pair in &mut scene.pairs[W - 3..W] {
             pair[0] = 1024;
         }
+        scene.pairs[W] = scene.pairs[W - 1];
         scene.scores[W - 3..W].copy_from_slice(&[0.35, 0.35, third]);
         scene
     }
 }
 
-struct Crossing;
+// Use the frame clock so even a completely silent input has the same
+// scripted primary detection. Check the active samples on rejections too.
+struct Crossing {
+    index: usize,
+    pairs: [[i16; 2]; N],
+}
 
 impl WakeEngine for Crossing {
     fn wake_score(&mut self, samples: &[f32]) -> Result<f32, AudioError> {
-        Ok(if samples[0] == -64. / 32768. {
-            0.90
-        } else {
-            0.
-        })
+        let i = self.index;
+        self.index += 1;
+        let pair = self.pairs.get(i).ok_or(AudioError::Unavailable)?;
+        let expected = f32::from(pair[0]) / 32768.;
+        if samples.len() != FRAME_SAMPLES || samples.iter().any(|&s| s != expected) {
+            return Err(AudioError::Unavailable);
+        }
+        Ok(if i == W { 0.90 } else { 0. })
     }
 }
 
@@ -115,8 +124,6 @@ fn check_labels(
     assert_eq!(stats.live_channel, Some(active as u32));
     assert_eq!(stats.voice_frames, voice);
     assert_eq!(stats.background_frames, frames - voice - middle);
-    assert_eq!(stats.zero_frames[active], 1);
-    assert_eq!(stats.zero_frames[1 - active], 0);
     assert_eq!(stats.clipped_samples, [0, 0]);
     for side in 0..2 {
         let sum = |include: fn(f32) -> bool| -> u64 {
@@ -126,6 +133,11 @@ fn check_labels(
                 .sum()
         };
         let output = active ^ side;
+        let zeros = scene.pairs[..=through]
+            .iter()
+            .filter(|p| p[side] == 0)
+            .count();
+        assert_eq!(stats.zero_frames[output], zeros as u32);
         assert_eq!(stats.energy[output], sum(|_| true));
         assert_eq!(stats.voice_energy[output], sum(|p| p >= 0.50));
         assert_eq!(stats.background_energy[output], sum(|p| p < 0.20));
@@ -155,7 +167,10 @@ async fn trial(scene: Scene, active: usize, expected: Option<(usize, u32, u32)>)
                 decision,
                 fence,
             },
-            Crossing,
+            Crossing {
+                index: 0,
+                pairs: scene.pairs,
+            },
             0.4,
         )
         .with_quiet_context()
@@ -242,33 +257,61 @@ async fn level_evidence_can_publish_with_every_frame_classified_as_background() 
 #[tokio::test]
 async fn level_duration_and_peak_are_required_below_the_middle_band() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        // 819 and 820 are the adjacent S16 levels bracketing RMS 0.025.
-        trial(Scene::post(6, 819, 0.10), 0, None).await;
-        trial(Scene::post(6, 820, 0.10), 0, Some((14, 0, 0))).await;
-        trial(Scene::post(5, 1024, 0.20_f32.next_down()), 0, None).await;
-        trial(Scene::post(5, 1024, 0.20), 0, Some((13, 0, 1))).await;
+        // The other channel always exceeds RMS 0.025. Only the active
+        // channel crosses it between the adjacent S16 values 819 and 820.
+        for active in 0..2 {
+            trial(Scene::post(6, 819, 0.10), active, None).await;
+            trial(Scene::post(6, 820, 0.10), active, Some((14, 0, 0))).await;
+            trial(Scene::post(5, 1024, 0.20_f32.next_down()), active, None).await;
+            trial(Scene::post(5, 1024, 0.20), active, Some((13, 0, 1))).await;
 
-        // The endpoint takes separate post-wake maxima. The VAD peak
-        // can occur on silence after all six loud frames, but not at W.
-        let mut separate = Scene::post(6, 1024, 0.10);
-        separate.scores.swap(W + 1, W + 8);
-        trial(separate, 0, Some((14, 0, 0))).await;
-        separate.scores.swap(W + 8, W);
-        trial(separate, 0, None).await;
+            // The endpoint takes separate post-wake maxima. The VAD peak
+            // can occur on silence after all six loud frames, but not at W.
+            let mut separate = Scene::post(6, 1024, 0.10);
+            separate.scores.swap(W + 1, W + 8);
+            trial(separate, active, Some((14, 0, 0))).await;
+            separate.scores.swap(W + 8, W);
+            trial(separate, active, None).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn compare_third_vote(mut scene: Scene, active: usize) {
+    // Identical stereo samples at both positions and across both trials.
+    // Only the timing of the third vote relative to the trigger changes.
+    assert_eq!(scene.pairs[W - 1], scene.pairs[W]);
+    trial(scene, active, Some((15, 0, 3))).await;
+    scene.scores.swap(W - 1, W);
+    trial(scene, active, None).await;
+}
+
+#[tokio::test]
+async fn three_weak_preroll_votes_need_no_post_trigger_voice() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for active in 0..2 {
+            trial(Scene::prefix(0.35_f32.next_down()), active, None).await;
+            trial(Scene::prefix(0.35_f32.next_up()), active, Some((15, 0, 3))).await;
+            compare_third_vote(Scene::prefix(0.35), active).await;
+        }
     })
     .await
     .unwrap();
 }
 
 #[tokio::test]
-async fn three_weak_preroll_votes_need_no_post_trigger_voice() {
+async fn scripted_preroll_votes_can_publish_flat_low_or_silent_active_pcm() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        trial(Scene::prefix(0.35_f32.next_down()), 1, None).await;
-        trial(Scene::prefix(0.35), 1, Some((15, 0, 3))).await;
-        trial(Scene::prefix(0.35_f32.next_up()), 1, Some((15, 0, 3))).await;
-        let mut moved = Scene::prefix(0.35);
-        moved.scores.swap(W - 1, W); // Same three scores and PCM, only two before W.
-        trial(moved, 1, None).await;
+        for level in [64, 0] {
+            let mut flat = Scene::prefix(0.35);
+            for pair in &mut flat.pairs {
+                pair[0] = level;
+            }
+            for active in 0..2 {
+                compare_third_vote(flat, active).await;
+            }
+        }
     })
     .await
     .unwrap();
