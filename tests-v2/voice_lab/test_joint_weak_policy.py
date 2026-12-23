@@ -207,6 +207,7 @@ def test_role_overlays_are_not_counted_twice_and_order_is_stable(valid, grid_ba1
         ("ba1.blockers.union", []),
         ("ba1.splits.tune.off.union.timely", 23),
         ("ba1.splits.holdout.f02.union.timely_gained", True),
+        ("ba1.splits.holdout.f02.union.timely_from_missing", True),
         ("hf2.bank", "wn4"),
         ("hf2.groups.phonetic.n", 191),
         ("hf2.summary.paired.union.new_timely_off", 2),
@@ -356,3 +357,44 @@ def test_off_gain_from_late_must_also_be_a_request_gain_from_late(valid, from_mi
     report["blockers"]["union"] = ["no_new_timely_off"]
     with pytest.raises(Invalid, match="^nv713_union$"):
         blockers(dict(valid, hf2=report))
+
+
+@pytest.mark.parametrize("name,role", [("hf2", "request"), ("wn4", "direct")])
+@pytest.mark.parametrize("field", ["new_timely", "advanced", "unsafe_advance"])
+def test_disjoint_grid_transitions(valid, name, role, field):
+    # Late to timely, missing to late and timely to premature.
+    keys = [f"hf2-0-05-{i}" if name == "hf2" else f"direct-{i + 2}" for i in range(3)]
+    updates = dict(zip(keys, [(46, 45), (None, 46), (31, 26)], strict=True))
+    report = _other(name, updates)
+    reports = {**valid, name: report}
+    assert name + "_timely_lost" in blockers(reports)
+    for panel in (report["summary"], report["groups"][role]):
+        panel["paired"]["union"][field] += 1 if field == "new_timely" else -1
+    if field == "unsafe_advance":
+        report["blockers"]["union"].remove("unsafe_advance")
+    with pytest.raises(Invalid, match="^nv713_union$"):
+        blockers(reports)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(timely_from_late=0),
+        dict(timely_from_late=0, timely_from_missing=2),
+        dict(timely_from_late=2, timely_from_missing=0),
+        dict(earlier=1),
+        dict(timely_from_missing=0, timely_from_premature=1),
+        dict(timely_to_premature=0, timely_to_late=1),
+        dict(timely_to_missing=1),
+    ],
+)
+def test_ba1_transition_origins_must_balance_across_all_panels(valid, grid_ba1, change):
+    updates = {ON: (67, 66), "holdout-0-002-0": (31, 30), "holdout-0-004-0": (None, 67)}
+    report = _ba(grid_ba1, updates)
+    reports = dict(valid, ba1=report)
+    assert "ba1_lost_timely_request" in blockers(reports)
+    for groups in (report["groups"], report["splits"]["holdout"]):
+        for name in ("all", "requests"):
+            groups[name]["union"].update(change)
+    with pytest.raises(Invalid, match="^nv713_union$"):
+        blockers(reports)

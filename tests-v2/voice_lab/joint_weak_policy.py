@@ -59,6 +59,12 @@ def _ba_panel(panel):
             "any_removed",
             "timely_gained",
             "timely_lost",
+            "timely_from_missing",
+            "timely_from_late",
+            "timely_from_premature",
+            "timely_to_missing",
+            "timely_to_late",
+            "timely_to_premature",
             "premature_added",
             "late_added",
             "earlier",
@@ -66,17 +72,25 @@ def _ba_panel(panel):
         ),
         n,
     )
+    # The first-hit union can only move earlier. A former late crossing
+    # that leaves the late class becomes either timely or premature.
     gain, lost = now["timely_gained"], now["timely_lost"]
+    left_late = prior["late"] + now["late_added"] - now["late"]
+    from_missing, from_late = now["timely_from_missing"], now["timely_from_late"]
     require(
         now["any_removed"] == 0
         and now["any"] == prior["any"] + now["any_added"]
         and now["timely"] == prior["timely"] + gain - lost
-        and gain <= min(now["timely"], prior["late"] + now["any_added"])
-        and lost <= min(prior["timely"], now["earlier"], now["premature_added"])
         and now["premature"] == prior["premature"] + now["premature_added"]
-        and now["late"] <= prior["late"] + now["late_added"]
-        and now["late_added"] <= min(now["late"], now["any_added"])
-        and now["unsafe_advance"] <= now["earlier"] <= prior["any"],
+        and now["timely_from_premature"] == 0
+        and now["timely_to_missing"] == now["timely_to_late"] == 0
+        and gain == from_missing + from_late
+        and lost == now["timely_to_premature"]
+        and lost <= min(prior["timely"], now["premature_added"])
+        and from_missing + now["late_added"] <= now["any_added"]
+        and from_late <= left_late <= prior["late"]
+        and left_late + lost <= now["earlier"] <= prior["any"]
+        and left_late - from_late + lost <= now["unsafe_advance"] <= now["earlier"],
         "nv713_union",
     )
     return counts + changes
@@ -202,6 +216,7 @@ def _changes(change, prior_crossed, n):
     )
     advanced, unsafe, timely, new_off = extra
     added = change["crossed"]["gained"]
+    lost = change["timely_requests"]["lost"]
     # The first-hit union can recover only missing or previously late waves.
     from_late = change["timely_requests"]["gained"] - timely
     off_from_late = change["timely_off"]["gained"] - new_off
@@ -209,10 +224,10 @@ def _changes(change, prior_crossed, n):
         not any(
             change[k]["lost"] for k in ("crossed", "control_exposures", "premature")
         )
-        and change["timely_requests"]["lost"]
-        <= min(advanced, change["premature"]["gained"])
-        and change["late"]["gained"] <= added
-        and advanced <= prior_crossed
+        # Each first crossing has one old and one new timing class.
+        and lost <= min(unsafe, change["premature"]["gained"])
+        and timely + change["late"]["gained"] <= added
+        and lost + change["late"]["lost"] <= advanced <= prior_crossed
         and unsafe <= advanced + added
         and timely
         <= min(
