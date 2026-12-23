@@ -3,6 +3,7 @@
 from copy import deepcopy
 import json
 import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -102,7 +103,8 @@ def test_join_keeps_every_wave_in_fj1_order_and_clocks_separate(lab):
 
 
 def test_real_ks826_seals_and_cache_clocks(tmp_path, monkeypatch):
-    # Exercise the actual acquisition checks on both miniature cache generations.
+    # Real KS826 snapshots and cache clocks. The independent WAV/FT58
+    # readers below only supply the inputs for the join.
     root, split, paths, _, _ = gp._inputs(tmp_path, monkeypatch)
     monkeypatch.setattr(study.gp, "ORIGINAL", {split: study.gp.ORIGINAL[split]})
     monkeypatch.setattr(study.fj, "SPLITS", (split,))
@@ -127,6 +129,9 @@ def test_real_ks826_seals_and_cache_clocks(tmp_path, monkeypatch):
     bank = study.prepare(root)
     assert bank.events["normal"][OFF] == event
     assert bank.events["original"][OFF]["max_wake_ms"] == 4.5
+    for arm, events in bank.events.items():
+        clock = [t[2] for t in events[OFF]["trace"]]
+        assert clock == [4.5 if arm == "original" else 1.25] + [1.25] * (gp.N - 1)
     (root / "rc789gp1.done").write_bytes(b"changed")
     with pytest.raises(Invalid, match="^ks826_done$"):
         study.prepare(root)
@@ -248,9 +253,7 @@ def test_all_native_channels_require_exact_probabilities(lab, field, value):
         study.prepare(lab.root)
 
 
-def test_binding_covers_each_view_order_sources_and_unpublished_observations(
-    lab, monkeypatch
-):
+def test_binding_covers_each_view_order_and_unpublished_observations(lab):
     bank = study.prepare(lab.root)
     expected = bank.binding()
     for view in (
@@ -281,5 +284,190 @@ def test_binding_covers_each_view_order_sources_and_unpublished_observations(
     other.events["cooldown"][CONTROL]["trace"][0][2] = math.nan
     with pytest.raises(Invalid, match="^ac991_binding$"):
         other.binding()
-    monkeypatch.setattr(study.guard, "_DONE", "b" * 64)
+
+
+@pytest.mark.parametrize("arm", ["strict", "cooldown"])
+@pytest.mark.parametrize("normal,other", [(0.0, -0.0), (1.0, 1)])
+def test_equal_numbers_are_not_interchangeable_clocks(lab, arm, normal, other):
+    run = lab.batches["tune"][1]
+    for name in ("normal", "strict", "cooldown"):
+        run[name][CONTROL]["trace"][1][2] = normal
+    # The historical clock can differ, and all maxima remain unchanged.
+    study.prepare(lab.root)
+    run[arm][CONTROL]["trace"][1][2] = other
+    with pytest.raises(Invalid, match="^ac991_clock$"):
+        study.prepare(lab.root)
+
+
+@pytest.mark.parametrize("split,key", [("tune", CONTROL), ("guard", LAST)])
+def test_resigned_duplicate_pcm_with_consistent_manifest_and_events(lab, split, key):
+    rows, run, pcm = lab.batches[split]
+    raw = lab.waves[key] = lab.waves[OFF]
+    pcm[key] = sha(raw)
+    pin = rows[key]["sha256"] = lab.cases[key]["sha256"] = sha(study.to_wave(raw))
+    for events in run.values():
+        events[key]["sha256"] = pin
+    with pytest.raises(Invalid, match="^ac991_pcm$"):
+        study.prepare(lab.root)
+
+
+@pytest.mark.parametrize("change", ["extra", "missing", "duplicate", "repeated_id"])
+def test_grid_and_both_registries_must_agree(lab, monkeypatch, change):
+    if change == "extra":
+        monkeypatch.setitem(study.gp.ORIGINAL, "extra", ("a" * 64, "b" * 64))
+        lab.batches["extra"] = lab.batches["tune"]
+        lab.splits.append("extra")
+    elif change == "missing":
+        monkeypatch.delitem(study.gp.ORIGINAL, "guard")
+        lab.splits.remove("guard")
+    elif change == "duplicate":
+        monkeypatch.setattr(study.fj, "SPLITS", (*study.fj.SPLITS, "guard"))
+    else:
+        monkeypatch.setitem(GRID, "guard", [OFF])
+    with pytest.raises(Invalid, match="^ac991_inventory$"):
+        study.prepare(lab.root)
+
+
+@pytest.mark.parametrize("root", [Path("relative"), "/synthetic"])
+def test_root_contract(root):
+    with pytest.raises(Invalid, match="^ac991_root$"):
+        study.prepare(root)
+
+
+@pytest.mark.parametrize(
+    "value,reason", [("{}", "ac991_snapshot"), (b"{", "ac991_input")]
+)
+def test_bad_snapshot_envelope(lab, monkeypatch, value, reason):
+    snapshot = study.guard.prepare(lab.root)
+    changed = ((snapshot.splits[0][0], value), *snapshot.splits[1:])
+    monkeypatch.setattr(
+        study.guard, "prepare", lambda _: study.guard._Prepared(changed)
+    )
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        study.prepare(lab.root)
+
+
+@pytest.mark.parametrize("issue", ["events", "collision", "id", "split", "samples"])
+def test_malformed_case_or_events(lab, issue):
+    rows, streams, _ = lab.batches["tune"]
+    if issue == "events":
+        streams["strict"] = []
+    elif issue == "collision":
+        rows[OFF]["goal"] = "f02"
+    elif issue == "id":
+        rows[OFF]["id"] = "tune-1-001-0"
+    elif issue == "split":
+        rows[OFF]["split"] = "guard"
+    else:
+        value = float(rows[OFF]["samples"])
+        rows[OFF]["samples"] = lab.cases[OFF]["samples"] = value
+    reason = "ac991_events" if issue == "events" else "ac991_case"
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        study.prepare(lab.root)
+
+
+def test_wrong_pcm_size_even_with_consistent_hashes(lab):
+    rows, run, pcm = lab.batches["tune"]
+    raw = lab.waves[OFF] = lab.waves[OFF][:-2]
+    pcm[OFF] = sha(raw)
+    pin = rows[OFF]["sha256"] = lab.cases[OFF]["sha256"] = sha(study.to_wave(raw))
+    for events in run.values():
+        events[OFF]["sha256"] = pin
+    with pytest.raises(Invalid, match="^ac991_pcm$"):
+        study.prepare(lab.root)
+
+
+@pytest.mark.parametrize("issue", ["list", "tuple"])
+def test_raw_tuples_cannot_replace_the_typed_frame_ledger(lab, issue):
+    ticks = lab.frames[OFF]
+    lab.frames[OFF] = list(ticks) if issue == "list" else (tuple(ticks[0]), *ticks[1:])
+    with pytest.raises(Invalid, match="^ac991_frames$"):
+        study.prepare(lab.root)
+
+
+@pytest.mark.parametrize(
+    "module,name",
+    [
+        (study.journey, "MATRIX"),
+        (study.fj, "BANKS"),
+        (study.live, "NATIVE_SEAL"),
+        (study.live_cache, "ASSETS"),
+        (study.live, "PROOF"),
+        (study.gp, "ORIGINAL"),
+        (study.gp, "CACHES"),
+        (study.guard, "_DONE"),
+        (study.gp, "ARMS"),
+    ],
+)
+def test_each_source_changes_binding(lab, monkeypatch, module, name):
+    bank = study.prepare(lab.root)
+    expected = bank.binding()
+    value = getattr(module, name)
+    if type(value) is dict:
+        monkeypatch.setitem(value, next(iter(value)), "d" * 64)
+    else:
+        monkeypatch.setattr(module, name, "d" * 64)
     assert bank.binding() != expected
+
+
+@pytest.mark.parametrize(
+    "module,name,error",
+    [
+        (study.acoustic, "load", TypeError),
+        (study.banks, "_waves", AttributeError),
+        (study.sherpa_score, "_grid", KeyError),
+    ],
+)
+def test_reader_programming_errors_are_not_bad_input(
+    lab, monkeypatch, module, name, error
+):
+    def broken(*args):
+        raise error
+
+    monkeypatch.setattr(module, name, broken)
+    with pytest.raises(error):
+        study.prepare(lab.root)
+
+
+def test_binding_preserves_snapshot_order_and_exposes_missing_source(lab, monkeypatch):
+    bank = study.prepare(lab.root)
+    expected = bank.binding()
+    monkeypatch.setattr(study.gp, "ORIGINAL", dict(reversed(study.gp.ORIGINAL.items())))
+    assert bank.binding() != expected
+    monkeypatch.delattr(study.guard, "_DONE")
+    with pytest.raises(AttributeError):
+        bank.binding()
+
+
+@pytest.mark.parametrize("arm", ["original", "normal"])
+@pytest.mark.parametrize(
+    "value,reason",
+    [
+        (False, "invalid_trace"),
+        (math.inf, "invalid_trace"),
+        pytest.param(10**400, "ac991_events", id="oversize"),
+    ],
+)
+def test_native_clock_checked_even_on_the_reference_arm(lab, arm, value, reason):
+    lab.batches["tune"][1][arm][OFF]["trace"][1][2] = value
+    with pytest.raises(Invalid, match=f"^{reason}$"):
+        study.prepare(lab.root)
+
+
+def test_nonfinite_metadata_in_both_inputs_does_not_escape(lab):
+    lab.cases[OFF]["length_scale"] = lab.batches["tune"][0][OFF]["length_scale"] = (
+        math.nan
+    )
+    with pytest.raises(Invalid, match="^ac991_case$"):
+        study.prepare(lab.root)
+
+
+def test_malformed_events_rejected_before_accessing_their_fields(lab):
+    event = lab.batches["tune"][1]["normal"][OFF]
+    event["clips"] = [None]
+    with pytest.raises(Invalid, match="^ac991_events$"):
+        study.prepare(lab.root)
+    event["clips"] = []
+    del event["frames"]
+    with pytest.raises(Invalid, match="^ac991_events$"):
+        study.prepare(lab.root)
