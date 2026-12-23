@@ -127,3 +127,27 @@ medición de `3346daf7`. La comparación se hace por caso, brazo y orden.
   demuestra una carrera. Durante la espera cualquier discrepancia mantiene
   la sala pendiente. Se conserva el límite de 1850 ms. Al terminar las
   tareas se vuelve a exigir la igualdad de la instantánea y la traza final.
+
+## Prueba de entrega única a partir de 6ce60efa7
+
+La medición original de PR2 precede al veto de entregas secundarias solapadas
+entre salas. Para reproducir esa medición se conserva su revisión original.
+La matriz actual mantiene las mismas 24 señales, los tres brazos y los dos
+órdenes de servicio. El criterio de validación distingue dos situaciones.
+
+- En el ensayo con primaria tardía, la señal debe abrir una primaria después
+  del último cuadro verificado y antes del descarte. Se exige la marca de
+  descarte previa a la publicación y que no se entregue la secundaria.
+- En PR2 sin primaria, todas las aperturas de tempo ocurren en el cuadro 42.
+  Si se invalida una verificación positiva, debe existir una única entrega
+  de otra sala en el mismo episodio. Ambas aperturas deben preceder al
+  descarte y quedar dentro de sus tomas. La entrega se compara muestra a
+  muestra con la entrada verificada sin relleno. No se fija cuál debe ganar.
+  En PR3 y PR4 la cesión experimental sigue teniendo una causa distinta.
+
+La etiqueta `quiet_proof_invalid` por sí sola no identifica al competidor.
+Estas comprobaciones usan los testigos de la señal programada. No permiten
+atribuir un descarte de la casa ni medir su frecuencia. La prueba
+`two_verified_rooms_share_one_delivery_in_either_service_order` ejecuta
+el par de escritorio y hall con ambos órdenes al activar `voice-lab`, sin
+necesidad de solicitar la matriz completa.

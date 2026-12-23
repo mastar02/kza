@@ -117,6 +117,7 @@ struct Opening {
 }
 
 struct Loss {
+    openings: usize,
     room: usize,
     stage: String,
     cause: String,
@@ -144,7 +145,9 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Trace {
         let frame = state.frame;
         if fields.dropped {
             assert!(!fields.stage.is_empty() && !fields.cause.is_empty());
+            let openings = state.opened.len();
             state.drops.push(Loss {
+                openings,
                 room,
                 stage: fields.stage,
                 cause: fields.cause,
@@ -250,7 +253,9 @@ impl Observed {
             match (d.stage.as_str(), d.cause.as_str()) {
                 ("provisional", "primary_threshold_met" | "quiet_proof_invalid") => veto = true,
                 ("secondary_verification", "empty_text") => assert!(!case.accepts(room)),
-                ("secondary_publication", "quiet_proof_invalid") => assert!(case.delayed),
+                ("secondary_publication", "quiet_proof_invalid") => {
+                    assert!(case.accepts(room) && calls == 1 && !self.withheld(room));
+                }
                 ("secondary_publication", "lab_secondary_yield") => {
                     assert!(election && case.accepts(room) && !case.delayed && calls == 1);
                 }
@@ -260,6 +265,57 @@ impl Observed {
         assert_eq!(calls, usize::from(!tempo.is_empty() && !veto));
         json!({"primary":case.primary(room),"tempo_peak":enabled,"tempo_frame":crossed.then_some(PULSE),
             "without_tempo_open":crossed && tempo.is_empty(),"verifications":calls})
+    }
+
+    // One programmed episode. A verified input must either match the
+    // delivered PCM exactly or have its own, independently justified veto.
+    pub(super) fn reconcile(&self, case: Case, election: bool, calls: &[Clip], sent: &[Clip]) {
+        assert!(sent.len() <= 1, "duplicate secondary delivery");
+        let mut expected = Vec::new();
+        for clip in calls {
+            if !case.accepts(clip.room) || self.withheld(clip.room) {
+                continue;
+            }
+            let mut vetoes = self.drops.iter().filter(|d| {
+                d.room == clip.room
+                    && d.stage == "secondary_publication"
+                    && d.cause == "quiet_proof_invalid"
+            });
+            let loss = vetoes.next();
+            assert!(vetoes.next().is_none(), "duplicate proof veto");
+            if case.delayed {
+                let Some(loss) = loss else {
+                    panic!("missing late primary veto");
+                };
+                assert!(
+                    self.opened[..loss.openings].iter().any(|o| {
+                        !o.tempo && o.frame >= clip.end && case.primary(o.room) == Some(o.frame)
+                    }),
+                    "no late primary before veto"
+                );
+            } else if let Some(loss) = loss {
+                // In PR2 all tempo microphones open at source frame 42.
+                // Without a primary, a second publication is blocked only
+                // by the peer that delivered this very episode. The
+                // optional PR3/PR4 elections keep their own yield reason.
+                assert!(!election && self.opened.iter().all(|o| o.tempo));
+                let [peer] = sent else {
+                    panic!("proof veto without a delivery");
+                };
+                assert_ne!(peer.room, clip.room, "same-room proof veto");
+                for c in [clip, peer] {
+                    assert!(
+                        self.opened[..loss.openings]
+                            .iter()
+                            .any(|o| { o.room == c.room && (c.start..c.end).contains(&o.frame) }),
+                        "veto outside the shared opening"
+                    );
+                }
+            } else {
+                expected.push(clip);
+            }
+        }
+        assert!(expected.into_iter().eq(sent), "unreconciled secondary PCM");
     }
 
     pub(super) fn publication(
@@ -315,6 +371,9 @@ impl Observed {
     }
 }
 
+#[path = "publication.rs"]
+mod publication;
+
 #[test]
 #[should_panic(expected = "foreign PCM")]
 fn crossed_rooms_with_equal_levels_cannot_pass_pcm_validation() {
@@ -341,6 +400,7 @@ fn partial_evidence_waits_for_both_counters_and_observations() {
     });
     assert!(!trace.settled(0, &counters));
     trace.drops.push(Loss {
+        openings: trace.opened.len(),
         room: 0,
         stage: "provisional".into(),
         cause: "primary_threshold_met".into(),

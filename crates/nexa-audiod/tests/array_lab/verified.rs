@@ -98,7 +98,7 @@ impl Evidence {
             assert!(rooms.insert(m.room_id, row).is_none());
         }
         // Every extra clip corresponds one-to-one to a verified interval
-        // unless a later primary invalidated the pending publication.
+        // unless the trace establishes why that room lost delivery.
         let verified = calls.iter().map(|c| c.row()).collect::<Vec<_>>();
         let mut extra = Vec::new();
         let mut primary = Vec::new();
@@ -114,14 +114,7 @@ impl Evidence {
             }
             sent.push(row);
         }
-        calls.retain(|clip| {
-            case.accepts(clip.room) && !case.delayed && !observed.withheld(clip.room)
-        });
-        if self.election {
-            assert!(extra.len() <= 1);
-        }
-        extra.sort();
-        assert_eq!(extra, calls);
+        observed.reconcile(case, self.election, &calls, &extra);
         let first = received.first().map(|(u, _)| slot(&u.room_id));
         let clear = first.filter(|_| !received[0].0.ambiguous_source);
         let first_secondary = received
@@ -410,6 +403,34 @@ async fn matrix(selection: Selection) {
         .zip(totals.map(|t| t.summary()))
         .collect::<BTreeMap<_, _>>();
     println!("{suite} {}", json!({"complete":true,"summary":summary}));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn two_verified_rooms_share_one_delivery_in_either_service_order() {
+    let _fixture = PIPELINE_FIXTURE.lock().await;
+    let case = grid().into_iter().find(|c| c.tag == "pair_desk").unwrap();
+    let inputs = Arc::new(case.inputs());
+    for order in [[0, 1, 2, 3], [3, 2, 1, 0]] {
+        let row = tokio::time::timeout(
+            Duration::from_secs(5),
+            trial(case, inputs.clone(), Arm::All, order, Selection::Ordinary),
+        )
+        .await
+        .unwrap();
+        assert_eq!(row.details["verified_inputs"].as_array().unwrap().len(), 2);
+        assert_eq!((row.copies, row.secondary), (1, 1));
+        let other = match row.first {
+            Some(0) => "hall",
+            Some(3) => "escritorio",
+            _ => panic!("winner outside the verified pair"),
+        };
+        assert_eq!(
+            row.details["evidence"]["drops"],
+            json!([{
+                "room":other,"stage":"secondary_publication","cause":"quiet_proof_invalid"
+            }])
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
