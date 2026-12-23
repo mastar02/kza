@@ -1,6 +1,7 @@
 use super::*;
 use crate::command_tail::CommandTails;
 
+mod pulse;
 mod screen;
 
 const CROSS: u64 = 39;
@@ -11,6 +12,7 @@ struct Tick {
     probe: Option<f32>,
     available: bool,
     voice: bool,
+    level: Option<f32>,
     blank: bool,
     lost: bool,
     revoked: bool,
@@ -29,6 +31,7 @@ impl Tick {
             }),
             available: true,
             voice: (29..=53).contains(&i),
+            level: None,
             blank: false,
             lost: false,
             revoked: false,
@@ -43,7 +46,15 @@ struct Result {
     probe: Probe,
 }
 
-fn simulate(count: u64, mut edit: impl FnMut(u64, &mut Tick)) -> Option<Result> {
+fn simulate(count: u64, edit: impl FnMut(u64, &mut Tick)) -> Option<Result> {
+    let (probe, out) = simulate_until(count, edit);
+    out.map(|(at, rec)| Result { at, rec, probe })
+}
+
+fn simulate_until(
+    count: u64,
+    mut edit: impl FnMut(u64, &mut Tick),
+) -> (Probe, Option<(u64, Recording)>) {
     let mut history = VecDeque::new();
     let mut prefix = PrefixGuard::default();
     let mut probe = Probe::default();
@@ -71,6 +82,8 @@ fn simulate(count: u64, mut edit: impl FnMut(u64, &mut Tick)) -> Option<Result> 
         });
         let rms = if t.blank {
             0.
+        } else if let Some(level) = t.level {
+            level
         } else if t.voice {
             0.04
         } else {
@@ -116,7 +129,7 @@ fn simulate(count: u64, mut edit: impl FnMut(u64, &mut Tick)) -> Option<Result> 
         history.push_back((samples, t.voice, origin));
         prefix.push(t.voice, rms);
     }
-    out.map(|(at, rec)| Result { at, rec, probe })
+    (probe, out)
 }
 
 fn baseline() -> Result {
