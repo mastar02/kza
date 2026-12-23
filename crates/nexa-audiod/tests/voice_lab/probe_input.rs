@@ -8,6 +8,12 @@ use super::{AudioError, RawWake};
 pub(super) enum Input {
     Mixed,
     Subordinate(Option<f32>),
+    Temporal {
+        tick: Option<usize>,
+        frames: usize,
+        consumed: usize,
+        value: Option<f32>,
+    },
 }
 
 impl Input {
@@ -36,20 +42,50 @@ impl Input {
         Self::Subordinate(None)
     }
 
+    /// HX856 only. The caller omits pulses beyond the end of the frozen WAV.
+    /// One tick is one consumed frame, including the frame carrying the pulse.
+    pub(super) fn temporal(tick: Option<usize>, frames: usize) -> Self {
+        assert!(frames > 0 && tick.is_none_or(|n| (1..=frames).contains(&n)));
+        Self::Temporal {
+            tick,
+            frames,
+            consumed: 0,
+            value: None,
+        }
+    }
+
     pub(super) fn subordinate(self) -> bool {
+        // Only a real P12 head can opt into the existing subordinate trials.
+        // HX856 has its own sealed entry point and requires a BA14 read cache.
         matches!(self, Self::Subordinate(_))
     }
 
     pub(super) fn score(self) -> Option<f32> {
         match self {
             Self::Mixed => None,
-            Self::Subordinate(raw) => raw,
+            Self::Subordinate(raw) | Self::Temporal { value: raw, .. } => raw,
+        }
+    }
+
+    /// Clear evidence on entry, including when the model fails. The clock
+    /// restarts only on a wave reset, never on a rejected frame.
+    pub(super) fn begin_frame(&mut self) {
+        match self {
+            Self::Mixed => (),
+            Self::Subordinate(value) | Self::Temporal { value, .. } => *value = None,
         }
     }
 
     pub(super) fn clear(&mut self) {
-        if let Self::Subordinate(value) = self {
-            *value = None;
+        match self {
+            Self::Mixed => (),
+            Self::Subordinate(value) => *value = None,
+            Self::Temporal {
+                consumed, value, ..
+            } => {
+                *consumed = 0;
+                *value = None;
+            }
         }
     }
 
@@ -58,6 +94,28 @@ impl Input {
         raw: RawWake,
         minimum: Option<f32>,
     ) -> Result<Option<f32>, AudioError> {
+        if let Self::Temporal {
+            tick,
+            frames,
+            consumed,
+            value,
+        } = self
+        {
+            *value = None;
+            if *consumed >= *frames
+                || minimum.is_some()
+                || raw.probe.is_some()
+                || raw.bank.is_none_or(|bank| !(0.0..=1.0).contains(&bank))
+                || !(0.0..=1.0).contains(&raw.primary)
+                || !raw.native_ms.is_finite()
+                || raw.native_ms < 0.0
+            {
+                return Err(AudioError::Rejected);
+            }
+            *consumed += 1;
+            *value = Some(if *tick == Some(*consumed) { 0.90 } else { 0.0 });
+            return Ok(raw.bank);
+        }
         let Self::Subordinate(value) = self else {
             return raw.additional(minimum);
         };
@@ -247,6 +305,144 @@ mod tests {
                 assert_eq!([p, b], [0.31, expected]);
                 assert!(ms.is_finite() && ms >= 0.);
             }
+        }
+    }
+
+    #[test]
+    fn temporal_clock_is_one_based_live_and_bounded_even_without_a_pulse() {
+        for frames in [1, 2, 48] {
+            for tick in (1..=frames).map(Some).chain([None]) {
+                let mut input = Input::temporal(tick, frames);
+                assert!(!input.subordinate());
+                assert_eq!(input.score(), None);
+                for n in 1..=frames {
+                    let bank = [0.0, 0.55, 1.0][n % 3];
+                    let mut frame = raw(Some(bank), None);
+                    frame.primary = [0.0, 0.40, 1.0][n % 3];
+                    assert_eq!(input.additional(frame, None).unwrap(), Some(bank));
+                    let expected = if tick == Some(n) { 0.90 } else { 0.0 };
+                    // Reading the pulse twice must not consume another frame.
+                    assert_eq!([input.score(), input.score()], [Some(expected); 2]);
+                }
+                for _ in 0..2 {
+                    assert!(matches!(
+                        input.additional(raw(Some(0.), None), None),
+                        Err(AudioError::Rejected)
+                    ));
+                    assert_eq!(input.score(), None);
+                }
+            }
+        }
+        for (tick, frames) in [(None, 0), (Some(0), 1), (Some(2), 1)] {
+            assert!(std::panic::catch_unwind(|| Input::temporal(tick, frames)).is_err());
+        }
+    }
+
+    #[test]
+    fn temporal_rejects_bad_frames_and_real_probes_without_advancing_or_repeating() {
+        let good = raw(Some(0.3), None);
+        let reject = |bad, minimum| {
+            for tick in [1, 2] {
+                let mut input = Input::temporal(Some(tick), 2);
+                input.additional(good, None).unwrap();
+                assert!(matches!(
+                    input.additional(bad, minimum),
+                    Err(AudioError::Rejected)
+                ));
+                assert_eq!(input.score(), None);
+                assert_eq!(input.additional(good, None).unwrap(), good.bank);
+                assert_eq!(input.score(), Some(if tick == 2 { 0.9 } else { 0.0 }));
+            }
+        };
+        reject(raw(None, None), None);
+        reject(raw(good.bank, Some(0.)), None);
+        reject(raw(good.bank, Some(0.9)), Some(0.9));
+        reject(good, Some(0.9));
+        for v in [f32::NAN, f32::INFINITY, -f32::EPSILON, 1.0_f32.next_up()] {
+            reject(raw(Some(v), None), None);
+            reject(RawWake { primary: v, ..good }, None);
+        }
+        for ms in [f32::NAN, f32::INFINITY, -f32::EPSILON] {
+            reject(
+                RawWake {
+                    native_ms: ms,
+                    ..good
+                },
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn measured_failures_clear_both_scores_and_do_not_advance_the_clock() {
+        for tick in [None, Some(1), Some(2)] {
+            let mut m = Measured::<_, Detector> {
+                input: Input::temporal(tick, 2),
+                delay: delayed_probe::Delay::new(0),
+                engine: Arc::new(Mutex::new(Detector(0.31, Some(0.57)))),
+                probe: None,
+                additional: None,
+                trace: Arc::default(),
+                cursor: None,
+            };
+            let check_empty = |m: &Measured<Detector, Detector>, n| {
+                assert_eq!(m.additional_score(), None);
+                assert_eq!(m.lab_probe_score(), None);
+                assert_eq!(m.trace.lock().unwrap().len(), n);
+            };
+            for n in 0..2 {
+                assert!(m.wake_score(&[]).is_err());
+                check_empty(&m, n);
+                m.engine.lock().unwrap().1 = None;
+                assert!(m.wake_score(&[0.]).is_err());
+                check_empty(&m, n);
+                m.engine.lock().unwrap().1 = Some(0.57);
+                assert_eq!(m.wake_score(&[0.]).unwrap(), 0.31);
+                assert_eq!(
+                    m.lab_probe_score(),
+                    Some(if tick == Some(n + 1) { 0.9 } else { 0. })
+                );
+            }
+            assert!(m.wake_score(&[0.]).is_err());
+            check_empty(&m, 2);
+            for n in 2..4 {
+                m.reset();
+                check_empty(&m, n);
+                assert_eq!(m.wake_score(&[0.]).unwrap(), 0.31);
+                assert_eq!(
+                    m.lab_probe_score(),
+                    Some(if tick == Some(1) { 0.9 } else { 0. })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn measured_temporal_resets_only_between_waves_and_preserves_the_ordinary_trace() {
+        let mut measured = Measured::<_, Detector> {
+            input: Input::temporal(Some(2), 3),
+            delay: delayed_probe::Delay::new(0),
+            engine: Arc::new(Mutex::new(Detector(0.31, Some(0.57)))),
+            probe: None,
+            additional: None,
+            trace: Arc::default(),
+            cursor: None,
+        };
+        for _ in 0..2 {
+            for expected in [0., 0.9, 0.] {
+                assert_eq!(measured.wake_score(&[0.]).unwrap(), 0.31);
+                assert_eq!(measured.additional_score(), Some(0.57));
+                assert_eq!(measured.lab_probe_score(), Some(expected));
+            }
+            measured.reset();
+            assert_eq!(measured.lab_probe_score(), None);
+            assert_eq!(measured.additional_score(), None);
+        }
+        let trace = measured.trace.lock().unwrap();
+        assert_eq!(trace.len(), 6);
+        for &[p, b, ms] in trace.iter() {
+            assert_eq!([p, b], [0.31, 0.57]);
+            assert!(ms.is_finite() && ms >= 0.);
         }
     }
 }

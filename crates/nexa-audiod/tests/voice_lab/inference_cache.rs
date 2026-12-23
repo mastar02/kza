@@ -368,6 +368,7 @@ enum Phase {
 }
 
 struct Stream {
+    meter: Option<late_tick::Meter>,
     pcm: Arc<[f32]>,
     wave: Wave,
     index: usize,
@@ -415,6 +416,7 @@ impl Cursor {
             },
         };
         Self(Arc::new(Mutex::new(Stream {
+            meter: None,
             pcm,
             wave,
             index: 0,
@@ -507,7 +509,8 @@ impl Cursor {
             .into_inner()
             .unwrap();
         assert!(
-            s.phase == Phase::Vad
+            s.meter.is_none()
+                && s.phase == Phase::Vad
                 && s.index == s.wave.signal.frames.len()
                 && s.index == s.wave.scores.len(),
             "incomplete inference sequence"
@@ -1022,6 +1025,10 @@ fn require_screen(subordinate: bool, key: &Key, loaded: Option<&str>) {
         "screen requires both subordinate heads and a registered BA14 or BA15 read cache"
     );
 }
+
+#[cfg(test)]
+#[path = "late_tick.rs"]
+mod late_tick;
 
 #[cfg(test)]
 #[path = "inference_cache_tests.rs"]

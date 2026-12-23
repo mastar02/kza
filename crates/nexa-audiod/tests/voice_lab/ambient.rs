@@ -66,7 +66,7 @@ fn pinned(path: &Path, pin: &str) -> Vec<u8> {
 
 /// Match exact f32le bytes at frame boundaries. A repeated prefix alone
 /// cannot locate the delivery. There is no nearest-position fallback.
-fn interval(source: &[f32], bytes: &[u8]) -> (usize, usize) {
+pub(super) fn interval(source: &[f32], bytes: &[u8]) -> (usize, usize) {
     assert!(!bytes.is_empty() && bytes.len().is_multiple_of(4 * FRAME_SAMPLES));
     let samples = bytes.as_chunks::<4>().0;
     let mut matching = (0..source.len()).step_by(FRAME_SAMPLES).filter(|&start| {
