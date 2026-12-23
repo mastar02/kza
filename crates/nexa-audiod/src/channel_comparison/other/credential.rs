@@ -57,7 +57,7 @@ impl Credential {
 pub(super) struct View {
     pub(super) key: Weak<Credential>,
     pub(super) lease: u64,
-    pub(super) window: (Instant, Clock),
+    pub(super) window: (Instant, ClockSample),
 }
 
 impl State {
@@ -82,7 +82,7 @@ pub(super) struct Access {
     pub(super) key: Arc<Credential>,
     pub(super) lease: u64,
     pub(super) opened: Instant,
-    refreshed: Clock,
+    refreshed: ClockSample,
 }
 
 impl OtherRing {
@@ -102,9 +102,9 @@ impl OtherRing {
 }
 
 impl Access {
-    pub(super) fn current(&self, ring: &OtherRing, totals: &Totals) -> Option<Clock> {
-        let now = Clock::now();
-        (now.since(self.refreshed)? < TTL && ring.still_current(totals) && self.key.available())
+    pub(super) fn current(&self, ring: &OtherRing, totals: &Totals) -> Option<ClockSample> {
+        let now = ClockSample::now()?;
+        (now.current_since(self.refreshed) && ring.still_current(totals) && self.key.available())
             .then_some(now)
     }
 }

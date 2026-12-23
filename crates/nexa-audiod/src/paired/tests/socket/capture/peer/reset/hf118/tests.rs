@@ -236,3 +236,101 @@ async fn fewer_crops_than_rooms_cannot_silently_repeat_a_source() {
 async fn a_partial_sweep_never_claims_coverage() {
     stats::compare::<1>(&Arc::new(data(4)), &engines(), Condition::Identity, 3).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_split_refresh_and_a_missing_frame_have_distinct_seal_histories() {
+    use worker::Condition::{Backdate, Identity, NoPeer};
+
+    let study = Arc::new(data(4));
+    let readers = engines();
+    // Only the first room of the first batch is challenged. The two signs
+    // simulate disagreement between accepted clock pairs. Either can
+    // retire the ring even after all 25 frames were attached. Delays
+    // within one sample are exercised separately by the sampler tests.
+    // A single missing ticket instead leaves the original mark current.
+    let shift = |after, ms| Backdate { after, ms };
+    for (condition, seals, complete) in [
+        (shift(9, [8, 8]), (25, true), 16),
+        (shift(9, [8, 0]), (9, false), 15),
+        (shift(9, [0, 8]), (9, false), 15),
+        (shift(25, [0, 8]), (25, false), 15),
+        (NoPeer, (24, true), 15),
+    ] {
+        let mut counts = [0; 3];
+        for offset in 0..4 {
+            let mut cases = [Identity; 4];
+            if offset == 0 {
+                cases[0] = condition;
+            }
+            let trials = worker::batch_cases(
+                &study,
+                Some(worker::Readers::Serial(&readers)),
+                offset,
+                cases,
+                &Arc::default(),
+            )
+            .await;
+            for t in trials {
+                assert!(t.observed && t.worker);
+                assert!(!t.trace.stopped && !t.trace.mismatch);
+                let challenged = offset == 0 && t.index == 0;
+                if challenged {
+                    assert_eq!(t.trace.seals, Some(seals));
+                }
+                if challenged && complete == 15 {
+                    assert!(t.elapsed < LIMIT);
+                    assert!(!t.peer && !t.pair && !t.complete(true));
+                    assert!(t.trace.vad.is_empty() && t.trace.oww.is_empty());
+                } else {
+                    assert!(t.complete(true));
+                }
+                counts[0] += usize::from(t.complete(true));
+                counts[1] += t.trace.vad.len();
+                counts[2] += t.trace.oww.len();
+            }
+        }
+        assert_eq!(counts, [complete, 2 * complete, 2 * complete]);
+    }
+}
+
+#[test]
+fn a_retired_room_blocks_the_next_shared_renewal_but_not_live_pcm() {
+    fn attached(room: &mut InputFrames) -> bool {
+        let (frame, pcm) = room.stereo_samples(-123);
+        assert_eq!(pcm, [-123. / 32768.; N]);
+        crate::channel_comparison::Totals::default()
+            .append(frame, N)
+            .unwrap()
+            .ring_mark()
+            .is_some()
+    }
+
+    for split in [false, true] {
+        let [mut a, mut b] = InputFrames::install([(ROOMS[0], 1), (ROOMS[1], 2)]);
+        let hub = &a.source.hub;
+        let ring = hub.sources.lock().unwrap()[ROOMS[0]].ring.clone();
+        let mut lane = Window::new(hub.clone(), 0);
+        let mut permit = ReviewGrant {
+            room_ids: vec![ROOMS[0].into(), ROOMS[1].into()],
+            ..grant()
+        };
+        lane.refresh(permit.clone(), permit.issued_at_unix_ms)
+            .unwrap();
+        assert!(attached(&mut a) && attached(&mut b));
+        let age = Duration::from_millis(8);
+        ring.backdate_refresh_for_test(age, if split { Duration::ZERO } else { age });
+        assert_eq!(attached(&mut a), !split);
+        assert!(attached(&mut b));
+
+        permit.issued_at_unix_ms += 1;
+        let now = permit.issued_at_unix_ms;
+        assert_eq!(lane.refresh(permit, now).is_some(), !split);
+        // The transport propagates refresh failure with '?', dropping
+        // the window for all sources of this lease, even healthy B.
+        if split {
+            drop(lane);
+        }
+        assert_eq!(attached(&mut a), !split);
+        assert_eq!(attached(&mut b), !split);
+    }
+}

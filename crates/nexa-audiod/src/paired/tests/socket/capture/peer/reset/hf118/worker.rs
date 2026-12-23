@@ -10,6 +10,8 @@ pub(super) enum Condition {
     Identity,
     Levels,
     NoPeer,
+    // Producer clock displacements [monotonic, wall] after the given frame.
+    Backdate { after: usize, ms: [u64; 2] },
     Short,
     // Date all 25 synthetic frames 500 ms back within the live grant.
     // The worker is already late at entry, not interrupted mid-model.
@@ -39,6 +41,8 @@ pub(super) struct Trace {
     pub scoped: Vec<parallel::Timing>,
     pub stopped: bool,
     pub mismatch: bool,
+    // Diagnostic controls only: attached frames and first mark still current at join.
+    pub seals: Option<(usize, bool)>,
     pub voice: [Option<bool>; 2],
     pub wake: [Option<bool>; 2],
 }
@@ -169,6 +173,8 @@ impl Room {
         let mut mono = Zeroizing::new([0.; N]);
         let mut stereo = Zeroizing::new([[0i16; 2]; N]);
         let mut mark = None;
+        let mut first = None;
+        let mut sealed_frames = 0;
         for i in 0..FRAMES {
             for (j, pair) in stereo.iter_mut().enumerate() {
                 let k = 2 * (i * N + j);
@@ -186,6 +192,25 @@ impl Room {
                 .unwrap();
             assert_eq!(input.rx.try_read(&mut *mono), N);
             let frame = input.rx.take_channels(Some(GENERATION)).unwrap();
+            // Inspect only the diagnostic controls, outside the timed work.
+            if matches!(case, Condition::NoPeer | Condition::Backdate { .. }) {
+                let stamp = crate::channel_comparison::Totals::default()
+                    .append(frame, N)
+                    .unwrap()
+                    .ring_mark();
+                sealed_frames += usize::from(stamp.is_some());
+                if i == 0 {
+                    first = stamp;
+                }
+                if let Condition::Backdate { after, ms } = case
+                    && i + 1 == after
+                {
+                    let [monotonic, wall] = ms.map(Duration::from_millis);
+                    input.source.hub.sources.lock().unwrap()[&input.source.room]
+                        .ring
+                        .backdate_refresh_for_test(monotonic, wall);
+                }
+            }
             if i + 1 == FRAMES {
                 barrier.wait().await;
             }
@@ -230,7 +255,14 @@ impl Room {
             handle.await.unwrap();
         }
         let elapsed = start.elapsed();
-        let trace = std::mem::take(&mut *record.lock().unwrap());
+        let mut trace = std::mem::take(&mut *record.lock().unwrap());
+        trace.seals = first.map(|stamp| {
+            let sources = input.source.hub.sources.lock().unwrap();
+            (
+                sealed_frames,
+                sources[&input.source.room].ring.matches(&stamp),
+            )
+        });
         // Finish a block without offering a second opportunity. A grant
         // that has already expired cannot make a final row observable.
         let mut peer = false;
@@ -293,8 +325,20 @@ pub(super) async fn batch<const R: usize>(
     case: Condition,
     load: &Arc<Load>,
 ) -> Vec<Trial> {
+    batch_cases(study, engines, offset, [case; R], load).await
+}
+
+pub(super) async fn batch_cases<const R: usize>(
+    study: &Arc<Study>,
+    engines: Option<Readers<'_>>,
+    offset: usize,
+    cases: [Condition; R],
+    load: &Arc<Load>,
+) -> Vec<Trial> {
     assert!(matches!(R, 1 | 4));
-    let n = study.span(case == Condition::Levels);
+    let levels = cases[0] == Condition::Levels;
+    assert!(cases.iter().all(|c| (*c == Condition::Levels) == levels));
+    let n = study.span(levels);
     assert!(offset < n && n >= R, "invalid batch extent");
     let scoped = matches!(engines, Some(Readers::Scoped { .. }));
     let engines = engines.map(|pass| match pass {
@@ -306,11 +350,12 @@ pub(super) async fn batch<const R: usize>(
             assert!(readers[..i].iter().all(|w| !Arc::ptr_eq(w, &readers[i])));
         }
     } else {
-        assert!(case != Condition::ClosedDuringWake);
+        assert!(!cases.contains(&Condition::ClosedDuringWake));
     }
     let inputs = InputFrames::install(std::array::from_fn::<_, R, _>(|i| (ROOMS[i], i as i16)));
     let mut rooms = Vec::new();
     for (i, mut input) in inputs.into_iter().enumerate() {
+        let case = cases[i];
         let index = (offset + i * (n / R)) % n;
         let peer = if case == Condition::Levels {
             opposite(index)
@@ -352,7 +397,7 @@ pub(super) async fn batch<const R: usize>(
     let _grant = rooms[0].input.open(7);
     let barrier = Arc::new(Barrier::new(R));
     let mut jobs = JoinSet::new();
-    for room in rooms {
+    for (room, case) in rooms.into_iter().zip(cases) {
         jobs.spawn(room.measure(study.clone(), barrier.clone(), case));
     }
     let mut out = Vec::new();

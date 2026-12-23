@@ -5,10 +5,20 @@ use crate::ring::{CaptureConsumer, CaptureProducer, PushError, StereoSnapshot, c
 
 mod hf20;
 mod overlap;
+mod sampling;
 
 const LEASE: u64 = 41;
 const DEMAND: Option<u64> = Some(12);
 const N: usize = FRAME_SAMPLES;
+
+impl ClockSample {
+    // Simulate elapsed time without distorting either sampling interval.
+    fn age_monotonic(&mut self, elapsed: Duration) {
+        self.started -= elapsed;
+        self.before -= elapsed;
+        self.monotonic -= elapsed;
+    }
+}
 
 fn setup() -> (OtherRing, CaptureProducer, CaptureConsumer) {
     let (mut tx, mut rx) = capture_ring();
@@ -180,7 +190,7 @@ fn revoke_rekey_renew_and_expire_never_resurrect_an_old_partial_or_lease() {
     {
         let mut state = ring.0.state.lock().unwrap();
         let (_, refresh) = state.window.as_mut().unwrap();
-        refresh.monotonic -= TTL;
+        refresh.age_monotonic(TTL);
         refresh.wall -= TTL;
     }
     assert!(!ring.grant(43));
@@ -368,6 +378,16 @@ fn synthetic_cost_per_eighty_ms_of_both_capture_paths() {
 }
 
 impl OtherRing {
+    /// Shift only the producer reference. Leave the actual validity
+    /// decision to the next snapshot or read, without a probe of our own.
+    pub(crate) fn backdate_refresh_for_test(&self, monotonic: Duration, wall: Duration) {
+        let mut state = self.0.state.lock().unwrap();
+        assert!(state.key.is_some());
+        let refresh = &mut state.window.as_mut().unwrap().1;
+        refresh.age_monotonic(monotonic);
+        refresh.wall -= wall;
+    }
+
     /// Expire only the producer credential while an already opened read
     /// is in flight. Let snapshot perform the actual retirement.
     pub(crate) fn expire_producer_for_test(&self) {
@@ -375,7 +395,7 @@ impl OtherRing {
             let mut state = self.0.state.lock().unwrap();
             assert!(state.key.is_some());
             let refresh = &mut state.window.as_mut().unwrap().1;
-            refresh.monotonic -= TTL;
+            refresh.age_monotonic(TTL);
             refresh.wall -= TTL;
         }
         assert!(self.snapshot(0).is_none());

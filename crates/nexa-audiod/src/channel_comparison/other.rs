@@ -131,17 +131,103 @@ struct Clock {
 }
 
 impl Clock {
-    fn now() -> Self {
-        Self {
-            monotonic: Instant::now(),
-            wall: SystemTime::now(),
-        }
-    }
-
     fn since(self, earlier: Self) -> Option<Duration> {
         let elapsed = self.monotonic.checked_duration_since(earlier.monotonic)?;
         let wall = self.wall.duration_since(earlier.wall).ok()?;
         (wall.abs_diff(elapsed) <= Duration::from_millis(2)).then_some(elapsed)
+    }
+}
+
+// A retry may improve the clock pair, never the start of a lease or the
+// lower bound of a buffered read. Check expiry at the end of the last call.
+#[derive(Clone, Copy)]
+struct ClockSample {
+    started: Instant,
+    before: Instant,
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl ClockSample {
+    const LIMIT: Duration = Duration::from_millis(1);
+
+    fn now() -> Option<Self> {
+        Self::sample(|| (Instant::now(), SystemTime::now(), Instant::now()))
+    }
+
+    fn sample(mut read: impl FnMut() -> (Instant, SystemTime, Instant)) -> Option<Self> {
+        let mut started = None;
+        let mut previous = None;
+        for _ in 0..3 {
+            let (before, wall, monotonic) = read();
+            let first = *started.get_or_insert(before);
+            if previous.is_some_and(|last| before < last)
+                || monotonic.checked_duration_since(first)? >= TTL
+            {
+                return None;
+            }
+            if monotonic.checked_duration_since(before)? < Self::LIMIT {
+                return Some(Self {
+                    started: first,
+                    before,
+                    monotonic,
+                    wall,
+                });
+            }
+            previous = Some(monotonic);
+        }
+        None
+    }
+
+    fn clock(self) -> Clock {
+        Clock {
+            monotonic: self.monotonic,
+            wall: self.wall,
+        }
+    }
+
+    fn lower(self) -> Clock {
+        Clock {
+            monotonic: self.before,
+            wall: self.wall,
+        }
+    }
+
+    fn current_since(self, refreshed: Self) -> bool {
+        // Both extremes of the possible monotonic interval must agree
+        // with the wall interval. A short wait must not hide a real jump.
+        self.started >= refreshed.monotonic
+            && self.lower().since(refreshed.clock()).is_some()
+            && self.clock().since(refreshed.lower()).is_some()
+            && self
+                .wall
+                .duration_since(refreshed.wall)
+                .is_ok_and(|d| d < TTL)
+            && self
+                .monotonic
+                .checked_duration_since(refreshed.started)
+                .is_some_and(|d| d < TTL)
+    }
+
+    // HF20 never moves the issuance origin to a retry. Preserve both bounds
+    // to reject drift even when the wall read was close to one endpoint.
+    fn issuance(self) -> Option<Self> {
+        (self.before == self.started
+            && self.monotonic.checked_duration_since(self.before)? < Self::LIMIT)
+            .then_some(self)
+    }
+
+    fn live_for(self, issued: Self) -> bool {
+        self.started >= issued.monotonic
+            && issued.clock().live_at(self.lower())
+            && issued.lower().live_at(self.clock())
+    }
+
+    #[cfg(any(test, all(target_os = "linux", feature = "hardware")))]
+    fn earliest(self, opened: Instant, margin_ms: u64) -> Option<Instant> {
+        let first = self.started.checked_sub(Duration::from_millis(margin_ms))?;
+        (first >= opened && self.monotonic.checked_duration_since(first)? < HISTORY)
+            .then_some(first)
     }
 }
 
@@ -154,7 +240,7 @@ pub(crate) struct Ticket {
 /// HF20. Only the worker owning this value can attempt to open it once.
 /// No key, reader handle, cloning or debug representation travels with it.
 pub(crate) struct SealedLive {
-    issued: Clock,
+    issued: ClockSample,
     counter: u64,
     tag: Tag,
     bytes: Zeroizing<Vec<u8>>,
@@ -166,7 +252,7 @@ struct State {
     lease: u64,
     key: Option<Arc<Credential>>,
     counter: u64,
-    window: Option<(Instant, Clock)>,
+    window: Option<(Instant, ClockSample)>,
     slots: Vec<Slot>,
 }
 
@@ -182,10 +268,17 @@ impl State {
         self.slots.clear();
     }
 
-    fn current(&mut self, owner: &OtherRing) -> Option<Clock> {
+    fn current(&mut self, owner: &OtherRing) -> Option<ClockSample> {
+        self.current_with(owner, ClockSample::now)
+    }
+
+    fn current_with(
+        &mut self,
+        owner: &OtherRing,
+        sample: impl FnOnce() -> Option<ClockSample>,
+    ) -> Option<ClockSample> {
         let (_, refreshed) = self.window?;
-        let now = Clock::now();
-        if now.since(refreshed).is_some_and(|d| d < TTL) {
+        if let Some(now) = sample().filter(|now| now.current_since(refreshed)) {
             Some(now)
         } else {
             // Readers drop the key before inference. Revoke the span too
@@ -254,6 +347,10 @@ impl OtherRing {
 
     /// Control thread only. All entropy and storage are acquired here.
     pub(crate) fn grant(&self, lease: u64) -> bool {
+        self.grant_with(lease, ClockSample::now)
+    }
+
+    fn grant_with(&self, lease: u64, sample: impl FnOnce() -> Option<ClockSample>) -> bool {
         if lease == 0 {
             self.clear();
             return false;
@@ -267,7 +364,7 @@ impl OtherRing {
             }
         };
         if lease == state.lease {
-            let Some(now) = state.current(self) else {
+            let Some(now) = state.current_with(self, sample) else {
                 return false;
             };
             if let Some((_, refresh)) = &mut state.window {
@@ -302,7 +399,10 @@ impl OtherRing {
         state.key = Some(key);
         state.counter = 0;
         state.slots.resize_with(CAPACITY, Slot::empty);
-        let now = Clock::now();
+        let Some(now) = sample() else {
+            state.discard();
+            return false;
+        };
         state.window = Some((now.monotonic, now));
         state.publish(&self.0.live);
         true
@@ -325,10 +425,8 @@ impl OtherRing {
     pub(crate) fn snapshot(&self, margin_ms: u64) -> Option<Ticket> {
         let mut state = self.0.state.try_lock().ok()?;
         let now = state.current(self)?;
-        let earliest = now
-            .monotonic
-            .checked_sub(Duration::from_millis(margin_ms))?;
-        (earliest >= state.window?.0).then_some(Ticket {
+        let earliest = now.earliest(state.window?.0, margin_ms)?;
+        Some(Ticket {
             incarnation: self.incarnation()?,
             earliest,
         })

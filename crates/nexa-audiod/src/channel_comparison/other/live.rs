@@ -26,7 +26,7 @@ pub(super) fn live_nonce(counter: u64) -> Nonce {
 }
 
 impl Access {
-    pub(super) fn live_aad(&self, totals: &Totals, issued: Clock) -> Option<Aad<[u8; 77]>> {
+    pub(super) fn live_aad(&self, totals: &Totals, issued: ClockSample) -> Option<Aad<[u8; 93]>> {
         let span = totals.other?;
         if totals.frames != FRAMES || totals.live > 1 || totals.generation == 0 {
             return None;
@@ -39,15 +39,18 @@ impl Access {
             generation: totals.generation,
             live: totals.live,
         };
-        let age = issued.monotonic.checked_duration_since(self.opened)?;
+        let issued = issued.issuance()?;
+        let age = issued.before.checked_duration_since(self.opened)?;
+        let end = issued.monotonic.checked_duration_since(self.opened)?;
         let wall = issued.wall.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-        let mut aad = [0; 77];
+        let mut aad = [0; 93];
         aad[..8].copy_from_slice(b"hf20live");
         aad[8..33].copy_from_slice(&block.coordinates());
         aad[33..37].copy_from_slice(&totals.frames.to_le_bytes());
         aad[37..45].copy_from_slice(&self.lease.to_le_bytes());
         aad[45..61].copy_from_slice(&age.as_nanos().to_le_bytes());
-        aad[61..].copy_from_slice(&wall.as_nanos().to_le_bytes());
+        aad[61..77].copy_from_slice(&wall.as_nanos().to_le_bytes());
+        aad[77..].copy_from_slice(&end.as_nanos().to_le_bytes());
         Some(Aad::from(aad))
     }
 }
@@ -63,7 +66,7 @@ impl OtherRing {
             return None;
         }
         let access = self.access(lease)?;
-        let issued = access.current(self, &totals)?;
+        let issued = access.current(self, &totals)?.issuance()?;
         let aad = access.live_aad(&totals, issued)?;
         let counter = access.key.reserve()?;
         let tag = access
@@ -72,7 +75,7 @@ impl OtherRing {
             .seal_in_place_separate_tag(live_nonce(counter), aad, pcm.as_mut_slice())
             .ok()?;
         // invalidate() is lock-free, including during either AEAD operation.
-        if !issued.live_at(access.current(self, &totals)?) {
+        if !access.current(self, &totals)?.live_for(issued) {
             return None;
         }
         Some(SealedLive {
@@ -93,7 +96,7 @@ impl OtherRing {
             return None;
         }
         let access = self.access(lease)?;
-        if !sealed.issued.live_at(access.current(self, &totals)?) {
+        if !access.current(self, &totals)?.live_for(sealed.issued) {
             return None;
         }
         let aad = access.live_aad(&totals, sealed.issued)?;
@@ -108,7 +111,7 @@ impl OtherRing {
                 0..,
             )
             .ok()?;
-        if !sealed.issued.live_at(access.current(self, &totals)?) {
+        if !access.current(self, &totals)?.live_for(sealed.issued) {
             return None;
         }
         Some(sealed.bytes)
