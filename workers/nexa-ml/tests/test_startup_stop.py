@@ -1,6 +1,7 @@
 """Stop during initial model loading versus a normal degraded startup."""
 
 import asyncio
+import logging
 import threading
 from dataclasses import replace
 
@@ -155,8 +156,33 @@ async def test_failed_bind_releases_only_installed_handlers(short_dir, fakes, mo
         runtime.close()
 
 
-@pytest.mark.parametrize("service", ["loading", "watchdog"])
-async def test_unexpected_background_crash_withdraws_listener(short_dir, fakes, monkeypatch, service, caplog):
+class _PrivateBackendError(Exception):
+    pass
+
+
+class _PrivateIOError(OSError):
+    pass
+
+
+class _PrivateTimeout(TimeoutError):
+    pass
+
+
+# Both tasks share the classifier. Exercise the degraded startup timeout only
+# once and inject the remaining errors in the watchdog after normal readiness.
+@pytest.mark.parametrize(
+    "service,error,kind",
+    [
+        ("loading", RuntimeError, "RuntimeError"),
+        ("watchdog", RuntimeError, "RuntimeError"),
+        ("watchdog", _PrivateBackendError, "Other"),
+        ("watchdog", _PrivateIOError, "OSError"),
+        ("watchdog", _PrivateTimeout, "TimeoutError"),  # Also an OSError.
+    ],
+)
+async def test_unexpected_background_crash_withdraws_listener(
+    short_dir, fakes, monkeypatch, service, error, kind, caplog
+):
     # load_all handles a model that fails to initialize. This test is for
     # losing the supervisor itself, including after a degraded startup.
     loop = asyncio.get_running_loop()
@@ -168,7 +194,7 @@ async def test_unexpected_background_crash_withdraws_listener(short_dir, fakes, 
 
     async def lost():
         await fail.wait()
-        raise RuntimeError("synthetic task failure")
+        raise error("synthetic task failure")
 
     class Notifier(SdNotifier):
         def notify(self, *states):
@@ -189,13 +215,27 @@ async def test_unexpected_background_crash_withdraws_listener(short_dir, fakes, 
         async with asyncio.timeout(3 * GATE_TIMEOUT_S):
             await ready.wait()
             assert sock.is_socket()
+            # Exclude the separate degraded-startup diagnostic above.
+            caplog.set_level(logging.DEBUG, logger="nexa_ml.server")
+            before = len(caplog.records)
             fail.set()
             done, _ = await asyncio.wait({task}, timeout=GATE_TIMEOUT_S)
             assert done == {task}
             with pytest.raises(RuntimeError, match=f"^ML {service} task failed$"):
                 task.result()
-            assert f"ML {service} supervisor failed kind=RuntimeError" in caplog.text
+            records = caplog.records[before:]
+            (record,) = [r for r in records if r.name == "nexa_ml.server"]
+            assert record.levelno == logging.ERROR
+            assert record.getMessage() == f"ML {service} supervisor failed kind={kind}"
+            assert record.args == (service, kind)
+            assert record.exc_info is record.exc_text is record.stack_info is None
             assert "synthetic task failure" not in caplog.text
+            for entry in records:
+                fields = repr(vars(entry))
+                assert "synthetic task failure" not in fields
+                if error is not RuntimeError:
+                    assert error.__name__ not in fields
+            assert stop.is_set()
             assert notices[-1] == "STOPPING=1"
             assert not sock.exists()
             assert runtime.aggregate()[0] == "unavailable"
