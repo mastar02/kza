@@ -12,15 +12,35 @@ import prefix_replay as lab
 from test_causal_reads import measure
 from test_prefix_words import _bank, CONTROL, OFF
 
-# review.py as used by the FT92-W CPU producer at 2ff6e194.
+# Worker modules as used by the FT92-W CPU producer at 2ff6e194.
 REVIEW = lab.whisper.rw.WORKER / "nexa_ml" / "review.py"
+SLOT = lab.whisper.rw.WORKER / "nexa_ml" / "slot.py"
+FT92_SLOT = "6b056efb8e314e6baea1c464de4b318e69530d99db3450fb55075dfe5c3f3cf3"
 FT92_REVIEW = "51af4991bb5d2af2044ab294e8d556ce4ee152758c9ca8b29409e4795c14b19c"
 
 
 def test_current_worker_cannot_replay_the_historical_cpu_run(monkeypatch):
     monkeypatch.setattr(lab.exp, "source", lambda: dict(git="d" * 40))
+    assert lab.exp.digest(SLOT) != FT92_SLOT
     assert lab.exp.digest(REVIEW) != FT92_REVIEW
     assert lab._sources(False)["git"] == "d" * 40
+    with pytest.raises(Invalid, match="^ft93r_source$"):
+        lab._sources(True)
+
+
+@pytest.mark.parametrize(
+    "module,digest", [("review", FT92_REVIEW), ("slot", FT92_SLOT)]
+)
+def test_mixed_worker_cannot_replay_the_historical_cpu_run(monkeypatch, module, digest):
+    monkeypatch.setattr(lab.exp, "source", lambda: dict(git="d" * 40))
+    current = lab.whisper._source
+
+    def mixed_cpu():
+        source = current()
+        source["worker"][module] = digest
+        return source
+
+    monkeypatch.setattr(lab.whisper, "_source", mixed_cpu)
     with pytest.raises(Invalid, match="^ft93r_source$"):
         lab._sources(True)
 
@@ -61,6 +81,7 @@ def build(tmp_path, monkeypatch):
     def historical_cpu():
         source = current()
         source["worker"]["review"] = FT92_REVIEW
+        source["worker"]["slot"] = FT92_SLOT
         return source
 
     monkeypatch.setattr(lab.whisper, "_source", historical_cpu)
