@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -28,7 +29,8 @@ def test_complete_run_on_selected_worker(capsys):
             attempts = 0 if name == "control" else 128
             assert row["admitted"] == row["cancelled"] == attempts - row["rejected"]
             assert 0 <= row["executed"] <= row["held"]["n"] <= row["admitted"]
-            for stage in ("held", "after"):
+            assert 0 <= row["post_join"]["n"] <= row["after"]["n"] <= row["held"]["n"]
+            for stage in ("held", "after", "post_join"):
                 assert row[stage]["bytes"] == row[stage]["n"] * 65536
             assert row["next_admitted"] == int(row["inflight_at_probe"] < 8)
             if row["next_admitted"]:
@@ -83,6 +85,55 @@ def test_finished_cancelled_calls_and_lifo_are_measured_separately():
     assert row["cancelled"] == row["executed"] == 4
     assert row["rejected"] == 124 and row["fifo"] == 0
     assert row["next_admitted"] == 0 and row["next_ns"] is None
+
+
+@pytest.mark.parametrize("retain", [False, True])
+def test_cli_counts_survivors_only_after_default_pool_shutdown(
+    monkeypatch, capsys, retain
+):
+    local = threading.local()
+    pinned = []
+
+    class Retaining(_Delayed):
+        state = slot.SlotState.READY
+
+        async def load(self):
+            pass
+
+        def close(self):
+            pass
+
+        def submit(self, fn):
+            job = super().submit(fn)
+            if self.inflight == 5:
+                self.temporary = fn
+            elif self.inflight == 6 and retain:
+                pinned.append(fn)
+            return job
+
+        async def run(self, fn):
+            # Keep a submitted call until the default worker exits. The final
+            # burst is followed by no further writes to this thread-local.
+            if hasattr(self, "temporary"):
+                await asyncio.to_thread(setattr, local, "call", self.temporary)
+                del self.temporary
+            return await super().run(fn)
+
+    original = slot.ModelSlot
+
+    def factory(*args, **kwargs):
+        if kwargs["executor_kind"] is slot.ExecutorKind.TO_THREAD:
+            return Retaining()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(slot, "ModelSlot", factory)
+    monkeypatch.setattr(bench, "SAMPLES", 2)
+    assert bench.main([]) == 0
+    row = json.loads(capsys.readouterr().out)["to_thread"]["burst"]
+    assert row["held"] == {"n": 4, "bytes": 262144}
+    n = int(retain)
+    assert row["after"] == {"n": 1 + n, "bytes": (1 + n) * 65536}
+    assert row["post_join"] == {"n": n, "bytes": n * 65536}
 
 
 def test_unconfirmed_cancellation_invalidates_the_run_and_opens_the_gate():
@@ -146,7 +197,7 @@ def test_nearest_rank_needs_complete_integer_samples():
 
 
 def test_no_partial_output_or_external_details(monkeypatch, capsys):
-    async def incomplete(api):
+    async def incomplete(api, *, watches):
         raise TimeoutError("unpublishable")
 
     monkeypatch.setattr(bench, "report", incomplete)

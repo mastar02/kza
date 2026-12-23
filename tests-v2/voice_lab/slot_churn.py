@@ -19,6 +19,8 @@ SIZE = 64 * 1024
 WARM = 32
 SAMPLES = 512
 MODEL = object()
+KINDS = ("dedicated", "to_thread")
+MODES = ("control", "turn", "burst")
 
 
 class _Payload(bytearray):
@@ -87,11 +89,13 @@ def _ping(model):
     return model
 
 
-async def _pressure(api, slot, mode):
+async def _pressure(api, slot, mode, *, refs=None):
     loop = asyncio.get_running_loop()
     entered = asyncio.Event()
     release = threading.Event()
-    executed, order, refs = [], [], {}
+    executed, order = [], []
+    if refs is None:
+        refs = {}
 
     def hold(model):
         loop.call_soon_threadsafe(entered.set)
@@ -104,7 +108,7 @@ async def _pressure(api, slot, mode):
     def consume(index, data, model):
         executed.append(index if model is MODEL and len(data) == SIZE else -1)
 
-    _require(mode in ("control", "turn", "burst"))
+    _require(mode in MODES)
     attempts = 0 if mode == "control" else ATTEMPTS
     try:
         active = slot.submit(hold)
@@ -194,17 +198,20 @@ async def _idle(slot):
     return {key: _stats(times) for key, times in timers.items()}
 
 
-async def report(api):
+async def report(api, *, watches=None):
     path = Path(api.__file__)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     result = {"slot_sha256": digest, "payload_bytes": SIZE, "capacity": CAPACITY}
-    for kind in ("dedicated", "to_thread"):
+    for kind in KINDS:
         lane = {}
         async with _ready(api, api.ExecutorKind(kind)) as slot:
             lane["idle_ns"] = await _idle(slot)
-        for mode in ("control", "turn", "burst"):
+        for mode in MODES:
+            refs = {}
             async with _ready(api, api.ExecutorKind(kind)) as slot:
-                lane[mode] = await _pressure(api, slot, mode)
+                lane[mode] = await _pressure(api, slot, mode, refs=refs)
+            if watches is not None:
+                watches[kind, mode] = refs
         result[kind] = lane
     _require(hashlib.sha256(path.read_bytes()).hexdigest() == digest)
     return result
@@ -215,7 +222,18 @@ def main(argv):
         _require(not argv)
         from nexa_ml import slot
 
-        output = json.dumps(asyncio.run(report(slot)), sort_keys=True, allow_nan=False)
+        watches = {}
+        result = asyncio.run(report(slot, watches=watches))
+        # The runner has shut down its default pool. Dedicated workers belong
+        # to their slots and have no equivalent join guarantee here.
+        for kind in KINDS:
+            for mode in MODES:
+                refs = watches[kind, mode]
+                row = result[kind][mode]
+                _require(len(refs) == row["cancelled"])
+                row["post_join"] = _live(refs)
+                _require(row["post_join"]["n"] <= row["after"]["n"])
+        output = json.dumps(result, sort_keys=True, allow_nan=False)
     except (Exception, asyncio.CancelledError):
         print('{"ok":false}')
         return 2

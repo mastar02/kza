@@ -46,3 +46,16 @@ En reposo, alternar por parejas el orden de un retorno inmediato vía
 32 parejas de calentamiento y medir 512 por camino con reloj monotónico
 en ns. Informar percentiles por rango superior. Son tiempos de despacho y
 retorno en este equipo, sin inferencia sobre latencia ASR, permisos ni uso real.
+
+## ML781 · Control posterior en la CLI
+
+Al volver de `asyncio.run`, `post_join` repite el conteo mediante las mismas
+referencias débiles. Conserva `after` y no agrega esperas a las series.
+Un valor mayor en `after` indica que esas entradas dejaron de estar vivas
+entre las dos observaciones. No determina cuándo ni quién las conservaba.
+
+En `to_thread` (embeddings) ya se cerró el pool predeterminado que usó
+el ensayo. En `dedicated`, el cierre del slot pide terminar su propio
+ejecutor sin esperar su finalización. Ahí `post_join` sólo aporta una
+observación posterior. Un valor positivo en cualquiera de los dos casos
+merece investigación y por sí solo no demuestra una fuga permanente.
