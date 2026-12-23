@@ -186,7 +186,16 @@ fn check_lead(
     assert_eq!(evaluation["status"], stage);
     assert_eq!(evaluation.get("text"), Some(&json!(third)));
     assert_eq!(evaluation["possible_miss"], expected);
-    assert_eq!(evaluation["literal_probe"].is_object(), third.is_some());
+    let literal = third.map(|_| json!({"label":4,"band":3}));
+    assert_eq!(evaluation.get("literal_probe"), literal.as_ref());
+    // The same row can be requested without the optional literal reading.
+    let mut basic = page.clone();
+    let removed = basic["rows"][0]["evaluation"]
+        .as_object_mut()
+        .unwrap()
+        .remove("literal_probe");
+    assert_eq!(removed, literal);
+    assert_eq!(a.page(0, ROOMS[0], 0, NOW), Some(basic));
     let changed = |text: Option<&str>| text.is_some_and(|t| t != initial);
     assert_eq!(row["changed"], changed(second));
     assert_eq!(evaluation["changed"], changed(third));
@@ -196,7 +205,33 @@ fn check_lead(
     let [entry] = coverage["rows"].as_array().unwrap().as_slice() else {
         panic!("expected exactly one coverage row")
     };
-    assert_eq!(entry["index"], row["index"]);
+    // Only closed measurements may cross into the text-free projection.
+    let keys: HashSet<_> = entry
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        HashSet::from([
+            "room_id",
+            "index",
+            "kind",
+            "at_ms",
+            "expires_at",
+            "older",
+            "channel_contrast",
+            "rounding_contrast",
+            "trial_coverage",
+            "pair_available",
+            "command_origin",
+            "read_coverage"
+        ])
+    );
+    for field in ["index", "room_id", "kind", "at_ms", "expires_at", "older"] {
+        assert_eq!(entry[field], row[field]);
+    }
     assert_eq!(
         entry["read_coverage"],
         json!({"second": row["check"], "third": stage})
@@ -216,6 +251,8 @@ fn only_the_live_or_independent_read_can_supply_the_initial_name() {
         (NAMED, Some(MENTION), Some(MENTION), true),
         (MENTION, None, Some(MENTION), false),
         (MENTION, None, Some(NAMED), true),
+        (MENTION, None, None, false),
+        (NAMED, None, None, true),
     ] {
         let (mut a, u) = after_second_read(initial, second);
         let pending = ("pending", None);
@@ -277,30 +314,34 @@ fn a_comparison_that_cannot_finish_before_expiry_retires_pending_once() {
 fn expiry_and_forget_discard_in_flight_names_and_probe_results() {
     for expire in [true, false] {
         for initial in [MENTION, NAMED] {
-            let (mut a, u) = after_second_read(initial, Some(NAMED));
-            let expiry = u.audio_start_bound_unix_ms + LIFETIME.as_millis() as u64;
-            let id = independent(&mut a, &u, expiry - 1);
-            let page = check_lead(
-                &mut a,
-                initial,
-                Some(NAMED),
-                ("pending", None),
-                initial == NAMED,
-            );
-            assert_eq!(page["rows"][0]["index"], id);
-            let work = snapshot(&a).archive_work.unwrap().retained.unwrap();
-            let expired = if expire {
-                assert!(a.purge(expiry));
-                work
-            } else {
-                a.forget(&u.utterance_id);
-                assert!(!a.insert(0, 1_000, &u, NOW, Some(heard(initial))));
-                Default::default()
-            };
-            removed(&mut a, &page, expired);
-            a.finish_comparison(id, Ok(&reply(NAMED)));
-            removed(&mut a, &page, expired);
-            assert!(!a.purge(if expire { expiry } else { NOW }));
+            for late in [Some(NAMED), None] {
+                let (mut a, u) = after_second_read(initial, Some(NAMED));
+                let expiry = u.audio_start_bound_unix_ms + LIFETIME.as_millis() as u64;
+                let id = independent(&mut a, &u, expiry - 1);
+                let page = check_lead(
+                    &mut a,
+                    initial,
+                    Some(NAMED),
+                    ("pending", None),
+                    initial == NAMED,
+                );
+                assert_eq!(page["rows"][0]["index"], id);
+                let work = snapshot(&a).archive_work.unwrap().retained.unwrap();
+                let expired = if expire {
+                    assert!(a.purge(expiry));
+                    work
+                } else {
+                    a.forget(&u.utterance_id);
+                    assert!(!a.insert(0, 1_000, &u, NOW, Some(heard(initial))));
+                    Default::default()
+                };
+                removed(&mut a, &page, expired);
+                let value = late.map(reply);
+                a.finish_comparison(id, value.as_ref().ok_or(Failure::Operation));
+                removed(&mut a, &page, expired);
+                assert!(!a.purge(expiry));
+                removed(&mut a, &page, expired);
+            }
         }
     }
 }
