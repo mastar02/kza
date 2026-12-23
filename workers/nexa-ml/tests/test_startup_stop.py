@@ -75,7 +75,8 @@ async def test_stop_during_startup_vs_degraded_ready(short_dir, fakes, monkeypat
                 stop.set()
                 # A safety timeout must never cancel serve() and manufacture
                 # STOPPING or unlink the socket via its finally block.
-                await asyncio.wait({task}, timeout=GATE_TIMEOUT_S)
+                done, _ = await asyncio.wait({task}, timeout=GATE_TIMEOUT_S)
+                assert done == {task}
                 withdrawn = not sock.exists()
             else:
                 await advertised.wait()
@@ -152,3 +153,51 @@ async def test_failed_bind_releases_only_installed_handlers(short_dir, fakes, mo
         assert fakes.command.loads == 0
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize("service", ["loading", "watchdog"])
+async def test_unexpected_background_crash_withdraws_listener(short_dir, fakes, monkeypatch, service):
+    # load_all handles a model that fails to initialize. This test is for
+    # losing the supervisor itself, including after a degraded startup.
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda *_: None)
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda *_: False)
+    stop, ready, fail = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    sock = short_dir / "worker.sock"
+    notices = []
+
+    async def lost():
+        await fail.wait()
+        raise RuntimeError("synthetic task failure")
+
+    class Notifier(SdNotifier):
+        def notify(self, *states):
+            notices.append(states[0])
+            if "READY=1" in states:
+                ready.set()
+            return True
+
+    notifier = Notifier(env={})
+    cfg = MlConfig(startup_timeout_s=1.0)
+    runtime = MlRuntime(cfg, fakes.loaders(cfg.ambient_stt_workers))
+    if service == "loading":
+        monkeypatch.setattr(runtime, "load_all", lost)
+    else:
+        monkeypatch.setattr(notifier, "watchdog_loop", lost)
+    task = asyncio.create_task(serve(runtime, sock, notifier, stop))
+    try:
+        async with asyncio.timeout(3 * GATE_TIMEOUT_S):
+            await ready.wait()
+            assert sock.is_socket()
+            fail.set()
+            done, _ = await asyncio.wait({task}, timeout=GATE_TIMEOUT_S)
+            assert done == {task}
+            with pytest.raises(RuntimeError, match=f"^ML {service} task failed$"):
+                task.result()
+            assert notices[-1] == "STOPPING=1"
+            assert not sock.exists()
+            assert runtime.aggregate()[0] == "unavailable"
+    finally:
+        stop.set()
+        fail.set()
+        await asyncio.gather(task, return_exceptions=True)

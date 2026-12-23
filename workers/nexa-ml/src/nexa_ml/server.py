@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 
 import grpc
@@ -816,6 +816,16 @@ async def serve(
         with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
             loop.remove_signal_handler(sig)
 
+    async def supervise(name: str, run: Callable[[], Awaitable[None]]) -> None:
+        # Individual slot failures are already handled by load_all. A dead
+        # supervisor must wake serve() even after a degraded startup. Cleanup
+        # observes the error and exits unsuccessfully for Restart=on-failure.
+        try:
+            await run()
+        except Exception:
+            stop.set()
+            raise RuntimeError(f"ML {name} task failed") from None
+
     async def cancel(task: asyncio.Task) -> None:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -840,9 +850,9 @@ async def serve(
             notifier.notify("STOPPING=1")
             return
 
-        watchdog = asyncio.create_task(notifier.watchdog_loop())
+        watchdog = asyncio.create_task(supervise("watchdog", notifier.watchdog_loop))
         cleanup.push_async_callback(cancel, watchdog)
-        loading = asyncio.create_task(runtime.load_all())
+        loading = asyncio.create_task(supervise("loading", runtime.load_all))
         cleanup.push_async_callback(cancel, loading)
         stopping = asyncio.create_task(stop.wait())
         cleanup.push_async_callback(cancel, stopping)
