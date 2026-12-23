@@ -33,10 +33,57 @@ def _possible(tick, clear):
     return trigger <= tick + 10 and trigger + _MIN_POST + _TAIL <= clear
 
 
+def _ordinary(trace, clip, after, retired):
+    """Necessary support on the native lanes, in zero-based frame indices.
+
+    'after' excludes all ticks spent by earlier published captures. The
+    single-room worker publishes in order or cancels, never reorders. Only
+    the auxiliary lane can run in parallel, and a raw hit vetoes it.
+    """
+    start, end = clip["start"] // FRAME, clip["end"]
+    stop = (end + FRAME - 1) // FRAME
+    score = clip["score"]
+    for trigger in range(max(start, after), start + _HISTORY + 1):
+        # Both ordinary endpoints start *after* the trigger. Their only
+        # possible partial frame exhausts the five-second capture budget.
+        post = end - (trigger + 1) * FRAME
+        if post != _MAX_POST * FRAME + FRAME // 2 and (
+            post % FRAME or not _MIN_POST * FRAME <= post <= _MAX_POST * FRAME
+        ):
+            continue
+        if clip["kind"] == 1:
+            if trace[trigger][0] == score:
+                return True
+            continue
+
+        # SecondaryWake requires 24 previous frames, but an older bank
+        # submission (even one subsequently dropped) can retire part of
+        # that prefix. The score is the maximum from the initial crossing
+        # through expiry, not necessarily the score that started the wait.
+        if trigger < _HISTORY or (trigger < start + _HISTORY and not retired):
+            continue
+        for delay in range(3, 11):
+            hit = trigger - delay
+            if hit < after or hit <= start:
+                continue
+            # A retired prefix cannot supply the first vote. Its age
+            # at the hit is at most hit - start (SecondaryWake::update).
+            if (
+                delay >= min(10, 18 - (hit - start))
+                and native_score(trace[hit][1]) >= BANK_MIN
+                and max(t[1] for t in trace[hit : trigger + 1]) == score
+                and all(native_score(t[0]) < FLOOR[0] for t in trace[hit:stop])
+            ):
+                return True
+    return False
+
+
 def _clips(event, tick, clear, floor):
     """Bound support, never infer origin from MultiRateWake alone."""
     trace = event["trace"]
     extra = 0
+    after = 0
+    bank_end = None
     for c in event["clips"]:
         start, end = c["start"], c["end"]
         primary = c["kind"] == 1
@@ -48,18 +95,20 @@ def _clips(event, tick, clear, floor):
             and (c["shadow"] == "" if primary else bool(c["shadow"].strip())),
             "hx860_clip",
         )
-        # A later equal bank score cannot justify an earlier publication.
-        column = 0 if primary else 1
-        if any(
-            t[column] == c["score"]
-            for t in trace[start // FRAME : (end + FRAME - 1) // FRAME]
-        ):
+        # Retirement requires an earlier bank enqueue. Its completion
+        # counted as a selection even if the verifier later dropped it.
+        retired = bank_end == start // FRAME or (
+            event["selected"] > len(event["clips"])
+            and start // FRAME >= _HISTORY + 1 + _MIN_POST
+        )
+        if _ordinary(trace, c, after, retired):
+            after = (end + FRAME - 1) // FRAME
+            bank_end = None if primary else after
             continue
         # Coordinates below count frames consumed, including the trigger.
         trigger = start // FRAME + _HISTORY + 1
-        extra += 1
         require(
-            extra == 1
+            after == 0
             and tick is not None
             and not primary
             and c["score"] == PROBE_MIN
@@ -73,6 +122,8 @@ def _clips(event, tick, clear, floor):
             and end // FRAME + _TAIL <= clear,
             "hx860_unanchored",
         )
+        extra = 1
+        after = end // FRAME + _TAIL
     return extra
 
 
