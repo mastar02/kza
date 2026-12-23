@@ -3,6 +3,9 @@
 //! doubles. The prefix, route, tail query and action receipt are observed.
 //! No recognition accuracy or speaker identity can be inferred from tones.
 
+#[path = "competing_cut/ft224.rs"]
+mod ft224;
+
 use super::*;
 use futures_util::{FutureExt, StreamExt};
 use nexa_audiod::{
@@ -96,10 +99,10 @@ async fn through(service: &Audio, room: &str, target: u64) -> Result {
     }
 }
 
-async fn record(
+async fn elect(
     h: &Harness,
-    lost: usize,
-    peer: Peer,
+    rooms: &[&str],
+    level: impl Fn(&str, usize) -> f32,
 ) -> Result<(v1::AudioUtterance, v1::CommandTailResult)> {
     let mut control = CaptureControl::restore(CaptureState::default(), true)?;
     control.acknowledge_resumed(0)?;
@@ -116,18 +119,7 @@ async fn record(
     let arbiter = WakeArbiter::default();
     let (stop, shutdown) = watch::channel(false);
     let mut workers = Vec::new();
-    // The initial failed wake retains exactly the previous 0/1/2 speech
-    // frames on the winning channel. The next 19 frames are identical.
-    let mut pattern = [Q; 72];
-    pattern[20] = -Q;
-    pattern[53 - lost..53].fill(0.03125);
-    pattern[53..57].fill(VOICE);
-    pattern[57] = TRIGGER;
-    pattern[58..64].fill(BODY);
-    for id in ["escritorio", "hall"] {
-        if id == "hall" && peer == Peer::None {
-            break;
-        }
+    for &id in rooms {
         let room = h
             .config
             .rooms
@@ -145,15 +137,8 @@ async fn record(
                     shutdown.clone(),
                 ),
         );
-        for (i, &level) in pattern[..65].iter().enumerate() {
-            let sample = match id {
-                "hall" if i < 53 => Q,
-                "hall" if level == VOICE || level == BODY => {
-                    level * if peer == Peer::Weak { 0.25 } else { 0.875 }
-                }
-                _ => level,
-            };
-            tx.send(sample).await?;
+        for i in 0..65 {
+            tx.send(level(id, i)).await?;
         }
         through(&service, id, 65).await?;
         workers.push((id, tx, worker));
@@ -167,24 +152,6 @@ async fn record(
     }
     let clip = stream.next().await.ok_or("missing command")??;
     assert_eq!(clip.kind(), Kind::Command);
-    assert_eq!(clip.room_id, "escritorio");
-    assert_eq!(clip.uncontested_wake, peer == Peer::None);
-    // A weak peer cannot clear a clipped prefix by losing the election.
-    // Compute both expectations from the stimulus, never from the wire.
-    assert_eq!(clip.leading_speech_cut, lost != 0);
-    let disputed = match peer {
-        Peer::None => false,
-        Peer::Weak => lost != 0,
-        Peer::Close => true,
-    };
-    assert_eq!(clip.ambiguous_source, disputed);
-    assert!(clip.follow_up_of.is_empty() && clip.parakeet_shadow_text.is_empty());
-    assert_eq!(clip.wake_score, 0.90);
-    let expected: Vec<_> = pattern[53..72]
-        .iter()
-        .flat_map(|level| level.to_le_bytes().repeat(FRAME_SAMPLES))
-        .collect();
-    assert!(clip.pcm_f32le == expected);
     assert!(
         0 < clip.audio_start_bound_unix_ms
             && clip.audio_start_bound_unix_ms <= clip.captured_at_unix_ms
@@ -205,6 +172,65 @@ async fn record(
         worker.await??;
     }
     assert!(stream.next().now_or_never().is_none());
+    let snapshot = service
+        .get_microphones(Request::new(v1::Empty {}))
+        .await?
+        .into_inner();
+    assert_eq!(snapshot.microphones.len(), rooms.len());
+    for mic in snapshot.microphones {
+        let w = mic.wake.ok_or("missing wake counters")?;
+        let won = u64::from(mic.room_id == clip.room_id);
+        assert_eq!(w.detected, 1 + w.no_speech);
+        assert_eq!((w.selected, w.published, w.yielded), (won, won, 1 - won));
+        assert_eq!(w.incomplete + w.dropped + w.recovered, 0);
+    }
+    Ok((clip, tail))
+}
+
+async fn record(
+    h: &Harness,
+    lost: usize,
+    peer: Peer,
+) -> Result<(v1::AudioUtterance, v1::CommandTailResult)> {
+    // The initial failed wake retains exactly the previous 0/1/2 speech
+    // frames on the winning channel. The next 19 frames are identical.
+    let mut pattern = [Q; 72];
+    pattern[20] = -Q;
+    pattern[53 - lost..53].fill(0.03125);
+    pattern[53..57].fill(VOICE);
+    pattern[57] = TRIGGER;
+    pattern[58..64].fill(BODY);
+    let rooms: &[&str] = if peer == Peer::None {
+        &["escritorio"]
+    } else {
+        &["escritorio", "hall"]
+    };
+    let (clip, tail) = elect(h, rooms, |id, i| match (id, pattern[i]) {
+        ("hall", _) if i < 53 => Q,
+        ("hall", level) if level == VOICE || level == BODY => {
+            level * if peer == Peer::Weak { 0.25 } else { 0.875 }
+        }
+        (_, level) => level,
+    })
+    .await?;
+    assert_eq!(clip.room_id, "escritorio");
+    assert_eq!(clip.uncontested_wake, peer == Peer::None);
+    // A weak peer cannot clear a clipped prefix by losing the election.
+    // Compute both expectations from the stimulus, never from the wire.
+    assert_eq!(clip.leading_speech_cut, lost != 0);
+    let disputed = match peer {
+        Peer::None => false,
+        Peer::Weak => lost != 0,
+        Peer::Close => true,
+    };
+    assert_eq!(clip.ambiguous_source, disputed);
+    assert!(clip.follow_up_of.is_empty() && clip.parakeet_shadow_text.is_empty());
+    assert_eq!(clip.wake_score, 0.90);
+    let expected: Vec<_> = pattern[53..72]
+        .iter()
+        .flat_map(|level| level.to_le_bytes().repeat(FRAME_SAMPLES))
+        .collect();
+    assert!(clip.pcm_f32le == expected);
     Ok((clip, tail))
 }
 
@@ -216,10 +242,23 @@ fn wait(clip: &v1::AudioUtterance) -> v1::WaitForCommandTailRequest {
     }
 }
 
-async fn trial(lost: usize, peer: Peer, text: &str) -> Result<bool> {
-    let (mut h, ha, mut events) = lit_desk().await?;
-    let (mut clip, tail) =
-        tokio::time::timeout(Duration::from_secs(5), record(&h, lost, peer)).await??;
+fn read(text: &str) -> v1::TranscribeResponse {
+    v1::TranscribeResponse {
+        text: text.into(),
+        model_id: "whisper-v3-turbo".into(),
+        avg_logprob: -0.1,
+        no_speech_prob: 0.01,
+        compression_ratio: 1.1,
+        ..Default::default()
+    }
+}
+
+async fn submit(
+    h: &Harness,
+    mut clip: v1::AudioUtterance,
+    tail: v1::CommandTailResult,
+    text: &str,
+) -> Result {
     // Translate the accelerated capture clock into TestClock's epoch.
     // Preserve the interval and place the wake 14 frames before closure.
     h.clock.advance(8);
@@ -228,20 +267,19 @@ async fn trial(lost: usize, peer: Peer, text: &str) -> Result<bool> {
         .checked_sub(clip.captured_at_unix_ms - clip.audio_start_bound_unix_ms)
         .ok_or("invalid clock")?;
     clip.captured_at_unix_ms = at;
+    let answer = h.tail.hold(&clip.utterance_id).await;
+    answer.send(Ok(tail)).map_err(|_| "unused native verdict")?;
+    h.capture_synthetic_wire(clip, vec![read(text); 2]).await
+}
+
+async fn trial(lost: usize, peer: Peer, text: &str) -> Result<bool> {
+    let (mut h, ha, mut events) = lit_desk().await?;
+    let (clip, tail) =
+        tokio::time::timeout(Duration::from_secs(5), record(&h, lost, peer)).await??;
     let expected = wait(&clip);
     let cut = clip.leading_speech_cut;
     let id = clip.utterance_id.clone();
-    let answer = h.tail.hold(&id).await;
-    answer.send(Ok(tail)).map_err(|_| "unused native verdict")?;
-    let response = v1::TranscribeResponse {
-        text: text.into(),
-        model_id: "whisper-v3-turbo".into(),
-        avg_logprob: -0.1,
-        no_speech_prob: 0.01,
-        compression_ratio: 1.1,
-        ..Default::default()
-    };
-    h.capture_synthetic_wire(clip, vec![response; 2]).await?;
+    submit(&h, clip, tail, text).await?;
     let row = turn(&mut events, &id).await?;
     let requests = h.tail.requests.lock().await.clone();
     assert_eq!(row["kind"], Kind::Command.as_str_name());
