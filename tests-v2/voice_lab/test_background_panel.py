@@ -6,10 +6,10 @@ import json
 import pytest
 
 import background_panel as panel
+from corpus import FRAME as F, HZ
 from experiment import Invalid
 import function_journey as fj
 
-F = 1280
 OFF = "tune-0-001-0"
 ROOM = "holdout-0-009-0"
 CONTROL = "guard-0-000-0"
@@ -50,7 +50,7 @@ def _bank(*rows):
             expected=expected,
             request=expected != "none",
             samples=20 * F,
-            onset=4 * F - 1600,
+            onset=4 * F - HZ // 10,
             end=9 * F,
         )
         cases[key] = case | fj._annotation(case)
@@ -91,11 +91,12 @@ def _conserve(a, parts):
 
 def test_waves_distinct_from_publications_across_splits_routes_and_ordinals():
     args = _sample()
+    args[0][OFF]["text"] = args[1][OFF]["clips"][0]["shadow"] = "synthetic-canary"
     snapshot = deepcopy(args)
     result = panel.report(*args)
     assert args == snapshot
     body = json.dumps(result, allow_nan=False)
-    assert all(k not in body for k in args[0])
+    assert all(k not in body for k in args[0]) and "synthetic-canary" not in body
     assert result == panel.report(*(dict(reversed(x.items())) for x in args))
     splits, total = result["by_split"], result["total"]
     assert set(splits) == {"tune", "guard", "holdout"}
@@ -132,7 +133,9 @@ def test_waves_distinct_from_publications_across_splits_routes_and_ordinals():
 def test_only_measurable_first_publication_affects_each_exclusion():
     r = panel.report(*_sample())
     totals = r["total"]
-    assert totals["f02"]["later"]["multirate"]["all_background"] == 1
+    later = totals["f02"]["later"]["multirate"]
+    assert later["all_background"] == 1
+    assert later["onset"] == later["end"] == 0
     assert totals["controls"]["later"]["all"]["all_background"] == 1
     first = totals["controls"]["first"]["all"]
     assert first["n"] == 2 and first["measured"] == 1
@@ -142,12 +145,18 @@ def test_only_measurable_first_publication_affects_each_exclusion():
     assert r["veto"] == {
         "no_voice": dict(
             lost_full_requests=1,
+            measured_full_requests=2,
+            unknown_full_requests=0,
+            no_measured_full_requests=False,
             removed_controls=1,
             blocked=True,
             no_observed_gain=False,
         ),
         "all_background": dict(
             lost_full_requests=0,
+            measured_full_requests=2,
+            unknown_full_requests=0,
+            no_measured_full_requests=False,
             removed_controls=1,
             blocked=False,
             no_observed_gain=False,
@@ -168,7 +177,8 @@ def test_unknown_kept_even_when_later_delivery_is_all_background(partial, ambigu
     assert c["frames"] == c["no_voice"] == c["all_background"] == 0
     for rule in r["veto"].values():
         assert not rule["removed_controls"] and rule["no_observed_gain"]
-        assert not rule["blocked"]
+        assert rule["measured_full_requests"] == rule["unknown_full_requests"] == 0
+        assert rule["no_measured_full_requests"] and not rule["blocked"]
 
 
 @pytest.mark.parametrize("fault", [None, "late", "early", "cut"])
@@ -187,7 +197,9 @@ def test_inclusive_100ms_and_exact_end_both_required_without_cut(fault):
     assert c["full"] == int(fault is None)
     for rule in r["veto"].values():
         assert rule["blocked"] is (fault is None)
-        assert rule["lost_full_requests"] == c["full"]
+        assert rule["lost_full_requests"] == rule["measured_full_requests"] == c["full"]
+        assert rule["unknown_full_requests"] == 0
+        assert rule["no_measured_full_requests"] is (fault is not None)
         assert rule["no_observed_gain"]
 
 
@@ -257,6 +269,12 @@ def test_reject_inconsistent_or_open_observations(patch):
     [
         (OFF, dict(goal="f04"), "annotation"),
         (ROOM, dict(request=False), "annotation"),
+        (OFF, dict(goal="controls"), "annotation"),
+        (OFF, dict(named=False), "annotation"),
+        (OFF, dict(id=ROOM), "case"),
+        (ROOM, dict(samples=20 * F + 1), "case"),
+        (CONTROL, dict(onset=-1), "case"),
+        (OFF, dict(onset=9 * F), "case"),
         (OFF, dict(onset=True), "case"),
         (CONTROL, dict(end=30 * F), "case"),
     ],
@@ -268,13 +286,13 @@ def test_reject_changed_tags_or_marks(key, patch, reason):
         panel.report(*args)
 
 
-def test_partial_with_zero_instead_of_missing_or_unknown_ordinal():
+def test_partial_requires_all_counts_missing_and_must_match_duration():
     args = _sample()
     args[2][UNNAMED][0]["middle"] = 0
     with pytest.raises(Invalid, match="^ac994_unknown$"):
         panel.report(*args)
     args = _sample()
-    args[2][UNNAMED] = args[2][UNNAMED][::-1]
+    args[2][UNNAMED][0]["partial"] = False
     with pytest.raises(Invalid, match="^ac994_observation$"):
         panel.report(*args)
 
@@ -295,3 +313,116 @@ def test_reject_invalid_delivery(patch):
     args[1][OFF]["clips"][0].update(patch)
     with pytest.raises(Invalid, match="^ac994_clip$"):
         panel.report(*args)
+
+
+@pytest.mark.parametrize(
+    "onset,end,expected",
+    [
+        (4 * F, 4 * F + 1000, (0, 0, 0)),  # shorter than the 100 ms tolerance
+        (5 * F - HZ // 10, 5 * F, (0, 0, 0)),  # touches the left edge
+        (5 * F - HZ // 10, 5 * F + 1, (1, 1, 1)),
+        (10 * F, 12 * F, (0, 0, 0)),  # touches the right edge
+        (10 * F + 1, 12 * F, (0, 0, 0)),
+        (10 * F - 1, 12 * F, (1, 0, 0)),
+        (F, 5 * F + 1, (0, 1, 0)),
+    ],
+)
+def test_coverage_requires_overlap_even_inside_tolerance(onset, end, expected):
+    args = _bank((OFF, "off", _delivery(start=5 * F, end=10 * F, counts=(0, 0, 5))))
+    args[0][OFF].update(onset=onset, end=end)
+    result = panel.report(*args)
+    first = result["total"]["f02"]["first"]["all"]
+    assert (first["onset"], first["end"], first["full"]) == expected
+    assert first["all_background"] == first["no_voice"] == 1
+    for rule in result["veto"].values():
+        assert rule["lost_full_requests"] == expected[-1]
+        assert rule["blocked"] is bool(expected[-1])
+
+
+def test_all_fj1_goals_contribute_to_requests_and_only_their_own_subgroups():
+    positions = [
+        ("tune", 0, "on"),
+        ("tune", 1, "off"),
+        ("tune", 5, "room_on"),
+        ("tune", 7, "room_off"),
+        ("tune", 6, "room_on"),
+        ("tune", 9, "yellow"),
+        ("holdout", 6, "forty"),
+        ("tune", 11, "state"),
+        ("tune", 12, "time"),
+        ("holdout", 12, "temperature"),
+        ("holdout", 13, "ask_climate"),
+        ("holdout", 14, "ask_scene"),
+    ]
+    args = _bank(
+        *[(f"{s}-0-{i:03}-0", label, _delivery()) for s, i, label in positions]
+    )
+    assert [c["goal"] for c in args[0].values()] == [f"f{i:02}" for i in range(1, 13)]
+    r = panel.report(*args)
+    t = r["total"]
+    assert t["all"] == t["requests"] and t["requests"]["published"] == 12
+    assert t["controls"]["n"] == 0
+    assert t["f02"]["n"] == t["f04"]["n"] == 1
+    assert r["veto"]["no_voice"]["lost_full_requests"] == 12
+
+
+@pytest.mark.parametrize("measured", [False, True])
+def test_no_loss_with_unknown_full_requests_has_explicit_evidence_counts(measured):
+    unknown = _delivery(ambiguous=True)
+    ordinary = (_delivery(counts=(1, 0, 4)),) if measured else ()
+    args = _bank(
+        (OFF, "off", unknown),
+        (ROOM, "room_off", *ordinary),
+        (CONTROL, "none", _delivery(counts=(0, 0, 5))),
+    )
+    for rule in panel.report(*args)["veto"].values():
+        assert rule["measured_full_requests"] == int(measured)
+        assert rule["unknown_full_requests"] == 1
+        assert rule["no_measured_full_requests"] is not measured
+        assert not rule["blocked"] and not rule["no_observed_gain"]
+
+
+@pytest.mark.parametrize("column", [None, 0, 1, 2])
+def test_empty_or_malformed_inventory(column):
+    args = list(_sample())
+    if column is None:
+        args = [{}, {}, {}]
+    else:
+        args[column] = list(args[column])
+    with pytest.raises(Invalid, match="^ac994_inventory$"):
+        panel.report(*args)
+
+
+@pytest.mark.parametrize(
+    "bad,code",
+    [
+        ("no_split", "ac994_case"),
+        ("split", "fj1_split"),
+        ("target", "fj1_label"),
+        ("clip_list", "ac994_binding"),
+        ("clip", "ac994_clip"),
+        ("obs", "ac994_observation"),
+        ("field", "ac994_observation"),
+        ("ambiguous", "ac994_unknown"),
+    ],
+)
+def test_invalid_shapes_and_upstream_annotations(bad, code):
+    cases, events, obs = _bank((OFF, "off", _delivery()))
+    if bad == "no_split":
+        del cases[OFF]["split"]
+    elif bad == "split":
+        cases[OFF]["split"] = "guard"
+    elif bad == "target":
+        cases[OFF]["expected"] = "on"
+    elif bad == "clip_list":
+        events[OFF]["clips"] = tuple(events[OFF]["clips"])
+    elif bad == "clip":
+        events[OFF]["clips"] = [None]
+    elif bad == "obs":
+        obs[OFF] = (None,)
+    elif bad == "field":
+        del obs[OFF][0]["middle"]
+    else:
+        obs[OFF][0]["ambiguous"] = True
+    with pytest.raises(Invalid, match=f"^{code}$"):
+        panel.report(cases, events, obs)
