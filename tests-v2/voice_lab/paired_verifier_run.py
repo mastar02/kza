@@ -1,8 +1,11 @@
 """HP1043. Bind two Parakeet passes and replay all nine pairs in FT63.
 
-The caller supplies two sealed native receipts. No acoustic parameters are
-re-estimated. A different quality tuple counts as drift even if the transcript
-does not change. The two clock readings are independent observations.
+The external launcher checks the pinned binary SHA, inputs, outputs, source,
+both WE4 receipts, inventory and protocol before and after the run. It also
+authenticates the index and verifies dependency origins by Git revision.
+These functions validate the FT63 replay against those trusted inputs.
+A change in Turbo quality counts as drift even for identical text. Parakeet
+timings are independent observations. No acoustic parameters are re-estimated.
 """
 
 from itertools import product
@@ -17,8 +20,25 @@ import paired_verifier_cpu as cpu
 from paired_verifier_source import ORDERS, VIEWS
 
 
+def _keys(mapping, names):
+    return type(mapping) is dict and mapping.keys() == set(names)
+
+
+def _coverage(rows, answers):
+    # The bank authenticates the population. Bind its actual observations to
+    # both passes so a shared omission cannot look like perfect agreement.
+    require(rows and len({r["case"]["id"] for r in rows}) == len(rows), "hp1043_ids")
+    ids = {bank._id(r, i) for r in rows for i in range(len(VIEWS))}
+    require(
+        len(ids) == len(rows) * len(VIEWS)
+        and _keys(answers, ORDERS)
+        and all(_keys(arm, ids) for arm in answers.values()),
+        "hp1043_grid",
+    )
+
+
 def readings(root, source, receipts):
-    require(type(receipts) is dict and set(receipts) == set(ORDERS), "hp1043_receipts")
+    require(_keys(receipts, ORDERS), "hp1043_receipts")
     rows, jobs = bank.prepare(root, source, "forward")
     again, reversed_jobs = bank.prepare(root, source, "reverse")
     require(
@@ -31,18 +51,54 @@ def readings(root, source, receipts):
         "hp1043_inputs",
     )
     answers = {}
-    for order, seq in zip(ORDERS, (jobs, reversed_jobs), strict=True):
+    for order, seq in (("forward", jobs), ("reverse", reversed_jobs)):
         values = cpu.verify(receipts[order], seq)
         require(list(values) == [k for k, _ in seq], "hp1043_order")
         answers[order] = values
+    _coverage(rows, answers)
     return rows, answers
+
+
+def _complete(row):
+    # Require observations, not a particular outcome or quality threshold.
+    item, primary = row.get("item"), row.get("primary")
+    fields = {"text", *bank.words._QUALITY}
+    return (
+        type(item) is dict
+        and type(item.get("shadow")) is str
+        and type(item.get("reads")) is list
+        and len(item["reads"]) == 1
+        and _keys(item["reads"][0], fields)
+        and _keys(primary, ORDERS)
+        and all(
+            _keys(arm, VIEWS) and all(_keys(read, fields) for read in arm.values())
+            for arm in primary.values()
+        )
+    )
 
 
 def drift(rows, answers):
     """Report discrepancies without choosing a pass or disclosing any words."""
 
+    _coverage(rows, answers)
+    require(
+        all(_complete(r) for r in rows)
+        and all(
+            type(pair) is tuple
+            and len(pair) == 2
+            and type(pair[0]) is str
+            and type(pair[1]) in (int, float)
+            for arm in answers.values()
+            for pair in arm.values()
+        ),
+        "hp1043_grid",
+    )
+    native = VIEWS.index("native")
+
     def reference(o):
-        return sum(answers[o][bank._id(r, 0)][0] != r["item"]["shadow"] for r in rows)
+        return sum(
+            answers[o][bank._id(r, native)][0] != r["item"]["shadow"] for r in rows
+        )
 
     def original(o):
         return sum(
@@ -75,13 +131,12 @@ def _item(row, answers, order, a, b):
 def _trials(root, binary, stamp, rows, answers, stored):
     require(not any(drift(rows, answers).values()), "hp1043_drift")
     index = {r["case"]["id"]: r for r in rows}
-    require(len(index) == len(rows) > 0, "hp1043_ids")
     cases = {k: r["case"] for k, r in index.items()}
     baseline = {k: r["baseline"] for k, r in index.items()}
     expected = {k: fj.oracle(c) for k, c in cases.items()}
     series = {pair: "-".join(pair) + ".jsonl" for pair in product(ORDERS, VIEWS, VIEWS)}
     require(
-        stored is None or type(stored) is dict and set(stored) == set(series.values()),
+        stored is None or _keys(stored, series.values()),
         "hp1043_files",
     )
     files, inputs, results = {}, {}, {}
@@ -101,6 +156,7 @@ def _trials(root, binary, stamp, rows, answers, stored):
             k: {f: v for f, v in item.items() if f != "trace"}
             for k, item in items.items()
         }
+        # "original" keeps the pair already installed in sources.
         column = effects._column(
             cases,
             baseline,
@@ -117,7 +173,7 @@ def _trials(root, binary, stamp, rows, answers, stored):
 
 
 def replay(root, binary, pin, source, receipts, *, stored=None):
-    """Validate a sealed batch or produce it once. Only FT63 can run here."""
+    """Run FT63 or verify the supplied batches without executing the binary."""
     rows, answers = readings(root, source, receipts)
     require(not any(drift(rows, answers).values()), "hp1043_drift")
     target, stamp = echo._target(binary, pin)
