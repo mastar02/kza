@@ -12,8 +12,18 @@ from nexa_ml import runtime, slot, whisper_slot
 import slot_routes as bench
 
 
-def test_real_caller_cancel_and_pressure_census_on_selected_worker(capsys):
+def test_real_caller_cancel_and_pressure_census_on_selected_worker(monkeypatch, capsys):
+    probes = []
+    request = bench._request
+
+    def observe(target, audio, token, exhausted, entry=None):
+        if entry is not None:
+            probes.append((token, isinstance(target, whisper_slot.WhisperSlot)))
+        return request(target, audio, token, exhausted, entry)
+
+    monkeypatch.setattr(bench, "_request", observe)
     assert bench.main([]) == 0
+    assert probes == [(bench.IMMEDIATE, True)] * 9
     out, err = capsys.readouterr()
     assert not err and "/" not in out
     result = json.loads(out)
@@ -75,12 +85,16 @@ def test_real_caller_cancel_and_pressure_census_on_selected_worker(capsys):
                     assert row["immediate_admitted"] == 1
 
 
-def test_probe_sees_release_between_scheduling_and_entry():
+@pytest.mark.parametrize("released", [False, True])
+def test_probe_sees_release_between_scheduling_and_entry(released):
     async def run():
         lane = SimpleNamespace(inflight=8)
         release = asyncio.Event()
 
         async def transcribe(audio, options):
+            if not released:
+                assert lane.inflight == 8
+                raise slot.ResourceExhaustedError
             assert lane.inflight == 7
             lane.inflight += 1
             await release.wait()
@@ -92,7 +106,8 @@ def test_probe_sees_release_between_scheduling_and_entry():
 
         def send(token, entry):
             assert token == bench.IMMEDIATE
-            asyncio.get_running_loop().call_soon(setattr, lane, "inflight", 7)
+            if released:
+                asyncio.get_running_loop().call_soon(setattr, lane, "inflight", 7)
             return asyncio.create_task(
                 bench._request(target, None, token, slot.ResourceExhaustedError, entry)
             )
@@ -100,47 +115,165 @@ def test_probe_sees_release_between_scheduling_and_entry():
         result = await bench._withdraw(send, "control", lane)
         assert lane.inflight == 8
         release.set()
-        assert await result[0]
-        assert result[-2:] == (8, 7)
+        if released:
+            assert await result[0]
+        else:
+            assert result[0] is None
+        assert result[-2:] == (8, 7 if released else 8)
 
     asyncio.run(run())
 
 
-def test_stuck_close_has_a_separate_deadline_after_outer_expiry(monkeypatch):
-    reached = []
+@pytest.mark.parametrize(
+    "samples, readings, reply",
+    [
+        # A bad first or second peak sample can be hidden by max().
+        ((True, 1, 1), [1], False),
+        ((1, 0, 1), [1], False),
+        ((2, 1.0, 1), [1], False),
+        ((1, 9, 1), [1], False),
+        # Isolate the scheduling and entry samples from a valid peak.
+        ((1, 1, 1), [], False),
+        ((1, 1, 1), [1, 1], False),
+        ((1, 1, 1), [True], False),
+        ((1, 1, True), [1], False),
+        ((1, 1, 1.0), [1], False),
+        ((1, 1, 1), [1.0], False),
+        ((1, 1, 1), [0], False),
+        ((1, 1, 1), [2], False),
+        ((8, 8, 9), [8], False),
+        # A completed probe must be an explicit rejection.
+        ((8, 8, 8), [8], None),
+        ((8, 8, 8), [8], 0),
+        ((8, 8, 8), [8], True),
+    ],
+)
+def test_faulty_probe_cannot_look_like_rejection(monkeypatch, samples, readings, reply):
+    counts = iter(samples)
 
-    async def load():
-        try:
-            await asyncio.sleep(0)
-        except asyncio.CancelledError:
-            reached.append("outer")
-            raise
-
-    async def wait():
-        try:
-            await asyncio.sleep(0)
-        except asyncio.CancelledError:
-            reached.append("inner")
-            raise
-        pytest.fail("cleanup ran beyond its own deadline")
-
-    lane = SimpleNamespace(slot=SimpleNamespace(load=load))
-    worker = SimpleNamespace(
-        command=lane,
-        ambient=SimpleNamespace(template=lane),
-        close=lambda: reached.append("close"),
-    )
-    model = SimpleNamespace(closed=SimpleNamespace(wait=wait))
-    monkeypatch.setattr(bench, "_runtime", lambda *_: (worker, [model]))
-    monkeypatch.setattr(bench, "CLOSE_LIMIT", 0)
+    class Lane:
+        @property
+        def inflight(self):
+            return next(counts)
 
     async def run():
-        async with asyncio.timeout(0):
-            await bench._case(runtime, slot, "shared_command", "control")
+        def send(token, entry=None):
+            task = asyncio.get_running_loop().create_future()
+            if entry is None:
+                task.set_result(False)
+            else:
+                entry.extend(readings)
+                task.set_result(reply)
+            return task
 
-    with pytest.raises(TimeoutError):
-        asyncio.run(run())
-    assert reached == ["outer", "close", "inner"]
+        with pytest.raises(ValueError, match="incomplete measurement"):
+            await bench._withdraw(send, "turn", Lane())
+
+    monkeypatch.setattr(bench, "ATTEMPTS", 1)
+    asyncio.run(run())
+
+
+def test_entry_read_error_is_not_a_transcription_rejection():
+    class Broken:
+        @property
+        def inflight(self):
+            raise slot.ResourceExhaustedError("read failed")
+
+    entry = []
+    target = SimpleNamespace(slot=Broken(), options=lambda **kw: None)
+    with pytest.raises(slot.ResourceExhaustedError, match="read failed"):
+        asyncio.run(
+            bench._request(
+                target, None, bench.IMMEDIATE, slot.ResourceExhaustedError, entry
+            )
+        )
+    assert entry == []
+
+
+@pytest.mark.parametrize(
+    "route, bad",
+    [("shared_command", value) for value in (-1, 0, True, 1.0, 2, 9)]
+    + [("dedicated_command", value) for value in (4, 5.0, 6)],
+)
+def test_control_rejects_corrupt_blocked_measurement(monkeypatch, route, bad):
+    # Inject exactly one bad sample before the native call is released.
+    live = bench._live
+    observed = []
+
+    def arm(refs):
+        if not observed:
+            observed.append("held")
+        return live(refs)
+
+    class Fault(slot.ModelSlot):
+        @property
+        def inflight(self):
+            if observed == ["held"]:
+                observed.append("read")
+                return bad
+            return super().inflight
+
+    monkeypatch.setattr(runtime, "ModelSlot", Fault)
+    monkeypatch.setattr(bench, "_live", arm)
+    with pytest.raises(ValueError, match="incomplete measurement"):
+        asyncio.run(bench._case(runtime, slot, route, "control"))
+    assert observed == ["held", "read"]
+
+
+@pytest.mark.parametrize("stuck", [True, False])
+def test_close_after_timeout_or_caller_cancel(monkeypatch, stuck):
+    async def run():
+        reached = []
+        loading, closing, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def load():
+            loading.set()
+            await asyncio.Event().wait()
+
+        async def wait():
+            closing.set()
+            try:
+                await closed.wait()
+            except asyncio.CancelledError:
+                reached.append("close timeout")
+                raise
+            reached.append("closed")
+
+        lane = SimpleNamespace(slot=SimpleNamespace(load=load))
+        worker = SimpleNamespace(
+            command=lane,
+            ambient=SimpleNamespace(template=lane),
+            close=lambda: reached.append("close"),
+        )
+        model = SimpleNamespace(closed=SimpleNamespace(wait=wait))
+        monkeypatch.setattr(bench, "_runtime", lambda *_: (worker, [model]))
+        if stuck:
+            monkeypatch.setattr(bench, "CLOSE_LIMIT", 0)
+
+        async def attempt():
+            async with asyncio.timeout(0 if stuck else None):
+                await bench._case(runtime, slot, "shared_command", "control")
+
+        task = asyncio.create_task(attempt())
+        try:
+            await asyncio.wait_for(loading.wait(), 1)
+            if not stuck:
+                assert task.cancel()
+                await asyncio.wait_for(closing.wait(), 1)
+                assert not task.done()
+                closed.set()
+            # A watchdog failure must not count as the deadline under test.
+            done, _ = await asyncio.wait({task}, timeout=1)
+            assert done == {task}
+            with pytest.raises(TimeoutError if stuck else asyncio.CancelledError):
+                task.result()
+            assert reached == ["close", "close timeout" if stuck else "closed"]
+        finally:
+            closed.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
 
 
 def test_shielded_waiter_reaches_model_even_if_caller_cancelled(monkeypatch):

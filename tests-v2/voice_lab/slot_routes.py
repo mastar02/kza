@@ -106,17 +106,23 @@ async def _request(target, audio, token, exhausted, entry=None):
     return True
 
 
+def _count(value):
+    # The first native call is still blocked at every sampling point.
+    _require(type(value) is int and 1 <= value <= CAPACITY)
+    return value
+
+
 async def _withdraw(send, mode, slot):
     # A caller task must run up to its first suspension before cancellation.
     lengths = {"control": (), "turn": (1,) * ATTEMPTS, "burst": (ATTEMPTS,)}
     cancelled, rejected = set(), set()
-    peak = slot.inflight
+    peak = _count(slot.inflight)
     index = FIRST_WAITER
     for size in lengths[mode]:
         tasks = {i: send(i) for i in range(index, index + size)}
         index += size
         await asyncio.sleep(0)
-        peak = max(peak, slot.inflight)
+        peak = max(peak, _count(slot.inflight))
         for i, task in tasks.items():
             if task.done():
                 _require(task.result() is False)
@@ -238,6 +244,12 @@ async def _case(api, slots, route, mode):
         async with asyncio.timeout(CLOSE_LIMIT):
             for model in models:
                 await model.closed.wait()
+    # The shared gate queues callers outside the native slot. On the dedicated
+    # lane only cancelled callers can still hold additional reservations.
+    expected = 1 if shared else 1 + len(commands)
+    _require(
+        expected <= _count(blocked) <= expected + (0 if shared else len(cancelled))
+    )
     _require(slot.state is other.state is slots.SlotState.UNAVAILABLE)
     _require(all(m.closes == 1 and not m.expired and not m.invalid for m in models))
     if not shared:

@@ -100,6 +100,26 @@ def test_control_rejects_wrong_capacity_even_if_a_reply_is_correct(before, after
         asyncio.run(bench._pressure(slot, Miscount(), "control"))
 
 
+def test_control_rejects_missing_probe_even_with_four_then_five(monkeypatch):
+    observations = []
+
+    def lose_probe(api, lane, fn):
+        observations.append(lane.inflight)
+        lane.inflight += 1
+        observations.append(lane.inflight)
+        return None
+
+    async def run():
+        lane = _Delayed()
+        with pytest.raises(ValueError, match="incomplete measurement"):
+            await bench._pressure(slot, lane, "control")
+        assert observations == [4, 5]
+        assert await asyncio.wait_for(lane.active, 1) is True
+
+    monkeypatch.setattr(bench, "_offer", lose_probe)
+    asyncio.run(run())
+
+
 def test_finished_cancelled_calls_and_lifo_are_measured_separately():
     row = asyncio.run(bench._pressure(slot, _Delayed(), "burst"))
     assert row["held"] == {"n": 4, "bytes": 262144}
