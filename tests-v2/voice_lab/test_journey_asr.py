@@ -152,8 +152,9 @@ async def terminal_snapshot(service):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("crash", [False, True], ids=["reject", "internal"])
 async def test_client_error_can_precede_server_accounting(
-    runtime, harness, monkeypatch
+    runtime, harness, monkeypatch, crash
 ):
     h = harness
     original = app.Service._transcribe
@@ -171,24 +172,34 @@ async def test_client_error_can_precede_server_accounting(
 
         return await original(service, payload, Obj(abort=abort, code=context.code))
 
+    async def fail(request, context):
+        raise RuntimeError(SECRET)
+
     monkeypatch.setattr(app.Service, "_transcribe", delayed)
     async with app.serve(h.root, runtime) as service, client(service) as channel:
+        # A direct exception sets INTERNAL before abort, but the timer is
+        # only committed in finally. A validation rejection starts PENDING.
+        if crash:
+            monkeypatch.setattr(service, "_adapter", Obj(Transcribe=fail))
+        mode = h.pb.STT_MODE_COMMAND if crash else h.pb.STT_MODE_REVIEW
+        code = grpc.StatusCode.INTERNAL if crash else grpc.StatusCode.INVALID_ARGUMENT
         try:
             with pytest.raises(grpc.aio.AioRpcError) as exc:
-                await h.stub(channel).Transcribe(
-                    request(h, mode=h.pb.STT_MODE_REVIEW), timeout=2
-                )
-            assert exc.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+                await h.stub(channel).Transcribe(request(h, mode=mode), timeout=2)
+            assert exc.value.code() == code and SECRET not in exc.value.details()
             async with asyncio.timeout(2):
                 await aborted.wait()
-            assert service.snapshot()["counts"]["pending"] == 1
+            early = service.snapshot()
+            assert early["counts"]["pending"] == int(not crash)
+            assert early["calls"][0]["status"] == ("INTERNAL" if crash else "PENDING")
+            assert early["calls"][0]["elapsed_ns"] is None
             # The handler cannot finish before this task yields to the loop.
             release.set()
             snap = await terminal_snapshot(service)
         finally:
             release.set()
         assert snap["counts"] == dict(ok=0, error=1, cancelled=0, pending=0)
-        assert snap["calls"][0]["status"] == "INVALID_ARGUMENT"
+        assert snap["calls"][0]["status"] == code.name
         assert snap["calls"][0]["elapsed_ns"] is not None
         assert len(h.decodes) == 1
 
