@@ -67,8 +67,25 @@ def _groups(key, case):
 
 def _side(case, event):
     clips = event["clips"]
-    first = clips[0] if clips else None
-    span = _coverage(case, event) if first else {}
+    onset = end = full = disjoint = cut = False
+    if clips:
+        first = clips[0]
+        start, stop = first["start"], first["end"]
+        onset = start <= case["onset"] < stop
+        end = start < case["end"] <= stop
+        overlap = max(start, case["onset"]) < min(stop, case["end"])
+        span = _coverage(case, event)
+        require(
+            type(span) is dict
+            and span.keys() == {"full", "late", "early_end", "disjoint"}
+            and span["full"] is (onset and end)
+            and span["late"] is (start > case["onset"])
+            and span["early_end"] is (stop < case["end"])
+            and span["disjoint"] is (not overlap),
+            "hx859_coverage",
+        )
+        full, disjoint = span["full"], span["disjoint"]
+        cut = first["leading_speech_cut"]
     return dict(
         **{k: bool(event[k]) for k in inputs.COUNTERS},
         **{"total_" + k: event[k] for k in inputs.COUNTERS},
@@ -81,11 +98,11 @@ def _side(case, event):
         unpublished=not clips,
         publications=len(clips),
         multiple=len(clips) > 1,
-        onset=bool(first and first["start"] <= case["onset"] < first["end"]),
-        end=bool(first and first["start"] < case["end"] <= first["end"]),
-        full=span.get("full", False),
-        disjoint=span.get("disjoint", False),
-        cut=bool(first and first["leading_speech_cut"]),
+        onset=onset,
+        end=end,
+        full=full,
+        disjoint=disjoint,
+        cut=cut,
     )
 
 
@@ -133,6 +150,8 @@ def _position(case, a, b, tick):
         detected_lost=left["detected"] and not right["detected"],
         selected_gained=not left["selected"] and right["selected"],
         selected_lost=left["selected"] and not right["selected"],
+        detected_increased=a["detected"] < b["detected"],
+        selected_increased=a["selected"] < b["selected"],
         detected_decreased=a["detected"] > b["detected"],
         selected_decreased=a["selected"] > b["selected"],
         gained=gained,
@@ -145,8 +164,8 @@ def _position(case, a, b, tick):
     )
     veto = dict(
         unnamed_pulse=not case["named"] and tick is not None,
-        unnamed_detection=not case["named"] and pair["detected_gained"],
-        unnamed_selection=not case["named"] and pair["selected_gained"],
+        unnamed_detection=not case["named"] and pair["detected_increased"],
+        unnamed_selection=not case["named"] and pair["selected_increased"],
         control_publication=not case["request"] and change["added_clips"] > 0,
         lost_clip=change["lost_clips"] > 0,
         **{
@@ -183,9 +202,10 @@ def report(cases, base, trial, pulses):
     alongside a retained one. A duplicate has multiple trial publications
     including an addition. Displacement compares every shared ordinal.
     Counts are waves except publications, *_clips and total_* event sums.
-    Gains/losses in detection and selection concern first presence. A decrease
-    in their count also vetoes even if some remain. Nonexclusive veto reasons
-    are positive wave counts. The caller checks cross-arm gains and KS840.
+    Detection and selection gains/losses concern first presence. Increases
+    and decreases count each wave with a change in multiplicity once. Any
+    decrease vetoes, as does any increase on unnamed controls. Nonexclusive
+    veto reasons are positive wave counts. The caller checks gains and KS840.
     """
     require(
         type(cases) is dict
@@ -198,18 +218,19 @@ def report(cases, base, trial, pulses):
         ),
         "hx859_inventory",
     )
-    groups = {name: [] for name in _GROUPS}
+    # Only translate malformed input at the GP789 and FJ1 decoding boundary.
     try:
         for events in (base, trial):
             inputs.validate_events(events, cases)
-        for key, case in cases.items():
-            names = _groups(key, case)
-            row = _position(case, base[key], trial[key], pulses[key])
-            for name in names:
-                groups[name].append(row)
+        labels = {key: _groups(key, case) for key, case in cases.items()}
     except (KeyError, TypeError, ValueError, AttributeError, IndexError, OverflowError):
         raise Invalid("hx859_input") from None
 
+    groups = {name: [] for name in _GROUPS}
+    for key, case in cases.items():
+        row = _position(case, base[key], trial[key], pulses[key])
+        for name in labels[key]:
+            groups[name].append(row)
     schema = groups["all"][0]
     return {
         name: dict(

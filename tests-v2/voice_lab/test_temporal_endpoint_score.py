@@ -61,6 +61,9 @@ def _assert_panel(panel):
         assert (
             counts["full"] <= min(counts["onset"], counts["end"]) <= counts["published"]
         )
+    for k in ("detected", "selected"):
+        assert panel[k + "_gained"] <= panel[k + "_increased"] <= n
+        assert panel[k + "_lost"] <= panel[k + "_decreased"] <= n
     assert all(0 < v <= n for v in panel["veto"].values())
 
 
@@ -128,6 +131,90 @@ def test_unnamed_pulse_first_detection_selection_and_control_publication_are_sep
     assert out["f02"]["n"] == 0 and out["f02"]["veto"] == {}
     pulses[UNNAMED] = None
     with pytest.raises(Invalid, match="hx859_parity"):
+        study.report(*rows)
+
+
+@pytest.mark.parametrize(
+    "before,after,detection,selection",
+    [
+        ((1, 1), (2, 1), 1, 0),
+        ((2, 1), (2, 2), 0, 1),
+        ((1, 1), (2, 2), 1, 1),
+        ((0, 0), (2, 2), 1, 1),
+        ((1, 0), (2, 1), 1, 1),
+    ],
+)
+def test_increases_count_waves_and_only_veto_unnamed_without_publication(
+    before, after, detection, selection
+):
+    rows = _rows(UNNAMED, NEGATED, OFF)
+    for arm, (detected, selected) in zip(rows[1:3], (before, after), strict=True):
+        for event in arm.values():
+            event.update(
+                detected=detected,
+                selected=selected,
+                dropped=selected,
+                no_speech=detected - selected,
+            )
+    result = study.report(*rows)
+    reasons = {"unnamed_pulse": 1}
+    if detection:
+        reasons["unnamed_detection"] = 1
+    if selection:
+        reasons["unnamed_selection"] = 1
+    assert result["all"]["veto"] == result["unnamed"]["veto"] == reasons
+    assert result["requests"]["veto"] == result["named_controls"]["veto"] == {}
+    for group in ("all", "requests", "controls", "unnamed", "named_controls"):
+        panel = result[group]
+        assert panel["neither"] == panel["n"]
+        for i, (k, increase) in enumerate(
+            (("detected", detection), ("selected", selection))
+        ):
+            assert panel[k + "_increased"] == increase * panel["n"]
+            assert panel["with_pulse"][k + "_increased"] == panel[k + "_increased"]
+            assert panel["without_pulse"][k + "_increased"] == 0
+            assert panel[k + "_gained"] == (before[i] == 0 < after[i]) * panel["n"]
+
+
+_FULL = dict(full=True, late=False, early_end=False, disjoint=False)
+
+
+@pytest.mark.parametrize(
+    "span",
+    [
+        None,
+        [],
+        {},
+        dict(full=True, disjoint=False),
+        dict(_FULL, extra=False),
+        dict(_FULL, full=1),
+        dict(_FULL, late=0),
+        dict(_FULL, early_end=None),
+        dict(_FULL, disjoint=0.0),
+        dict(_FULL, full=False),
+        dict(_FULL, late=True),
+        dict(_FULL, early_end=True),
+        dict(_FULL, disjoint=True),
+    ],
+)
+def test_coverage_requires_the_first_clips_exact_geometric_flags(monkeypatch, span):
+    rows = _rows(OFF)
+    _publish(rows[2][OFF], fake._clip())
+    monkeypatch.setattr(study, "_coverage", lambda *_: span)
+    with pytest.raises(Invalid, match="^hx859_coverage$"):
+        study.report(*rows)
+
+
+def test_internal_errors_are_not_misreported_as_bad_input(monkeypatch):
+    rows = _rows(OFF)
+
+    def broken(*_):
+        raise KeyError("synthetic fault")
+
+    monkeypatch.setattr(study, "_coverage", broken)
+    assert study.report(*rows)["all"]["neither"] == 1
+    _publish(rows[1][OFF], fake._clip())
+    with pytest.raises(KeyError, match="synthetic fault"):
         study.report(*rows)
 
 
@@ -291,25 +378,27 @@ def test_pulse_must_be_an_actual_frame(tick):
 
 
 @pytest.mark.parametrize(
-    "bad",
+    "bad,reason",
     [
-        "empty",
-        "missing",
-        "order",
-        "id",
-        "sha",
-        "onset",
-        "end",
-        "request",
-        "action",
-        "named",
-        "goal",
-        "count",
-        "clip",
-        "trace",
+        ("empty", "hx859_inventory"),
+        ("missing", "hx859_inventory"),
+        ("order", "hx859_inventory"),
+        ("id", "hx859_identity"),
+        ("sha", "bad_capture"),
+        ("onset", "hx859_marks"),
+        ("end", "hx859_marks"),
+        ("request", "hx859_role"),
+        ("action", "hx859_role"),
+        ("named", "hx859_role"),
+        ("goal", "hx859_role"),
+        ("count", "bad_capture"),
+        ("clip", "bad_clip"),
+        ("trace", "hx859_identity"),
+        ("missing_frames", "hx859_input"),
+        ("missing_expected", "hx859_input"),
     ],
 )
-def test_reject_misaligned_or_ill_typed_inputs(bad):
+def test_reject_misaligned_or_ill_typed_inputs(bad, reason):
     rows = _rows(OFF, VARIANT)
     cases, _, trial, pulses = rows
     if bad == "empty":
@@ -335,9 +424,13 @@ def test_reject_misaligned_or_ill_typed_inputs(bad):
         trial[VARIANT]["selected"] = False
     elif bad == "clip":
         _publish(trial[VARIANT], fake._clip() | dict(end=True))
+    elif bad == "missing_frames":
+        trial[VARIANT].pop("frames")
+    elif bad == "missing_expected":
+        cases[VARIANT].pop("expected")
     else:
         trial[VARIANT]["trace"][1][0] = 0.1
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match=f"^{reason}$"):
         study.report(*rows)
 
 
