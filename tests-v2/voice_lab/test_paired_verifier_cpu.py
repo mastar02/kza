@@ -215,13 +215,16 @@ def test_invalid_identifier(bad):
         cpu.verify(b"", ((bad, signal()),))
 
 
-def test_no_partial_batch_on_bad_late_job(batch, jobs):
+def test_no_partial_batch_on_bad_late_job(batch, jobs, monkeypatch):
+    monkeypatch.setattr(cpu.stage, "publish", lambda *_: pytest.fail("partial batch"))
     invoke, _, calls, _ = batch
     for bad in (
         [],
         (),
         list(jobs),
         (*jobs, jobs[-1]),
+        (*jobs, ("guard-hp0350-0", signal()[:640])),
+        (*jobs, ("guard-hp0350-0", frozen(np.full(1280, 1 / 65536, "<f4")))),
         (*jobs, ("guard-hp0350-0",)),
         (*jobs, ["guard-hp0350-0", signal()]),
     ):
@@ -289,7 +292,7 @@ def test_last_row_is_mandatory_and_typed(jobs, change):
         cpu.verify(b"".join(map(line, rows)), jobs)
 
 
-def test_replay_binds_order_body_and_complete_native_jsonl(jobs):
+def test_replay_binds_order_body_and_complete_native_jsonl(jobs, monkeypatch):
     lines = [line(native(j)[1]) for j in jobs]
     raw = b"".join(lines)
     for bad in (
@@ -299,14 +302,27 @@ def test_replay_binds_order_body_and_complete_native_jsonl(jobs):
         raw + b"\n",
         b"".join(lines[:-1]),
         raw + lines[-1],
-        b"".join(reversed(lines)),
         raw.replace(b'"clip":0', b'"clip":0,"clip":0'),
-        raw.replace(b'"text":""', b'"text":"\\ud800"'),
         raw.replace(b"1.5", b"1e999"),
-        raw[:-2] + b"\xff\n",
+        raw.replace(b'"text":""', b'"text":"\xff"'),
+        b"".join(lines[:-1]) + b"[]\n",
+        b"".join(lines[:-1]) + b"null\n",
     ):
-        with pytest.raises(Invalid):
+        with pytest.raises(Invalid, match="^hp1035_jsonl$"):
             cpu.verify(bad, jobs)
+    with pytest.raises(Invalid, match="^hp1035_text$"):
+        cpu.verify(raw.replace(b'"text":""', b'"text":"\\ud800"'), jobs)
+    with pytest.raises(Invalid, match="^hp1035_row$"):
+        cpu.verify(b"".join(reversed(lines)), jobs)
+    with monkeypatch.context() as patch:
+        patch.setattr(cpu.stage, "LIMIT", len(raw) - 1)
+        with pytest.raises(Invalid, match="^hp1035_jsonl$"):
+            cpu.verify(raw, jobs)
+    last = native(jobs[-1])[1]
+    for key in last:
+        incomplete = {k: v for k, v in last.items() if k != key}
+        with pytest.raises(Invalid, match="^hp1035_row$"):
+            cpu.verify(b"".join(lines[:-1]) + line(incomplete), jobs)
     altered = jobs[-1][1].copy()
     altered[-1] = 0
     with pytest.raises(Invalid, match="hp1035_row"):
@@ -340,24 +356,26 @@ def test_every_artifact_is_sealed_around_run(batch, asset, when):
 
 
 @pytest.mark.parametrize(
-    "bad",
+    "bad,reason",
     [
-        "exit",
-        "summary",
-        "twice",
-        "timeout",
-        "cancel",
-        "missing",
-        "link",
-        "late",
-        "mode",
-        "extra",
-        "manifest.jsonl",
-        "bounds.jsonl",
-        "tune-hp0000-0.wav",
+        ("exit", "hp1035_process"),
+        ("summary", "hp1035_process"),
+        ("twice", "hp1035_process"),
+        ("timeout", "hp1035_timeout"),
+        ("io", "hp1035_launch"),
+        ("cancel", None),
+        ("missing", "hp1035_changed"),
+        ("link", "ac7_outside"),
+        ("existing_link", "ac7_outside"),
+        ("late", "hp1035_jsonl"),
+        ("mode", "ac7_private"),
+        ("extra", "hp1035_changed"),
+        ("manifest.jsonl", "ac7_seal"),
+        ("bounds.jsonl", "ac7_seal"),
+        ("tune-hp0000-0.wav", "ac7_seal"),
     ],
 )
-def test_cleanup_and_rejection_even_with_otherwise_valid_receipt(batch, bad):
+def test_cleanup_and_rejection_even_with_otherwise_valid_receipt(batch, bad, reason):
     invoke, _, calls, _ = batch
 
     def mutate(out, done):
@@ -368,7 +386,9 @@ def test_cleanup_and_rejection_even_with_otherwise_valid_receipt(batch, bad):
         elif bad == "twice":
             done.stdout *= 2
         elif bad == "timeout":
-            raise subprocess.TimeoutExpired(["hidden"], 2600)
+            raise subprocess.TimeoutExpired(["hidden"], 2600, output=b"canary")
+        elif bad == "io":
+            raise OSError("hidden")
         elif bad == "cancel":
             raise KeyboardInterrupt
         elif bad == "missing":
@@ -376,6 +396,10 @@ def test_cleanup_and_rejection_even_with_otherwise_valid_receipt(batch, bad):
         elif bad == "link":
             out.unlink()
             out.symlink_to("absent")
+        elif bad == "existing_link":
+            other = out.parents[1] / "assets" / "saved"
+            out.rename(other)
+            out.symlink_to(other)
         elif bad == "late":
             out.write_bytes(out.read_bytes()[:-1])
         elif bad == "mode":
@@ -385,8 +409,12 @@ def test_cleanup_and_rejection_even_with_otherwise_valid_receipt(batch, bad):
         else:
             (out.parent / bad).write_bytes(b"changed")
 
-    with pytest.raises(KeyboardInterrupt if bad == "cancel" else Invalid):
+    with pytest.raises(KeyboardInterrupt if reason is None else Invalid) as error:
         invoke(mutate)
+    if reason:
+        assert str(error.value) == reason
+        if bad in ("timeout", "io"):
+            assert error.value.__cause__ is error.value.__context__ is None
     assert len(calls) == 1
 
 
@@ -410,3 +438,132 @@ def test_readonly_view_changed_by_its_owner_during_inference(batch, jobs):
     with pytest.raises(Invalid, match="hp1035_changed"):
         invoke(mutate, (*jobs[:-1], last))
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("asset", [0, 1, 2])
+def test_missing_asset_before_scratch(batch, asset, monkeypatch):
+    invoke, _, calls, files = batch
+    opened = []
+    original = cpu.stage._scratch
+
+    def scratch(*args):
+        opened.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(cpu.stage, "_scratch", scratch)
+    files[asset].unlink()
+    with pytest.raises(Invalid) as error:
+        invoke()
+    assert (str(error.value), opened, calls) == ("hp1035_assets_missing", [], [])
+    assert error.value.__cause__ is error.value.__context__ is None
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_cleanup_io_is_visible_even_after_a_native_failure(batch, monkeypatch, timeout):
+    invoke, _, calls, _ = batch
+    removed = []
+    cleanup = cpu.stage.shutil.rmtree
+
+    def late_failure(path, *, dir_fd):
+        cleanup(path, dir_fd=dir_fd)
+        removed.append(path)
+        raise OSError("hidden cleanup detail")
+
+    monkeypatch.setattr(cpu.stage.shutil, "rmtree", late_failure)
+
+    def finish(*_):
+        if timeout:
+            raise subprocess.TimeoutExpired(["private"], 2600)
+
+    with pytest.raises(Invalid, match="^hp1035_cleanup$") as error:
+        invoke(finish)
+    assert error.value.__cause__ is error.value.__context__ is None
+    assert len(calls) == 1 and removed == [calls[0].name]
+
+
+def test_reject_paths_and_colliding_artifacts(batch, jobs):
+    _, _, calls, (binary, ort, _) = batch
+    root = ort.parents[2]
+    link = root.with_name("alias")
+    link.symlink_to(root)
+    ort.chmod(0o700)  # Isolate the collision from an executable-mode refusal.
+    for base, exe in ((str(root), binary), (root, str(binary)), (root, ort)):
+        with pytest.raises(Invalid, match="^hp1035_paths$"):
+            cpu.run(base, exe, jobs)
+    for base in (link, root.relative_to(root.anchor)):
+        with pytest.raises(Invalid, match="^ac7_outside$"):
+            cpu.run(base, binary, jobs)
+    assert calls == []
+
+
+def test_hashes_checked_before_staging_and_again_after_the_batch(batch, monkeypatch):
+    invoke, _, calls, files = batch
+    digest_calls = []
+    original = cpu.exp.digest
+    binary, ort, _ = files
+    root = ort.parents[2]
+
+    def track(path):
+        digest_calls.append((path, len(calls), bool(list(root.glob(".ac7-*")))))
+        return original(path)
+
+    monkeypatch.setattr(cpu.exp, "digest", track)
+    invoke()
+    expected = [
+        binary,
+        ort,
+        *(cpu.tdt.directory(root) / name for name in cpu.tdt.FILES),
+    ]
+    assert digest_calls == [(path, n, bool(n)) for n in (0, 1) for path in expected]
+
+
+def test_missing_after_inference_discards_batch_and_cleans_up(batch):
+    invoke, _, calls, files = batch
+
+    def remove(*_):
+        files[-1].unlink()
+
+    with pytest.raises(Invalid, match="^hp1035_assets_missing$") as error:
+        invoke(remove)
+    assert len(calls) == 1 and error.value.__context__ is None
+
+
+@pytest.mark.parametrize("phase", ["assets_io", "scratch", "stage", "read"])
+def test_operational_errors_do_not_expose_paths_or_keep_the_cause(
+    batch, monkeypatch, phase
+):
+    invoke, _, calls, _ = batch
+    original = cpu.stage.locked
+
+    def denied(*args):
+        if phase == "read" and args[0].name != "reading.jsonl":
+            return original(*args)
+        raise PermissionError("synthetic-private-path")
+
+    module, name = {
+        "assets_io": (cpu.exp, "digest"),
+        "scratch": (cpu.stage, "_scratch"),
+        "stage": (cpu.stage, "publish"),
+        "read": (cpu.stage, "locked"),
+    }[phase]
+    monkeypatch.setattr(module, name, denied)
+    with pytest.raises(Invalid) as error:
+        invoke()
+    assert str(error.value) == "hp1035_" + phase
+    assert error.value.__cause__ is error.value.__context__ is None
+    assert len(calls) == int(phase == "read")
+
+
+def test_binary_drift_while_staging_blocks_launch(batch, monkeypatch):
+    invoke, _, calls, files = batch
+    publish = cpu.stage.publish
+
+    def swap(path, body):
+        publish(path, body)
+        if path.name == "bounds.jsonl":
+            files[0].write_bytes(b"changed executable")
+
+    monkeypatch.setattr(cpu.stage, "publish", swap)
+    with pytest.raises(Invalid, match="^hp1035_changed$"):
+        invoke()
+    assert not calls
