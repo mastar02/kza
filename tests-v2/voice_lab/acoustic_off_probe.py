@@ -11,6 +11,7 @@ import numpy as np
 
 import encoded_off_score as we1
 from experiment import Invalid, require
+from hybrid_run import sha
 
 
 def _matrix(x, width):
@@ -127,7 +128,7 @@ def _summary(cases, turbo, scores, gates):
             outcomes = [cell["methods"][method] for cell in parts.values()]
             if any(row["false_alarms"] for row in outcomes):
                 reasons.append(f"{split}_false_alarm")
-            elif not any(row["target_hits"] for row in outcomes):
+            if not parts["primary"]["methods"][method]["target_hits"]:
                 reasons.append(f"{split}_no_detection")
     return report, veto
 
@@ -137,6 +138,7 @@ def evaluate(view, features, rows, transfer):
 
     Each OFF regime and method has separate veto reasons per split. An alarm
     on either primary or extra controls counts, including the identical twins.
+    Extras cannot compensate for a detector that abstains on all primary targets.
     Only the all-fit model is used for transfer. Both thresholds use strict >.
     """
     cases, turbo = _inputs(view, features, rows, transfer)
@@ -162,7 +164,12 @@ def evaluate(view, features, rows, transfer):
             held_out_primary_templates=17,
         ),
         veto={},
+        score_digests={},
     )
     for name, data in predictions.items():
         report[name], report["veto"][name] = _summary(cases, turbo, *data)
+        report["score_digests"][name] = {
+            kind: sha(values.astype("<f8", copy=False).tobytes())
+            for kind, values in zip(("scores", "gates"), data, strict=True)
+        }
     return report, margins, cutoff

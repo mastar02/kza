@@ -222,3 +222,28 @@ def test_invalid_inputs_fail_before_any_training(mean, monkeypatch, fault, reaso
     monkeypatch.setattr(probe, "_predictions", lambda *_: pytest.fail("fit"))
     with pytest.raises(Invalid, match=f"^{reason}$"):
         probe.evaluate(view, x, rows, transfer)
+
+
+@pytest.mark.parametrize("side", ["hits", "both", "empty"])
+def test_vetoes_when_only_extra_templates_fire_or_nothing_does(side):
+    # Extras never rescue an unusable primary detector.
+    hit = np.array(
+        [
+            not c.primary
+            and c.group != we1.TWIN
+            and side != "empty"
+            and (c.target or side == "both")
+            for c in CASES
+        ],
+        dtype=np.bool_,
+    )
+    margins = hit.astype(float)
+    summary, veto = probe._summary(CASES, hit, margins, np.zeros_like(margins))
+    for split, parts in summary.items():
+        assert parts["primary"]["methods"]["strict"]["target_hits"] == 0
+        assert bool(parts["extras"]["methods"]["strict"]["target_hits"]) == (
+            side != "empty"
+        )
+        for reasons in veto.values():
+            assert f"{split}_no_detection" in reasons
+            assert (f"{split}_false_alarm" in reasons) == (side == "both")
