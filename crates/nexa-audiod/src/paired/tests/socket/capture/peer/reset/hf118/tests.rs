@@ -244,8 +244,9 @@ async fn a_single_split_refresh_and_a_missing_frame_have_distinct_seal_histories
     let study = Arc::new(data(4));
     let readers = engines();
     // Only the first room of the first batch is challenged. The two signs
-    // model a gap between clock reads at refresh or at a later check. The
-    // latter can retire the ring even after all 25 frames were attached.
+    // simulate disagreement between accepted clock pairs. Either can
+    // retire the ring even after all 25 frames were attached. Delays
+    // within one sample are exercised separately by the sampler tests.
     // A single missing ticket instead leaves the original mark current.
     let shift = |after, ms| Backdate { after, ms };
     for (condition, seals, complete) in [

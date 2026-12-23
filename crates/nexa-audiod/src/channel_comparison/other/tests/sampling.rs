@@ -193,3 +193,41 @@ fn a_reversed_or_expired_sample_cannot_start_a_lease() {
         assert!(ring.snapshot(0).is_none());
     }
 }
+
+#[test]
+fn retrying_a_new_grant_does_not_admit_the_lost_interval() {
+    let (ring, _, _) = setup();
+    let last = ring.0.state.lock().unwrap().window.unwrap().1;
+    let base = after(last, MS);
+    assert!(ring.grant_with(LEASE + 1, || paused(base, 8 * MS, 1)));
+    let (opened, granted) = ring.0.state.lock().unwrap().window.unwrap();
+    assert_eq!(granted.started, base.monotonic);
+    assert_eq!(opened, base.monotonic + 8 * MS + NS);
+    assert!(granted.earliest(opened, 0).is_none());
+    assert!(granted.issuance().is_none());
+    let next = after(granted, MS);
+    assert_eq!(next.earliest(opened, 1), Some(opened));
+    assert!(next.earliest(opened, 2).is_none());
+
+    // A fresh pair can verify a later read. It cannot move the start
+    // of the 3 s renewal deadline past the initial sampling attempt.
+    let deadline = after(base, TTL);
+    assert!(!ring.grant_with(LEASE + 1, || Some(deadline)));
+    assert!(ring.snapshot(0).is_none());
+}
+
+#[test]
+fn a_retry_that_straddles_the_reference_cannot_prove_ordering() {
+    let (ring, _, _) = setup();
+    let last = ring.0.state.lock().unwrap().window.unwrap().1;
+    let start = after(last, MS);
+    let issued = after(start, 4 * MS);
+    let crossing = paused(start, 8 * MS, 1).unwrap();
+    // The final pair alone would look recent and consistent.
+    assert!(issued.clock().live_at(crossing.clock()));
+    assert!(!crossing.live_for(issued));
+    assert!(!crossing.current_since(issued));
+    assert!(ring.grant_with(LEASE, || Some(issued)));
+    assert!(!ring.grant_with(LEASE, || Some(crossing)));
+    assert!(ring.snapshot(0).is_none());
+}
