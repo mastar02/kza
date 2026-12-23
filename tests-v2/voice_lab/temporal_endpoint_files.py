@@ -59,6 +59,11 @@ def _listing(path, pin, files, *, local=False):
 
 def inventory(root: Path, campaign: str, pin: str) -> dict[Path, str]:
     """Return the verified digests of all 186 files, including both listings."""
+    return _inventory(root, campaign, pin, _FIXED, _PREFIXES)
+
+
+def _inventory(root, campaign, pin, fixed, prefixes):
+    """Each caller pins its own calendar and executable independently."""
     require(
         type(campaign) is str and re.fullmatch("[a-z][a-z0-9]{1,48}", campaign),
         "hx884_campaign",
@@ -71,13 +76,13 @@ def inventory(root: Path, campaign: str, pin: str) -> dict[Path, str]:
         )
         folder, done = root / campaign, root / f"{campaign}.done"
         inner = folder / "output.pins"
-        files = [folder / name for name in _FIXED]
+        files = [folder / name for name in fixed]
         files.extend(
             folder / f"{prefix}{suffix}"
-            for prefix in _PREFIXES
+            for prefix in prefixes
             for suffix in (".jsonl", ".jsonl.cache.json", ".time")
         )
-        logs = [root / f"{campaign}-{stem}.log" for stem in (*_PREFIXES, "build")]
+        logs = [root / f"{campaign}-{stem}.log" for stem in (*prefixes, "build")]
         adjacent = {
             p
             for p in root.iterdir()
@@ -94,7 +99,7 @@ def inventory(root: Path, campaign: str, pin: str) -> dict[Path, str]:
         outer = _listing(done, pin, [*files, inner, *logs])
         outputs = _listing(inner, outer[inner], files, local=True)
         require(all(outer[p] == value for p, value in outputs.items()), "hx884_binding")
-        require(all(outer[folder / k] == v for k, v in _FIXED.items()), "hx884_source")
+        require(all(outer[folder / k] == v for k, v in fixed.items()), "hx884_source")
         for path in (*files, *logs):
             _regular(path)
             require(exp.digest(path) == outer[path], "hx884_digest")

@@ -108,15 +108,23 @@ def _prior(root):
     return known, plans, prior["veto"]
 
 
-def _cost(log, raw):
+def _cost(log, raw, *, diagnostic=False):
     # libtest emits an optional progress line after 60 seconds. The
     # ignored test, measured count and terminal line are part of HX869.
+    method, filtered = (
+        (b"temporal_diagnostics", b"120")
+        if diagnostic
+        else (b"temporal_capture", b"119")
+    )
     native = re.fullmatch(
         rb"\nrunning 1 test\n"
-        rb"(test inference_cache::late_tick::temporal_capture has been running for over 60 seconds\n)?"
-        rb"test inference_cache::late_tick::temporal_capture \.\.\. ok\n\n"
+        rb"(test inference_cache::late_tick::"
+        + method
+        + rb" has been running for over 60 seconds\n)?"
+        rb"test inference_cache::late_tick::" + method + rb" \.\.\. ok\n\n"
         rb"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
-        rb"119 filtered out; finished in ([0-9]+\.[0-9][0-9])s\n\n",
+        + filtered
+        + rb" filtered out; finished in ([0-9]+\.[0-9][0-9])s\n\n",
         log,
     )
     require(native is not None, "hx885_test")

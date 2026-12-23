@@ -463,6 +463,11 @@ impl<W: WakeEngine + 'static> Lab<W> {
             .with_lab_settle_ms(self.settle_ms)
             .with_lab_guard_rejections(self.guard_rejections);
         #[cfg(feature = "voice-lab")]
+        let diagnostic = match &trial {
+            Some(live_screen::Trial::Screen(s)) => Some(s.clone()),
+            _ => None,
+        };
+        #[cfg(feature = "voice-lab")]
         let pipe = match trial {
             Some(live_screen::Trial::Rearm(report)) => pipe.with_lab_probe_rearm(report),
             Some(live_screen::Trial::Screen(report)) => pipe.with_lab_probe_screen(report),
@@ -519,6 +524,10 @@ impl<W: WakeEngine + 'static> Lab<W> {
                     assert!(matches!(u.kind(), UtteranceKind::Command | UtteranceKind::MultiRateWake)
                         || (include_ambient && u.kind() == UtteranceKind::RecoveredCommand));
                     assert!(u.pcm_f32le.len().is_multiple_of(4));
+                    #[cfg(feature = "voice-lab")]
+                    if let Some(log) = &diagnostic {
+                        log.received(&u.utterance_id, clips.len()+1);
+                    }
                     endpoints.push(WaitForCommandTailRequest {
                         utterance_id: u.utterance_id,
                         room_id: u.room_id,
