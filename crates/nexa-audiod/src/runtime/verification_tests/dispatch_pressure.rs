@@ -6,6 +6,8 @@ use futures_util::FutureExt;
 use std::sync::atomic::AtomicUsize;
 use tokio::time;
 
+mod residual;
+
 const HANG: Duration = Duration::from_secs(5);
 
 fn now() -> Instant {

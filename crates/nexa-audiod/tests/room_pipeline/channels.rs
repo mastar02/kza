@@ -6,8 +6,12 @@ use super::*;
 mod cut_follow_window;
 #[path = "channels/grant_prefix.rs"]
 mod grant_prefix;
+#[path = "channels/no_speech_edge.rs"]
+mod no_speech_edge;
 #[path = "channels/quiet_context.rs"]
 mod quiet_context;
+#[path = "channels/voice_threshold.rs"]
+mod voice_threshold;
 
 struct StereoSource {
     active: usize,

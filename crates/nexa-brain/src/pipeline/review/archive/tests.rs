@@ -10,6 +10,7 @@ mod rw20;
 mod rw25;
 mod rw9;
 mod signal_trials;
+mod wake_misses;
 mod wake_rates;
 
 use super::*;
