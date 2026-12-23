@@ -215,28 +215,28 @@ def test_comparison_keeps_both_provenances_and_the_first_receipt(archive):
     assert run.run(*args, compare=True, verify=result) == result
     with pytest.raises(Invalid, match="^wla7_new$"):
         run.run(*args, compare=True)
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match="^ac7_seal$"):
         run.run(*args, compare=True, verify=pin)
     assert run._stored(original, pin) == before
 
 
 @pytest.mark.parametrize(
-    "fault",
+    ("fault", "reason"),
     [
-        "runner",
-        "unknown_pair",
-        "reader",
-        "router",
-        "report",
-        "routes",
-        "inputs",
-        "source",
-        "module",
-        "original",
+        ("runner", "wla7_checkout"),
+        ("unknown_pair", "wla7a_runner"),
+        ("reader", "wla7_mismatch"),
+        ("router", "wla7_mismatch"),
+        ("report", "wla7_mismatch"),
+        ("routes", "wla7_mismatch"),
+        ("inputs", "wla7_mismatch"),
+        ("source", "wla7_checkout"),
+        ("module", "wla7_mismatch"),
+        ("original", "ac7_seal"),
     ],
 )
 def test_compare_refuses_non_reader_drift_without_publishing(
-    archive, monkeypatch, fault
+    archive, monkeypatch, fault, reason
 ):
     args, plan, current, pin, packet = archive
     root = args[0]
@@ -263,11 +263,31 @@ def test_compare_refuses_non_reader_drift_without_publishing(
     else:
         (root / run.FOLDER / run.REPORT).write_bytes(b"{}\n")
         monkeypatch.setattr(run, "_files", lambda *_: pytest.fail("late check"))
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match=f"^{reason}$"):
         run.run(*args, compare=True)
     assert list(root.iterdir()) == [root / run.FOLDER]
     if fault != "original":
         assert sha(run._stored(root / run.FOLDER, pin)[run.INDEX]) == pin
+
+
+def test_checkout_is_rechecked_after_reading_candidate_files(archive, monkeypatch):
+    args, plan, current, pin, _ = archive
+    original = args[0] / run.FOLDER
+    before = run._stored(original, pin)
+    previously = run._files
+
+    def drift(*a):
+        files = previously(*a)
+        assert run.stage.record(files[run.INDEX], "fixture")["plan"] == plan
+        assert plan["source"] == current == run.exp.source()
+        current["git"] = "d" * 40
+        return files
+
+    monkeypatch.setattr(run, "_files", drift)
+    with pytest.raises(Invalid, match="^wla7_checkout$"):
+        run.run(*args, compare=True)
+    assert list(args[0].iterdir()) == [original]
+    assert run._stored(original, pin) == before
 
 
 def test_reference_is_rechecked_before_the_comparison_is_saved(archive, monkeypatch):
@@ -281,7 +301,7 @@ def test_reference_is_rechecked_before_the_comparison_is_saved(archive, monkeypa
         return files
 
     monkeypatch.setattr(run, "_files", drift)
-    with pytest.raises(Invalid):
+    with pytest.raises(Invalid, match="^ac7_seal$"):
         run.run(*args, compare=True)
     assert list(args[0].iterdir()) == [original]
 
