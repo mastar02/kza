@@ -70,7 +70,12 @@ def _source(binary, pin):
 
 
 def _load(root):
-    material = inputs.load(root)
+    # Both readers visit VD54-E. Release the recipe lock before audio.load
+    # enters its own context, so the BA1 phase sees the live checkout.
+    current = exp.source()
+    with audio._vd_source(current):
+        material = inputs.load(root)
+    require(current == exp.source(), "wla7_drift")
     timings = audio.load(root, ALTERNATE)
     groups, bound = table.prepare(material, timings)
     return material[0], groups, bound

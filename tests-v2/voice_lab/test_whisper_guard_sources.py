@@ -10,6 +10,7 @@ import pytest
 from experiment import Invalid
 from test_voice_design_adapter import _bank
 import whisper_guard_audio as g
+import whisper_guard_run as run
 
 
 def _live(audio=g.TEMPORAL, helper=g.TIMED):
@@ -129,3 +130,82 @@ def test_only_the_archived_nonexecuting_runner_can_differ(tmp_path, monkeypatch)
     assert g.adapter._recipe is old
     with pytest.raises(Invalid, match="^vd54e_rebuild$"):
         g.adapter.load(root, *pins, pin)
+
+
+def _recipe_audio():
+    forward, reverse, bank, _ = g.initial_pair.PINS
+    return g.adapter._recipe(dict(forward=forward, reverse=reverse), bank)["source"][
+        g.AUDIO
+    ]
+
+
+def test_audio_load_only_projects_the_vd54_inventory(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    root.chmod(0o700)
+    original = g.adapter._recipe
+    visited = []
+
+    def ba1(folder, source):
+        assert folder == root and source == _live()
+        assert g.adapter._recipe is original and _recipe_audio() == g.TEMPORAL
+        visited.append("ba1")
+        cases = dict.fromkeys(range(1204))
+        return cases, None, dict(cases), None, None, None, None
+
+    def inventory(folder, readers):
+        assert folder == root and readers == g.VD_READERS
+        assert _recipe_audio() == g.FROZEN
+        visited.append("vd54")
+        raise Invalid("fixture_stop")
+
+    monkeypatch.setattr(g.exp, "source", _live)
+    monkeypatch.setattr(g, "_plan", lambda *_: {})
+    monkeypatch.setattr(g, "_ba1", ba1)
+    monkeypatch.setattr(g, "_readers", lambda *_: None)
+    monkeypatch.setattr(g.ft77.inputs, "load", inventory)
+    with pytest.raises(Invalid, match="^fixture_stop$"):
+        g.load(root, run.ALTERNATE)
+    assert visited == ["ba1", "vd54"]
+    assert g.adapter._recipe is original and _recipe_audio() == g.TEMPORAL
+
+
+@pytest.mark.parametrize("fault", [None, "source", "inputs"])
+def test_material_and_audio_replays_do_not_nest(monkeypatch, tmp_path, fault):
+    original = g.adapter._recipe
+    live = _live()
+    visits = []
+
+    def material(root):
+        assert root == tmp_path and _recipe_audio() == g.FROZEN
+        visits.append("material")
+        if fault == "source":
+            live["git"] = "b" * 40
+        if fault == "inputs":
+            raise Invalid("wla7_inputs")
+        return ("cases",)
+
+    def timings(root, pin):
+        assert root == tmp_path and pin == run.ALTERNATE
+        assert g.adapter._recipe is original and _recipe_audio() == g.TEMPORAL
+        visits.append("timings")
+        return "windows"
+
+    def prepare(data, windows):
+        assert data == ("cases",) and windows == "windows"
+        assert g.adapter._recipe is original
+        visits.append("prepare")
+        return "groups", "bound"
+
+    monkeypatch.setattr(run.exp, "source", lambda: deepcopy(live))
+    monkeypatch.setattr(run.inputs, "load", material)
+    monkeypatch.setattr(run.audio, "load", timings)
+    monkeypatch.setattr(run.table, "prepare", prepare)
+    if fault is None:
+        assert run._load(tmp_path) == ("cases", "groups", "bound")
+        assert visits == ["material", "timings", "prepare"]
+    else:
+        reason = "wla7_drift" if fault == "source" else "wla7_inputs"
+        with pytest.raises(Invalid, match=f"^{reason}$"):
+            run._load(tmp_path)
+        assert visits == ["material"]
+    assert g.adapter._recipe is original and _recipe_audio() == g.TEMPORAL
