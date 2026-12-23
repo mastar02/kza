@@ -1,0 +1,106 @@
+"""Stop during initial model loading versus a normal degraded startup."""
+
+import asyncio
+import threading
+from dataclasses import replace
+
+import grpc
+import pytest
+from conftest import GATE_TIMEOUT_S
+
+from nexa_ml.config import MlConfig
+from nexa_ml.notify import SdNotifier
+from nexa_ml.pb import common_pb2, ml_pb2_grpc
+from nexa_ml.runtime import MlRuntime
+from nexa_ml.server import serve
+from nexa_ml.slot import SlotState
+
+
+@pytest.mark.parametrize("lane", ["command", "embed"])
+@pytest.mark.parametrize("interrupt", [True, False], ids=["stop", "timeout"])
+async def test_stop_during_startup_vs_degraded_ready(short_dir, fakes, monkeypatch, lane, interrupt):
+    loop = asyncio.get_running_loop()
+    # Exercise only the injected stop event. Leave process signal handlers untouched.
+    monkeypatch.setattr(loop, "add_signal_handler", lambda *_: None)
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda *_: False)
+    sock = short_dir / "ml.sock"
+    stop, entered, disposed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    advertised, loaded, drained = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    notices, status = [], []
+
+    class Notifier(SdNotifier):
+        def notify(self, *states):
+            for state in states:
+                if state in ("READY=1", "STOPPING=1"):
+                    # Snapshot both gates at notification time, before teardown.
+                    notices.append((state, stop.is_set(), release.is_set()))
+                if state == "READY=1":
+                    status.extend(states)
+                    advertised.set()
+            return True
+
+    class Model:
+        def close(self):
+            loop.call_soon_threadsafe(disposed.set)
+
+    def blocked():
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5 * GATE_TIMEOUT_S)
+        return Model()
+
+    # Leave the normal long startup budget in place for interruption. Only
+    # the control should hit the real (minimum supported) startup timeout.
+    cfg = MlConfig() if interrupt else MlConfig(startup_timeout_s=1.0)
+    loaders = fakes.loaders(cfg.ambient_stt_workers)
+    loaders = replace(loaders, command_stt=blocked) if lane == "command" else replace(loaders, embed=blocked)
+    runtime = MlRuntime(cfg, loaders)
+    slot = getattr(runtime, lane).slot
+
+    def changed():
+        if slot.state is SlotState.READY:
+            loaded.set()
+        if slot.state is SlotState.UNAVAILABLE and slot.inflight == 0:
+            drained.set()
+
+    slot.on_change = changed
+    task = asyncio.create_task(serve(runtime, sock, Notifier(env={}), stop))
+    try:
+        async with asyncio.timeout(3 * GATE_TIMEOUT_S):
+            await entered.wait()
+            assert sock.is_socket()
+            assert (slot.state, slot.inflight) == (SlotState.LOADING, 1)
+            if interrupt:
+                assert not notices
+                stop.set()
+                # A safety timeout must never cancel serve() and manufacture
+                # STOPPING or unlink the socket via its finally block.
+                await asyncio.wait({task}, timeout=GATE_TIMEOUT_S)
+                withdrawn = not sock.exists()
+            else:
+                await advertised.wait()
+                assert any(line.startswith("STATUS=degraded:") for line in status)
+                assert (slot.state, slot.inflight) == (SlotState.LOADING, 1)
+                async with grpc.aio.insecure_channel(f"unix:{sock}") as channel:
+                    stub = ml_pb2_grpc.MlServiceStub(channel)
+                    health = await stub.GetHealth(common_pb2.Empty(), timeout=GATE_TIMEOUT_S)
+                    assert health.base.state == common_pb2.HEALTH_STATE_DEGRADED
+                    release.set()
+                    await loaded.wait()
+                    health = await stub.GetHealth(common_pb2.Empty(), timeout=GATE_TIMEOUT_S)
+                    assert health.base.state == common_pb2.HEALTH_STATE_OK
+    finally:
+        stop.set()
+        release.set()
+        await asyncio.wait_for(task, GATE_TIMEOUT_S)
+        if entered.is_set():
+            async with asyncio.timeout(GATE_TIMEOUT_S):
+                await disposed.wait()
+                await drained.wait()
+
+    assert not sock.exists()
+    assert (slot.state, slot.inflight) == (SlotState.UNAVAILABLE, 0)
+    if interrupt:
+        assert (notices, withdrawn, loaded.is_set()) == ([("STOPPING=1", True, False)], True, False)
+    else:
+        assert notices == [("READY=1", False, False), ("STOPPING=1", True, True)]
