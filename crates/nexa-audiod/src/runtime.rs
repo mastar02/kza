@@ -2741,7 +2741,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         // Only a follow-up opened on this frame may receive PCM.
         // A pause can preserve a short veto, never samples or stamps.
         let obscured = echo || frozen.is_some();
-        let adjacent_prefix = follow_up_prefix::Prefix::advance(&mut follow_prefix, obscured);
+        // A soft syllable in ordinary pre-roll can bridge a lost onset.
+        // It does not count as a vote or permit lending parent audio.
+        let rise = follow_prefix.is_some()
+            && !speaking
+            && (PREROLL_VAD_THRESHOLD..0.5).contains(&speech)
+            && rms >= noise.floor() * 1.8;
+        let adjacent_prefix = follow_up_prefix::Prefix::advance(&mut follow_prefix, obscured, rise);
         let observed = AmbientStamp::now();
         let now = observed.at;
         let frame_time = FrameTime::captured(now, queued_at, arrived).in_epoch(epoch);

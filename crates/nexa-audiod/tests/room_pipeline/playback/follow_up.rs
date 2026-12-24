@@ -377,3 +377,72 @@ async fn playback_during_parent_closure_distinguishes_voice_from_quiet() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn a_retained_rise_cannot_hide_an_onset_lost_to_playback() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for gap in [5, 7, 8, 9] {
+            let mut lab = Lab::new().await;
+            let mic = lab.mic("living");
+            start(&mic, 0.045).await;
+            wait_for_input(&lab.service, Some("living"), 23).await;
+            mic.send(Some(blocks(&[QUIET; 11]))).await.unwrap();
+            let parent = lab.commands.next().await.unwrap().unwrap();
+            let task = lab.play("living", 201).await;
+            let mut initial = vec![0.04];
+            initial.extend(vec![QUIET; gap]);
+            mic.send(Some(blocks(&initial))).await.unwrap();
+            lab.assert_playing("living", 35 + gap as u64).await;
+            lab.drain.notify_one();
+            assert!(task.await.unwrap().completed);
+            let mut retained = blocks(&[0.0035, QUIET, QUIET, QUIET]);
+            retained.extend(blocks(&[0.04; 6]));
+            let mut pcm = retained.clone();
+            pcm.extend(blocks(&[QUIET; 8]));
+            mic.send(Some(pcm)).await.unwrap();
+            let child = lab.commands.next().await.unwrap().unwrap();
+            assert_eq!(child.kind(), UtteranceKind::FollowUp);
+            assert_eq!(child.follow_up_of, parent.utterance_id);
+            assert_eq!(child.leading_speech_cut, gap < 8, "pause {gap}");
+            assert_eq!(
+                child.pcm_f32le,
+                retained
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect::<Vec<_>>()
+            );
+            assert_quiet(&mut lab.commands).await;
+            lab.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_reflection_is_neither_a_pause_nor_a_new_missing_syllable() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for (initial, pause, cut) in [(0.0035, 7, true), (0.0035, 8, false), (QUIET, 7, false)] {
+            let mut lab = Lab::new().await;
+            let mic = lab.mic("living");
+            start(&mic, 0.045).await;
+            wait_for_input(&lab.service, Some("living"), 23).await;
+            mic.send(Some(blocks(&[QUIET; 11]))).await.unwrap();
+            let parent = lab.commands.next().await.unwrap().unwrap();
+            let task = lab.play("living", 244).await;
+            let mut frames = blocks(&[initial, QUIET, QUIET, QUIET, QUIET]);
+            for d in [0, 105, 210] {
+                frames.extend(echo(244, d, -0.4));
+            }
+            frames.extend(blocks(&vec![QUIET; pause - 4]));
+            mic.send(Some(frames)).await.unwrap();
+            lab.assert_playing("living", 38 + pause as u64).await;
+            lab.drain.notify_one();
+            assert!(task.await.unwrap().completed);
+            finish_child(&mut lab, &mic, &parent.utterance_id, cut).await;
+            lab.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}

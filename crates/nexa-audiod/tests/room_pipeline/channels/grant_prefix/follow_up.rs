@@ -26,6 +26,8 @@ enum Next {
     Immediate,
     AtCap(usize),
     WeakHistory(usize),
+    TwoRises(usize, usize),
+    AfterLoss(usize),
     HalfFrame,
     WeakPause,
     Pause(usize),
@@ -171,6 +173,23 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16], cut:
                 feed(&mut writer, &mut seen, QUIET).await;
             }
         }
+        Next::TwoRises(before, _) | Next::AfterLoss(before) => {
+            if matches!(next, Next::TwoRises(..)) {
+                feed(&mut writer, &mut seen, 82).await;
+            }
+            for _ in 0..before {
+                feed(&mut writer, &mut seen, QUIET).await;
+            }
+            feed(&mut writer, &mut seen, 82).await;
+            let after = if let Next::TwoRises(_, n) = next {
+                n
+            } else {
+                3
+            };
+            for _ in 0..after {
+                feed(&mut writer, &mut seen, QUIET).await;
+            }
+        }
         Next::Pause(n) | Next::WeakHistory(n) => {
             if matches!(next, Next::WeakHistory(_)) {
                 feed(&mut writer, &mut seen, 82).await;
@@ -216,8 +235,14 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16], cut:
             assert_eq!(child.wake_score, 0.);
             assert_eq!(observed, [prefix, &vec![body; fresh]].concat(), "{next:?}");
             // Only borrowed audio is excluded from the original decision RMS.
-            let ordinary = if matches!(next, Next::Pause(_) | Next::AtCap(_) | Next::WeakHistory(_))
-            {
+            let ordinary = if matches!(
+                next,
+                Next::Pause(_)
+                    | Next::AtCap(_)
+                    | Next::WeakHistory(_)
+                    | Next::TwoRises(..)
+                    | Next::AfterLoss(_)
+            ) {
                 prefix
             } else {
                 &[]
@@ -234,9 +259,9 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16], cut:
                 assert!(private.audio_start_bound_unix_ms <= closed_at);
             } else {
                 let report = private.channels.unwrap();
-                // The marker for WeakHistory has VAD 0.40. The wire
-                // deliberately excludes it from both classified bands.
-                let middle = usize::from(matches!(next, Next::WeakHistory(0..=3)));
+                // The weak markers have VAD 0.40 and are intentionally
+                // excluded from both classified bands on the wire.
+                let middle = prefix.iter().filter(|&&sample| sample == 82).count();
                 assert_eq!(
                     report.voice_frames as usize + report.background_frames as usize + middle,
                     observed.len()
@@ -606,6 +631,100 @@ async fn recent_weak_speech_is_kept_or_vetoes_a_shorter_pre_roll() {
             speech.extend(vec![QUIET; gap]);
             let kept = &speech[speech.len().saturating_sub(4)..];
             replay(&[], Next::WeakHistory(gap), 6, kept, (4..8).contains(&gap)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_retained_rise_cannot_hide_an_earlier_missing_syllable() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        // The last four frames are retained verbatim. A pause must be
+        // complete before the first audible one of those four, not just
+        // before the later frame that passes the opening threshold.
+        for (before, after) in [
+            (5, 3),
+            (7, 0),
+            (7, 3),
+            (8, 3),
+            (8, 0),
+            (9, 3),
+            (0, 2),
+            (0, 3),
+            (4, 4),
+            (8, 7),
+            (7, 8),
+        ] {
+            let mut recent = vec![82];
+            recent.extend(vec![QUIET; before]);
+            recent.push(82);
+            recent.extend(vec![QUIET; after]);
+            let start = recent.len().saturating_sub(4);
+            let cut = if after >= 4 {
+                after < 8
+            } else {
+                start > 0 && before < 8
+            };
+            replay(&[], Next::TwoRises(before, after), 6, &recent[start..], cut).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_new_rise_needs_a_real_pause_after_a_lost_parent_tail() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for gap in [5, 7, 8, 9] {
+            replay(
+                &SOFT,
+                Next::AfterLoss(gap),
+                6,
+                &[82, QUIET, QUIET, QUIET],
+                gap < 8,
+            )
+            .await;
+        }
+        // At level release an earlier audible run can be part of the
+        // previous phrase. Lend no audio until a complete pause is seen.
+        replay(
+            &[
+                96, 96, QUIET, QUIET, QUIET, QUIET, QUIET, QUIET, QUIET, 96, 104,
+            ],
+            Next::Immediate,
+            6,
+            &[],
+            true,
+        )
+        .await;
+        replay(
+            &[
+                96, QUIET, QUIET, QUIET, QUIET, QUIET, QUIET, QUIET, QUIET, 96, 104,
+            ],
+            Next::Immediate,
+            6,
+            &SOFT,
+            false,
+        )
+        .await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_rise_inside_the_closing_tail_extends_an_existing_cut_only() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for n in [5, 7, 8] {
+            let mut trace = vec![96];
+            trace.extend(vec![QUIET; n]);
+            trace.extend([82, QUIET]);
+            replay(&trace, Next::Immediate, 6, &[], n < 8).await;
+            trace[0] = 82;
+            // Two borderline frames separated by quiet are not a
+            // confirmed loss. A single such rise lasts only one frame.
+            replay(&trace, Next::Immediate, 6, &[], false).await;
         }
     })
     .await

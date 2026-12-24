@@ -18,13 +18,21 @@ pub(super) fn dropped_onset<'a>(
     retained: usize,
     floor: f32,
 ) -> Option<usize> {
-    recent
-        .take(NON_WAKE_END_SILENCE_FRAMES)
-        .enumerate()
-        .skip(retained)
-        .find_map(|(gap, (frame, voice, _))| {
-            (*voice && super::frame_rms(frame) >= floor * 1.8).then_some(gap)
-        })
+    // Walk back from the first retained syllable, even if it did not
+    // reach the opening threshold. At most LIMIT + one pause of history.
+    let mut newer = 0;
+    for (gap, (frame, voice, _)) in recent.enumerate() {
+        if gap - newer >= NON_WAKE_END_SILENCE_FRAMES {
+            break;
+        }
+        if *voice && super::frame_rms(frame) >= floor * 1.8 {
+            if gap >= retained {
+                return Some(gap);
+            }
+            newer = gap + 1;
+        }
+    }
+    None
 }
 
 // Only the command owns the samples during capture. Keep the stamps of
@@ -32,6 +40,9 @@ pub(super) fn dropped_onset<'a>(
 #[derive(Default)]
 pub(super) struct Tail {
     clean: u8,
+    // A borderline frame alone can veto only the immediate successor.
+    // It can extend, but must not create, a full silence requirement.
+    ramp: bool,
     remaining: usize,
     kept: usize,
     stamps: [Option<FrameOrigin>; LIMIT],
@@ -46,6 +57,7 @@ impl Tail {
     pub(super) fn break_run(&mut self) {
         *self = Self {
             remaining: self.remaining,
+            ramp: self.ramp,
             ..Self::default()
         };
     }
@@ -54,10 +66,11 @@ impl Tail {
     // Echo can hide an onset. It neither proves voice nor clears a veto.
     pub(super) fn masked(&mut self, heard: bool, stopped: bool, obscured: bool) {
         self.break_run();
+        self.ramp &= obscured;
         self.remaining = if stopped || heard {
             self.remaining.max(mask_span(stopped))
         } else {
-            age(self.remaining, obscured)
+            age(self.remaining, obscured, false)
         };
     }
 
@@ -74,6 +87,7 @@ impl Tail {
         // speech. Only a clean pause permits lending its final samples.
         let voiced = (0.5..=1.0).contains(&vad);
         let audible = rms >= threshold;
+        self.ramp = audible && (super::PREROLL_VAD_THRESHOLD..0.5).contains(&vad);
         if audible && voiced && rms < release {
             // A digital blank, raised background or earlier lost onset
             // cannot justify a splice. Keep the 0.002 command-tail floor
@@ -91,8 +105,7 @@ impl Tail {
             // Borderline evidence alone lasts one frame. It cannot
             // supply PCM or a vote on its own.
             // AGC quiet may close a command above level release.
-            let ramp = audible && (0.35..0.5).contains(&vad);
-            self.remaining = self.remaining.saturating_sub(1).max(usize::from(ramp));
+            self.remaining = age(self.remaining, false, self.ramp);
             if self.kept != 0 {
                 self.kept = 0;
                 self.invalidate_review();
@@ -107,7 +120,8 @@ impl Tail {
     }
 
     pub(super) fn finish(self, recording: &Recording) -> Option<Prefix> {
-        if self.remaining == 0 {
+        let remaining = self.remaining.max(usize::from(self.ramp));
+        if remaining == 0 {
             return None;
         }
         let pcm = if recording.uncontested_wake && self.kept > 0 {
@@ -121,7 +135,7 @@ impl Tail {
         };
         Some(Prefix {
             parent: recording.id,
-            remaining: self.remaining,
+            remaining,
             stamps: if pcm.is_some() {
                 self.stamps
             } else {
@@ -144,8 +158,14 @@ fn mask_span(stopped: bool) -> usize {
     }
 }
 
-fn age(remaining: usize, obscured: bool) -> usize {
-    remaining.saturating_sub(usize::from(!obscured))
+fn age(remaining: usize, obscured: bool, rise: bool) -> usize {
+    if obscured {
+        remaining
+    } else if rise && remaining > 0 {
+        remaining.max(NON_WAKE_END_SILENCE_FRAMES)
+    } else {
+        remaining.saturating_sub(1)
+    }
 }
 
 pub(super) struct Prefix {
@@ -172,13 +192,13 @@ impl Prefix {
 
     // The next frame can only inherit a veto. A masked frame costs
     // the chance to lend samples even when it cannot prove a pause.
-    pub(super) fn advance(slot: &mut Option<Self>, obscured: bool) -> Option<Self> {
+    pub(super) fn advance(slot: &mut Option<Self>, obscured: bool, rise: bool) -> Option<Self> {
         let now = slot.take()?;
-        let remaining = age(now.remaining, obscured);
+        let remaining = age(now.remaining, obscured, rise);
         if remaining > 0 {
             *slot = Some(Self::veto(now.parent, remaining));
         }
-        if obscured {
+        if obscured || rise {
             Some(Self::veto(now.parent, now.remaining))
         } else {
             Some(now)
@@ -248,7 +268,7 @@ mod tests {
         speech.track(None, false, start + InterruptedSpeech::LIFETIME);
         assert!(speech.frames.is_empty() && !speech.recent_stop());
         for n in 1..=11 {
-            let now = Prefix::advance(&mut pending, false).unwrap();
+            let now = Prefix::advance(&mut pending, false, false).unwrap();
             assert_eq!(now.parent, parent);
             assert!(now.pcm.is_none() && now.stamps.iter().all(Option::is_none));
             if n == 1 {
@@ -256,7 +276,7 @@ mod tests {
                 Prefix::masked(&mut pending, parent, false);
             }
         }
-        assert!(Prefix::advance(&mut pending, false).is_none());
+        assert!(Prefix::advance(&mut pending, false, false).is_none());
     }
 
     #[test]
@@ -296,15 +316,51 @@ mod tests {
             pcm: Some(Zeroizing::new(vec![0.003; FRAME_SAMPLES])),
         });
         for _ in 0..12 {
-            let now = Prefix::advance(&mut pending, true).unwrap();
+            let now = Prefix::advance(&mut pending, true, false).unwrap();
             assert_eq!((now.parent, now.remaining), (parent, 3));
             assert!(now.pcm.is_none() && now.stamps.iter().all(Option::is_none));
         }
         for n in (1..=3).rev() {
-            let now = Prefix::advance(&mut pending, false).unwrap();
+            let now = Prefix::advance(&mut pending, false, false).unwrap();
             assert_eq!((now.parent, now.remaining), (parent, n));
             assert!(now.pcm.is_none());
         }
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn a_full_pause_separates_all_retained_and_missing_onset_patterns() {
+        const WINDOW: usize = LIMIT + NON_WAKE_END_SILENCE_FRAMES;
+        let voiced = ([0.003; FRAME_SAMPLES], true, None);
+        let quiet = ([0.001; FRAME_SAMPLES], false, None);
+        // Exhaustive comparison against a forward scan. In this window
+        // a bit represents voice in the corresponding pre-roll frame.
+        for bits in 0..(1_usize << WINDOW) {
+            let history = (0..WINDOW).map(|i| {
+                if bits & (1 << i) == 0 {
+                    &quiet
+                } else {
+                    &voiced
+                }
+            });
+            let mut missing = false;
+            let mut silence = 0;
+            for (i, (_, speech, _)) in history.clone().enumerate() {
+                if *speech {
+                    missing |= i < WINDOW - LIMIT;
+                    silence = 0;
+                } else {
+                    silence += 1;
+                    if silence >= NON_WAKE_END_SILENCE_FRAMES {
+                        missing = false;
+                    }
+                }
+            }
+            assert_eq!(
+                dropped_onset(history.rev(), LIMIT, 0.001).is_some(),
+                missing,
+                "{bits:012b}"
+            );
+        }
     }
 }
