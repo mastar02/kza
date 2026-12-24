@@ -33,6 +33,7 @@ def test_return_exactly_at_deadline_supersedes_the_first_cut():
     x = _first() + [0.0] * 10 + [0.9, 0.5]
     wait = plan(x)
     assert wait.reason == "incomplete" and wait.final is None
+    assert plan(_first() + [0.0] * 9 + [0.8, 0.0, 0.8]).reason == "incomplete"
     assert wait.provisional == _cut(5, 23, 31)
     settled = plan(x + [0.1] * 21)
     assert settled.final == _cut(5, 44, 56, 2)
@@ -53,6 +54,7 @@ def test_votes_clear_and_exact_quiet_threshold_is_not_quiet():
 def test_full_guard_history_and_capacity_have_distinct_limits():
     assert plan([0.8] * 84 + [0.0] * 80).reason == "capacity"
     assert plan([0.8] * 75 + [0.0] * 21).final == _cut(0, 84, 96)
+    assert plan([0.8] * 76 + [0.0] * 21).reason == "capacity"
     assert plan(_first() + [0.0] * 12, history=7).final == _cut(0, 23, 35)
     # Longest legal concatenation is 87 whole 80 ms frames (7 s cap).
     for n in (87, 88):

@@ -45,7 +45,10 @@ incluye el inicio y se excluye el final.
    Retiene hasta ocho cuadros previos. El parámetro `history` agrega cero
    o siete cuadros al primer inicio disponible. Nueve cuadros consecutivos
    por debajo de 0,25 cierran un tramo. Otra apertura que madura justo al
-   vencer la espera tiene prioridad. Un solo voto aislado es insuficiente.
+   vencer la espera tiene prioridad. Si el primer voto llega en el último
+   cuadro, la espera termina antes de que pueda madurar la pareja. La voz
+   posterior, incluida una retractación, puede quedar fuera sin aviso.
+   El estado `closed` no certifica que se haya oído la orden completa.
 3. Compará las parejas de espera de la tabla. Cada cuadro equivale a 80 ms
    adicionales a los nueve de cierre. La señal puede incluir varios tramos,
    pero eso no acredita que sean un único pedido.
@@ -78,7 +81,11 @@ incluye el inicio y se excluye el final.
    Una lectura truncada o de otro modelo no puede sustituir una duración
    faltante. Si la tabla carece del dato, registrá la ausencia.
 6. El trabajador procesa en orden de llegada. La simulación admite una,
-   dos o cuatro copias idénticas y cobra toda lectura iniciada.
+   dos o cuatro copias idénticas y cobra toda lectura encolada, incluso
+   si vuelve la voz antes de que le toque su turno. Es una estimación
+   conservadora frente a un sistema que cancele los trabajos pendientes.
+   Si cambia el corte mientras el trabajador está ocupado, la lectura
+   descartada puede retrasar la definitiva más que esperar en silencio.
    `sequential_ns` y `overlap_ns` son instantes desde el inicio de la onda,
    hasta la última copia. Si falta el corte final, ambos son `None`, aunque
    haya trabajo facturable. Calculá la demora respecto del fin de voz
@@ -99,18 +106,34 @@ traza producen dos comparaciones cada una.
 
 Se excluyeron explícitamente ocho posiciones sin onda en VD86. Las
 69120 proyecciones de costo de HC1226 reprodujeron 900 distribuciones
-del cálculo de referencia HC1262. Los recibos de los informes sintéticos
-son `6789151729dc3a4b53f5b8da7085f7365a60191bbf5ac7a54f6879f396f56e73`
-y `db94aa11b8897e8d871356448362f34b5894f22a3d3ebfb35979dd01e0c31366`,
-respectivamente.
+del cálculo de referencia HC1262. Los archivos siguientes están en el
+directorio privado de la sesión del laboratorio. Las huellas SHA-256
+identifican informes de regresión, no muestras independientes.
 
-En la pasada de ida de WLA1 con una copia, esperar ocho cuadros y
-validar en el duodécimo permitió reutilizar 378 de las 380 lecturas
-de pedidos que tuvieron cierre. Cuatro de los 384 pedidos quedaron
-sin entrega. La mediana estimada bajó de 1971 a 1780 ms y el p95
-de 3313 a 3120 ms. En los controles, una fórmula provisional de acción
-desapareció al completar la frase. En tres pedidos la lectura anticipada
-habría quedado lista antes del fin marcado de voz.
+| Archivo | Contenido | SHA-256 |
+| --- | --- | --- |
+| `rc1265ba1.json` | Validación de HC1226 y sus costos | `6789151729dc3a4b53f5b8da7085f7365a60191bbf5ac7a54f6879f396f56e73` |
+| `rc1265vd1.json` | Validación de VD86 | `db94aa11b8897e8d871356448362f34b5894f22a3d3ebfb35979dd01e0c31366` |
+| `rc1262cost1.json` | Proyecciones de HC1226 por lector y cola | `bd01bc11f8c8653284d120f12a1c657dbfcea84601052b7b682e2268e2260093` |
+
+Para la pasada de ida de WLA1 en HC1226 se midió desde el fin de voz
+marcado hasta la última copia, con un mínimo de cero. Se excluyeron los
+cuatro pedidos sin cierre de los 384 originales. Cada fila usa los mismos
+380 pedidos y compara esperar doce cuadros contra iniciar la lectura en
+el octavo y validarla en el duodécimo. Se informan milisegundos redondeados.
+El trabajo extra es la suma de tiempo de trabajador por lecturas descartadas
+en esos 380 pedidos.
+
+| Copias | Mediana secuencial | Mediana anticipada | p95 secuencial | p95 anticipado | Trabajo extra |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1971 | 1780 | 3313 | 3120 | 359 |
+| 2 | 2162 | 1843 | 3507 | 3187 | 718 |
+| 4 | 2550 | 2231 | 3922 | 3602 | 1436 |
+
+Con una copia, se reutilizaron 378 lecturas y se repitieron dos.
+En los controles, una fórmula provisional de acción desapareció al
+completar la frase. En tres pedidos el cierre con la lectura anticipada
+habría quedado listo antes del fin marcado de voz.
 
 Estos bancos ya eran conocidos. La comparación valida la contabilidad.
 Quedan fuera la competencia por recursos en la casa, los costos de
