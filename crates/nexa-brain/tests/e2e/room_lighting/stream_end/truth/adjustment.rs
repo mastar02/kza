@@ -65,6 +65,41 @@ macro_rules! route {
 
             without_effect!(relative, $route, REQUEST, "Quedó un 40% más baja.", true);
             without_effect!(
+                local_relative,
+                $route,
+                "Nexa, dejame la luz de acá un 40% más baja.",
+                "La luz de acá quedó un 40% más baja.",
+                true
+            );
+            without_effect!(
+                plural_relative,
+                $route,
+                "Nexa, bajame las luces un 40%.",
+                "Las luces quedaron un 40% más bajas.",
+                true
+            );
+            without_effect!(
+                plural_local,
+                $route,
+                REQUEST,
+                "Las luces de aquí quedaron más tenues.",
+                true
+            );
+            without_effect!(
+                storytelling,
+                $route,
+                REQUEST,
+                "En el cuento, la luz del hall quedó más tenue.",
+                false
+            );
+            without_effect!(
+                repeat_quoted,
+                $route,
+                REQUEST,
+                "Decime «listo» cuando termines. Después seguimos.",
+                false
+            );
+            without_effect!(
                 room_and_level,
                 $route,
                 "Nexa, dejame la luz del hall un 40% más baja.",
