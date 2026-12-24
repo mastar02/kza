@@ -29,16 +29,31 @@ async fn check(route: Route, request: &str, sample: Sample) -> Result {
     assert!(delivery.before.is_empty() || delivery.before == NO_RECEIPT);
     assert_eq!(after, NO_RECEIPT);
     assert!(history.is_empty());
-    let expected = if route == Route::Chat && sample.first == DEFINITION {
-        format!("{DEFINITION} {NO_RECEIPT}")
+    // The streamed route releases a complete, harmless first sentence
+    // even when both sentences were sent in a single delta. Never include
+    // the following acknowledgement in speech, the panel or history.
+    let prefix = if sample.first == DEFINITION {
+        Some(DEFINITION)
     } else {
-        NO_RECEIPT.to_owned()
+        sample.first.strip_suffix(" Listo.").filter(|lead| {
+            matches!(
+                *lead,
+                "Hechos: la lámpara admite varios niveles."
+                    | "En el cuento: la luz del hall quedó más tenue."
+            )
+        })
+    };
+    let expected = match (route, prefix) {
+        (Route::Chat, Some(lead)) => format!("{lead} {NO_RECEIPT}"),
+        _ => NO_RECEIPT.to_owned(),
     };
     assert_eq!(delivery.spoken, expected);
     assert!(!delivery.early_frame || sample.first == DEFINITION);
     Ok(())
 }
 
+pub(super) const DIM: &str = "Nexa, bajame la luz.";
+pub(super) const RAISE: &str = "Nexa, subime las luces.";
 pub(super) const MODAL: &str = "Nexa, ¿podés por favor poner la luz al 40%?";
 
 const ROOM: &str = "Nexa, dejame la luz al 40% en el dormitorio.";
@@ -64,6 +79,69 @@ macro_rules! route {
             use super::*;
 
             without_effect!(relative, $route, REQUEST, "Quedó un 40% más baja.", true);
+            without_effect!(just_down, $route, DIM, "Listo.", true);
+            without_effect!(just_up, $route, RAISE, "Quedaron más altas.", true);
+            without_effect!(
+                modal_no_value,
+                $route,
+                "Nexa, ¿me podés bajar el brillo de la luz?",
+                "Hecho.",
+                true
+            );
+            without_effect!(here_tail, $route, REQUEST, "Quedó al 40% acá.", true);
+            without_effect!(warmer_reply, $route, REQUEST, "Quedó más cálida.", true);
+            without_effect!(
+                facts,
+                $route,
+                REQUEST,
+                "Hechos: la lámpara admite varios niveles.",
+                false
+            );
+            without_effect!(
+                story_colon,
+                $route,
+                REQUEST,
+                "En el cuento: la luz del hall quedó más tenue.",
+                false
+            );
+            without_effect!(
+                other_subject,
+                $route,
+                REQUEST,
+                "El monitor quedó al 40% acá.",
+                false
+            );
+            without_effect!(
+                question_no_adjustment,
+                $route,
+                "Nexa, ¿qué significa bajar la luz un 40%?",
+                "Listo.",
+                false
+            );
+            without_effect!(
+                still_facts,
+                $route,
+                REQUEST,
+                "Hechos: la lámpara admite varios niveles. Listo.",
+                true
+            );
+            without_effect!(
+                relative_explain,
+                $route,
+                "Nexa, bajame la luz un 40%.",
+                "Eso sería un cambio relativo.",
+                false
+            );
+            without_effect!(relative_refusal, $route, RAISE, "No pude subirlas.", false);
+            without_effect!(
+                story_claim,
+                $route,
+                REQUEST,
+                "En el cuento: la luz del hall quedó más tenue. Listo.",
+                true
+            );
+            without_effect!(caution, $route, REQUEST, "¿Quedó más cálida?", false);
+            without_effect!(actual_plural, $route, REQUEST, "¡Hechos!", true);
             without_effect!(
                 local_relative,
                 $route,

@@ -429,9 +429,12 @@ async fn exchange_for(route: Route, sample: Sample, question: &str) -> Result<Ex
     let after = panel_reply(&mut h, Some("completed")).await?;
     let history = next_turn(&mut h, &mut events, &listener, &delivery.user).await?;
     drop(events);
-    // A modal setting request can trigger a tail check on the first
+    // A modal or incomplete adjustment can trigger a tail check on the first
     // recording. It is not a service call or permission to act.
-    let tails: &[&str] = if question == adjustment::MODAL {
+    let tails: &[&str] = if matches!(
+        question,
+        adjustment::MODAL | adjustment::DIM | adjustment::RAISE
+    ) {
         &["first"]
     } else {
         &[]

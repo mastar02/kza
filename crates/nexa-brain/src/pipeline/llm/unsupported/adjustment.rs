@@ -26,6 +26,8 @@ fn value(text: &str) -> bool {
                 | "mas tenue"
                 | "mas baja"
                 | "mas alta"
+                | "mas calida"
+                | "mas fria"
                 | "calida"
                 | "calido"
                 | "fria"
@@ -83,7 +85,14 @@ fn courtesy(text: &str) -> &str {
     without_prefix(text, &["por favor, ", "por favor ", "porfa, ", "porfa "])
 }
 
-fn request_object(text: &str) -> Option<(&str, bool)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Adjustment {
+    Fragment,
+    Setting,
+    Direction,
+}
+
+fn request_object(text: &str) -> Option<(&str, Adjustment)> {
     let name = text.trim_start_matches(['¡', '¿']).strip_prefix("nexa")?;
     let request = name
         .strip_prefix([' ', ',', '.', ':', '!', '…', '—', '–', '?'])?
@@ -93,34 +102,22 @@ fn request_object(text: &str) -> Option<(&str, bool)> {
     ));
     let modal = request.strip_prefix("me ").unwrap_or(request);
     let rest = without_prefix(modal, &["podes ", "podrias ", "puedes "]);
-    if rest != modal {
-        let (verb, tail) = courtesy(rest).split_once(' ')?;
-        return matches!(
-            verb.strip_suffix("me").unwrap_or(verb),
-            "poner" | "dejar" | "bajar" | "subir" | "ajustar" | "cambiar"
-        )
-        .then_some((tail, true));
-    }
-    if text.contains(['¿', '?']) {
+    let infinitive = rest != modal;
+    if !infinitive && text.contains(['¿', '?']) {
         return None;
     }
-    let object = without_prefix(
-        request,
-        &[
-            "dejame ",
-            "deja ",
-            "pone ",
-            "poneme ",
-            "pon ",
-            "bajame ",
-            "subime ",
-            "ajusta ",
-            "ajustame ",
-            "cambia ",
-            "cambiame ",
-        ],
-    );
-    Some((object, object != request))
+    let phrase = if infinitive { courtesy(rest) } else { request };
+    let (verb, tail) = phrase.split_once(' ')?;
+    let verb = verb.strip_suffix("me").unwrap_or(verb);
+    match (verb, infinitive) {
+        ("bajar" | "subir", true) | ("baja" | "subi", false) => Some((tail, Adjustment::Direction)),
+        ("poner" | "dejar" | "ajustar" | "cambiar", true)
+        | ("deja" | "pone" | "pon" | "ajusta" | "cambia", false) => {
+            Some((tail, Adjustment::Setting))
+        }
+        (_, true) => None,
+        (_, false) => Some((request, Adjustment::Fragment)),
+    }
 }
 
 pub(super) fn requested(text: &str) -> bool {
@@ -128,17 +125,22 @@ pub(super) fn requested(text: &str) -> bool {
         return false;
     }
     let normalized = fold(&normalize_utterance(text));
-    let Some((object, has_verb)) = request_object(&normalized) else {
+    let Some((object, adjustment)) = request_object(&normalized) else {
         return false;
     };
     let noun = without_prefix(object, &["el brillo de ", "el color de "]);
+    // "Bajame la luz" supplies a direction even without a number.
+    // A bare noun, a partial room or an extra clause does not.
+    if adjustment == Adjustment::Direction && LIGHTS.iter().any(|lamp| lamp.trim_end() == noun) {
+        return true;
+    }
     let Some(tail) = LIGHTS.iter().find_map(|prefix| noun.strip_prefix(prefix)) else {
         return false;
     };
     let local = without_prefix(tail, &LOCAL);
     // "La luz amarilla" can be the subject of a story. Only accept a
     // fragment with an explicit local qualifier in place of a verb.
-    (has_verb || local != tail) && target(local)
+    (adjustment != Adjustment::Fragment || local != tail) && target(local)
 }
 
 fn acknowledgement(text: &str) -> bool {
@@ -165,8 +167,13 @@ fn report(clause: &str) -> bool {
     ["quedo ", "esta ", "quedaron ", "estan "]
         .iter()
         .any(|verb| {
-            rest.strip_prefix(verb)
-                .is_some_and(|tail| acknowledgement(tail) || target(tail))
+            rest.strip_prefix(verb).is_some_and(|tail| {
+                let local = tail
+                    .strip_suffix(" aca")
+                    .or_else(|| tail.strip_suffix(" aqui"))
+                    .unwrap_or(tail);
+                acknowledgement(local) || target(local)
+            })
         })
 }
 
@@ -184,18 +191,20 @@ fn asks_to_repeat(sentence: &str) -> bool {
 
 fn assertion(piece: &str) -> bool {
     let mut narrative = false;
-    for clause in piece.split_inclusive([',', ';', ':', '—']) {
+    let mut clauses = piece.split_inclusive([',', ';', ':', '—']).peekable();
+    while let Some(clause) = clauses.next() {
         let clause = clause.trim();
-        // A narrative lead applies only to the immediately following
-        // description. It cannot excuse a separate acknowledgement.
+        // A heading needs a body. Check the body independently, even
+        // when it immediately follows "Hechos:".
+        let heading = clause == "hechos:" && clauses.peek().is_some_and(|s| !s.trim().is_empty());
         let description = narrative && LIGHTS.iter().any(|noun| clause.starts_with(noun));
-        if !description && report(clause) {
+        if !heading && !description && report(clause) {
             return true;
         }
-        narrative = matches!(
-            clause,
-            "en el cuento," | "en la historia," | "en la novela,"
-        );
+        // A story lead covers only one following clause.
+        narrative = clause
+            .strip_suffix([',', ':'])
+            .is_some_and(|lead| matches!(lead, "en el cuento" | "en la historia" | "en la novela"));
     }
     false
 }
@@ -229,6 +238,12 @@ mod tests {
             "Nexa, poneme las luces de aquí de color amarillo.",
             "Nexa, ¿podés por favor poner la luz al 40%?",
             "Nexa, bajame la luz un 40%.",
+            "Nexa, bajá la luz un 40%.",
+            "Nexa, subí las luces un 20%.",
+            "Nexa, bajame la luz.",
+            "Nexa, subime las luces.",
+            "Nexa, ¿me podés bajar el brillo de la luz?",
+            "Nexa, dejá la luz más cálida.",
             "Nexa, bajame las luces un 40%.",
             "Nexa, dejame la luz de acá un 40% más baja.",
             "Nexa, ¿me podés bajar la luz un 40%?",
@@ -245,6 +260,11 @@ mod tests {
                 "¡Listo!",
                 "Hecho.",
                 "Quedó al 40%.",
+                "Quedó al 40% acá.",
+                "Quedaron más cálidas aquí.",
+                "¡Hechos!",
+                "Hechos: quedó al 40%.",
+                "En el cuento: la luz quedó más tenue. Hecho.",
                 "Ya está al cuarenta por ciento.",
                 "Ya está al 0%.",
                 "Listo, ya quedó en amarillo.",
@@ -305,6 +325,9 @@ mod tests {
                 "¿Listo?",
                 "Por ejemplo, «Listo».",
                 "La pantalla está más tenue.",
+                "El monitor quedó al 40% acá.",
+                "En el cuento: la luz quedó más tenue.",
+                "Hechos: la lámpara admite varios niveles.",
                 "Por ejemplo, «Quedó al 40%».",
                 "«Listo» es una cita.",
                 "No cambié la luz.",
@@ -320,6 +343,13 @@ mod tests {
             "Nexa, ¿cuánta batería queda?",
             "Nexa, qué es la luz",
             "Nexa, la luz amarilla",
+            "Nexa, la luz.",
+            "Nexa, dejame la luz.",
+            "Nexa, ¿por qué baja la luz?",
+            "Nexa, ¿podés contarme cómo subir la luz?",
+            "Nexa, subí la luz. No, pará.",
+            "Nexa, no me bajes la luz.",
+            "Nexa, bajame la luz del personaje.",
             "Nexa, ¿qué significa «dejame la luz al 40%»?",
             "Nexa, no me dejes la luz al 40%.",
             "Nexa, si llego dejame la luz al 40%.",
