@@ -3120,8 +3120,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 },
             );
             observe_primary(PrimaryStep::Capture(decision));
-            if speaking || frozen.is_some() || used != FRAME_SAMPLES {
-                follow_tail = follow_up_prefix::Tail::default();
+            if speaking || frozen.is_some() {
+                follow_tail.break_run();
             } else {
                 follow_tail.observe(
                     rms,
@@ -3130,6 +3130,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     endpoint.effective_level_threshold(),
                     origin,
                 );
+                if used != FRAME_SAMPLES {
+                    follow_tail.break_run();
+                }
             }
             let closed =
                 (decision != EndpointDecision::Listening).then(|| std::mem::take(&mut follow_tail));
@@ -3650,8 +3653,14 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         } else {
             None
         };
-        if non_wake.as_ref().map(|segment| segment.recording.kind) != kind {
-            non_wake = None;
+        if non_wake.as_ref().map(|segment| segment.recording.kind) != kind
+            && let Some(lost) = non_wake.take()
+            && lost.recording.kind == UtteranceKind::FollowUp
+            && let Some((_, parent)) = continuation
+        {
+            // This input already advanced the prefix. Non-echo speech
+            // during playback has its own, possibly longer, veto above.
+            follow_up_prefix::Prefix::discarded(&mut follow_prefix, parent, lost.quiet + 1);
         }
         let vad = (0.5..=1.0).contains(&speech);
         let Some(kind) = kind else {
@@ -3746,7 +3755,15 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         // finish() removes trailing quiet even at the cap. Only emitted samples overlap.
         let last_voiced = ambient_clock.frame.saturating_sub(segment.quiet as u64);
         let votes = segment.voiced;
+        let quiet = segment.quiet;
         let Some((recording, capped)) = segment.finish() else {
+            if kind == UtteranceKind::FollowUp
+                && let Some((_, parent)) = continuation
+            {
+                // A capped segment is incomplete. Reopening the window
+                // cannot turn its suffix into a new intact request.
+                follow_up_prefix::Prefix::discarded(&mut follow_prefix, parent, quiet);
+            }
             if let Some(step) = diagnostic {
                 *step = AmbientStep::TooShort { votes };
             }

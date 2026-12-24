@@ -24,6 +24,9 @@ impl VadEngine for SoftVad {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Next {
     Immediate,
+    AtCap(usize),
+    HalfFrame,
+    WeakPause,
     Pause(usize),
     QuietRoom,
     WeakChild,
@@ -94,11 +97,27 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16], cut:
     } else {
         QUIET
     };
+    let (voiced, trailing) = if next == Next::HalfFrame {
+        (54, 9)
+    } else {
+        (2, 11)
+    };
+    let pause = if next == Next::WeakPause { 83 } else { QUIET };
     for level in [floor; 16]
         .into_iter()
         .chain([1024; 4])
-        .chain([TRIGGER, 1024, 1024])
-        .chain(std::iter::repeat_n(QUIET, 11 - boundary.len()))
+        .chain([TRIGGER])
+        .chain(std::iter::repeat_n(1024, voiced))
+        // On an all-quiet ending AGC could close at frame 62.
+        // A single low VAD-positive marker at 55 (below the onset
+        // threshold) fixes the final 40 ms even for the negative control.
+        .chain((0..trailing - boundary.len()).map(|i| {
+            if next == Next::HalfFrame && i == 0 {
+                34
+            } else {
+                pause
+            }
+        }))
     {
         feed(&mut writer, &mut seen, level).await;
     }
@@ -113,9 +132,27 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16], cut:
     assert_eq!(rich.utterance_id, parent.utterance_id);
     assert_eq!(parent.kind(), UtteranceKind::Command);
     assert!(parent.uncontested_wake && !parent.leading_speech_cut);
-    let original = levels(&parent);
-    assert_eq!(original.iter().rev().position(|&x| x == TRIGGER), Some(13));
-    assert!(original.ends_with(boundary));
+    if next == Next::HalfFrame {
+        // The trigger itself is excluded from the 5 second capture cap.
+        let end = parent.pcm_f32le.len();
+        let at = end - (5 * 16000 + FRAME_SAMPLES) * 4;
+        assert_eq!(
+            &parent.pcm_f32le[at..at + 4],
+            &(f32::from(TRIGGER) / 32768.).to_le_bytes()
+        );
+        assert_eq!(end % (4 * FRAME_SAMPLES), FRAME_SAMPLES * 2);
+        assert!(
+            parent.pcm_f32le.ends_with(
+                &(f32::from(*boundary.last().unwrap()) / 32768.)
+                    .to_le_bytes()
+                    .repeat(FRAME_SAMPLES / 2)
+            )
+        );
+    } else {
+        let original = levels(&parent);
+        assert_eq!(original.iter().rev().position(|&x| x == TRIGGER), Some(13));
+        assert!(original.ends_with(boundary));
+    }
     let closed_at = test_clock_ms();
     match next {
         Next::Gap => {
@@ -124,6 +161,15 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16], cut:
             assert_eq!(seen.recv().await, Some(None));
         }
         Next::NewWake => feed(&mut writer, &mut seen, TRIGGER).await,
+        Next::AtCap(gap) => {
+            // At most seven trailing quiet frames on an incomplete segment.
+            for _ in 0..62 - gap.min(7) {
+                feed(&mut writer, &mut seen, SPEECH).await;
+            }
+            for _ in 0..gap {
+                feed(&mut writer, &mut seen, QUIET).await;
+            }
+        }
         Next::Pause(n) => {
             for _ in 0..n {
                 feed(&mut writer, &mut seen, QUIET).await;
@@ -168,11 +214,20 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16], cut:
             // Only borrowed audio is excluded from the original decision RMS.
             let ordinary = match next {
                 Next::Pause(n) => n.min(4) as f32,
+                Next::AtCap(n) => n.min(4) as f32,
                 _ => 0.0,
             };
             let power =
                 f32::from(body).powi(2) * fresh as f32 + f32::from(QUIET).powi(2) * ordinary;
-            let expected_rms = (power / (fresh as f32 + ordinary)).sqrt() / 32768.;
+            let extra = if matches!(next, Next::AtCap(_)) {
+                4. - ordinary
+            } else {
+                0.
+            };
+            let expected_rms = ((power + f32::from(body).powi(2) * extra)
+                / (fresh as f32 + ordinary + extra))
+                .sqrt()
+                / 32768.;
             assert!((child.rms - expected_rms).abs() < 1e-5);
             if matches!(next, Next::RenewDuring | Next::RenewAfter) {
                 assert!(private.channels.is_none());
@@ -476,4 +531,39 @@ async fn only_an_unbroken_review_can_receive_bounds_during_opening_inference() {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn an_incomplete_follow_up_cannot_dispatch_its_tail_as_an_intact_turn() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for gap in [0, 1, 4, 6, 7, 8, 9] {
+            let mut prior = [SPEECH; 4];
+            prior[4 - gap.min(4)..].fill(QUIET);
+            replay(&[], Next::AtCap(gap), 8, &prior, gap < 8).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_partial_final_frame_keeps_only_the_veto() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        replay(&SOFT, Next::HalfFrame, 6, &[], true).await;
+        replay(&[96, QUIET], Next::HalfFrame, 6, &[], true).await;
+        replay(&[QUIET, 104], Next::HalfFrame, 6, &[], true).await;
+        replay(&[QUIET; 2], Next::HalfFrame, 6, &[], false).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ambiguous_silence_can_only_veto_an_audible_rise() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        replay(&SOFT, Next::WeakPause, 6, &[], true).await;
+        replay(&[], Next::WeakPause, 6, &[], false).await;
+    })
+    .await
+    .unwrap();
 }

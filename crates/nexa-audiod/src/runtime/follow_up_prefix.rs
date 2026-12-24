@@ -27,6 +27,15 @@ impl Tail {
         self.stamps.fill(None);
     }
 
+    // A partial frame cannot support an exact splice. Neither can
+    // playback or a frozen input. Keep only the acoustic veto.
+    pub(super) fn break_run(&mut self) {
+        *self = Self {
+            remaining: self.remaining,
+            ..Self::default()
+        };
+    }
+
     pub(super) fn observe(
         &mut self,
         rms: f32,
@@ -66,8 +75,11 @@ impl Tail {
                 self.invalidate_review();
             }
         }
+        // An uncertain low-level pause can precede a lost word too.
+        // Only unambiguous quiet may authorize a sample overlap.
         let quiet = (0.0..0.2).contains(&vad) && rms.is_finite() && rms >= 0.0;
-        self.quiet = if quiet {
+        let uncertain = (0.2..0.5).contains(&vad) && rms >= 0.0 && rms < release;
+        self.quiet = if quiet || uncertain {
             self.quiet.saturating_add(1)
         } else {
             0
@@ -156,6 +168,18 @@ impl Prefix {
         } else {
             NON_WAKE_END_SILENCE_FRAMES
         };
+        Self::extend_veto(slot, parent, frames);
+    }
+
+    // A missing segment can contain a negation. Its last voiced frame
+    // anchors the same silence boundary as a normally closed follow-up.
+    pub(super) fn discarded(slot: &mut Option<Self>, parent: uuid::Uuid, quiet: usize) {
+        if quiet < NON_WAKE_END_SILENCE_FRAMES {
+            Self::extend_veto(slot, parent, NON_WAKE_END_SILENCE_FRAMES - quiet);
+        }
+    }
+
+    fn extend_veto(slot: &mut Option<Self>, parent: uuid::Uuid, frames: usize) {
         if slot
             .as_ref()
             .is_none_or(|v| v.parent != parent || v.remaining < frames)

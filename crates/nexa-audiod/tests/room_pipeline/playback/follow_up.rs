@@ -287,3 +287,32 @@ async fn the_same_parent_keeps_a_cut_across_two_players_without_audio_transfer()
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn a_player_starting_after_voice_cannot_erase_a_cut() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for gap in [0_usize, 2, 5, 6, 7] {
+            let mut lab = Lab::new().await;
+            let mic = lab.mic("living");
+            start(&mic, 0.045).await;
+            wait_for_input(&lab.service, Some("living"), 23).await;
+            mic.send(Some(blocks(&[QUIET; 11]))).await.unwrap();
+            let parent = lab.commands.next().await.unwrap().unwrap();
+            assert!(parent.uncontested_wake && !parent.leading_speech_cut);
+            let mut first = blocks(&[0.04; 2]);
+            first.extend(blocks(&vec![QUIET; gap]));
+            mic.send(Some(first)).await.unwrap();
+            // The last block fences at least one ordinary voiced frame.
+            wait_for_input(&lab.service, Some("living"), 36 + gap as u64).await;
+            let task = lab.play("living", 91).await;
+            mic.send(Some(blocks(&[QUIET; 2]))).await.unwrap();
+            lab.assert_playing("living", 38 + gap as u64).await;
+            lab.drain.notify_one();
+            assert!(task.await.unwrap().completed);
+            finish_child(&mut lab, &mic, &parent.utterance_id, gap + 2 < 8).await;
+            lab.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}
