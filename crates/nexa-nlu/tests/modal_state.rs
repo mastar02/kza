@@ -57,6 +57,113 @@ fn check_read(router: &RouterEngine, text: &str, room: &str) {
     assert!(!router.restrict_recovered_home(&mut turn));
 }
 
+const DIRECT: &str = "Nexa, ¿me decís si quedó prendida la luz del escritorio?";
+
+#[test]
+fn direct_voseo_requires_a_question_in_every_supplied_reading() {
+    let router = router(GateSettings::default());
+    for (text, room) in [
+        (DIRECT, "escritorio"),
+        (
+            "Nexa, ¿me decís si está prendida la luz de la cocina?",
+            "cocina",
+        ),
+        ("NEXA me decis si la luz del hall sigue apagada?", "hall"),
+        (
+            "Nexa, porfa, ¿me decís si las luces del living quedaron prendidas?",
+            "living",
+        ),
+        (
+            "Nexa, ¿me decís si están encendidas las luces en el escritorio, por favor?",
+            "escritorio",
+        ),
+    ] {
+        let mut turn = router.route(text, context());
+        assert_eq!(turn.acceptance.reason, GateReason::Ok, "{text}");
+        assert_eq!(turn.route, Route::SlowLlm);
+        assert_eq!(turn.decision.normalized_text, normalize_utterance(text));
+        assert!(router.indirect_light_request(&turn));
+        assert!(router.home_state_query(&turn, "living").is_none());
+        assert!(router.explicit_state_question(&turn).is_none());
+        let expected = Some((
+            PathType::FastDomotics,
+            Route::HomeState(HomeStateQuery::Light(room.into())),
+        ));
+        for verifier in ["", text, &format!("{}?", words(text))] {
+            assert_eq!(
+                router.requested_local_read(&turn, verifier),
+                expected,
+                "{text}"
+            );
+        }
+        assert!(router.requested_local_read(&turn, &words(text)).is_none());
+        assert_eq!(
+            router.inferred_action_limit(text),
+            InferredActionLimit::Block
+        );
+        assert!(router.inferred_home_command(text, "living").is_none());
+        assert!(!router.restrict_recovered_home(&mut turn));
+    }
+    let turn = router.route(DIRECT, context());
+    for other in [
+        "Nexa, ¿me decís si quedó prendida la luz del living?",
+        "Nexa, ¿me decís si quedó apagada la luz del escritorio?",
+        "Nexa, ¿me decís si quedó «prendida» la luz del escritorio?",
+        "Nexa, ¿me decís? Si quedó prendida la luz del escritorio.",
+        "Nexa, ¿me decís sí quedó prendida la luz del escritorio?",
+        "Nexa, me decís si quedó prendida la luz del escritorio.",
+        " ",
+    ] {
+        assert!(
+            router.requested_local_read(&turn, other).is_none(),
+            "{other}"
+        );
+    }
+}
+
+#[test]
+fn a_marked_question_still_requires_an_acoustic_wake_and_a_known_room() {
+    let router = router(GateSettings::default());
+    for weak in [
+        RouteContext {
+            acoustic_wake: false,
+            ..context()
+        },
+        RouteContext {
+            tv_signal: true,
+            ..context()
+        },
+        RouteContext {
+            wake_score: 0.0,
+            ..context()
+        },
+        RouteContext {
+            wake_score: f32::NAN,
+            ..context()
+        },
+        RouteContext {
+            source_room: None,
+            ..context()
+        },
+        RouteContext {
+            gate: GateContext {
+                stt_vetoed: true,
+                ..Default::default()
+            },
+            ..context()
+        },
+    ] {
+        let turn = router.route(DIRECT, weak);
+        assert_eq!(turn.route, Route::Rejected);
+        assert!(router.requested_local_read(&turn, "").is_none());
+        assert!(router.home_state_query(&turn, "living").is_none());
+    }
+    assert_eq!(
+        RouterEngine::default().route(DIRECT, context()).route,
+        Route::Rejected
+    );
+}
+
 #[test]
 fn bound_state_questions_are_late_reads_of_the_explicit_room_only() {
     let router = router(GateSettings::default());
@@ -129,7 +236,22 @@ fn one_recipient_one_state_and_one_canonical_room_are_mandatory() {
         "Nexa, ¿me podés decir si quedó prendida la luz del escritorio",
         "Nexa, ¿me podés decir si apagás la luz del escritorio?",
         "Nexa, ¿me podés decir si quedó? Prendé la luz del escritorio.",
-        "Nexa, ¿me decís si está prendida la luz de la cocina?",
+        "Nexa, me decís si está prendida la luz de la cocina.",
+        "Nexa, ¿me decís si está prendida la luz de la cocina",
+        "Nexa, me decís si quedó prendida la luz del escritorio",
+        "Nexa, ¿me decís si quedó prendida la luz del escritorio y la apagás?",
+        "Nexa, ¿me decís si quedó prendida la luz del escritorio? Mejor no.",
+        "Nexa, ¿me decís si quedó prendida la luz del escritorio, Siri?",
+        "Nexa, ¿le decís a Ana si quedó prendida la luz del escritorio?",
+        "Nexa, «¿me decís si quedó prendida la luz del escritorio?»",
+        "Nexa, ¿me decís si quedó prendida la luz?",
+        "Nexa, ¿me decís si no quedó prendida la luz del escritorio?",
+        "Nexa, ¿me decís si está prendida la luz del living y del hall?",
+        "Nexa, ¿me decís si están prendida las luces de la cocina?",
+        "Nexa, ¿me decís si está prendido el aire del living?",
+        "Nexa, ¿me decís si quedó prendida la luz del cuarto?",
+        "Nexa, si quedó prendida la luz del escritorio, apagala.",
+        "¿Me decís si quedó prendida la luz del escritorio?",
         "Alexa, ¿me podés decir si quedó prendida la luz del escritorio?",
         "¿Me podés decir si quedó prendida la luz del escritorio?",
     ] {

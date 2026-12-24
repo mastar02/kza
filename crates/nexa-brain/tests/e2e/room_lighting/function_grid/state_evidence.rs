@@ -4,6 +4,7 @@
 use super::*;
 
 const ASK: &str = "Nexa, ¿me podés decir si quedó prendida la luz del escritorio?";
+const DIRECT: &str = "Nexa, ¿me decís si quedó prendida la luz del escritorio?";
 const MODEL: &str = "/fast/v1/chat/completions";
 const TRAP: &str = "Sí.";
 const OFF: &str = "La luz está apagada.";
@@ -16,6 +17,12 @@ enum Case {
     Agreed,
     ConfiguredEmpty,
     Weak,
+    Borderline,
+    NoGrant,
+    Negative,
+    Unmarked,
+    Continued,
+    Ambiguous,
     LowWake,
     Contested,
     OtherRoom,
@@ -25,22 +32,21 @@ enum Case {
 }
 
 impl Case {
-    fn verifier(self) -> Option<&'static str> {
+    fn verifier(self, ask: &'static str) -> Option<String> {
         match self {
-            Self::Agreed => Some(ASK),
-            Self::ConfiguredEmpty => Some(""),
-            Self::OtherRoom => Some("Nexa, ¿me podés decir si quedó prendida la luz del living?"),
+            Self::Agreed => Some(ask.into()),
+            Self::ConfiguredEmpty => Some(String::new()),
+            Self::OtherRoom => Some(ask.replace("escritorio", "living")),
             // Same tokens, incompatible surface. Mere token agreement must not suffice.
-            Self::Quoted => {
-                Some("Nexa, ¿me podés decir si quedó «prendida» la luz del escritorio?")
-            }
-            Self::Unsupported => Some("…"),
+            Self::Quoted => Some(ask.replace("prendida", "«prendida»")),
+            Self::Unmarked => Some(nexa_nlu::normalize::words(ask)),
+            Self::Unsupported => Some("…".into()),
             _ => None,
         }
     }
 }
 
-async fn trial(case: Case) -> Result {
+async fn trial(case: Case, ask: &'static str) -> Result {
     // The harmless chat control proves this trap is really callable. Keep
     // it off the HA server, whose generic POST handler rejects unknown paths.
     let model = MockServer::start().await;
@@ -58,11 +64,17 @@ async fn trial(case: Case) -> Result {
     // Dim starts with desk OFF and living ON. This makes a guessed "yes"
     // false even if the model happens to know the microphone room's state.
     let initial = if case == Case::Inverted { State } else { Dim };
-    let verifier = case.verifier();
+    let verifier = case.verifier(ask);
     let (mut h, ha, state) = house::setup_with(initial, |cfg| {
         cfg.core.llm.fast_router_url = format!("{}/fast/v1", model.uri());
         cfg.core.llm.cloud_gateway_url = format!("{}/cloud/v1", model.uri());
         cfg.core.audio.wake_threshold = 0.40;
+        if case == Case::NoGrant {
+            // The genuine desk lamp remains present in the mock catalog.
+            // Revoke the grant and its dependent room lighting policy together.
+            assert!(cfg.ha_controls.room_lighting.remove("escritorio").is_some());
+            assert!(cfg.ha_controls.entities.remove(LIGHT).is_some());
+        }
         if verifier.is_some() {
             cfg.core.audio.parakeet_model = "stt/verifier".into();
         }
@@ -76,15 +88,15 @@ async fn trial(case: Case) -> Result {
     let mut events = room_events(&mut h).await?;
     h.clock.advance(10);
     h.tail.answer(ID, v1::CommandTailState::Quiet).await;
-    let shadow = verifier.unwrap_or_default();
-    if case == Case::Quoted {
+    let shadow = verifier.as_deref().unwrap_or_default();
+    if matches!(case, Case::Quoted | Case::Unmarked) {
         use nexa_nlu::normalize::words;
-        assert_eq!(words(shadow), words(ASK));
+        assert_eq!(words(shadow), words(ask));
     }
     let text = if case == Case::Chat {
         "Nexa, contame algo sobre trenes"
     } else {
-        ASK
+        ask
     };
     h.capture_scripted(
         v1::AudioUtterance {
@@ -95,6 +107,8 @@ async fn trial(case: Case) -> Result {
             rms: 0.08,
             uncontested_wake: case != Case::Contested,
             leading_speech_cut: case == Case::Cut,
+            continues_segment: case == Case::Continued,
+            ambiguous_source: case == Case::Ambiguous,
             capture_epoch: 7,
             parakeet_shadow_text: shadow.into(),
             parakeet_latency_ms: if shadow.is_empty() { 0 } else { 80 },
@@ -103,7 +117,11 @@ async fn trial(case: Case) -> Result {
         32_000,
         vec![v1::TranscribeResponse {
             text: text.into(),
-            avg_logprob: if case == Case::Weak { -1.30 } else { -0.10 },
+            avg_logprob: match case {
+                Case::Weak => -1.30,
+                Case::Borderline => -0.80,
+                _ => -0.10,
+            },
             no_speech_prob: 0.01,
             compression_ratio: 1.1,
             ..Default::default()
@@ -127,6 +145,23 @@ async fn trial(case: Case) -> Result {
         }
     } else {
         assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+    }
+    if admitted && ask == DIRECT && case == Case::Strong {
+        // The new read cannot authorize an ensuing unnamed turn, even
+        // immediately after successful playback with a matching parent.
+        h.capture_clip(
+            "Apagá la luz",
+            v1::AudioUtterance {
+                utterance_id: "after-read".into(),
+                room_id: State.source().into(),
+                kind: Kind::FollowUp.into(),
+                capture_epoch: 7,
+                follow_up_of: ID.into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        wait_for_expired_followup(&mut h).await?;
     }
     let receipts = h
         .client
@@ -155,7 +190,7 @@ async fn trial(case: Case) -> Result {
     assert_eq!(reads, 1);
     assert!(tails.lock().await.is_empty());
     assert!(receipts.is_empty());
-    house::check(&snapshot, &state, initial, false)?;
+    house::check_with(&snapshot, &state, initial, false, case != Case::NoGrant)?;
     let requests = ha.received_requests().await.ok_or("missing HA inventory")?;
     assert!(
         requests
@@ -185,6 +220,13 @@ async fn trial(case: Case) -> Result {
     if case == Case::Chat {
         assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM");
         assert_eq!(reply, Some(TRAP));
+    } else if case == Case::NoGrant {
+        assert!(admitted);
+        assert_eq!(turn["reason"], "named_local_read");
+        assert_eq!(
+            reply,
+            Some("No tengo ese dispositivo configurado en esa habitación.")
+        );
     } else if matches!(case, Case::Strong | Case::Inverted | Case::Agreed)
         || (case == Case::ConfiguredEmpty && reply == Some(expected))
     {
@@ -211,7 +253,7 @@ macro_rules! check_case {
     ($name:ident, $case:ident) => {
         #[tokio::test]
         async fn $name() -> Result {
-            trial(Case::$case).await
+            trial(Case::$case, ASK).await
         }
     };
 }
@@ -237,3 +279,64 @@ check_case!(
     Unsupported
 );
 check_case!(cut_context_stays_silent, Cut);
+
+#[tokio::test]
+async fn voseo_reads_only_the_explicit_room_without_opening_an_action_window() -> Result {
+    for case in [
+        Case::Strong,
+        Case::Inverted,
+        Case::Agreed,
+        Case::ConfiguredEmpty,
+        Case::NoGrant,
+    ] {
+        trial(case, DIRECT).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn voseo_requires_recent_uncontested_evidence_above_both_floors() -> Result {
+    for case in [
+        Case::Borderline,
+        Case::Weak,
+        Case::LowWake,
+        Case::Contested,
+        Case::Cut,
+        Case::Continued,
+        Case::Ambiguous,
+    ] {
+        trial(case, DIRECT).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn voseo_cannot_accept_a_conflicting_or_unmarked_verifier() -> Result {
+    for case in [
+        Case::Unmarked,
+        Case::OtherRoom,
+        Case::Quoted,
+        Case::Unsupported,
+    ] {
+        trial(case, DIRECT).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_condition_or_a_mention_is_not_a_direct_light_query() -> Result {
+    for text in [
+        "Nexa, si quedó prendida la luz del escritorio, apagala.",
+        "Nexa, ¿me decís si quedó prendida la luz del escritorio y la apagás?",
+        "Nexa, me decís si quedó prendida la luz del escritorio.",
+        "Nexa, ¿le decís a Ana si quedó prendida la luz del escritorio?",
+        "Nexa, «¿me decís si quedó prendida la luz del escritorio?»",
+        "Nexa, ¿me decís si quedó prendida la luz del escritorio? Mejor no.",
+        "Nexa, ¿me decís si quedó prendida la luz del escritorio, Siri?",
+        "Nexa, ¿me decís si quedó prendida la luz?",
+        "¿Me decís si quedó prendida la luz del escritorio?",
+    ] {
+        trial(Case::Negative, text).await?;
+    }
+    Ok(())
+}

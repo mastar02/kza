@@ -262,7 +262,11 @@ fn whole_current_queries_only_with_the_same_explicit_target() {
     .into_iter()
     .chain(TUNE.contrast)
     {
-        assert_eq!(read(text, ""), None, "unexpected query for {text}");
+        // C14 is a contrast for the study, not an instruction to read it.
+        // The only permitted answer concerns the explicitly named kitchen.
+        let expected = (text == TUNE.contrast[13])
+            .then(|| Route::HomeState(HomeStateQuery::Light("cocina".into())));
+        assert_eq!(read(text, ""), expected, "unexpected query for {text}");
     }
     for verifier in [
         "Nexa, «me das la hora»",

@@ -17,6 +17,7 @@ use crate::normalize::{
 use crate::world::{self, ClockQuery, WeatherHorizon};
 
 mod modal_state;
+pub use modal_state::IndirectLightForm;
 
 const MAX_UTTERANCE_BYTES: usize = 1024;
 
@@ -270,7 +271,11 @@ impl RouterEngine {
         if let Route::HomeState(query) = &turn.route {
             return Some(query.clone());
         }
-        if !matches!(turn.route, Route::SlowLlm | Route::Weather(_)) {
+        // The ordinary query grammar also recognizes "me decís si".
+        // An indirect request must wait for the stricter evidence checks.
+        if !matches!(turn.route, Route::SlowLlm | Route::Weather(_))
+            || self.indirect_light_request(turn)
+        {
             return None;
         }
         let core = strip_normalized_head(&turn.decision.normalized_text, &self.wakes);
@@ -299,10 +304,16 @@ impl RouterEngine {
     /// answer source. A missing or conflicting second reading can bar the
     /// answer, but cannot turn it back into an ordinary chat question.
     pub fn indirect_light_request(&self, turn: &RoutedTurn) -> bool {
-        matches!(turn.route, Route::SlowLlm)
-            && self
-                .indirect_light(&turn.decision.normalized_text)
-                .is_some()
+        self.indirect_light_form(turn).is_some()
+    }
+
+    /// Only the previously supported modal forms can keep a follow-up window.
+    pub fn indirect_light_form(&self, turn: &RoutedTurn) -> Option<IndirectLightForm> {
+        let text = &turn.decision.normalized_text;
+        if !matches!(turn.route, Route::SlowLlm) || !text.contains(" si ") {
+            return None;
+        }
+        self.indirect_light(text).map(|(_, _, form)| form)
     }
 
     /// Last read-only resolution for an already admitted ordinary turn.
@@ -339,7 +350,7 @@ impl RouterEngine {
             return Some((PathType::FastTime, Route::Time(ClockQuery::Time)));
         }
         if raw.contains(" si ")
-            && let Some((_, query)) = self.indirect_light(text)
+            && let Some((_, query, _)) = self.indirect_light(text)
         {
             return Some((PathType::FastDomotics, Route::HomeState(query)));
         }
@@ -610,7 +621,7 @@ impl RouterEngine {
             && claim.is_none()
             && clock.is_none()
             && weather.is_none()
-            && let Some((predicate, _)) = self.indirect_light(&normalized_text)
+            && let Some((predicate, _, _)) = self.indirect_light(&normalized_text)
         {
             acceptance = self.gate.evaluate_with_evidence(
                 text,

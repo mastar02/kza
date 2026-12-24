@@ -159,3 +159,38 @@ error del modelo. El texto vacío por sí solo no prueba que se haya
 ejecutado correctamente una segunda lectura. El ensayo de turno ordinario
 sin texto secundario no acredita concordancia entre dos reconocedores.
 La ruta multivelocidad conserva por separado sus requisitos anteriores.
+
+## HC1229 · «Me decís si» como consulta de un solo turno
+
+Este ensayo posterior amplía el alcance de la gramática. Mantiene los
+bancos, las etiquetas y los resultados históricos del protocolo anterior.
+Compara con `1fb303231` y pregunta por el estado actual de la luz en una
+sala nombrada. Por ejemplo, «Nexa, ¿me decís si quedó prendida la luz del
+escritorio?». Aquí se exige el signo final de interrogación en cada
+lectura aportada. Una lectura vacía conserva el significado descrito
+arriba. Una lectura de espacios, una cita o un destino en conflicto
+impiden la respuesta.
+
+La admisión inicial no basta para leer. La pregunta debe pasar por la
+misma comprobación tardía de evidencia que las consultas indirectas.
+No se permite resolverla por la vía ordinaria ni hacer que el modelo
+invente el estado. La forma nueva cierra el seguimiento del turno.
+Las formas anteriores y los permisos de dispositivo conservan su regla.
+
+En `natural_queries`, la luz del escritorio pasó de 5/8 a 6/8 en ajuste
+y quedó en 6/8 en reserva. La hora se mantuvo en 8/8 y 7/8 respectivamente.
+Los dos micrófonos simulados dieron los mismos conteos. Ninguna de las
+16 frases de contraste de cada banco se leyó como hora o luz del escritorio.
+Se exige que C14 de ajuste apunte a la cocina que nombra.
+
+En `blind_queries` se mantuvieron las 88 entradas originales. Ya se
+conocía L22, por lo que esta comparación sólo mide regresión. El parser
+por sí solo sigue sin dar una lectura en L22. Brain resolvió esa consulta
+en la etapa tardía, sin otros cambios de resultado. La luz pasó de 11/24
+a 12/24 y la hora conservó 18/24. Hubo cero acciones y cero colisiones en
+los dos brazos. Las 40 negativas se mantuvieron sin lecturas de hora o
+luz. Los resultados se obtuvieron con texto inyectado y una casa simulada.
+No miden cuántas veces el reconocedor conserva el signo ni la tasa de
+detección del nombre. Para repetirlos se ejecutan las pruebas anteriores
+y las instrucciones de `crates/nexa-brain/tests/blind_queries.rs` en ambas
+revisiones, con salidas distintas.

@@ -7,7 +7,7 @@ use nexa_nlu::{
     grammar::HomeCommand,
     household::{HouseholdFamily, HouseholdIntent, HouseholdOperation},
     normalize::{normalize_utterance, words},
-    router_engine::{Route, RouteContext, RoutedTurn},
+    router_engine::{IndirectLightForm, Route, RouteContext, RoutedTurn},
     world,
 };
 use nexa_proto::v1::{
@@ -1620,7 +1620,8 @@ impl Brain {
             Ok(None)
         };
         let compound_clarification = checked.is_err();
-        let indirect_read = self.router.indirect_light_request(&routed);
+        let indirect_form = self.router.indirect_light_form(&routed);
+        let indirect_read = indirect_form.is_some();
         // This deadline only restricts a future model proposal. Display-only
         // paths, explicit state questions and refusals need no quiet period.
         let mut model_window = (admitted_route
@@ -1903,7 +1904,8 @@ impl Brain {
                 || private_unnamed
                 || withdrawn
                 || split
-                || private_ring)
+                || private_ring
+                || indirect_form == Some(IndirectLightForm::MeDecis))
         {
             // Do not inherit or extend another turn's listening window.
             self.active.followups.close(room);

@@ -5,6 +5,13 @@
 use super::{RouterEngine, grammar, scoped_device};
 use crate::normalize::{fold, without_terminal_courtesy};
 
+/// Keep the existing modal forms separate from the new single-turn question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndirectLightForm {
+    Modal,
+    MeDecis,
+}
+
 pub(super) const HEADS: [&str; 8] = [
     "me podes decir",
     "me podrias decir",
@@ -57,12 +64,16 @@ impl RouterEngine {
     pub(super) fn indirect_light<'a>(
         &self,
         text: &'a str,
-    ) -> Option<(&'a str, grammar::HomeStateQuery)> {
-        let (request, _) = body(addressed(text)?)?;
+    ) -> Option<(&'a str, grammar::HomeStateQuery, IndirectLightForm)> {
+        let (request, question) = body(addressed(text)?)?;
         let (head, predicate) = request.split_once(" si ")?;
-        if !HEADS.contains(&fold(head).as_str()) {
-            return None;
-        }
+        let head = fold(head);
+        let form = match head.as_str() {
+            // Without a final question mark this can be a statement.
+            "me decis" if question => IndirectLightForm::MeDecis,
+            modal if HEADS.contains(&modal) => IndirectLightForm::Modal,
+            _ => return None,
+        };
         let plain = fold(predicate);
         let (subject, verb, state) = parts(&plain)?;
         let (device, room) = scoped_device(subject)?;
@@ -89,6 +100,6 @@ impl RouterEngine {
         // fallback. Return the unmodified predicate for the read-only gate.
         let query = grammar::parse_state_query(predicate, "", false)?;
         matches!(&query, grammar::HomeStateQuery::Light(target) if target == room)
-            .then_some((predicate, query))
+            .then_some((predicate, query, form))
     }
 }
