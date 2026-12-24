@@ -302,9 +302,22 @@ async fn next_turn(
     Ok(remembered)
 }
 
-async fn no_actions(mut h: Harness, ha: MockServer, listener: TcpListener) -> Result {
+async fn no_actions(
+    mut h: Harness,
+    ha: MockServer,
+    listener: TcpListener,
+    expected_tails: &[&str],
+) -> Result {
     assert!(h.queries.try_recv().is_err() && h.observations.try_recv().is_err());
-    assert!(h.tail.requests.lock().await.is_empty());
+    let tails = h.tail.requests.lock().await;
+    assert_eq!(
+        tails
+            .iter()
+            .map(|r| r.utterance_id.as_str())
+            .collect::<Vec<_>>(),
+        expected_tails
+    );
+    drop(tails);
     let history = h
         .client
         .list_ha_actions(v1::ListHaActionsRequest {
@@ -416,7 +429,14 @@ async fn exchange_for(route: Route, sample: Sample, question: &str) -> Result<Ex
     let after = panel_reply(&mut h, Some("completed")).await?;
     let history = next_turn(&mut h, &mut events, &listener, &delivery.user).await?;
     drop(events);
-    no_actions(h, ha, listener).await?;
+    // A modal setting request can trigger a tail check on the first
+    // recording. It is not a service call or permission to act.
+    let tails: &[&str] = if question == adjustment::MODAL {
+        &["first"]
+    } else {
+        &[]
+    };
+    no_actions(h, ha, listener, tails).await?;
     Ok(Exchange {
         reply: sample.reply(),
         delivery,

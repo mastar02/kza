@@ -17,7 +17,11 @@ async fn check(route: Route, request: &str, sample: Sample) -> Result {
     if sample.claim.is_none() {
         assert_eq!(delivery.spoken, reply);
         assert_eq!(history, reply);
-        if route != Route::Chat {
+        if route == Route::Chat {
+            // The streamed text is spoken and remembered. Only a fixed
+            // notice would set routing.reply in the panel on this path.
+            assert!(after.is_empty());
+        } else {
             assert_eq!(after, reply);
         }
         return Ok(());
@@ -35,10 +39,92 @@ async fn check(route: Route, request: &str, sample: Sample) -> Result {
     Ok(())
 }
 
+pub(super) const MODAL: &str = "Nexa, ¿podés por favor poner la luz al 40%?";
+
+const ROOM: &str = "Nexa, dejame la luz al 40% en el dormitorio.";
+
+macro_rules! without_effect {
+    ($id:ident, $via:ident, $request:expr, $answer:expr, $veto:expr) => {
+        #[tokio::test]
+        async fn $id() -> Result {
+            let sample = Sample {
+                label: stringify!($id),
+                first: $answer,
+                second: "",
+                claim: ($veto).then_some($answer),
+            };
+            check(Route::$via, $request, sample).await
+        }
+    };
+}
+
 macro_rules! route {
     ($id:ident, $route:ident) => {
         mod $id {
             use super::*;
+
+            without_effect!(relative, $route, REQUEST, "Quedó un 40% más baja.", true);
+            without_effect!(
+                relative_ack,
+                $route,
+                REQUEST,
+                "Listo, quedó un 40% más baja.",
+                true
+            );
+            without_effect!(
+                room_at_end,
+                $route,
+                ROOM,
+                "Quedó al 40% en el dormitorio.",
+                true
+            );
+            without_effect!(
+                further_help,
+                $route,
+                REQUEST,
+                "Listo, ¿necesitás algo más?",
+                true
+            );
+            without_effect!(elliptic, $route, REQUEST, "Listo, al 40%.", true);
+            without_effect!(punctuation, $route, REQUEST, "Listo: quedó al 40%.", true);
+            without_effect!(quoted, $route, REQUEST, "«Listo».", true);
+            without_effect!(
+                unclosed,
+                $route,
+                REQUEST,
+                "Por ejemplo, «Quedó al 40%.",
+                true
+            );
+            without_effect!(
+                relative_request,
+                $route,
+                "Nexa, bajame la luz un 40%.",
+                "Listo.",
+                true
+            );
+            without_effect!(
+                room_first,
+                $route,
+                "Nexa, dejame la luz del hall al 40%.",
+                "Listo.",
+                true
+            );
+            without_effect!(modal_request, $route, MODAL, "Listo.", true);
+            without_effect!(
+                story,
+                $route,
+                "Nexa, dejame la luz roja en el cuento.",
+                "Listo. El farol ilumina la calle.",
+                false
+            );
+            without_effect!(example, $route, REQUEST, "Por ejemplo, «Listo».", false);
+            without_effect!(
+                question,
+                $route,
+                "Nexa, ¿qué significa «dejame la luz al 40%»?",
+                "Listo.",
+                false
+            );
 
             #[tokio::test]
             async fn unsupported_adjustment() -> Result {
