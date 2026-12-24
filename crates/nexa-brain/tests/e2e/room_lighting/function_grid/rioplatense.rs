@@ -3,6 +3,9 @@
 //! disambiguate a location, lend a permit or leave a device at its target.
 use super::*;
 
+#[path = "rioplatense/desk_request.rs"]
+mod desk_request;
+
 #[path = "rioplatense/evidence.rs"]
 mod evidence;
 use evidence::Evidence;

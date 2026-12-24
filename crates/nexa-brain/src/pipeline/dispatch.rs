@@ -1,3 +1,5 @@
+mod desk;
+
 use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -1236,7 +1238,9 @@ impl Brain {
         } else {
             "matched"
         });
-        if independent && trusted && addressed && !ambiguous_source {
+        let direct = independent && trusted && addressed && !ambiguous_source;
+        let desk = self.route_desk_question(utterance, &mut routed, direct);
+        if direct && desk == desk::DeskQuestion::Unrelated {
             self.route_room_closing(utterance, &mut routed);
         }
         let room_lighting = self.room_lighting_utterance(&routed);
@@ -1247,7 +1251,8 @@ impl Brain {
             && if medial {
                 independent && !setting_denied && self.medial_room_agrees(&routed, room)
             } else {
-                self.courteous_room_form(utterance, &routed)
+                desk == desk::DeskQuestion::Verified
+                    || self.courteous_room_form(utterance, &routed)
                     || self
                         .separated_light(utterance, &routed)
                         .is_some_and(|cmd| cmd.room_only)
@@ -1366,6 +1371,7 @@ impl Brain {
         let modal_lights =
             matches!(&routed.route, Route::Compound(plan) if plan.is_modal_light_pair());
         let private_turn = multi_rate
+            || desk != desk::DeskQuestion::Unrelated
             || modal_lights
             || local_courtesy
             || explicit_setting
@@ -1513,7 +1519,7 @@ impl Brain {
             Some("unverified_clarification")
         } else if fragment && !repeat {
             Some("fragment_vetoed")
-        } else if room_denied && !repeat {
+        } else if desk == desk::DeskQuestion::Denied || (room_denied && !repeat) {
             Some("unverified_room_lighting")
         } else if recovery_denied {
             Some("unverified_recovery")
