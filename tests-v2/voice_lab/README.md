@@ -136,6 +136,11 @@ primer recorte de cada pedido. Los adicionales cuentan en las latencias.
 `wer_including_misses_pct` cuenta como omitidas las palabras de pedidos sin
 recorte. Un valor ausente indica que no hubo observaciones suficientes.
 
+Para comparar cuánto se puede adelantar el reconocimiento de una misma
+frase sin adelantar su cierre, usá el [ensayo de pausas](SPEECH_WAIT.md).
+Trabaja sobre votos sintéticos y duraciones ya medidas, y conserva también
+los intentos que terminaron sin recorte final.
+
 ## Control negativo separado
 
 ```sh
