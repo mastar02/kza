@@ -315,6 +315,10 @@ fn recovered_reads_never_lend_the_primary_a_name_or_permission() {
             assert_eq!(e["origin"], "recovered");
             assert_eq!(row["text"], json!(first.filter(|t| !t.is_empty())));
             assert_eq!(row["admitted"], json!(first.map(|_| false)));
+            assert!(row["session"].is_null() && row["voice"].is_null());
+            let differs = first.is_some_and(|text| !text.is_empty() && text != NAMED);
+            assert_eq!(row["changed"], differs);
+            assert_eq!(e["changed"], differs);
             assert_eq!(e["first"]["named"], json!(named));
             assert_eq!(e["first"].is_null(), named.is_none());
             if first == Some("Nexa, no apagues la luz") {

@@ -90,3 +90,71 @@ async fn voseo_light_query_rechecks_age_before_reading() -> Result<(), BrainErro
     }
     Ok(())
 }
+
+// Disconnect after the mock has read the request but before prepare_voice
+// receives the transcript. Checking Preparation here rules out a pending
+// response even if the end-to-end harness later cancels every worker.
+#[derive(Debug)]
+struct InterruptedRead {
+    script: Arc<Script>,
+    followups: Arc<crate::pipeline::followup::FollowUps>,
+}
+
+#[tonic::async_trait]
+impl MlClient for InterruptedRead {
+    async fn transcribe(&self, r: v1::TranscribeRequest) -> Result<TranscribeResponse, Status> {
+        let answer = self.script.transcribe(r).await?;
+        self.followups.disconnect();
+        Ok(answer)
+    }
+
+    async fn synthesize(
+        &self,
+        r: v1::SynthesizeRequest,
+    ) -> Result<StreamOf<Result<v1::TtsAudioChunk, Status>>, Status> {
+        self.script.synthesize(r).await
+    }
+
+    async fn embed_speaker(
+        &self,
+        r: v1::EmbedSpeakerRequest,
+    ) -> Result<v1::SpeakerEmbeddingResponse, Status> {
+        self.script.embed_speaker(r).await
+    }
+
+    async fn embed_text(
+        &self,
+        r: v1::EmbedTextRequest,
+    ) -> Result<v1::BatchEmbeddingResponse, Status> {
+        self.script.embed_text(r).await
+    }
+}
+
+#[tokio::test]
+async fn voseo_read_lost_in_stt_never_prepares_a_response() -> Result<(), BrainError> {
+    for private in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let script = Arc::new(Script {
+            text: QUERY,
+            tail: Tail::Quiet,
+            reads: AtomicUsize::new(0),
+            checks: AtomicUsize::new(0),
+        });
+        let u = capture(QUERY, Context::Clear);
+        let mut brain = fresh_brain(&dir, script.clone(), Context::Clear, private, &u).await?;
+        let generation = brain.active.followups.generation();
+        let interrupted = InterruptedRead {
+            script: script.clone(),
+            followups: brain.active.followups.clone(),
+        };
+        Arc::get_mut(&mut brain).expect("isolated test brain").ml = Arc::new(interrupted);
+        let result = prepare(&brain, &script, &u, generation).await?;
+        assert_ne!(brain.active.followups.generation(), generation);
+        assert!(!result.admitted && result.prepared.is_none());
+        assert_eq!(result.payload["reason"], "unverified_light_state");
+        assert!(result.payload["transcript"].is_null());
+        assert!(result.payload["normalized"].is_null());
+        assert_eq!(script.checks.load(Ordering::Relaxed), 0);
+    }
+    Ok(())
+}

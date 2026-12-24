@@ -241,10 +241,7 @@ async fn trial(case: Case, ask: &'static str) -> Result {
         assert_eq!(reply, Some(expected));
     } else {
         assert_ne!(turn["reason"], "named_local_read");
-        assert!(matches!(
-            reply,
-            None | Some("No pude verificar el estado. No hice cambios.")
-        ));
+        assert!(reply.is_none());
         assert!(!admitted);
         match case {
             Case::Cut => assert_eq!(turn["reason"], "preceding_speech_cut"),
