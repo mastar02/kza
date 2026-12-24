@@ -1156,11 +1156,21 @@ impl Brain {
             && addressed
             && super::split_light::unscoped_color(utterance, &routed);
         let color = if direct_command && trusted && addressed {
-            super::split_light::direct_color(utterance, &routed).or_else(|| {
-                self.separated_light(utterance, &routed)
-                    .filter(|cmd| cmd.slots.rgb_color.is_some())
-                    .cloned()
-            })
+            let local = if independent && !ambiguous_source {
+                self.local_color(utterance, &routed)
+            } else {
+                None
+            };
+            if local.is_some() {
+                routed.earcon_eligible = false;
+            }
+            local
+                .or_else(|| super::split_light::direct_color(utterance, &routed))
+                .or_else(|| {
+                    self.separated_light(utterance, &routed)
+                        .filter(|cmd| cmd.slots.rgb_color.is_some())
+                        .cloned()
+                })
         } else {
             None
         };

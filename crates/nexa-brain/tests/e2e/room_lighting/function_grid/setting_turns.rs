@@ -31,6 +31,11 @@ setting!(
     "Nexa, cambiame la luz a amarillo."
 );
 setting!(
+    color_here,
+    Yellow,
+    "Nexa, poné la luz de acá de color amarillo."
+);
+setting!(
     color_noun,
     Yellow,
     "Nexa, cambiá el color de la luz a amarillo."
@@ -197,12 +202,23 @@ async fn trial(kind: Kind, goal: Goal, text: &str) -> Result {
     } else {
         assert_eq!(turn["admitted"], false);
         assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
-        assert_eq!(turn["path"], "PATH_TYPE_SLOW_LLM");
+        let local_color = text == "Nexa, poné la luz de acá de color amarillo.";
+        let path = if local_color {
+            "PATH_TYPE_REJECTED"
+        } else {
+            "PATH_TYPE_SLOW_LLM"
+        };
+        assert_eq!(turn["path"], path);
         if secondary {
             assert_eq!(turn["reason"], "unverified_multi_rate_wake");
             assert_eq!(turn["multi_rate_gate"], "outside_pattern");
         } else {
-            assert_eq!(turn["reason"], "unverified_light_setting");
+            let reason = if local_color {
+                "unresolved_room"
+            } else {
+                "unverified_light_setting"
+            };
+            assert_eq!(turn["reason"], reason);
             assert_eq!(turn.get("multi_rate_gate"), Some(&Value::Null));
         }
     }

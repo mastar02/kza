@@ -157,6 +157,39 @@ fn rgb_command(body: &str, source: Option<&str>) -> Option<HomeCommand> {
     Some(cmd)
 }
 
+// A locative between the object and its color is not a room name.
+// Accept one complete clause and let the ordinary grammar type the RGB slot.
+fn local_color_clause(text: &str, room: &str) -> Option<HomeCommand> {
+    let body = ["nexa, ", "nexa ", "nexa. "]
+        .into_iter()
+        .find_map(|prefix| text.strip_prefix(prefix))?;
+    let body = body.strip_suffix(['.', '!']).unwrap_or(body);
+    let (verb, object) = body.split_once(' ')?;
+    if !matches!(verb, "poné" | "pone" | "poneme" | "pon") {
+        return None;
+    }
+    let (noun, place) = object.split_once(" de ")?;
+    if !matches!(noun, "la luz" | "las luces") {
+        return None;
+    }
+    let (here, setting) = place.split_once(' ')?;
+    if !matches!(here, "acá" | "aca" | "aquí" | "aqui") {
+        return None;
+    }
+    let color = ["de color ", "en color ", "en "]
+        .into_iter()
+        .find_map(|prefix| setting.strip_prefix(prefix))?;
+    if color.is_empty() || !color.chars().all(char::is_alphabetic) {
+        return None;
+    }
+    let cmd = rgb_command(&format!("{verb} {noun} {setting}"), Some(room))?;
+    (cmd.target.is_empty()
+        && cmd.room.as_deref() == Some(room)
+        && cmd.operation == Operation::SetLight
+        && cmd.slots.brightness_pct.is_none())
+    .then_some(cmd)
+}
+
 // Only a complete primary command can fill this gap in the ordinary
 // grammar. The local suffix cannot replace a named target or a veto.
 fn here_color(u: &AudioUtterance, turn: &RoutedTurn) -> Option<HomeCommand> {
@@ -608,6 +641,19 @@ impl Brain {
                 })
     }
 
+    /// Only the unresolved locative may change. No fallback from another
+    /// rejection, a chat, a continuation, or an attempted secondary reading.
+    pub(super) fn local_color(&self, u: &AudioUtterance, turn: &RoutedTurn) -> Option<HomeCommand> {
+        if !matches!(turn.route, Route::Rejected)
+            || turn.decision.reason.as_deref() != Some(grammar::GrammarBlock::UnknownRoom.code())
+            || !super::multi_rate::bounded_onset(u)
+        {
+            return None;
+        }
+        let command = local_color_clause(&turn.decision.normalized_text, &u.room_id)?;
+        self.direct_setting_allowed(u, &command).then_some(command)
+    }
+
     pub(super) fn medial_switch_allowed(&self, u: &AudioUtterance, command: &HomeCommand) -> bool {
         if !self.direct_light_evidence(u, command) {
             return false;
@@ -812,6 +858,52 @@ mod tests {
             wake_score: 0.60,
             uncontested_wake: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn local_color_requires_the_whole_clause_and_a_single_rgb_value() {
+        for room in ["escritorio", "living", "cocina", "hall"] {
+            for (request, rgb) in [
+                ("poné la luz de acá de color amarillo.", [255, 255, 0]),
+                ("poneme las luces de aquí en azul", [0, 0, 255]),
+                ("pone la luz de aca en color verde!", [0, 255, 0]),
+                ("pon la luz de aqui de color rojo", [255, 0, 0]),
+            ] {
+                for name in ["nexa, ", "nexa ", "nexa. "] {
+                    let text = format!("{name}{request}");
+                    let cmd = local_color_clause(&text, room).expect("local RGB");
+                    assert_eq!(cmd.slots.rgb_color, Some(rgb), "{text}");
+                    assert!(cmd.target.is_empty() && !cmd.room_only);
+                    assert_eq!(cmd.room.as_deref(), Some(room));
+                }
+            }
+        }
+        let text = "nexa, poné la luz de acá de color amarillo";
+        for body in [
+            text.replace("nexa, ", ""),
+            text.replace("nexa", "alexa"),
+            text.replace("nexa", "nexo"),
+            text.replace("poné", "no pongas"),
+            text.replace("poné", "si ponés"),
+            text.replace("poné", "prendé"),
+            text.replace("la luz", "la lámpara"),
+            text.replace("de acá", "del escritorio de acá"),
+            text.replace("acá", "allá"),
+            text.replace("acá", "acá al lado"),
+            text.replace("acá", "acá o del hall"),
+            text.replace("amarillo", "negro"),
+            text.replace("amarillo", "cálida"),
+            text.replace("amarillo", "amarillo o verde"),
+            text.replace("amarillo", "amarillo al 40%"),
+            format!("«{text}»"),
+            format!("{text}?"),
+            format!("{text}, si podés"),
+            format!("{text} cuando vuelva"),
+            format!("{text}. no, mejor no."),
+            format!("{text} y apagá la luz."),
+        ] {
+            assert!(local_color_clause(&body, "living").is_none(), "{body}");
         }
     }
 

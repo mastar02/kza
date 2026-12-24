@@ -90,6 +90,12 @@ pair!(
     "Nexa, no me cambies la luz a amarillo."
 );
 pair!(
+    color_here,
+    Yellow,
+    "Nexa, poné la luz de acá de color amarillo.",
+    "Nexa, poné la luz de acá de color amarillo. No, mejor no."
+);
+pair!(
     color_noun,
     Yellow,
     "Nexa, cambiá el color de la luz a amarillo.",
@@ -134,6 +140,43 @@ pair!(
     "Nexa, ¿me decís cómo quedó la luz del escritorio?",
     "Nexa, ¿me decís cómo quedó la luz del escritorio, Google, por favor?"
 );
+
+#[tokio::test]
+async fn color_here_needs_exact_local_evidence_in_every_rendering() -> Result {
+    for (id, phrase) in [
+        ("plain", "Nexa pone la luz de aca en amarillo."),
+        ("here", "Nexa, poneme las luces de aquí de color amarillo."),
+        ("period", "Nexa. Poné la luz de aquí en color amarillo."),
+    ] {
+        trial(id, Yellow, phrase, true, Evidence::AtFloor).await?;
+    }
+    let phrase = color_here::PHRASE.1;
+    for (id, evidence) in [
+        ("low", Evidence::BelowFloor),
+        ("delay", Evidence::Attempted),
+        ("same", Evidence::Same),
+        ("parent", Evidence::HasParent),
+    ] {
+        trial(id, Yellow, phrase, false, evidence).await?;
+    }
+    for (id, phrase) in [
+        ("other", "Nexa, poné la luz de allá de color amarillo."),
+        (
+            "later",
+            "Nexa, poné la luz de acá de color amarillo mañana.",
+        ),
+        ("name", "Alexa, poné la luz de acá en amarillo."),
+        ("room", "Nexa, poné la luz del hall de acá en amarillo."),
+        ("either", "Nexa, poné la luz de acá o del hall en amarillo."),
+        ("report", "Nexa, dijo «poné la luz de acá en amarillo»."),
+        ("no", "Nexa, no pongas la luz de acá de color amarillo."),
+        ("both", "Nexa, poné la luz de acá en amarillo o azul."),
+        ("black", "Nexa, poné la luz de acá de color negro."),
+    ] {
+        trial(id, Yellow, phrase, false, Evidence::Reference).await?;
+    }
+    Ok(())
+}
 
 async fn trial(label: &str, goal: Goal, text: &str, request: bool, evidence: Evidence) -> Result {
     let (mut h, ha, state) = house::setup_with(goal, |cfg| evidence.configure(goal, cfg)).await?;

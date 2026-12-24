@@ -5,6 +5,11 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) enum Evidence {
     Reference,
+    AtFloor,
+    BelowFloor,
+    Attempted,
+    Same,
+    HasParent,
     LowConfidence,
     LowWake,
     Contested,
@@ -77,6 +82,11 @@ impl Evidence {
         read: &mut v1::TranscribeResponse,
     ) {
         match self {
+            Self::AtFloor => packet.wake_score = 0.60,
+            Self::BelowFloor => packet.wake_score = 0.599,
+            Self::Attempted => packet.parakeet_latency_ms = 80,
+            Self::Same => packet.parakeet_shadow_text.clone_from(&read.text),
+            Self::HasParent => packet.follow_up_of = "previous".into(),
             Self::LowConfidence => read.avg_logprob = -1.30,
             Self::LowWake => packet.wake_score = 0.50,
             Self::Contested => packet.uncontested_wake = false,
@@ -120,6 +130,7 @@ guard!(local_beneficiary, denied => NoGrant);
 guard!(whole_room_now);
 guard!(whole_room_thanks);
 guard!(color_beneficiary, denied => NoGrant, shared => Shared);
+guard!(color_here, denied => NoGrant, shared => Shared);
 guard!(color_noun, denied => NoGrant, shared => Shared);
 guard!(brightness_first, denied => NoGrant, shared => Shared);
 guard!(brightness_leave, denied => NoGrant, shared => Shared);
