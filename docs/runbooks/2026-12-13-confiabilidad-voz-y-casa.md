@@ -575,6 +575,34 @@ Si hubo cambios posteriores, conciliarlos primero. Las pruebas de
 `tests/e2e/room_lighting.rs` y `tests/e2e/light_followup.rs` de
 `nexa-brain` aíslan estos casos de la casa real.
 
+#### Preguntas de cortesía para el escritorio
+
+**Estado** `accepted` · 2026-12-24 · Nexa v2. El responsable de KZA
+autorizó tratar «Nexa, ¿me podés prender el escritorio?», «Nexa, ¿me
+prendés el escritorio?» y «Nexa, ¿me apagás el escritorio?» como órdenes
+directas solo desde el propio escritorio. La pregunta completa expresa
+un pedido con destino explícito. Antes podía terminar en una respuesta
+conversacional sin accionar el conjunto. Se mantiene la prohibición de
+deducir este permiso de una propuesta del modelo o de una charla ambiental.
+
+Se exige nombre, voz y destino inequívocos, silencio comprobado al final
+y permisos vigentes para el grupo, cada luz y Cosmos. Rige el orden de
+operaciones de la tabla anterior. Si la primera etapa no se confirma, la
+segunda queda sin enviar. Revisar el recibo en **Casa** antes de repetir
+una operación parcial. Sin vínculo con Cosmos, la pregunta no se convierte
+en una orden para la lámpara. Se excluyen las citas, las negaciones, las
+rectificaciones, los pedidos diferidos o compuestos y los seguimientos.
+
+La implementación inicial exige una sola lectura primaria con «Nexa»,
+activación de al menos 0,60 sin competencia, inicio conservado y cierre
+interrogativo en la transcripción. Admite «me podés» con «prender»,
+«encender» o «apagar», y «me prendés» o «me apagás», con «el escritorio»
+y, opcionalmente, «por favor» o «porfa» al final. Si el reconocedor
+omite el signo de cierre, esta vía no se activa. El motivo
+`direct_desk_question` identifica la interpretación del pedido. Solo un
+recibo confirmado acredita el resultado. La fecha del acuerdo no indica
+qué versión está instalada.
+
 ### Color de las luces compatibles
 
 **Estado** `accepted` · 2026-12-14 · Nexa v2. El responsable de KZA
