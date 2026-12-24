@@ -34,6 +34,7 @@ use crate::traits::{
 };
 use crate::wake_drop::{ProvisionalVeto, QueueFailure, ShadowFailure, WakeDrop};
 
+mod follow_up_prefix;
 mod incomplete;
 #[cfg(feature = "voice-lab")]
 mod lab_clock;
@@ -2170,8 +2171,11 @@ impl NonWakeSegment {
             UtteranceKind::FollowUp => FOLLOW_UP_MAX_FRAMES,
             _ => AMBIENT_MAX_FRAMES,
         };
+        // A borrowed onset fits inside the trailing silence removed on
+        // completion. It must not move the cap or split a long follow-up.
+        const { assert!(FOLLOW_UP_PREROLL_FRAMES <= NON_WAKE_END_SILENCE_FRAMES) };
         self.quiet >= NON_WAKE_END_SILENCE_FRAMES
-            || self.recording.samples.len() >= cap * FRAME_SAMPLES
+            || self.recording.samples.len() - self.recording.onset_samples >= cap * FRAME_SAMPLES
     }
 
     fn finish(mut self) -> Option<(Recording, bool)> {
@@ -2394,6 +2398,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     let mut ambient_cooldown: Option<AmbientCooldown> = None;
     let mut ambient_history = AmbientHistory::default();
     let mut continuation: Option<(Instant, uuid::Uuid)> = None;
+    let mut follow_tail = follow_up_prefix::Tail::default();
+    let mut follow_prefix: Option<follow_up_prefix::Prefix> = None;
     let zone = zone_id(&room.room_id);
     // Reopening a disconnected source may reuse the capture epoch and
     // the speaker stream. Evidence from the prior device is not contiguous.
@@ -2419,6 +2425,10 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 }
                 let next = ambient_clock.demand.borrow_and_update().generation();
                 if !ambient_clock.same_onset_generation(next) {
+                    follow_tail.invalidate_review();
+                    if let Some(prefix) = &mut follow_prefix {
+                        prefix.invalidate_review();
+                    }
                     onset.clear();
                 }
                 if next != ambient_clock.generation {
@@ -2516,6 +2526,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 *history = quiet_context::History::default();
             }
             secondary = SecondaryWake::default();
+            follow_tail = follow_up_prefix::Tail::default();
+            follow_prefix = None;
             continuation = None;
             non_wake = None;
             ambient_step = None;
@@ -2722,6 +2734,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             tails.frame(speech, rms, speaking);
             None
         };
+        // The only possible recipient is a follow-up opened on this frame.
+        let adjacent_prefix = follow_prefix.take();
         let observed = AmbientStamp::now();
         let now = observed.at;
         let frame_time = FrameTime::captured(now, queued_at, arrived).in_epoch(epoch);
@@ -3092,6 +3106,19 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 },
             );
             observe_primary(PrimaryStep::Capture(decision));
+            if speaking || frozen.is_some() || used != FRAME_SAMPLES {
+                follow_tail = follow_up_prefix::Tail::default();
+            } else {
+                follow_tail.observe(
+                    rms,
+                    speech,
+                    noise.floor(),
+                    endpoint.effective_level_threshold(),
+                    origin,
+                );
+            }
+            let closed =
+                (decision != EndpointDecision::Listening).then(|| std::mem::take(&mut follow_tail));
             let cut = onset.captured(onset_level, decision, &endpoint);
             if decision == EndpointDecision::Listening {
                 current = Some((endpoint, recording, claim));
@@ -3144,6 +3171,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         // before arming a room-local listening window.
                         continuation = (!source.ambiguous && !recording.clipped_prefix())
                             .then_some((now + *follow_up_window, recording.id));
+                        if continuation.is_some() && recording.uncontested_wake {
+                            follow_prefix = closed.and_then(|tail| tail.finish(&recording));
+                        }
                         tokio::select! {
                             biased;
                             _ = gate.closed(epoch) => return Ok(ProcessExit::Stopped),
@@ -3666,6 +3696,16 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             let mut segment = NonWakeSegment::with_preroll(kind, now, prefix, continues);
             if let Some((_, onset)) = ambient_prefix {
                 segment.recording.time = onset;
+            }
+            if kind == UtteranceKind::FollowUp
+                && frozen.is_none()
+                && let Some(mut prefix) = adjacent_prefix
+                && let Some((_, parent)) = continuation
+            {
+                if !ambient_clock.onset_demand_stable() {
+                    prefix.invalidate_review();
+                }
+                prefix.apply(&mut segment.recording, parent);
             }
             segment
         });

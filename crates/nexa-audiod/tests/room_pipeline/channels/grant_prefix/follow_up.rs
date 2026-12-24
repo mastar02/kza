@@ -1,0 +1,247 @@
+//! The final frames admitted as quiet by the endpoint can already be the
+//! start of the next phrase. Only capture and its veto are exercised here.
+use super::*;
+
+const QUIET: i16 = 32;
+const SPEECH: i16 = 1280;
+const TRIGGER: i16 = 24576;
+const SOFT: [i16; 2] = [96, 104];
+
+struct SoftVad;
+
+impl VadEngine for SoftVad {
+    fn speech_probability(&mut self, pcm: &[f32]) -> Result<f32, AudioError> {
+        Ok(if pcm[0] > f32::from(QUIET) / 32768. {
+            0.9
+        } else {
+            0.02
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    Immediate,
+    Pause,
+    NewWake,
+    Gap,
+    RenewDuring,
+    RenewAfter,
+}
+
+async fn feed(
+    writer: &mut CaptureProducer,
+    seen: &mut mpsc::UnboundedReceiver<Option<i16>>,
+    level: i16,
+) {
+    push(writer, level, FRAME_SAMPLES);
+    assert_eq!(seen.recv().await, Some(Some(level)));
+}
+
+fn levels(u: &AudioUtterance) -> Vec<i16> {
+    let (frames, remainder) = u.pcm_f32le.as_chunks::<{ FRAME_SAMPLES * 4 }>();
+    assert!(remainder.is_empty());
+    frames
+        .iter()
+        .map(|f| {
+            let value = f32::from_le_bytes(f[..4].try_into().unwrap());
+            assert!(
+                f.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|s| *s == value.to_le_bytes())
+            );
+            (value * 32768.) as i16
+        })
+        .collect()
+}
+
+async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16]) {
+    let (_, service) = services();
+    let mut commands = subscribe(&service, false).await;
+    let mut review = subscribe(&service, true).await;
+    let (writers, mut sessions) = mpsc::unbounded_channel();
+    let (_fail, lost) = mpsc::unbounded_channel();
+    let (progress, mut seen) = mpsc::unbounded_channel();
+    let (stop, shutdown) = watch::channel(false);
+    let worker = tokio::spawn(
+        RoomPipeline::new(
+            &room("escritorio"),
+            Source(writers, lost),
+            SoftVad,
+            Wake(progress),
+            0.4,
+        )
+        .run(
+            service.clone(),
+            Arc::new(SharedShadow::new(DisabledShadow)),
+            shutdown,
+        ),
+    );
+    let mut writer = sessions.recv().await.unwrap();
+    assert_eq!(seen.recv().await, Some(None));
+
+    // 16 idle frames establish the floor. Four before the trigger prime
+    // the pre-roll. The initial peak raises the release threshold, so
+    // the 13th frame after the wake still closes the original command.
+    for level in [QUIET; 16]
+        .into_iter()
+        .chain([1024; 4])
+        .chain([TRIGGER, 1024, 1024])
+        .chain(std::iter::repeat_n(QUIET, 11 - boundary.len()))
+    {
+        feed(&mut writer, &mut seen, level).await;
+    }
+    for (i, &level) in boundary.iter().enumerate() {
+        if i == 1 && next == Next::RenewDuring {
+            review = renew(&service, &writer, review).await;
+        }
+        feed(&mut writer, &mut seen, level).await;
+    }
+    let parent = commands.next().await.unwrap().unwrap();
+    let rich = review.next().await.unwrap().unwrap();
+    assert_eq!(rich.utterance_id, parent.utterance_id);
+    assert_eq!(parent.kind(), UtteranceKind::Command);
+    assert!(parent.uncontested_wake && !parent.leading_speech_cut);
+    let original = levels(&parent);
+    assert_eq!(original.iter().rev().position(|&x| x == TRIGGER), Some(13));
+    assert!(original.ends_with(boundary));
+    match next {
+        Next::Gap => {
+            writer.mark_discontinuity();
+            push(&mut writer, QUIET, FRAME_SAMPLES);
+            assert_eq!(seen.recv().await, Some(None));
+        }
+        Next::NewWake => feed(&mut writer, &mut seen, TRIGGER).await,
+        Next::Pause => feed(&mut writer, &mut seen, QUIET).await,
+        Next::RenewAfter => review = renew(&service, &writer, review).await,
+        _ => {}
+    }
+    for _ in 0..fresh {
+        feed(&mut writer, &mut seen, SPEECH).await;
+    }
+    for _ in 0..10 {
+        feed(&mut writer, &mut seen, QUIET).await;
+    }
+    if next == Next::Gap || !(3..=54).contains(&fresh) {
+        assert_quiet(&mut commands).await;
+    } else {
+        let child = commands.next().await.unwrap().unwrap();
+        let private = review.next().await.unwrap().unwrap();
+        assert_eq!(private.utterance_id, child.utterance_id);
+        assert!(child.pcm_f32le == private.pcm_f32le && child.channels.is_none());
+        assert_eq!(child.capture_epoch, parent.capture_epoch);
+        assert_eq!(child.room_id, parent.room_id);
+        assert_ne!(child.utterance_id, parent.utterance_id);
+        let observed = levels(&child);
+        if next == Next::NewWake {
+            assert_eq!(child.kind(), UtteranceKind::Command);
+            assert_eq!(observed.first(), Some(&TRIGGER));
+            assert!(observed.iter().all(|v| !SOFT.contains(v)));
+        } else {
+            assert_eq!(child.kind(), UtteranceKind::FollowUp);
+            assert_eq!(child.follow_up_of, parent.utterance_id);
+            assert!(!child.uncontested_wake && !child.ambiguous_source);
+            assert_eq!(child.leading_speech_cut, boundary.len() > 4);
+            assert_eq!(child.wake_score, 0.);
+            assert_eq!(
+                observed,
+                [prefix, &vec![SPEECH; fresh]].concat(),
+                "{next:?}"
+            );
+            // Only borrowed audio is excluded from the original decision RMS.
+            let ordinary = if next == Next::Pause {
+                1.0_f32
+            } else {
+                0.0_f32
+            };
+            let power =
+                f32::from(SPEECH).powi(2) * fresh as f32 + f32::from(QUIET).powi(2) * ordinary;
+            let expected_rms = (power / (fresh as f32 + ordinary)).sqrt() / 32768.;
+            assert!((child.rms - expected_rms).abs() < 1e-5);
+            if matches!(next, Next::RenewDuring | Next::RenewAfter) {
+                assert!(private.channels.is_none());
+                assert_eq!(private.audio_start_bound_unix_ms, 0);
+            } else {
+                let report = private.channels.unwrap();
+                assert_eq!(
+                    report.voice_frames as usize + report.background_frames as usize,
+                    observed.len()
+                );
+                assert_eq!(
+                    private.audio_start_bound_unix_ms,
+                    child.audio_start_bound_unix_ms
+                );
+                assert!(child.audio_start_bound_unix_ms > 0);
+            }
+        }
+        let tail = service
+            .wait_for_command_tail(Request::new(WaitForCommandTailRequest {
+                utterance_id: parent.utterance_id,
+                room_id: parent.room_id,
+                capture_epoch: parent.capture_epoch,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(tail.state(), CommandTailState::Continued);
+    }
+    stop.send_replace(true);
+    worker.await.unwrap().unwrap();
+    assert!(commands.next().now_or_never().is_none());
+}
+
+#[tokio::test]
+async fn soft_onset_is_kept_once_and_only_after_a_pause() {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        for n in 1..=4 {
+            let run = &[96, 104, 91, 108][..n];
+            replay(run, Next::Immediate, 6, run).await;
+        }
+        replay(&[96; 5], Next::Immediate, 6, &[]).await;
+        replay(&[QUIET; 2], Next::Immediate, 6, &[]).await;
+        replay(&[54; 2], Next::Immediate, 6, &[]).await;
+        replay(&[96, QUIET], Next::Immediate, 6, &[]).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_onset_cannot_supply_votes_or_move_the_cap() {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        for frames in [2, 3, 54, 55] {
+            replay(&SOFT, Next::Immediate, frames, &SOFT).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn no_prefix_after_a_gap_pause_or_another_wake() {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        for next in [Next::Gap, Next::Pause, Next::NewWake] {
+            replay(
+                &SOFT,
+                next,
+                6,
+                if next == Next::Pause { &[QUIET] } else { &[] },
+            )
+            .await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn changing_review_retires_metadata_without_cropping_the_words() {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        for next in [Next::RenewDuring, Next::RenewAfter] {
+            replay(&SOFT, next, 6, &SOFT).await;
+        }
+    })
+    .await
+    .unwrap();
+}

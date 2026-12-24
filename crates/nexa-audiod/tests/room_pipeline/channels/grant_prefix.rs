@@ -7,6 +7,8 @@ use futures_util::FutureExt;
 use nexa_audiod::traits::DisabledShadow;
 use nexa_proto::v1::{AudioUtterance, CommandTailState, WaitForCommandTailRequest};
 
+#[path = "grant_prefix/follow_up.rs"]
+mod follow_up;
 #[path = "grant_prefix/leader.rs"]
 mod leader;
 #[path = "grant_prefix/watchdog_floor.rs"]
