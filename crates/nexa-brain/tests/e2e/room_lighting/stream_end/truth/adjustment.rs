@@ -65,6 +65,41 @@ macro_rules! route {
 
             without_effect!(relative, $route, REQUEST, "Quedó un 40% más baja.", true);
             without_effect!(
+                room_and_level,
+                $route,
+                "Nexa, dejame la luz del hall un 40% más baja.",
+                "La luz del hall quedó un 40% más baja.",
+                true
+            );
+            without_effect!(
+                room_before_verb,
+                $route,
+                ROOM,
+                "En el dormitorio quedó al 40%.",
+                true
+            );
+            without_effect!(
+                room_with_subject,
+                $route,
+                REQUEST,
+                "La luz de la cocina quedó a la mitad.",
+                true
+            );
+            without_effect!(
+                fiction,
+                $route,
+                REQUEST,
+                "La luz del cuento quedó más tenue.",
+                false
+            );
+            without_effect!(
+                reported_speech,
+                $route,
+                REQUEST,
+                "Por ejemplo, «La luz del hall quedó un 40% más baja».",
+                false
+            );
+            without_effect!(
                 relative_ack,
                 $route,
                 REQUEST,

@@ -42,37 +42,37 @@ fn amount(text: &str) -> bool {
     if let Some((one, other)) = text.split_once(" o ") {
         return value(one) && value(other);
     }
-    let change = text.strip_prefix("un ").unwrap_or(text);
-    let level = [" mas baja", " mas alta", " menos", " mas"]
+    let change = without_prefix(text, &["un ", "a un ", "en un "]);
+    let level = [" mas baja", " mas alta", " mas tenue", " menos", " mas"]
         .iter()
         .find_map(|suffix| change.strip_suffix(suffix))
         .unwrap_or(change);
     value(level)
 }
 
+const LOCATIONS: [&str; 4] = ["del ", "de la ", "en el ", "en la "];
+const LIGHTS: [&str; 4] = ["la luz ", "las luces ", "la lampara ", "las lamparas "];
+
+// Use the same room vocabulary on both sides of the verb. Remove a
+// location only when its complete noun is known, never just its article.
+fn without_room(text: &str) -> &str {
+    LOCATIONS
+        .iter()
+        .find_map(|prefix| {
+            let (place, rest) = text.strip_prefix(prefix)?.split_once(' ')?;
+            canonical_room(place).map(|_| rest)
+        })
+        .unwrap_or(text)
+}
+
 fn target(text: &str) -> bool {
-    if amount(text) {
-        return true;
-    }
-    // An article is insufficient. "En el cuento" is not a room.
-    for prep in ["del ", "de la ", "en el ", "en la "] {
-        if let Some((place, level)) = text
-            .strip_prefix(prep)
-            .and_then(|tail| tail.split_once(' '))
-            && canonical_room(place).is_some()
-            && amount(level)
-        {
-            return true;
-        }
-        if let Some((level, place)) = text.rsplit_once(prep)
-            && let Some(level) = level.strip_suffix(' ')
-            && canonical_room(place).is_some()
-            && amount(level)
-        {
-            return true;
-        }
-    }
-    false
+    amount(without_room(text))
+        || LOCATIONS.iter().any(|prep| {
+            let Some((level, place)) = text.rsplit_once(prep) else {
+                return false;
+            };
+            canonical_room(place).is_some() && level.strip_suffix(' ').is_some_and(amount)
+        })
 }
 
 fn courtesy(text: &str) -> &str {
@@ -87,11 +87,12 @@ fn request_object(text: &str) -> Option<(&str, bool)> {
     let request = courtesy(without_terminal_courtesy(
         request.trim_end_matches(['.', '!', '?']),
     ));
-    let rest = without_prefix(request, &["podes ", "podrias ", "puedes "]);
-    if rest != request {
+    let modal = request.strip_prefix("me ").unwrap_or(request);
+    let rest = without_prefix(modal, &["podes ", "podrias ", "puedes "]);
+    if rest != modal {
         let (verb, tail) = courtesy(rest).split_once(' ')?;
         return matches!(
-            verb,
+            verb.strip_suffix("me").unwrap_or(verb),
             "poner" | "dejar" | "bajar" | "subir" | "ajustar" | "cambiar"
         )
         .then_some((tail, true));
@@ -127,10 +128,7 @@ pub(super) fn requested(text: &str) -> bool {
         return false;
     };
     let noun = without_prefix(object, &["el brillo de ", "el color de "]);
-    let Some(tail) = ["la luz ", "las luces ", "la lampara ", "las lamparas "]
-        .iter()
-        .find_map(|prefix| noun.strip_prefix(prefix))
-    else {
+    let Some(tail) = LIGHTS.iter().find_map(|prefix| noun.strip_prefix(prefix)) else {
         return false;
     };
     let local = without_prefix(tail, &["de aca ", "de aqui "]);
@@ -144,23 +142,41 @@ fn report(clause: &str) -> bool {
     if part.is_empty() || part.contains(['?', '¿']) {
         return false;
     }
-    if matches!(part, "listo" | "hecho" | "ya esta" | "ya quedo") {
+    // The speaker can put a room before the subject, between the subject
+    // and verb, or alongside the value. A non-light subject stays intact.
+    let lead = without_prefix(part, &["ahora ", "ya "]);
+    let subject = without_prefix(without_room(lead), &LIGHTS);
+    let clause = without_room(subject);
+    let rest = without_prefix(clause, &["ya ", "ahora "]);
+    if matches!(rest, "listo" | "hecho" | "lista" | "hecha")
+        || (rest != part && matches!(rest, "esta" | "quedo"))
+    {
         return true;
     }
-    let rest = without_prefix(
-        part,
-        &["la luz ", "las luces ", "la lampara ", "las lamparas "],
-    );
-    let rest = rest.strip_prefix("ya ").unwrap_or(rest);
     ["quedo ", "esta ", "quedaron ", "estan "]
         .iter()
-        .any(|verb| rest.strip_prefix(verb).is_some_and(target))
+        .any(|verb| {
+            rest.strip_prefix(verb).is_some_and(|tail| {
+                matches!(tail, "listo" | "lista" | "hecho" | "hecha") || target(tail)
+            })
+        })
 }
 
 pub(super) fn reports_change(text: &str) -> bool {
     // The caller has already removed balanced explanatory examples.
     // An isolated quotation mark cannot hide the remaining assertion.
     let folded = fold(&normalize_utterance(text));
+    if let Some(tail) = folded.strip_prefix("decime ") {
+        let mut quotes = super::marks(tail);
+        if let (Some((0, open)), Some((right, close)), None) =
+            (quotes.next(), quotes.next(), quotes.next())
+            && super::closer(open) == Some(close)
+            && tail[right + close.len()..].trim_end_matches('.').trim() == "cuando termines"
+            && matches!(&tail[open.len()..right], "listo" | "hecho")
+        {
+            return false;
+        }
+    }
     folded.split(QUOTES).any(|piece| {
         piece
             .split_inclusive(SENTENCE_END)
@@ -186,6 +202,10 @@ mod tests {
             "Nexa, poneme las luces de aquí de color amarillo.",
             "Nexa, ¿podés por favor poner la luz al 40%?",
             "Nexa, bajame la luz un 40%.",
+            "Nexa, ¿me podés bajar la luz un 40%?",
+            "Nexa, ¿podés dejarme la luz al 40%?",
+            "Nexa, dejame la luz a un 40%.",
+            "Nexa, dejame la luz del hall un 40% más baja.",
             "Nexa, dejame la luz del hall al 40%.",
             "Nexa: poné la luz de la cocina en color amarillo.",
             "Nexa – dejame la luz cálida.",
@@ -200,6 +220,19 @@ mod tests {
                 "Ya está al 0%.",
                 "Listo, ya quedó en amarillo.",
                 "Quedaron azules.",
+                "Quedó un 40% más tenue.",
+                "Ahora está al 40%.",
+                "Ya está listo.",
+                "Está hecho.",
+                "Quedó en un 40%.",
+                "La luz del hall quedó al mínimo.",
+                "La luz del dormitorio quedó más tenue.",
+                "Ya en el dormitorio está al 40%.",
+                "En el dormitorio la luz está al 40%.",
+                "En la cocina ya está al 40%.",
+                "La luz de la cocina quedó a la mitad.",
+                "Las luces del escritorio quedaron azules.",
+                "Decime «listo» cuando termines. Quedó al 40%.",
                 "Ya está.",
                 "La luz quedó un 40% más baja.",
                 "Ya quedó en la cocina a la mitad.",
@@ -224,6 +257,11 @@ mod tests {
                 "No quedó al 40%.",
                 "Si querés puedo bajarla al 40%.",
                 "Listo para empezar.",
+                "Decime «listo» cuando termines.",
+                "La luz del cuento quedó más tenue.",
+                "El teléfono del hall quedó al 40%.",
+                "En el dormitorio la batería quedó al 40%.",
+                "La luz del hall no quedó al mínimo.",
                 "¿Listo?",
                 "Por ejemplo, «Listo».",
                 "La pantalla está más tenue.",
