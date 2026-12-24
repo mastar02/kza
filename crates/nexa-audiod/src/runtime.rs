@@ -3032,7 +3032,14 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         threshold,
                     );
                     let earlier = if (0.5..=1.).contains(&speech) && rms >= threshold {
-                        earlier_voice(&ambient_clock, &preroll, origin, threshold, lead, strong_run)
+                        earlier_voice(
+                            &ambient_clock,
+                            &preroll,
+                            origin,
+                            threshold,
+                            lead,
+                            strong_run,
+                        )
                     } else {
                         0.
                     };
@@ -3062,7 +3069,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             && current.is_none()
             && let Some((until, threshold)) = watching_guarded
             && (now > until
-                || !arbiter.observe_guarded_frame(&room.room_id, frame_time, rms, speech, threshold))
+                || !arbiter.observe_guarded_frame(
+                    &room.room_id,
+                    frame_time,
+                    rms,
+                    speech,
+                    threshold,
+                ))
         {
             if now > until {
                 arbiter.break_guarded_run(&room.room_id, epoch);

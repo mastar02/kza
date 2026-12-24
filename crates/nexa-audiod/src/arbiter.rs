@@ -1384,7 +1384,9 @@ impl WakeArbiter {
                 g.last_voice = [0.; 2];
             }
         }
-        state.guarded.retain(|g| !g.closed || g.sustained_voice > 0.);
+        state
+            .guarded
+            .retain(|g| !g.closed || g.sustained_voice > 0.);
         if state.guarded.len() == REPLACEMENT_LIMIT {
             let until = now + RETENTION_WINDOW;
             state.guarded_overflow_until = Some(
@@ -1448,7 +1450,9 @@ impl WakeArbiter {
             let g = &mut state.guarded[index];
             g.closed = true;
             g.last_voice = [0.; 2];
-            state.guarded.retain(|w| !w.closed || w.sustained_voice > 0.);
+            state
+                .guarded
+                .retain(|w| !w.closed || w.sustained_voice > 0.);
             return false;
         }
         let g = &mut state.guarded[index];
@@ -1475,7 +1479,9 @@ impl WakeArbiter {
             if done {
                 g.closed = true;
                 g.last_voice = [0.; 2];
-                state.guarded.retain(|w| !w.closed || w.sustained_voice > 0.);
+                state
+                    .guarded
+                    .retain(|w| !w.closed || w.sustained_voice > 0.);
                 false
             } else {
                 true
@@ -1496,7 +1502,9 @@ impl WakeArbiter {
                 g.last_voice = [0.; 2];
             }
         }
-        state.guarded.retain(|w| !w.closed || w.sustained_voice > 0.);
+        state
+            .guarded
+            .retain(|w| !w.closed || w.sustained_voice > 0.);
     }
 
     /// Register a newly detected acoustic wake for `room_id`.
@@ -3239,12 +3247,20 @@ mod tests {
             0.,
         );
         let own = arb
-            .quiet_proof_for(Some("escritorio"), base + Duration::from_millis(80), Duration::ZERO)
+            .quiet_proof_for(
+                Some("escritorio"),
+                base + Duration::from_millis(80),
+                Duration::ZERO,
+            )
             .expect("same-room guarded witness must allow own quiet_proof");
         assert!(own.current());
         assert!(
-            arb.quiet_proof_for(Some("hall"), base + Duration::from_millis(80), Duration::ZERO)
-                .is_none()
+            arb.quiet_proof_for(
+                Some("hall"),
+                base + Duration::from_millis(80),
+                Duration::ZERO
+            )
+            .is_none()
         );
         // Silent guarded pulse in another room must not block quiet_proof.
         let arb_silent = WakeArbiter::default();
@@ -3254,8 +3270,11 @@ mod tests {
             .with_capture(FrameTime::new(base, base).in_epoch(1));
         arb_silent.note_guarded_wake(
             "living",
-            FrameTime::new(base + Duration::from_millis(80), base + Duration::from_millis(80))
-                .in_epoch(1),
+            FrameTime::new(
+                base + Duration::from_millis(80),
+                base + Duration::from_millis(80),
+            )
+            .in_epoch(1),
             0.002,
             0.05,
             0.0036,
@@ -3272,8 +3291,11 @@ mod tests {
         assert!(proof_late.current());
         arb_late.note_guarded_wake(
             "living",
-            FrameTime::new(base + Duration::from_millis(80), base + Duration::from_millis(80))
-                .in_epoch(1),
+            FrameTime::new(
+                base + Duration::from_millis(80),
+                base + Duration::from_millis(80),
+            )
+            .in_epoch(1),
             0.06,
             0.95,
             0.01,
@@ -3304,17 +3326,37 @@ mod tests {
         );
         for i in 1..=10 {
             let at = t + Duration::from_millis(i * 80);
-            let open = arb.observe_guarded_frame("living", FrameTime::new(at, at).in_epoch(1), 0.002, 0.05, 0.01);
+            let open = arb.observe_guarded_frame(
+                "living",
+                FrameTime::new(at, at).in_epoch(1),
+                0.002,
+                0.05,
+                0.01,
+            );
             assert_eq!(open, i < 10);
         }
         let later = t + Duration::from_secs(2);
-        let claim = arb.begin_with_floor("hall", FrameTime::new(later, later).in_epoch(1), 0.72, 0.024, [0., 0.], 1.);
+        let claim = arb.begin_with_floor(
+            "hall",
+            FrameTime::new(later, later).in_epoch(1),
+            0.72,
+            0.024,
+            [0., 0.],
+            1.,
+        );
         for _ in 0..3 {
             claim.observe_frame(0.024, 0.95, 0.01);
         }
-        let (outcome, _, source, _) = claim.finish_recording(0.024, FrameTime::new(later, later).in_epoch(1), true);
+        let (outcome, _, source, _) =
+            claim.finish_recording(0.024, FrameTime::new(later, later).in_epoch(1), true);
         assert_eq!(outcome, ArbitrationOutcome::Won);
-        assert_eq!(source, SourceEvidence { alone: true, ambiguous: false });
+        assert_eq!(
+            source,
+            SourceEvidence {
+                alone: true,
+                ambiguous: false
+            }
+        );
 
         // Voice extending to t+2.5s must still restrict an overlapping winner finishing at t+7.5s.
         let arb2 = WakeArbiter::default();
@@ -3329,23 +3371,58 @@ mod tests {
         );
         for i in 1..=31 {
             let at = t + Duration::from_millis(i * 80);
-            assert!(arb2.observe_guarded_frame("living", FrameTime::new(at, at).in_epoch(1), 0.06, 0.95, 0.01));
+            assert!(arb2.observe_guarded_frame(
+                "living",
+                FrameTime::new(at, at).in_epoch(1),
+                0.06,
+                0.95,
+                0.01
+            ));
         }
         let start = t + Duration::from_millis(2_400);
         let late_end = t + Duration::from_millis(7_500);
-        let winner = arb2.begin_with_floor("hall", FrameTime::new(start, start).in_epoch(1), 0.72, 0.024, [0., 0.], 1.);
+        let winner = arb2.begin_with_floor(
+            "hall",
+            FrameTime::new(start, start).in_epoch(1),
+            0.72,
+            0.024,
+            [0., 0.],
+            1.,
+        );
         for _ in 0..3 {
             winner.observe_frame(0.024, 0.95, 0.01);
         }
-        let (outcome, _, source, _) = winner.finish_recording(0.024, FrameTime::new(late_end, late_end).in_epoch(1), true);
+        let (outcome, _, source, _) =
+            winner.finish_recording(0.024, FrameTime::new(late_end, late_end).in_epoch(1), true);
         assert_eq!(outcome, ArbitrationOutcome::Won);
-        assert_eq!(source, SourceEvidence { alone: false, ambiguous: true });
+        assert_eq!(
+            source,
+            SourceEvidence {
+                alone: false,
+                ambiguous: true
+            }
+        );
 
         // After RETENTION_WINDOW past the last voice, witness is pruned.
-        let expired = t + Duration::from_millis(2_480) + RETENTION_WINDOW + Duration::from_millis(1);
-        let after = arb2.begin_with_floor("hall", FrameTime::new(expired, expired).in_epoch(1), 0.72, 0.024, [0., 0.], 1.);
-        let (_, _, source, _) = after.finish_recording(0.024, FrameTime::new(expired, expired).in_epoch(1), true);
-        assert_eq!(source, SourceEvidence { alone: true, ambiguous: false });
+        let expired =
+            t + Duration::from_millis(2_480) + RETENTION_WINDOW + Duration::from_millis(1);
+        let after = arb2.begin_with_floor(
+            "hall",
+            FrameTime::new(expired, expired).in_epoch(1),
+            0.72,
+            0.024,
+            [0., 0.],
+            1.,
+        );
+        let (_, _, source, _) =
+            after.finish_recording(0.024, FrameTime::new(expired, expired).in_epoch(1), true);
+        assert_eq!(
+            source,
+            SourceEvidence {
+                alone: true,
+                ambiguous: false
+            }
+        );
     }
 
     #[test]
@@ -3353,47 +3430,173 @@ mod tests {
         let t = Instant::now();
         // Epoch isolation.
         let arb_epoch = WakeArbiter::default();
-        arb_epoch.note_guarded_wake("living", FrameTime::new(t, t).in_epoch(1), 0.06, 0.95, 0.01, [6., 6.], 0.);
-        let c = arb_epoch.begin_with_floor("hall", FrameTime::new(t, t).in_epoch(2), 0.72, 0.024, [0., 0.], 1.);
+        arb_epoch.note_guarded_wake(
+            "living",
+            FrameTime::new(t, t).in_epoch(1),
+            0.06,
+            0.95,
+            0.01,
+            [6., 6.],
+            0.,
+        );
+        let c = arb_epoch.begin_with_floor(
+            "hall",
+            FrameTime::new(t, t).in_epoch(2),
+            0.72,
+            0.024,
+            [0., 0.],
+            1.,
+        );
         let (_, _, src, _) = c.finish_recording(0.024, FrameTime::new(t, t).in_epoch(2), true);
-        assert_eq!(src, SourceEvidence { alone: true, ambiguous: false });
+        assert_eq!(
+            src,
+            SourceEvidence {
+                alone: true,
+                ambiguous: false
+            }
+        );
 
         // Gap > 160ms closes open witness before forming a fake triple.
         let arb_gap = WakeArbiter::default();
-        arb_gap.note_guarded_wake("living", FrameTime::new(t, t).in_epoch(1), 0.06, 0.95, 0.01, [0., 6.], 0.);
+        arb_gap.note_guarded_wake(
+            "living",
+            FrameTime::new(t, t).in_epoch(1),
+            0.06,
+            0.95,
+            0.01,
+            [0., 6.],
+            0.,
+        );
         let after_gap = t + Duration::from_millis(240);
-        assert!(!arb_gap.observe_guarded_frame("living", FrameTime::new(after_gap, after_gap).in_epoch(1), 0.06, 0.95, 0.01));
-        let c = arb_gap.begin_with_floor("hall", FrameTime::new(t, t).in_epoch(1), 0.72, 0.024, [0., 0.], 1.);
-        let (_, _, src, _) = c.finish_recording(0.024, FrameTime::new(after_gap, after_gap).in_epoch(1), true);
-        assert_eq!(src, SourceEvidence { alone: true, ambiguous: false });
+        assert!(!arb_gap.observe_guarded_frame(
+            "living",
+            FrameTime::new(after_gap, after_gap).in_epoch(1),
+            0.06,
+            0.95,
+            0.01
+        ));
+        let c = arb_gap.begin_with_floor(
+            "hall",
+            FrameTime::new(t, t).in_epoch(1),
+            0.72,
+            0.024,
+            [0., 0.],
+            1.,
+        );
+        let (_, _, src, _) = c.finish_recording(
+            0.024,
+            FrameTime::new(after_gap, after_gap).in_epoch(1),
+            true,
+        );
+        assert_eq!(
+            src,
+            SourceEvidence {
+                alone: true,
+                ambiguous: false
+            }
+        );
 
         // break_guarded_run prevents bridging a capture gap into a fake triple.
         let arb_break = WakeArbiter::default();
-        arb_break.note_guarded_wake("living", FrameTime::new(t, t).in_epoch(1), 0.06, 0.95, 0.01, [0., 6.], 0.);
+        arb_break.note_guarded_wake(
+            "living",
+            FrameTime::new(t, t).in_epoch(1),
+            0.06,
+            0.95,
+            0.01,
+            [0., 6.],
+            0.,
+        );
         arb_break.break_guarded_run("living", 1);
-        assert!(!arb_break.observe_guarded_frame("living", FrameTime::new(t + Duration::from_millis(80), t + Duration::from_millis(80)).in_epoch(1), 0.06, 0.95, 0.01));
-        let c = arb_break.begin_with_floor("hall", FrameTime::new(t, t).in_epoch(1), 0.72, 0.024, [0., 0.], 1.);
+        assert!(
+            !arb_break.observe_guarded_frame(
+                "living",
+                FrameTime::new(t + Duration::from_millis(80), t + Duration::from_millis(80))
+                    .in_epoch(1),
+                0.06,
+                0.95,
+                0.01
+            )
+        );
+        let c = arb_break.begin_with_floor(
+            "hall",
+            FrameTime::new(t, t).in_epoch(1),
+            0.72,
+            0.024,
+            [0., 0.],
+            1.,
+        );
         let (_, _, src, _) = c.finish_recording(0.024, FrameTime::new(t, t).in_epoch(1), true);
-        assert_eq!(src, SourceEvidence { alone: true, ambiguous: false });
+        assert_eq!(
+            src,
+            SourceEvidence {
+                alone: true,
+                ambiguous: false
+            }
+        );
 
         // Repeated silent pulses never exhaust REPLACEMENT_LIMIT or trigger overflow.
         let arb_sil = WakeArbiter::default();
         for i in 0..24u64 {
             let at = t + Duration::from_millis(i * 400);
-            arb_sil.note_guarded_wake("living", FrameTime::new(at, at).in_epoch(1), 0.002, 0.05, 0.01, [0., 0.], 0.);
+            arb_sil.note_guarded_wake(
+                "living",
+                FrameTime::new(at, at).in_epoch(1),
+                0.002,
+                0.05,
+                0.01,
+                [0., 0.],
+                0.,
+            );
         }
-        assert!(arb_sil.state.lock().unwrap().guarded_overflow_until.is_none());
+        assert!(
+            arb_sil
+                .state
+                .lock()
+                .unwrap()
+                .guarded_overflow_until
+                .is_none()
+        );
 
         // 17th voiced witness overflows fail-closed and recovers once expired.
         let arb_ov = WakeArbiter::default();
         for i in 0..=REPLACEMENT_LIMIT {
-            arb_ov.note_guarded_wake(&format!("r{i}"), FrameTime::new(t, t).in_epoch(1), 0.06, 0.95, 0.01, [6., 6.], 0.);
+            arb_ov.note_guarded_wake(
+                &format!("r{i}"),
+                FrameTime::new(t, t).in_epoch(1),
+                0.06,
+                0.95,
+                0.01,
+                [6., 6.],
+                0.,
+            );
         }
-        assert!(arb_ov.quiet_proof_for(Some("other"), t, Duration::ZERO).is_none());
-        let c = arb_ov.begin_with_floor("other", FrameTime::new(t, t).in_epoch(1), 0.72, 0.024, [0., 0.], 1.);
+        assert!(
+            arb_ov
+                .quiet_proof_for(Some("other"), t, Duration::ZERO)
+                .is_none()
+        );
+        let c = arb_ov.begin_with_floor(
+            "other",
+            FrameTime::new(t, t).in_epoch(1),
+            0.72,
+            0.024,
+            [0., 0.],
+            1.,
+        );
         let (_, _, src, _) = c.finish_recording(0.024, FrameTime::new(t, t).in_epoch(1), true);
-        assert_eq!(src, SourceEvidence { alone: false, ambiguous: true });
+        assert_eq!(
+            src,
+            SourceEvidence {
+                alone: false,
+                ambiguous: true
+            }
+        );
         let after_exp = t + RETENTION_WINDOW + Duration::from_millis(1);
-        assert!(arb_ov.quiet_proof_for(Some("other"), after_exp, Duration::ZERO).is_some());
+        assert!(
+            arb_ov
+                .quiet_proof_for(Some("other"), after_exp, Duration::ZERO)
+                .is_some()
+        );
     }
 }
