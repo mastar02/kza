@@ -2,6 +2,8 @@
 //! neither establish truth nor identify a target or authorize an operation.
 use nexa_nlu::normalize::{normalize_utterance, words};
 
+mod adjustment;
+
 const SENTENCE_END: [char; 4] = ['.', '!', '?', '…'];
 const QUOTES: [char; 8] = ['«', '»', '“', '”', '‘', '’', '"', '\''];
 
@@ -70,9 +72,23 @@ pub(super) fn pending_context(segment: &str) -> bool {
 }
 
 /// Check both completed replies and individual segments before release.
+/// A reply may omit the device when it was explicit in the request.
+/// Inspect both local decisions and streamed speech before publication.
+pub(super) fn reply_filter(request: &str) -> impl Fn(&str) -> bool {
+    let adjustment = adjustment::requested(request);
+    move |text| {
+        claims_home_change(text)
+            || (adjustment && outside_examples(text, adjustment::reports_change))
+    }
+}
+
+fn claims_home_change(text: &str) -> bool {
+    outside_examples(text, scan)
+}
+
 /// Only skip a balanced literal with adjacent explanatory context. Always
 /// check the surrounding clauses, including any separate claim of success.
-pub(super) fn claims_home_change(text: &str) -> bool {
+fn outside_examples(text: &str, scan: fn(&str) -> bool) -> bool {
     const EDGES: [char; 12] = ['.', ';', '\n', ',', '«', '»', '“', '”', '‘', '’', '"', '\''];
     let mut start = 0;
     let mut marks = marks(text);

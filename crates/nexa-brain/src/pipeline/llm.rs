@@ -18,7 +18,7 @@ use crate::Brain;
 use super::{Turn, dispatch::ModelActionWindow};
 
 mod unsupported;
-use unsupported::{claims_home_change, pending_context};
+use unsupported::{pending_context, reply_filter};
 
 const VOICE_MAX_TOKENS: u32 = 120;
 const HOME_ROUTER_MAX_TOKENS: u32 = 140;
@@ -470,7 +470,7 @@ impl Brain {
             let looks_like_broken_json = fallback.starts_with('{') || fallback.starts_with("```");
             let reply: Option<String> = (!fallback.is_empty() && !looks_like_broken_json)
                 .then(|| answer(text, fallback).chars().take(320).collect());
-            return Ok(self.generated_without_action(conversation, reply));
+            return Ok(self.generated_without_action(conversation, text, reply));
         };
 
         if super::dispatch::debug_voice_transcripts()
@@ -658,16 +658,21 @@ impl Brain {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(|value| answer(text, value).to_owned());
-        Ok(self.generated_without_action(conversation, reply))
+        Ok(self.generated_without_action(conversation, text, reply))
     }
 
     /// Both free text and a decision with action=null cross this boundary.
     /// Only the separate execution path can speak from a device receipt.
-    fn generated_without_action(&self, conversation: &str, reply: Option<String>) -> LocalReply {
+    fn generated_without_action(
+        &self,
+        conversation: &str,
+        request: &str,
+        reply: Option<String>,
+    ) -> LocalReply {
         let Some(text) = reply else {
             return LocalReply::Chat;
         };
-        if claims_home_change(&text) {
+        if reply_filter(request)(&text) {
             return LocalReply::Notice(WITHOUT_RECEIPT);
         }
         self.events
@@ -745,6 +750,7 @@ impl Brain {
             let mut length = 0usize;
             let mut reply_buf = String::new();
             let mut withheld = false;
+            let unsupported = reply_filter(text);
             let request_words = words(text);
             let request = without_name(&request_words);
             let mut emit = |chunk: &str,
@@ -773,9 +779,7 @@ impl Brain {
                         }
                         // Inspect only the prefix available at this boundary.
                         // A later correction cannot unsay a false success.
-                        if claims_home_change(segment)
-                            || (*started && claims_home_change(reply_buf))
-                        {
+                        if unsupported(segment) || (*started && unsupported(reply_buf)) {
                             withheld = true;
                             return;
                         }
@@ -848,9 +852,7 @@ impl Brain {
                 reply_buf.clear();
             }
             let complete = result.is_ok() && !truncated && !cancel.is_cancelled();
-            if complete
-                && (withheld || claims_home_change(&segment) || claims_home_change(&reply_buf))
-            {
+            if complete && (withheld || unsupported(&segment) || unsupported(&reply_buf)) {
                 // Discard the untrusted exchange, including any prefix, from
                 // chat memory. The fixed notice does not establish a change.
                 reply_buf.clear();

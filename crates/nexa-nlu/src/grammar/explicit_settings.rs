@@ -40,13 +40,18 @@ fn setting(core: &str) -> Option<(Verb, &str)> {
 }
 
 fn absolute_percent(text: &str) -> Option<u8> {
+    percentage_literal(text).filter(|level| (1..=100).contains(level))
+}
+
+// Recognizing a reported number is separate from validating a command.
+pub(super) fn percentage_literal(text: &str) -> Option<u8> {
     let amount = if let Some(n) = text.strip_suffix('%') {
         n.strip_suffix(' ').unwrap_or(n)
     } else {
         text.strip_suffix(" por ciento")
             .or_else(|| text.strip_suffix(" porciento"))?
     };
-    let value = if amount.len() <= 3 && amount.bytes().all(|b| b.is_ascii_digit()) {
+    if amount.len() <= 3 && amount.bytes().all(|b| b.is_ascii_digit()) {
         amount.parse::<u8>().ok()
     } else if amount
         .chars()
@@ -55,8 +60,7 @@ fn absolute_percent(text: &str) -> Option<u8> {
         slots::cardinal(&fold(amount))
     } else {
         None
-    };
-    value.filter(|level| (1..=100).contains(level))
+    }
 }
 
 /// Syntax only, for a final withdrawal veto. The caller has already

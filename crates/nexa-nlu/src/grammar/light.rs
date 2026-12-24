@@ -87,6 +87,13 @@ const COLORS: &[(&str, [u8; 3])] = &[
     ("fucsia", [255, 0, 255]),
 ];
 
+/// Recognize an entire folded color or percentage in a generated reply.
+/// A value (even zero) is not evidence that a device accepted a command.
+pub fn is_light_setting_value(folded: &str) -> bool {
+    super::explicit_settings::percentage_literal(folded).is_some()
+        || COLORS.iter().any(|&(word, _)| word == folded)
+}
+
 /// Prefer the first matching form, in agreement with "la luz".
 pub fn spoken_light_color(rgb: [u8; 3]) -> Option<&'static str> {
     COLORS

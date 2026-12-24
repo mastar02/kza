@@ -12,7 +12,7 @@ pub(crate) use guards::{
     negative_light_switch, non_immediate,
 };
 pub(crate) use lexicon::{action, entity_at};
-pub use light::{has_preposed_light_color, spoken_light_color};
+pub use light::{has_preposed_light_color, is_light_setting_value, spoken_light_color};
 pub(crate) use parse::parse_core;
 pub use query::HomeStateQuery;
 pub(crate) use query::parse_state_query;

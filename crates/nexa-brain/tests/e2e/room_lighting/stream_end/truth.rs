@@ -4,6 +4,8 @@
 use super::*;
 use tokio::sync::Notify;
 
+#[path = "truth/adjustment.rs"]
+mod adjustment;
 #[path = "truth/orders.rs"]
 mod orders;
 #[path = "truth/topics.rs"]
@@ -169,10 +171,9 @@ async fn deliver(
     release: &Notify,
     route: Route,
     sample: Sample,
-    reply: &str,
+    question: &str,
 ) -> Result<Delivery> {
-    let (mut socket, user) =
-        open_question(h, events, listener, "first", "Nexa, qué es la luz").await?;
+    let (mut socket, user) = open_question(h, events, listener, "first", question).await?;
     assert!(panel_reply(h, None).await?.is_empty());
     let mut early = None;
     if route == Route::Chat {
@@ -195,10 +196,11 @@ async fn deliver(
             }
         }
     } else {
+        let reply = sample.reply();
         let content = if route == Route::NullAction {
             json!({"action":null,"confidence":0.0,"reply":reply}).to_string()
         } else {
-            reply.to_owned()
+            reply
         };
         delta(&mut socket, &content).await?;
     }
@@ -357,7 +359,21 @@ struct Exchange {
     history: String,
 }
 
+impl Sample {
+    fn reply(&self) -> String {
+        if self.second.is_empty() {
+            self.first.to_owned()
+        } else {
+            format!("{} {}", self.first, self.second)
+        }
+    }
+}
+
 async fn exchange(route: Route, sample: Sample) -> Result<Exchange> {
+    exchange_for(route, sample, "Nexa, qué es la luz").await
+}
+
+async fn exchange_for(route: Route, sample: Sample, question: &str) -> Result<Exchange> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let address = listener.local_addr()?;
     let release = Arc::new(Notify::new());
@@ -387,11 +403,6 @@ async fn exchange(route: Route, sample: Sample) -> Result<Exchange> {
     assert!(!h.config.core.llm.cloud_consent && !h.config.core.memory.enabled);
     assert!(h.config.core.memory.short_term_turns >= 2);
     let mut events = room_events(&mut h).await?;
-    let mut reply = sample.first.to_owned();
-    if !sample.second.is_empty() {
-        reply.push(' ');
-        reply.push_str(sample.second);
-    }
     let delivery = deliver(
         &mut h,
         &mut events,
@@ -399,7 +410,7 @@ async fn exchange(route: Route, sample: Sample) -> Result<Exchange> {
         &release,
         route,
         sample,
-        &reply,
+        question,
     )
     .await?;
     let after = panel_reply(&mut h, Some("completed")).await?;
@@ -407,7 +418,7 @@ async fn exchange(route: Route, sample: Sample) -> Result<Exchange> {
     drop(events);
     no_actions(h, ha, listener).await?;
     Ok(Exchange {
-        reply,
+        reply: sample.reply(),
         delivery,
         after,
         history,
