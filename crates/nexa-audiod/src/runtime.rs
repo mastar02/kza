@@ -1562,8 +1562,12 @@ impl InterruptedSpeech {
         self.stream = None;
     }
 
+    fn recent_stop(&self) -> bool {
+        self.stopped_at.is_some() && self.audio_since_stop < Self::LIFETIME
+    }
+
     fn prepend(&mut self, recording: &mut Recording, ordinary: usize) -> usize {
-        let count = if self.stopped_at.is_some() && self.audio_since_stop < Self::LIFETIME {
+        let count = if self.recent_stop() {
             self.frames
                 .len()
                 .min(WAKE_PREROLL_FRAMES.saturating_sub(ordinary))
@@ -3701,7 +3705,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             if let Some((_, onset)) = ambient_prefix {
                 segment.recording.time = onset;
             }
-            if kind == UtteranceKind::FollowUp
+            // Frames that stopped playback may contain the beginning
+            // of a request. Only a new wake can recover that audio.
+            if kind == UtteranceKind::FollowUp && interrupted.recent_stop() {
+                segment.recording.leading_speech_cut = true;
+            } else if kind == UtteranceKind::FollowUp
                 && frozen.is_none()
                 && let Some(mut prefix) = adjacent_prefix
                 && let Some((_, parent)) = continuation

@@ -49,7 +49,7 @@ async fn starting_playback_drops_the_pending_prefix_before_interruption() {
         let task = lab.play("living", 76).await;
         mic.send(Some(blocks(&[0.021, 0.022]))).await.unwrap();
         interrupted(task).await;
-        finish_child(&mut lab, &mic, &parent.utterance_id, false).await;
+        finish_child(&mut lab, &mic, &parent.utterance_id, true).await;
         lab.close().await;
     })
     .await
@@ -175,6 +175,49 @@ async fn mute_during_the_next_inference_closes_the_parent_before_resume() {
         stop.send_replace(true);
         worker.await.unwrap().unwrap();
         coordinator.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_interruption_can_crop_a_follow_up_even_after_a_quiet_parent() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for (gap, cut) in [(0, true), (1, true), (11, false)] {
+            let mut lab = Lab::new().await;
+            let mic = lab.mic("living");
+            start(&mic, 0.045).await;
+            wait_for_input(&lab.service, Some("living"), 23).await;
+            mic.send(Some(blocks(&[QUIET; 11]))).await.unwrap();
+            let parent = lab.commands.next().await.unwrap().unwrap();
+            assert!(parent.uncontested_wake && !parent.leading_speech_cut);
+            assert!(
+                parent
+                    .pcm_f32le
+                    .ends_with(&QUIET.to_le_bytes().repeat(11 * FRAME_SAMPLES))
+            );
+            let task = lab.play("living", 78).await;
+            mic.send(Some(blocks(&[0.021, 0.022]))).await.unwrap();
+            interrupted(task).await;
+            if gap > 0 {
+                mic.send(Some(blocks(&vec![QUIET; gap]))).await.unwrap();
+                wait_for_input(&lab.service, Some("living"), 36 + gap as u64).await;
+            }
+            // Only the ordinary, post-playback pre-roll may be present.
+            // The two frames that stopped the speaker are wake-only.
+            let mut pcm = blocks(&[0.04; 6]);
+            pcm.extend(blocks(&[QUIET; 8]));
+            mic.send(Some(pcm)).await.unwrap();
+            let child = lab.commands.next().await.unwrap().unwrap();
+            assert_eq!(child.kind(), UtteranceKind::FollowUp);
+            assert_eq!(child.follow_up_of, parent.utterance_id);
+            assert_eq!(child.leading_speech_cut, cut, "gap={gap}");
+            let mut expected = QUIET.to_le_bytes().repeat(gap.min(4) * FRAME_SAMPLES);
+            expected.extend(0.04_f32.to_le_bytes().repeat(6 * FRAME_SAMPLES));
+            assert!(child.pcm_f32le == expected, "gap={gap}");
+            assert_quiet(&mut lab.commands).await;
+            lab.close().await;
+        }
     })
     .await
     .unwrap();
