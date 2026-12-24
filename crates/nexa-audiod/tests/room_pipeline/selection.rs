@@ -5,6 +5,8 @@ use nexa_audiod::arbiter::WakeArbiter;
 
 #[path = "selection/floor_history.rs"]
 mod floor_history;
+#[path = "selection/guarded_peer.rs"]
+mod guarded_peer;
 #[path = "selection/rebound.rs"]
 mod rebound;
 

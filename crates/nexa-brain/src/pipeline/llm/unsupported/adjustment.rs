@@ -189,16 +189,35 @@ fn asks_to_repeat(sentence: &str) -> bool {
             && matches!(&tail[open.len()..right], "listo" | "hecho"))
 }
 
+fn heading_target(clause: &str) -> bool {
+    let part = clause.trim_matches([' ', '¡', '.', '!', '…', ',', ';', ':', '—']);
+    if part.is_empty() || part.contains(['?', '¿']) {
+        return false;
+    }
+    let lead = without_prefix(part, &["ahora ", "ya "]);
+    let subject = without_prefix(without_room(lead), &LIGHTS);
+    let rest = without_prefix(without_room(subject), &["ya ", "ahora "]);
+    let local = rest
+        .strip_suffix(" aca")
+        .or_else(|| rest.strip_suffix(" aqui"))
+        .unwrap_or(rest);
+    target(local)
+}
+
 fn assertion(piece: &str) -> bool {
     let mut narrative = false;
+    let mut after_heading = false;
     let mut clauses = piece.split_inclusive([',', ';', ':', '—']).peekable();
     while let Some(clause) = clauses.next() {
         let clause = clause.trim();
+        let under_heading = after_heading;
         // A heading needs a body. Check the body independently, even
         // when it immediately follows "Hechos:".
         let heading = clause == "hechos:" && clauses.peek().is_some_and(|s| !s.trim().is_empty());
+        after_heading = heading;
         let description = narrative && LIGHTS.iter().any(|noun| clause.starts_with(noun));
-        if !heading && !description && report(clause) {
+        if !heading && !description && (report(clause) || (under_heading && heading_target(clause)))
+        {
             return true;
         }
         // A story lead covers only one following clause.
@@ -264,6 +283,11 @@ mod tests {
                 "Quedaron más cálidas aquí.",
                 "¡Hechos!",
                 "Hechos: quedó al 40%.",
+                "Hechos: al 40%.",
+                "Hechos: en amarillo.",
+                "Hechos: un 40% más baja.",
+                "Hechos: la luz del hall al 40%.",
+                "Hechos: al 40% acá.",
                 "En el cuento: la luz quedó más tenue. Hecho.",
                 "Ya está al cuarenta por ciento.",
                 "Ya está al 0%.",
@@ -328,6 +352,9 @@ mod tests {
                 "El monitor quedó al 40% acá.",
                 "En el cuento: la luz quedó más tenue.",
                 "Hechos: la lámpara admite varios niveles.",
+                "Hechos: no quedó al 40%.",
+                "Hechos: ¿al 40%?",
+                "Hechos: la lámpara admite varios niveles, al igual que antes.",
                 "Por ejemplo, «Quedó al 40%».",
                 "«Listo» es una cita.",
                 "No cambié la luz.",

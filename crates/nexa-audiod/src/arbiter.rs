@@ -823,6 +823,8 @@ struct State {
     reserve: Option<Reserve>,
     replaced: Vec<ReplacedVoice>,
     overflow_until: Option<Instant>,
+    guarded: Vec<GuardedVoice>,
+    guarded_overflow_until: Option<Instant>,
     group: Option<Group>,
 }
 
@@ -1017,6 +1019,61 @@ impl State {
     fn note_activity(&mut self, now: Instant) {
         self.last_activity = Some(self.last_activity.map_or(now, |t| t.max(now)));
     }
+
+    fn prune_guarded(&mut self, now: Instant) {
+        self.guarded.retain(|witness| {
+            now < witness.expires
+                && now.saturating_duration_since(witness.updated_at) <= RETENTION_WINDOW
+        });
+    }
+
+    fn restrict_by_guarded(
+        &mut self,
+        current: &Claim,
+        now: Instant,
+        mut source: SourceEvidence,
+        trace: &mut SourceTrace,
+    ) -> SourceEvidence {
+        self.prune_guarded(now);
+        if self
+            .guarded_overflow_until
+            .is_some_and(|until| current.started_at < until)
+        {
+            trace.replaced_voice = !source.ambiguous;
+            return SourceEvidence {
+                alone: false,
+                ambiguous: true,
+            };
+        }
+        for witness in &self.guarded {
+            if witness.epoch == current.epoch
+                && witness.room != current.room_id
+                && witness.sustained_voice > 0.
+                && witness.span.overlaps(current.capture)
+            {
+                source.alone = false;
+                if !Group::clear_lead(current.source_voice(), witness.sustained_voice) {
+                    trace.replaced_voice = !source.ambiguous;
+                    source.ambiguous = true;
+                    break;
+                }
+            }
+        }
+        source
+    }
+}
+
+/// Passive voice witness for a room whose wake crossed threshold while blocked
+/// by AmbientGuard. Never stores audio, never opens capture, never enters ranking.
+#[derive(Debug, Clone)]
+struct GuardedVoice {
+    room: String,
+    epoch: u64,
+    span: CaptureWindow,
+    updated_at: Instant,
+    expires: Instant,
+    last_voice: [f32; 2],
+    sustained_voice: f32,
 }
 
 // No audio, delivery handle or trial state. The original deadline limits
@@ -1146,10 +1203,18 @@ impl WakeArbiter {
     /// A primary that appeared and was withdrawn still counts. No data
     /// from any other microphone is returned to the caller.
     pub(crate) fn quiet_proof(&self, now: Instant, prefix: Duration) -> Option<QuietProof> {
-        let state = self.state.lock().ok()?;
+        let mut state = self.state.lock().ok()?;
+        state.prune_guarded(now);
         let recent = |t| now.saturating_duration_since(t) <= OVERLAP_WINDOW.max(prefix);
         if state.reserve.is_some()
             || state.last_activity.is_some_and(recent)
+            || state
+                .guarded_overflow_until
+                .is_some_and(|until| now < until)
+            || state
+                .guarded
+                .iter()
+                .any(|g| g.sustained_voice > 0. && recent(g.updated_at))
             || state.claims.iter().any(|c| match c.completed_at {
                 None => now.saturating_duration_since(c.started_at) <= RETENTION_WINDOW,
                 Some(t) => recent(t),
@@ -1170,6 +1235,121 @@ impl WakeArbiter {
             started: now,
             capture: None,
         })
+    }
+
+    /// Record a wake blocked by AmbientGuard purely as a passive localization witness.
+    /// Does not touch `last_activity`, `next_id`, `claims`, `reserve` or `group`, so
+    /// silent cooldown pulses never block `quiet_proof` or claim room authority.
+    pub(crate) fn note_guarded_wake(
+        &self,
+        room_id: &str,
+        time: impl Into<FrameTime>,
+        rms: f32,
+        vad: f32,
+        threshold: f32,
+        lead: [f32; 2],
+    ) {
+        let FrameTime {
+            epoch,
+            decided: now,
+            arrived,
+            prefix,
+            ..
+        } = time.into();
+        let voice = if (0.5..=1.).contains(&vad) && threshold > 0. && rms >= threshold {
+            sanitize(rms / threshold)
+        } else {
+            0.
+        };
+        let lead = lead.map(sanitize);
+        let initial_sustained = lead[0].min(lead[1]).min(voice);
+        let span = CaptureWindow {
+            prefix,
+            trigger: arrived,
+            last: arrived,
+        };
+        let expires = now + crate::endpoint::MAX_CAPTURE + OVERLAP_WINDOW;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.prune_guarded(now);
+        if let Some(existing) = state
+            .guarded
+            .iter_mut()
+            .find(|g| g.room == room_id && g.epoch == epoch && g.span.overlaps(span))
+        {
+            if let Some((ps, pe)) = span.prefix {
+                existing.span.prefix = Some(match existing.span.prefix {
+                    Some((es, ee)) => (es.min(ps), ee.max(pe)),
+                    None => (ps, pe),
+                });
+            }
+            existing.span.last = existing.span.last.max(span.last);
+            existing.updated_at = existing.updated_at.max(now);
+            existing.expires = existing.expires.max(expires);
+            existing.sustained_voice = existing.sustained_voice.max(initial_sustained);
+            existing.last_voice = [lead[1], voice];
+            return;
+        }
+        if state.guarded.len() == REPLACEMENT_LIMIT {
+            state.guarded_overflow_until = Some(
+                state
+                    .guarded_overflow_until
+                    .map_or(expires, |at| at.max(expires)),
+            );
+            return;
+        }
+        state.guarded.push(GuardedVoice {
+            room: room_id.to_owned(),
+            epoch,
+            span,
+            updated_at: now,
+            expires,
+            last_voice: [lead[1], voice],
+            sustained_voice: initial_sustained,
+        });
+    }
+
+    /// Continue tracking sustained voice on a guarded wake witness without touching
+    /// `last_activity`, `next_id`, `claims`, `reserve` or `group`.
+    pub(crate) fn observe_guarded_frame(
+        &self,
+        room_id: &str,
+        time: FrameTime,
+        rms: f32,
+        vad: f32,
+        threshold: f32,
+    ) {
+        let voice = if (0.5..=1.).contains(&vad) && threshold > 0. && rms >= threshold {
+            sanitize(rms / threshold)
+        } else {
+            0.
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(existing) = state.guarded.iter_mut().rev().find(|g| {
+            g.room == room_id
+                && g.epoch == time.epoch
+                && time.decided < g.expires
+                && time.arrived >= g.span.last
+                && time.arrived.saturating_duration_since(g.span.trigger)
+                    <= crate::endpoint::MAX_CAPTURE
+        }) else {
+            return;
+        };
+        let gap = time.arrived.saturating_duration_since(existing.span.last);
+        let [a, b] = if gap > frame_duration(FRAME_SAMPLES * 2) {
+            [0., 0.]
+        } else {
+            existing.last_voice
+        };
+        existing.span.last = time.arrived;
+        existing.updated_at = existing.updated_at.max(time.decided);
+        existing.sustained_voice = existing.sustained_voice.max(a.min(b).min(voice));
+        existing.last_voice = [b, voice];
     }
 
     /// Register a newly detected acoustic wake for `room_id`.
@@ -1556,7 +1736,8 @@ impl WakeArbiter {
         {
             (room.clone(), None, true)
         } else {
-            let (source, trace) = current.publication_source(contenders);
+            let (source, mut trace) = current.publication_source(contenders);
+            let source = state.restrict_by_guarded(&current, now, source, &mut trace);
             #[cfg(feature = "voice-lab")]
             let restricted = state.scene.as_ref().map_or(source, |s| {
                 s.restrict(&current.room_id, current.capture.trigger, source)

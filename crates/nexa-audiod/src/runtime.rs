@@ -2390,6 +2390,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     // A new capture epoch starts with an empty diagnostic window.
     let mut recent_scores = crate::wake_peak::RecentScores::new();
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
+    let mut watching_guarded_until: Option<Instant> = None;
     let mut incomplete = incomplete::Boundary::default();
     let mut onset = onset_debt::Tracker::default();
     let mut evidence = quiet_context.then(quiet_context::History::default);
@@ -3006,6 +3007,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     .map(|proof| (score, proof, start))
             });
         let candidate = current.is_none() && !echo && score >= *wake_threshold;
+        let mut guarded_noted_now = false;
         let wake = if !candidate {
             false
         } else if !interrupted.permits_wake(monitored.map(|view| &view.identity), score, speech) {
@@ -3014,11 +3016,47 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         } else if !guard.allow_wake(now, score) {
             if (0.0..=1.0).contains(&score) {
                 frame_stats.guard_blocked();
+                if !speaking && interrupted.frames.is_empty() {
+                    let threshold = PostWakeEndpoint::new(noise.floor()).level_threshold();
+                    let lead_start = preroll.len().saturating_sub(WAKE_PREROLL_FRAMES);
+                    let lead = voice_lead(
+                        &ambient_clock,
+                        &preroll,
+                        lead_start,
+                        [strong_run >= 2, strong_run >= 1],
+                        origin,
+                        threshold,
+                    );
+                    let prefix_at = voice_times.retained(preroll.len() - lead_start);
+                    arbiter.note_guarded_wake(
+                        &room.room_id,
+                        frame_time.with_preroll(prefix_at),
+                        rms,
+                        speech,
+                        threshold,
+                        lead,
+                    );
+                    watching_guarded_until = Some(now + crate::endpoint::MAX_CAPTURE);
+                    guarded_noted_now = true;
+                }
             }
             false
         } else {
             true
         };
+        if speaking || wake || provisional.is_some() {
+            watching_guarded_until = None;
+        } else if !guarded_noted_now
+            && current.is_none()
+            && let Some(until) = watching_guarded_until
+        {
+            if now <= until {
+                let threshold = PostWakeEndpoint::new(noise.floor()).level_threshold();
+                arbiter.observe_guarded_frame(&room.room_id, frame_time, rms, speech, threshold);
+            } else {
+                watching_guarded_until = None;
+            }
+        }
         // A peer can exclude this frame only once it can no longer
         // register a new primary. No use of the read-time fallback.
         #[cfg(feature = "voice-lab")]

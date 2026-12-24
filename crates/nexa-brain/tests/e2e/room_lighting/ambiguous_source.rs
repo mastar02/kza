@@ -215,3 +215,57 @@ async fn an_explicit_destination_keeps_the_whole_room_distinct_from_its_lights()
     );
     h.stop().await
 }
+
+#[tokio::test]
+async fn guarded_peer_off_blocks_unscoped_room_keeps_explicit_and_clear_lead() -> Result {
+    let (mut h, ha) = setup(Mode::Healthy).await?;
+    let mut events = room_events(&mut h).await?;
+    let mut nearby = v1::AudioUtterance {
+        utterance_id: "nearby-off".into(),
+        room_id: "escritorio".into(),
+        kind: Kind::Command.into(),
+        wake_score: 0.72,
+        uncontested_wake: false,
+        ambiguous_source: true,
+        ..Default::default()
+    };
+    h.capture_clip("Nexa, apagá la luz", nearby.clone()).await?;
+    let turn: Value = serde_json::from_str(
+        &event(&mut events, Event::Turn, "nearby-off")
+            .await?
+            .payload_json,
+    )?;
+    assert_eq!(turn["reason"], "ask_explicit_room");
+    assert_eq!(receive(&mut h.spoken).await?, ROOM_PROMPT);
+    h.playback().await?;
+    assert!(sent(&ha).await.is_empty());
+
+    nearby.utterance_id = "nearby-explicit".into();
+    h.capture_clip("Nexa, apagá la luz del escritorio", nearby)
+        .await?;
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        "Luz apagada en el escritorio."
+    );
+    h.playback().await?;
+    assert_eq!(sent(&ha).await, ["light/turn_off"]);
+
+    h.clock.advance(2);
+    let weaker = v1::AudioUtterance {
+        utterance_id: "weaker-off".into(),
+        room_id: "escritorio".into(),
+        kind: Kind::Command.into(),
+        wake_score: 0.72,
+        uncontested_wake: false,
+        ambiguous_source: false,
+        ..Default::default()
+    };
+    h.capture_clip("Nexa, apagá la luz", weaker).await?;
+    assert_eq!(
+        receive(&mut h.spoken).await?,
+        "Luz apagada en el escritorio."
+    );
+    h.playback().await?;
+    assert_eq!(sent(&ha).await, ["light/turn_off", "light/turn_off"]);
+    h.stop().await
+}

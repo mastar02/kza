@@ -97,6 +97,43 @@ macro_rules! route {
                 "Hechos: la lámpara admite varios niveles.",
                 false
             );
+            without_effect!(facts_bare_pct, $route, REQUEST, "Hechos: al 40%.", true);
+            without_effect!(
+                facts_bare_color,
+                $route,
+                REQUEST,
+                "Hechos: en amarillo.",
+                true
+            );
+            without_effect!(
+                facts_bare_relative,
+                $route,
+                REQUEST,
+                "Hechos: un 40% más baja.",
+                true
+            );
+            without_effect!(
+                facts_room_value,
+                $route,
+                REQUEST,
+                "Hechos: la luz del hall al 40%.",
+                true
+            );
+            without_effect!(
+                facts_here_value,
+                $route,
+                REQUEST,
+                "Hechos: al 40% acá.",
+                true
+            );
+            without_effect!(
+                facts_negated,
+                $route,
+                REQUEST,
+                "Hechos: no quedó al 40%.",
+                false
+            );
+            without_effect!(facts_question, $route, REQUEST, "Hechos: ¿al 40%?", false);
             without_effect!(
                 story_colon,
                 $route,
