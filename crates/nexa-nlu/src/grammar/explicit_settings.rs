@@ -27,6 +27,11 @@ fn setting(core: &str) -> Option<(Verb, &str)> {
             return (tail == "a amarillo").then_some((Verb::Set, tail));
         }
         "bajame" => (Verb::Lower, rest.strip_prefix("el brillo de la luz ")?),
+        "dejame" | "déjame" => (
+            Verb::Set,
+            rest.strip_prefix("la luz ")
+                .or_else(|| rest.strip_prefix("el brillo de la luz "))?,
+        ),
         "poneme" => (Verb::Set, rest.strip_suffix(" el brillo de la luz")?),
         _ => return None,
     };
@@ -175,9 +180,11 @@ mod tests {
         "cambiame la luz a amarillo",
         "cambiá el color de la luz a amarillo",
     ];
-    const DIM: [&str; 2] = [
+    const DIM: [&str; 4] = [
         "bajame el brillo de la luz al cuarenta por ciento",
         "poneme al cuarenta por ciento el brillo de la luz",
+        "dejame la luz al cuarenta por ciento",
+        "déjame el brillo de la luz al cuarenta por ciento",
     ];
 
     fn direct(text: &str, source: Option<&str>) -> Option<HomeCommand> {
@@ -188,7 +195,7 @@ mod tests {
     fn only_direct_surfaces_match_the_original_light_settings() {
         for (forms, baseline, slots) in [
             (
-                YELLOW,
+                YELLOW.as_slice(),
                 "cambiá la luz a amarillo",
                 Slots {
                     rgb_color: Some([255, 255, 0]),
@@ -196,7 +203,7 @@ mod tests {
                 },
             ),
             (
-                DIM,
+                DIM.as_slice(),
                 "bajá el brillo de la luz al cuarenta por ciento",
                 Slots {
                     brightness_pct: Some(40),
@@ -217,7 +224,7 @@ mod tests {
                     parse_core(baseline, source),
                     GrammarMatch::Command(expected.clone())
                 );
-                for body in forms {
+                for &body in forms {
                     let text = format!("Nexa, {body}.");
                     assert_eq!(direct(&text, source), Some(expected.clone()), "{text}");
                     assert_eq!(
@@ -245,6 +252,8 @@ mod tests {
         ] {
             for text in [
                 format!("Nexa bajame el brillo de la luz al {spoken}!"),
+                format!("Nexa, dejame la luz al {spoken}."),
+                format!("Nexa, déjame el brillo de la luz al {spoken}."),
                 format!("Nexa, poneme al {spoken} el brillo de la luz."),
             ] {
                 let Some(command) = direct(&text, Some("hall")) else {
@@ -284,6 +293,8 @@ mod tests {
                     (format!("poneme la luz al {amount}"), false),
                     (format!("pone el brillo de la luz al {amount}"), false),
                     (format!("bajame el brillo de la luz al {amount}"), true),
+                    (format!("dejame la luz al {amount}"), true),
+                    (format!("déjame el brillo de la luz al {amount}"), true),
                     (format!("poneme al {amount} el brillo de la luz"), true),
                 ] {
                     assert_eq!(
@@ -374,6 +385,8 @@ mod tests {
             for body in [
                 format!("poné la luz al {amount}"),
                 format!("bajame el brillo de la luz al {amount}"),
+                format!("dejame la luz al {amount}"),
+                format!("déjame el brillo de la luz al {amount}"),
                 format!("poneme al {amount} el brillo de la luz"),
             ] {
                 assert!(!has_light_percentage(&body));
@@ -450,6 +463,16 @@ mod tests {
             "bajame el brillo de la luz un 40%",
             "bajame el brillo de la luz al 40% más",
             "bajame la persiana al 40%",
+            "dejame la luz",
+            "dejame la luz del hall al 40%",
+            "dejame el escritorio al 40%",
+            "dejame la luz un 40%",
+            "dejame la luz al 40% menos",
+            "déjame la luz al 40% mañana",
+            "dejame la luz al 40% o apagada",
+            "dejame las luces al 40%",
+            "dejame la luz a amarillo",
+            "dejame la tele al 40%",
             "poneme al 40% el brillo de la luz del hall",
             "poneme al 40% el brillo de la tele",
         ] {

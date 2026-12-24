@@ -122,4 +122,5 @@ guard!(whole_room_thanks);
 guard!(color_beneficiary, denied => NoGrant, shared => Shared);
 guard!(color_noun, denied => NoGrant, shared => Shared);
 guard!(brightness_first, denied => NoGrant, shared => Shared);
+guard!(brightness_leave, denied => NoGrant, shared => Shared);
 guard!(brightness_beneficiary, denied => NoGrant, shared => Shared);

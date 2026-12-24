@@ -53,7 +53,7 @@ fn switch(text: &str) -> Option<(Operation, Target)> {
 }
 
 /// Exact boundaries missing from the primary grammar. A closed call can
-/// hide an ordinary level. Other pauses are relevant only to the two
+/// hide an ordinary level. Other pauses are relevant only to the
 /// direct-only percentage forms. Never rebuild a wake or discard a tail.
 fn paused_percentage_body(text: &str) -> Option<&str> {
     let exclaimed = text

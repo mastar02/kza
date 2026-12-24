@@ -108,6 +108,12 @@ pair!(
     "Nexa, no me bajes el brillo de la luz al cuarenta por ciento."
 );
 pair!(
+    brightness_leave,
+    Dim,
+    "Nexa, dejame la luz al 40%.",
+    "Nexa, dejame la luz al 40%. No, mejor no."
+);
+pair!(
     brightness_first,
     Dim,
     "Nexa, poneme al cuarenta por ciento el brillo de la luz.",

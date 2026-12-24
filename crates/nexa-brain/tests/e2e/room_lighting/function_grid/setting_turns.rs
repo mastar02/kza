@@ -1,4 +1,4 @@
-//! BA18-V. The four direct-only settings from rioplatense must not inherit
+//! BA18-V. The direct-only settings from rioplatense must not inherit
 //! authority from a general conversation or two matching secondary readings.
 use super::*;
 
@@ -40,6 +40,7 @@ setting!(
     Dim,
     "Nexa, bajame el brillo de la luz al cuarenta por ciento."
 );
+setting!(brightness_leave, Dim, "Nexa, dejame la luz al 40%.");
 setting!(
     brightness_first,
     Dim,

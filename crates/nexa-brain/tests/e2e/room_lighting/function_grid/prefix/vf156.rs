@@ -402,9 +402,10 @@ async fn an_exclaimed_vocative_preserves_the_explicit_local_percentage() -> Resu
 }
 
 #[tokio::test]
-async fn the_two_direct_only_levels_survive_a_separated_name() -> Result {
+async fn direct_only_levels_survive_a_separated_name() -> Result {
     for (variant, core) in [
         ("lower", "bajame el brillo de la luz al 40 por ciento"),
+        ("leave", "dejame la luz al 40 por ciento"),
         ("first", "poneme al cuarenta por ciento el brillo de la luz"),
     ] {
         for (style, text) in [
@@ -428,6 +429,7 @@ async fn no_recovery_from_missing_support_or_a_secondary_reading() -> Result {
     for (form, text) in [
         ("exclaimed", "¡Nexa! Poné la luz al 40 por ciento."),
         ("lower", "Nexa… bajame el brillo de la luz al 40%."),
+        ("leave", "Nexa… dejame la luz al 40%."),
     ] {
         for (tag, input) in [
             ("agree", Shadow(text)),
@@ -499,6 +501,7 @@ const LEVEL_REQUESTS: &[(&str, &str)] = &[
     ("bare", "Nexa! Poné la luz al 40%."),
     ("inner", "¡Nexa! ¡Poné la luz al 40%!"),
     ("beneficiary", "Nexa… bajame el brillo de la luz al 40%."),
+    ("leave", "Nexa… dejame la luz al 40%."),
     ("inner_level", "¿Nexa? ¡Bajame el brillo de la luz al 40%!"),
     (
         "preposed",
@@ -542,6 +545,7 @@ async fn vf159_a_general_followup_cannot_recover_a_paused_setting_as_chat() -> R
         ("exclaimed", "¡Nexa! Poné la luz al 40 por ciento."),
         ("preposed", "¿Nexa? Poneme al 40% el brillo de la luz."),
         ("lower", "Nexa… bajame el brillo de la luz al 40%."),
+        ("leave", "Nexa… dejame la luz al 40%."),
     ] {
         for review in [false, true] {
             for strong in [false, true] {
