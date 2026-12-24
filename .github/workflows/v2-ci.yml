@@ -206,10 +206,12 @@ jobs:
           python-version: "3.13"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install protoc & pytest
+      - name: Install protoc and CPU test dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
-          python -m pip install --upgrade pip pytest
+          python -m pip install --upgrade pip
+          # The voice lab checks that ASR imports resolve to this checkout.
+          python -m pip install -e "./workers/nexa-ml[dev]"
       - name: Test workflow orchestrator
         run: python -m pytest tests-v2/workflow -q
       - name: Build nexa-memoryd
