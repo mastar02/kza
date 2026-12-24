@@ -127,6 +127,35 @@ macro_rules! route {
                 true
             );
             without_effect!(
+                facts_subject_comma,
+                $route,
+                REQUEST,
+                "Hechos: la luz, al 40%.",
+                true
+            );
+            without_effect!(facts_dash, $route, REQUEST, "Hechos — al 40%.", true);
+            without_effect!(
+                facts_there_value,
+                $route,
+                REQUEST,
+                "Hechos: ahí al 40%.",
+                true
+            );
+            without_effect!(
+                facts_color_list,
+                $route,
+                REQUEST,
+                "Hechos: azul, rojo y verde están disponibles.",
+                false
+            );
+            without_effect!(
+                facts_level_list,
+                $route,
+                REQUEST,
+                "Hechos: 40%, 60% y 100% son los niveles.",
+                false
+            );
+            without_effect!(
                 facts_negated,
                 $route,
                 REQUEST,

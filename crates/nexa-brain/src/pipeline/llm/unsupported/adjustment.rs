@@ -150,28 +150,70 @@ fn acknowledgement(text: &str) -> bool {
     )
 }
 
-fn report(clause: &str) -> bool {
+fn normalize_light_clause(clause: &str) -> (&str, bool) {
     let part = clause.trim_matches([' ', '¡', '.', '!', '…', ',', ';', ':', '—']);
     if part.is_empty() || part.contains(['?', '¿']) {
-        return false;
+        return ("", false);
     }
     // The speaker can put a room before the subject, between the subject
     // and verb, or alongside the value. A non-light subject stays intact.
     let lead = without_prefix(part, &["ahora ", "ya "]);
-    let subject = without_prefix(without_room(lead), &LIGHTS);
-    let clause = without_room(subject);
-    let rest = without_prefix(clause, &["ya ", "ahora "]);
-    if acknowledgement(rest) || (rest != part && matches!(rest, "esta" | "quedo")) {
+    let no_room = without_room(lead);
+    let subject = without_prefix(no_room, &LIGHTS);
+    let stripped_light = subject != no_room;
+    let rest = without_prefix(without_room(subject), &["ya ", "ahora "]);
+    (rest, stripped_light || rest != part)
+}
+
+fn without_local_tail(text: &str) -> &str {
+    text.strip_suffix(" aca")
+        .or_else(|| text.strip_suffix(" aqui"))
+        .or_else(|| text.strip_suffix(" ahi"))
+        .unwrap_or(text)
+}
+
+fn bare_light_subject(clause: &str) -> bool {
+    let part = clause.trim_matches([' ', '¡', '.', '!', '…', ',', ';', ':', '—']);
+    if part.is_empty() || part.contains(['?', '¿']) {
+        return false;
+    }
+    let lead = without_prefix(part, &["ahora ", "ya "]);
+    let Some(tail) = LIGHTS.iter().find_map(|noun| {
+        let bare = noun.trim_end();
+        let rest = lead.strip_prefix(bare)?;
+        if rest.is_empty() {
+            Some("")
+        } else {
+            rest.strip_prefix(' ')
+        }
+    }) else {
+        return false;
+    };
+    tail.is_empty()
+        || matches!(tail.trim(), "aca" | "aqui" | "ahi")
+        || LOCATIONS.iter().any(|prep| {
+            tail.strip_prefix(prep)
+                .is_some_and(|place| canonical_room(place.trim()).is_some())
+        })
+}
+
+fn is_heading_clause(clause: &str) -> bool {
+    clause == "hechos:" || clause == "hechos —" || clause == "hechos—"
+}
+
+fn report(clause: &str) -> bool {
+    let (rest, changed) = normalize_light_clause(clause);
+    if rest.is_empty() {
+        return false;
+    }
+    if acknowledgement(rest) || (changed && matches!(rest, "esta" | "quedo")) {
         return true;
     }
     ["quedo ", "esta ", "quedaron ", "estan "]
         .iter()
         .any(|verb| {
             rest.strip_prefix(verb).is_some_and(|tail| {
-                let local = tail
-                    .strip_suffix(" aca")
-                    .or_else(|| tail.strip_suffix(" aqui"))
-                    .unwrap_or(tail);
+                let local = without_local_tail(tail);
                 acknowledgement(local) || target(local)
             })
         })
@@ -190,18 +232,34 @@ fn asks_to_repeat(sentence: &str) -> bool {
 }
 
 fn heading_target(clause: &str) -> bool {
-    let part = clause.trim_matches([' ', '¡', '.', '!', '…', ',', ';', ':', '—']);
-    if part.is_empty() || part.contains(['?', '¿']) {
+    let (rest, stripped_any) = normalize_light_clause(clause);
+    if rest.is_empty() {
         return false;
     }
-    let lead = without_prefix(part, &["ahora ", "ya "]);
-    let subject = without_prefix(without_room(lead), &LIGHTS);
-    let rest = without_prefix(without_room(subject), &["ya ", "ahora "]);
-    let local = rest
-        .strip_suffix(" aca")
-        .or_else(|| rest.strip_suffix(" aqui"))
-        .unwrap_or(rest);
-    target(local)
+    let trimmed = without_local_tail(without_prefix(rest, &["ahi ", "aca ", "aqui "]));
+    // Avoid blocking bare explanatory enumerations like
+    // "Hechos: azul, rojo y verde están disponibles." or
+    // "Hechos: 40%, 60% y 100% son los niveles."
+    if clause.trim_end().ends_with(',') && !stripped_any {
+        let explicit_setting = [
+            "al ",
+            "a ",
+            "de color ",
+            "en color ",
+            "en ",
+            "un ",
+            "a un ",
+            "en un ",
+            "mas ",
+        ]
+        .iter()
+        .any(|p| trimmed.starts_with(p))
+            || trimmed != rest;
+        if !explicit_setting {
+            return false;
+        }
+    }
+    target(trimmed)
 }
 
 fn assertion(piece: &str) -> bool {
@@ -212,9 +270,14 @@ fn assertion(piece: &str) -> bool {
         let clause = clause.trim();
         let under_heading = after_heading;
         // A heading needs a body. Check the body independently, even
-        // when it immediately follows "Hechos:".
-        let heading = clause == "hechos:" && clauses.peek().is_some_and(|s| !s.trim().is_empty());
-        after_heading = heading;
+        // when it immediately follows "Hechos:" or "Hechos —".
+        let heading =
+            is_heading_clause(clause) && clauses.peek().is_some_and(|s| !s.trim().is_empty());
+        let carry_subject = under_heading
+            && clause.ends_with(',')
+            && bare_light_subject(clause)
+            && clauses.peek().is_some_and(|s| !s.trim().is_empty());
+        after_heading = heading || carry_subject;
         let description = narrative && LIGHTS.iter().any(|noun| clause.starts_with(noun));
         if !heading && !description && (report(clause) || (under_heading && heading_target(clause)))
         {
@@ -288,6 +351,9 @@ mod tests {
                 "Hechos: un 40% más baja.",
                 "Hechos: la luz del hall al 40%.",
                 "Hechos: al 40% acá.",
+                "Hechos: la luz, al 40%.",
+                "Hechos — al 40%.",
+                "Hechos: ahí al 40%.",
                 "En el cuento: la luz quedó más tenue. Hecho.",
                 "Ya está al cuarenta por ciento.",
                 "Ya está al 0%.",
@@ -355,6 +421,8 @@ mod tests {
                 "Hechos: no quedó al 40%.",
                 "Hechos: ¿al 40%?",
                 "Hechos: la lámpara admite varios niveles, al igual que antes.",
+                "Hechos: azul, rojo y verde están disponibles.",
+                "Hechos: 40%, 60% y 100% son los niveles.",
                 "Por ejemplo, «Quedó al 40%».",
                 "«Listo» es una cita.",
                 "No cambié la luz.",

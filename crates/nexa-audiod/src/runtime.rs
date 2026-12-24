@@ -2390,7 +2390,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
     // A new capture epoch starts with an empty diagnostic window.
     let mut recent_scores = crate::wake_peak::RecentScores::new();
     let mut current: Option<(PostWakeEndpoint, Recording, WakeClaim)> = None;
-    let mut watching_guarded_until: Option<Instant> = None;
+    let mut watching_guarded: Option<(Instant, f32)> = None;
     let mut incomplete = incomplete::Boundary::default();
     let mut onset = onset_debt::Tracker::default();
     let mut evidence = quiet_context.then(quiet_context::History::default);
@@ -2527,6 +2527,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             current = None;
             provisional = None;
             standby = None;
+            if watching_guarded.take().is_some() {
+                arbiter.break_guarded_run(&room.room_id, epoch);
+            }
             if let Some(history) = &mut evidence {
                 *history = quiet_context::History::default();
             }
@@ -2941,6 +2944,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 && provisional.is_none()
                 && *wake_threshold == 0.40
                 && *lab_settle_ms == 0,
+            room_id: &room.room_id,
             bank: extra,
             primary: score,
             bank_pending: secondary.pending.is_some(),
@@ -3003,7 +3007,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                     .min()?;
                 let buffered = Duration::from_millis(observed.unix_ms.checked_sub(earliest)?);
                 arbiter
-                    .quiet_proof(now, nominal.max(buffered))
+                    .quiet_proof_for(Some(&room.room_id), now, nominal.max(buffered))
                     .map(|proof| (score, proof, start))
             });
         let candidate = current.is_none() && !echo && score >= *wake_threshold;
@@ -3027,6 +3031,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         origin,
                         threshold,
                     );
+                    let earlier = if (0.5..=1.).contains(&speech) && rms >= threshold {
+                        earlier_voice(&ambient_clock, &preroll, origin, threshold, lead, strong_run)
+                    } else {
+                        0.
+                    };
                     let prefix_at = voice_times.retained(preroll.len() - lead_start);
                     arbiter.note_guarded_wake(
                         &room.room_id,
@@ -3035,8 +3044,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         speech,
                         threshold,
                         lead,
+                        earlier,
                     );
-                    watching_guarded_until = Some(now + crate::endpoint::MAX_CAPTURE);
+                    watching_guarded = Some((now + crate::endpoint::MAX_CAPTURE, threshold));
                     guarded_noted_now = true;
                 }
             }
@@ -3045,17 +3055,19 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             true
         };
         if speaking || wake || provisional.is_some() {
-            watching_guarded_until = None;
+            if watching_guarded.take().is_some() {
+                arbiter.break_guarded_run(&room.room_id, epoch);
+            }
         } else if !guarded_noted_now
             && current.is_none()
-            && let Some(until) = watching_guarded_until
+            && let Some((until, threshold)) = watching_guarded
+            && (now > until
+                || !arbiter.observe_guarded_frame(&room.room_id, frame_time, rms, speech, threshold))
         {
-            if now <= until {
-                let threshold = PostWakeEndpoint::new(noise.floor()).level_threshold();
-                arbiter.observe_guarded_frame(&room.room_id, frame_time, rms, speech, threshold);
-            } else {
-                watching_guarded_until = None;
+            if now > until {
+                arbiter.break_guarded_run(&room.room_id, epoch);
             }
+            watching_guarded = None;
         }
         // A peer can exclude this frame only once it can no longer
         // register a new primary. No use of the read-time fallback.

@@ -52,6 +52,7 @@ impl Wave<'_> {
         let samples = [rms; FRAME_SAMPLES];
         let mut f = Frame {
             available: true,
+            room_id: "escritorio",
             primary: 0.01,
             bank_pending: false,
             bank: Some(0.01),

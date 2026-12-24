@@ -110,6 +110,7 @@ fn simulate_probe(
         tails.frame(speech, rms, !t.available);
         if let Some(rec) = probe.step(Frame {
             available: t.available,
+            room_id: "escritorio",
             primary: t.primary,
             bank_pending: false,
             score: t.probe,

@@ -185,7 +185,10 @@ impl QuietProof {
             return None;
         }
         let mut state = self.arbiter.state.lock().ok()?;
-        if state.next_id != self.generation {
+        state.prune_guarded(now);
+        if state.next_id != self.generation
+            || state.competing_guarded_for_proof(Some(room), Some((epoch, span)), self.started)
+        {
             return None;
         }
         #[cfg(feature = "voice-lab")]

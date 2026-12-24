@@ -31,6 +31,10 @@ const RESERVE_WINDOW: Duration = Duration::from_millis(2_500);
 // At most four rooms over four complete turnovers, including both
 // members of replaced pairs. Lose confidence on overflow, not a veto.
 const REPLACEMENT_LIMIT: usize = 16;
+// Close a passive guarded witness after 800 ms of silence once speech was
+// confirmed, or discard silent pulses after 2.56 s without sustained speech.
+const GUARDED_END_SILENCE_FRAMES: u8 = 10;
+const GUARDED_NO_SPEECH_FRAMES: u8 = 32;
 
 /// Trigger and endpoint have two clocks. Only decision time can age an
 /// election. Arrival at the PCM queue provides an additional duplicate veto.
@@ -359,6 +363,7 @@ struct SourceTrace {
     unfinished_lead: bool,
     prefix_veto: Option<PrefixVeto>,
     replaced_voice: bool,
+    guarded_voice: bool,
     unstable_floor: bool,
 }
 
@@ -371,6 +376,8 @@ impl SourceTrace {
             "clear_lead"
         } else if self.replaced_voice {
             "replaced_voice"
+        } else if self.guarded_voice {
+            "guarded_voice"
         } else if self.unstable_floor {
             "unstable_floor"
         } else if !self.winner_voiced {
@@ -575,6 +582,7 @@ impl Claim {
             unfinished_lead: false,
             prefix_veto: None,
             replaced_voice: false,
+            guarded_voice: false,
             unstable_floor: !alone
                 && !ambiguous
                 && !Group::clear_lead(self.source_voice(), strongest),
@@ -1023,8 +1031,29 @@ impl State {
     fn prune_guarded(&mut self, now: Instant) {
         self.guarded.retain(|witness| {
             now < witness.expires
-                && now.saturating_duration_since(witness.updated_at) <= RETENTION_WINDOW
+                && (!witness.closed || witness.sustained_voice > 0.)
+                && witness
+                    .voiced_at
+                    .is_none_or(|at| now.saturating_duration_since(at) <= RETENTION_WINDOW)
         });
+    }
+
+    fn competing_guarded_for_proof(
+        &self,
+        room: Option<&str>,
+        capture: Option<(u64, CaptureWindow)>,
+        started: Instant,
+    ) -> bool {
+        self.guarded_overflow_until
+            .is_some_and(|until| started < until)
+            || self.guarded.iter().any(|g| {
+                g.sustained_voice > 0.
+                    && room != Some(g.room.as_str())
+                    && match capture {
+                        Some((epoch, span)) => g.epoch == epoch && g.span.overlaps(span),
+                        None => g.voiced_at.is_some_and(|at| at >= started),
+                    }
+            })
     }
 
     fn restrict_by_guarded(
@@ -1039,7 +1068,7 @@ impl State {
             .guarded_overflow_until
             .is_some_and(|until| current.started_at < until)
         {
-            trace.replaced_voice = !source.ambiguous;
+            trace.guarded_voice = !source.ambiguous;
             return SourceEvidence {
                 alone: false,
                 ambiguous: true,
@@ -1053,7 +1082,7 @@ impl State {
             {
                 source.alone = false;
                 if !Group::clear_lead(current.source_voice(), witness.sustained_voice) {
-                    trace.replaced_voice = !source.ambiguous;
+                    trace.guarded_voice = !source.ambiguous;
                     source.ambiguous = true;
                     break;
                 }
@@ -1070,8 +1099,11 @@ struct GuardedVoice {
     room: String,
     epoch: u64,
     span: CaptureWindow,
-    updated_at: Instant,
+    last_frame_arrived: Instant,
+    voiced_at: Option<Instant>,
     expires: Instant,
+    quiet_frames: u8,
+    closed: bool,
     last_voice: [f32; 2],
     sustained_voice: f32,
 }
@@ -1156,6 +1188,7 @@ pub(crate) struct QuietProof {
     #[cfg(feature = "voice-lab")]
     entry: Option<u64>,
     arbiter: WakeArbiter,
+    room: Option<String>,
     generation: u64,
     started: Instant,
     capture: Option<(u64, CaptureWindow)>,
@@ -1163,10 +1196,10 @@ pub(crate) struct QuietProof {
 
 impl QuietProof {
     pub(crate) fn current(&self) -> bool {
-        self.arbiter
-            .state
-            .lock()
-            .is_ok_and(|s| s.next_id == self.generation)
+        self.arbiter.state.lock().is_ok_and(|s| {
+            s.next_id == self.generation
+                && !s.competing_guarded_for_proof(self.room.as_deref(), self.capture, self.started)
+        })
     }
 
     pub(crate) fn through(&self) -> Instant {
@@ -1202,7 +1235,19 @@ impl WakeArbiter {
 
     /// A primary that appeared and was withdrawn still counts. No data
     /// from any other microphone is returned to the caller.
+    #[cfg(any(test, feature = "voice-lab"))]
     pub(crate) fn quiet_proof(&self, now: Instant, prefix: Duration) -> Option<QuietProof> {
+        self.quiet_proof_for(None, now, prefix)
+    }
+
+    /// Room-scoped variant so a room's own guarded primary never vetoes its
+    /// own secondary multi-rate rescue.
+    pub(crate) fn quiet_proof_for(
+        &self,
+        room_id: Option<&str>,
+        now: Instant,
+        prefix: Duration,
+    ) -> Option<QuietProof> {
         let mut state = self.state.lock().ok()?;
         state.prune_guarded(now);
         let recent = |t| now.saturating_duration_since(t) <= OVERLAP_WINDOW.max(prefix);
@@ -1211,10 +1256,11 @@ impl WakeArbiter {
             || state
                 .guarded_overflow_until
                 .is_some_and(|until| now < until)
-            || state
-                .guarded
-                .iter()
-                .any(|g| g.sustained_voice > 0. && recent(g.updated_at))
+            || state.guarded.iter().any(|g| {
+                g.sustained_voice > 0.
+                    && room_id != Some(g.room.as_str())
+                    && g.voiced_at.is_some_and(recent)
+            })
             || state.claims.iter().any(|c| match c.completed_at {
                 None => now.saturating_duration_since(c.started_at) <= RETENTION_WINDOW,
                 Some(t) => recent(t),
@@ -1231,6 +1277,7 @@ impl WakeArbiter {
             #[cfg(feature = "voice-lab")]
             entry: None,
             arbiter: self.clone(),
+            room: room_id.map(str::to_owned),
             generation: state.next_id,
             started: now,
             capture: None,
@@ -1240,6 +1287,7 @@ impl WakeArbiter {
     /// Record a wake blocked by AmbientGuard purely as a passive localization witness.
     /// Does not touch `last_activity`, `next_id`, `claims`, `reserve` or `group`, so
     /// silent cooldown pulses never block `quiet_proof` or claim room authority.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn note_guarded_wake(
         &self,
         room_id: &str,
@@ -1248,6 +1296,7 @@ impl WakeArbiter {
         vad: f32,
         threshold: f32,
         lead: [f32; 2],
+        earlier: f32,
     ) {
         let FrameTime {
             epoch,
@@ -1262,41 +1311,86 @@ impl WakeArbiter {
             0.
         };
         let lead = lead.map(sanitize);
-        let initial_sustained = lead[0].min(lead[1]).min(voice);
+        let earlier = sanitize(earlier);
+        let initial_sustained = lead[0].min(lead[1]).min(voice).max(earlier);
+        let has_voice = voice > 0. || initial_sustained > 0.;
+        let prefix = if lead != [0.; 2] || earlier > 0. {
+            prefix
+        } else {
+            None
+        };
         let span = CaptureWindow {
             prefix,
             trigger: arrived,
             last: arrived,
         };
-        let expires = now + crate::endpoint::MAX_CAPTURE + OVERLAP_WINDOW;
+        let voiced_at = has_voice.then_some(now);
+        let expires = if initial_sustained > 0. {
+            now + RETENTION_WINDOW
+        } else {
+            now + crate::endpoint::MAX_CAPTURE
+        };
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.prune_guarded(now);
-        if let Some(existing) = state
-            .guarded
-            .iter_mut()
-            .find(|g| g.room == room_id && g.epoch == epoch && g.span.overlaps(span))
-        {
+        let contiguous = state.guarded.iter().position(|g| {
+            !g.closed
+                && g.room == room_id
+                && g.epoch == epoch
+                && arrived >= g.last_frame_arrived
+                && arrived.saturating_duration_since(g.last_frame_arrived)
+                    <= frame_duration(FRAME_SAMPLES * 2)
+                && g.span.overlaps(span)
+        });
+        if let Some(index) = contiguous {
+            let existing = &mut state.guarded[index];
             if let Some((ps, pe)) = span.prefix {
                 existing.span.prefix = Some(match existing.span.prefix {
                     Some((es, ee)) => (es.min(ps), ee.max(pe)),
                     None => (ps, pe),
                 });
             }
-            existing.span.last = existing.span.last.max(span.last);
-            existing.updated_at = existing.updated_at.max(now);
-            existing.expires = existing.expires.max(expires);
-            existing.sustained_voice = existing.sustained_voice.max(initial_sustained);
-            existing.last_voice = [lead[1], voice];
+            if has_voice {
+                existing.span.last = existing.span.last.max(arrived);
+                existing.voiced_at = Some(existing.voiced_at.map_or(now, |t| t.max(now)));
+            }
+            existing.last_frame_arrived = arrived;
+            existing.quiet_frames = if voice > 0. {
+                0
+            } else {
+                existing.quiet_frames.saturating_add(1)
+            };
+            let [a, b] = existing.last_voice;
+            existing.sustained_voice = existing
+                .sustained_voice
+                .max(initial_sustained)
+                .max(a.min(b).min(voice));
+            existing.last_voice = [if lead[1] > 0. { lead[1] } else { b }, voice];
+            let next_expiry = if existing.sustained_voice > 0. {
+                now + RETENTION_WINDOW
+            } else {
+                now + crate::endpoint::MAX_CAPTURE
+            };
+            existing.expires = existing.expires.max(next_expiry);
             return;
         }
+        // Close any non-contiguous open entry for this room/epoch and drop
+        // silent closed entries so repeated silent pulses cannot exhaust slots.
+        for g in &mut state.guarded {
+            if !g.closed && g.room == room_id && g.epoch == epoch {
+                g.closed = true;
+                g.last_voice = [0.; 2];
+            }
+        }
+        state.guarded.retain(|g| !g.closed || g.sustained_voice > 0.);
         if state.guarded.len() == REPLACEMENT_LIMIT {
+            let until = now + RETENTION_WINDOW;
             state.guarded_overflow_until = Some(
                 state
                     .guarded_overflow_until
-                    .map_or(expires, |at| at.max(expires)),
+                    .map_or(until, |at| at.max(until)),
             );
             return;
         }
@@ -1304,15 +1398,19 @@ impl WakeArbiter {
             room: room_id.to_owned(),
             epoch,
             span,
-            updated_at: now,
+            last_frame_arrived: arrived,
+            voiced_at,
             expires,
+            quiet_frames: u8::from(voice == 0.),
+            closed: false,
             last_voice: [lead[1], voice],
             sustained_voice: initial_sustained,
         });
     }
 
     /// Continue tracking sustained voice on a guarded wake witness without touching
-    /// `last_activity`, `next_id`, `claims`, `reserve` or `group`.
+    /// `last_activity`, `next_id`, `claims`, `reserve` or `group`. Returns `false`
+    /// once the passive witness closes.
     pub(crate) fn observe_guarded_frame(
         &self,
         room_id: &str,
@@ -1320,7 +1418,7 @@ impl WakeArbiter {
         rms: f32,
         vad: f32,
         threshold: f32,
-    ) {
+    ) -> bool {
         let voice = if (0.5..=1.).contains(&vad) && threshold > 0. && rms >= threshold {
             sanitize(rms / threshold)
         } else {
@@ -1330,26 +1428,75 @@ impl WakeArbiter {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(existing) = state.guarded.iter_mut().rev().find(|g| {
-            g.room == room_id
-                && g.epoch == time.epoch
-                && time.decided < g.expires
-                && time.arrived >= g.span.last
-                && time.arrived.saturating_duration_since(g.span.trigger)
-                    <= crate::endpoint::MAX_CAPTURE
-        }) else {
-            return;
+        let Some(index) = state
+            .guarded
+            .iter()
+            .rposition(|g| !g.closed && g.room == room_id && g.epoch == time.epoch)
+        else {
+            return false;
         };
-        let gap = time.arrived.saturating_duration_since(existing.span.last);
-        let [a, b] = if gap > frame_duration(FRAME_SAMPLES * 2) {
-            [0., 0.]
+        let gap_or_expired = {
+            let g = &state.guarded[index];
+            time.decided >= g.expires
+                || time.arrived < g.last_frame_arrived
+                || time.arrived.saturating_duration_since(g.span.trigger)
+                    > crate::endpoint::MAX_CAPTURE
+                || time.arrived.saturating_duration_since(g.last_frame_arrived)
+                    > frame_duration(FRAME_SAMPLES * 2)
+        };
+        if gap_or_expired {
+            let g = &mut state.guarded[index];
+            g.closed = true;
+            g.last_voice = [0.; 2];
+            state.guarded.retain(|w| !w.closed || w.sustained_voice > 0.);
+            return false;
+        }
+        let g = &mut state.guarded[index];
+        let [a, b] = g.last_voice;
+        g.last_frame_arrived = time.arrived;
+        if voice > 0. {
+            g.span.last = g.span.last.max(time.arrived);
+            g.voiced_at = Some(g.voiced_at.map_or(time.decided, |t| t.max(time.decided)));
+            g.quiet_frames = 0;
+            g.sustained_voice = g.sustained_voice.max(a.min(b).min(voice));
+            if g.sustained_voice > 0. {
+                g.expires = g.expires.max(time.decided + RETENTION_WINDOW);
+            }
+            g.last_voice = [b, voice];
+            true
         } else {
-            existing.last_voice
-        };
-        existing.span.last = time.arrived;
-        existing.updated_at = existing.updated_at.max(time.decided);
-        existing.sustained_voice = existing.sustained_voice.max(a.min(b).min(voice));
-        existing.last_voice = [b, voice];
+            g.quiet_frames = g.quiet_frames.saturating_add(1);
+            g.last_voice = [b, 0.];
+            let done = if g.sustained_voice > 0. {
+                g.quiet_frames >= GUARDED_END_SILENCE_FRAMES
+            } else {
+                g.quiet_frames >= GUARDED_NO_SPEECH_FRAMES
+            };
+            if done {
+                g.closed = true;
+                g.last_voice = [0.; 2];
+                state.guarded.retain(|w| !w.closed || w.sustained_voice > 0.);
+                false
+            } else {
+                true
+            }
+        }
+    }
+
+    /// End any open guarded witness run for `(room_id, epoch)` without erasing
+    /// sustained voice already confirmed before the break.
+    pub(crate) fn break_guarded_run(&self, room_id: &str, epoch: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for g in &mut state.guarded {
+            if !g.closed && g.room == room_id && g.epoch == epoch {
+                g.closed = true;
+                g.last_voice = [0.; 2];
+            }
+        }
+        state.guarded.retain(|w| !w.closed || w.sustained_voice > 0.);
     }
 
     /// Register a newly detected acoustic wake for `room_id`.
@@ -3075,5 +3222,178 @@ mod tests {
                 rooms.map(|s| Some(arb.begin(s, t, 0.88, if s == "living" { 0.4 } else { 0.02 })));
             assert_only_winner(claims, order, 2, t);
         }
+    }
+
+    #[tokio::test]
+    async fn guarded_witness_respects_same_room_proof_and_invalidates_other_room_proof() {
+        let base = Instant::now() - Duration::from_secs(2);
+        let arb = WakeArbiter::default();
+        // Same-room voiced witness must never block that room's own multi-rate proof.
+        arb.note_guarded_wake(
+            "escritorio",
+            FrameTime::new(base, base).in_epoch(1),
+            0.06,
+            0.95,
+            0.01,
+            [6., 6.],
+            0.,
+        );
+        let own = arb
+            .quiet_proof_for(Some("escritorio"), base + Duration::from_millis(80), Duration::ZERO)
+            .expect("same-room guarded witness must allow own quiet_proof");
+        assert!(own.current());
+        assert!(
+            arb.quiet_proof_for(Some("hall"), base + Duration::from_millis(80), Duration::ZERO)
+                .is_none()
+        );
+        // Silent guarded pulse in another room must not block quiet_proof.
+        let arb_silent = WakeArbiter::default();
+        let proof_ok = arb_silent
+            .quiet_proof_for(Some("escritorio"), base, Duration::ZERO)
+            .unwrap()
+            .with_capture(FrameTime::new(base, base).in_epoch(1));
+        arb_silent.note_guarded_wake(
+            "living",
+            FrameTime::new(base + Duration::from_millis(80), base + Duration::from_millis(80))
+                .in_epoch(1),
+            0.002,
+            0.05,
+            0.0036,
+            [0., 0.],
+            0.,
+        );
+        assert!(proof_ok.current());
+        // Voiced guarded witness appearing *after* proof issuance invalidates both current() and send_if_current().
+        let arb_late = WakeArbiter::default();
+        let proof_late = arb_late
+            .quiet_proof_for(Some("escritorio"), base, Duration::ZERO)
+            .unwrap()
+            .with_capture(FrameTime::new(base, base).in_epoch(1));
+        assert!(proof_late.current());
+        arb_late.note_guarded_wake(
+            "living",
+            FrameTime::new(base + Duration::from_millis(80), base + Duration::from_millis(80))
+                .in_epoch(1),
+            0.06,
+            0.95,
+            0.01,
+            [6., 6.],
+            0.,
+        );
+        assert!(!proof_late.current());
+        assert!(
+            proof_late
+                .send_if_current("escritorio", 1, || Ok::<_, ()>(()))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn guarded_witness_does_not_stretch_over_silence_and_survives_for_late_overlapping_winner() {
+        let t = Instant::now();
+        let arb = WakeArbiter::default();
+        // Short voiced witness at t..t+80ms followed by silence must NOT affect a later command at t+2.0s.
+        arb.note_guarded_wake(
+            "living",
+            FrameTime::new(t, t).in_epoch(1),
+            0.06,
+            0.95,
+            0.01,
+            [6., 6.],
+            0.,
+        );
+        for i in 1..=10 {
+            let at = t + Duration::from_millis(i * 80);
+            let open = arb.observe_guarded_frame("living", FrameTime::new(at, at).in_epoch(1), 0.002, 0.05, 0.01);
+            assert_eq!(open, i < 10);
+        }
+        let later = t + Duration::from_secs(2);
+        let claim = arb.begin_with_floor("hall", FrameTime::new(later, later).in_epoch(1), 0.72, 0.024, [0., 0.], 1.);
+        for _ in 0..3 {
+            claim.observe_frame(0.024, 0.95, 0.01);
+        }
+        let (outcome, _, source, _) = claim.finish_recording(0.024, FrameTime::new(later, later).in_epoch(1), true);
+        assert_eq!(outcome, ArbitrationOutcome::Won);
+        assert_eq!(source, SourceEvidence { alone: true, ambiguous: false });
+
+        // Voice extending to t+2.5s must still restrict an overlapping winner finishing at t+7.5s.
+        let arb2 = WakeArbiter::default();
+        arb2.note_guarded_wake(
+            "living",
+            FrameTime::new(t, t).in_epoch(1),
+            0.06,
+            0.95,
+            0.01,
+            [0., 0.],
+            0.,
+        );
+        for i in 1..=31 {
+            let at = t + Duration::from_millis(i * 80);
+            assert!(arb2.observe_guarded_frame("living", FrameTime::new(at, at).in_epoch(1), 0.06, 0.95, 0.01));
+        }
+        let start = t + Duration::from_millis(2_400);
+        let late_end = t + Duration::from_millis(7_500);
+        let winner = arb2.begin_with_floor("hall", FrameTime::new(start, start).in_epoch(1), 0.72, 0.024, [0., 0.], 1.);
+        for _ in 0..3 {
+            winner.observe_frame(0.024, 0.95, 0.01);
+        }
+        let (outcome, _, source, _) = winner.finish_recording(0.024, FrameTime::new(late_end, late_end).in_epoch(1), true);
+        assert_eq!(outcome, ArbitrationOutcome::Won);
+        assert_eq!(source, SourceEvidence { alone: false, ambiguous: true });
+
+        // After RETENTION_WINDOW past the last voice, witness is pruned.
+        let expired = t + Duration::from_millis(2_480) + RETENTION_WINDOW + Duration::from_millis(1);
+        let after = arb2.begin_with_floor("hall", FrameTime::new(expired, expired).in_epoch(1), 0.72, 0.024, [0., 0.], 1.);
+        let (_, _, source, _) = after.finish_recording(0.024, FrameTime::new(expired, expired).in_epoch(1), true);
+        assert_eq!(source, SourceEvidence { alone: true, ambiguous: false });
+    }
+
+    #[test]
+    fn guarded_witness_enforces_epoch_gap_break_and_overflow_bounds() {
+        let t = Instant::now();
+        // Epoch isolation.
+        let arb_epoch = WakeArbiter::default();
+        arb_epoch.note_guarded_wake("living", FrameTime::new(t, t).in_epoch(1), 0.06, 0.95, 0.01, [6., 6.], 0.);
+        let c = arb_epoch.begin_with_floor("hall", FrameTime::new(t, t).in_epoch(2), 0.72, 0.024, [0., 0.], 1.);
+        let (_, _, src, _) = c.finish_recording(0.024, FrameTime::new(t, t).in_epoch(2), true);
+        assert_eq!(src, SourceEvidence { alone: true, ambiguous: false });
+
+        // Gap > 160ms closes open witness before forming a fake triple.
+        let arb_gap = WakeArbiter::default();
+        arb_gap.note_guarded_wake("living", FrameTime::new(t, t).in_epoch(1), 0.06, 0.95, 0.01, [0., 6.], 0.);
+        let after_gap = t + Duration::from_millis(240);
+        assert!(!arb_gap.observe_guarded_frame("living", FrameTime::new(after_gap, after_gap).in_epoch(1), 0.06, 0.95, 0.01));
+        let c = arb_gap.begin_with_floor("hall", FrameTime::new(t, t).in_epoch(1), 0.72, 0.024, [0., 0.], 1.);
+        let (_, _, src, _) = c.finish_recording(0.024, FrameTime::new(after_gap, after_gap).in_epoch(1), true);
+        assert_eq!(src, SourceEvidence { alone: true, ambiguous: false });
+
+        // break_guarded_run prevents bridging a capture gap into a fake triple.
+        let arb_break = WakeArbiter::default();
+        arb_break.note_guarded_wake("living", FrameTime::new(t, t).in_epoch(1), 0.06, 0.95, 0.01, [0., 6.], 0.);
+        arb_break.break_guarded_run("living", 1);
+        assert!(!arb_break.observe_guarded_frame("living", FrameTime::new(t + Duration::from_millis(80), t + Duration::from_millis(80)).in_epoch(1), 0.06, 0.95, 0.01));
+        let c = arb_break.begin_with_floor("hall", FrameTime::new(t, t).in_epoch(1), 0.72, 0.024, [0., 0.], 1.);
+        let (_, _, src, _) = c.finish_recording(0.024, FrameTime::new(t, t).in_epoch(1), true);
+        assert_eq!(src, SourceEvidence { alone: true, ambiguous: false });
+
+        // Repeated silent pulses never exhaust REPLACEMENT_LIMIT or trigger overflow.
+        let arb_sil = WakeArbiter::default();
+        for i in 0..24u64 {
+            let at = t + Duration::from_millis(i * 400);
+            arb_sil.note_guarded_wake("living", FrameTime::new(at, at).in_epoch(1), 0.002, 0.05, 0.01, [0., 0.], 0.);
+        }
+        assert!(arb_sil.state.lock().unwrap().guarded_overflow_until.is_none());
+
+        // 17th voiced witness overflows fail-closed and recovers once expired.
+        let arb_ov = WakeArbiter::default();
+        for i in 0..=REPLACEMENT_LIMIT {
+            arb_ov.note_guarded_wake(&format!("r{i}"), FrameTime::new(t, t).in_epoch(1), 0.06, 0.95, 0.01, [6., 6.], 0.);
+        }
+        assert!(arb_ov.quiet_proof_for(Some("other"), t, Duration::ZERO).is_none());
+        let c = arb_ov.begin_with_floor("other", FrameTime::new(t, t).in_epoch(1), 0.72, 0.024, [0., 0.], 1.);
+        let (_, _, src, _) = c.finish_recording(0.024, FrameTime::new(t, t).in_epoch(1), true);
+        assert_eq!(src, SourceEvidence { alone: false, ambiguous: true });
+        let after_exp = t + RETENTION_WINDOW + Duration::from_millis(1);
+        assert!(arb_ov.quiet_proof_for(Some("other"), after_exp, Duration::ZERO).is_some());
     }
 }

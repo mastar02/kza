@@ -14,6 +14,7 @@ const PROBE_MIN: f32 = 0.90;
 
 pub(super) struct Frame<'a> {
     pub available: bool,
+    pub room_id: &'a str,
     pub primary: f32,
     pub bank_pending: bool,
     pub bank: Option<f32>,
@@ -291,7 +292,7 @@ impl Frame<'_> {
         );
         let proof = self
             .arbiter
-            .quiet_proof(self.observed.at, nominal.max(buffered))
+            .quiet_proof_for(Some(self.room_id), self.observed.at, nominal.max(buffered))
             .ok_or(Failure::NoQuietProof)?;
         let mut rec = Recording::new(UtteranceKind::MultiRateWake, score);
         rec.secondary_prefix(self.prefix, kept, origin.index, None);
