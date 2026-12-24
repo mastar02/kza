@@ -2740,7 +2740,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         };
         // Only a follow-up opened on this frame may receive PCM.
         // A pause can preserve a short veto, never samples or stamps.
-        let adjacent_prefix = follow_prefix.take();
+        let adjacent_prefix = follow_up_prefix::Prefix::advance(&mut follow_prefix);
         let observed = AmbientStamp::now();
         let now = observed.at;
         let frame_time = FrameTime::captured(now, queued_at, arrived).in_epoch(epoch);
@@ -3051,6 +3051,15 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         }
         if current.is_some() {
             interrupted.clear();
+        } else if speaking
+            && !wake
+            && follow_up_window_open
+            && let Some((_, parent)) = continuation
+            && (stopped || (!echo && (0.35..=1.0).contains(&speech) && rms >= noise.floor() * 1.8))
+        {
+            // Even a single non-echo syllable just before drain or
+            // cancellation can change the meaning of the next segment.
+            follow_up_prefix::Prefix::masked(&mut follow_prefix, parent, stopped);
         }
         let quiet = !capture_busy.load(Ordering::Acquire)
             && non_wake.is_none()
@@ -3672,9 +3681,6 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 continuation = None;
                 tracing::info!("idle follow-up closed after rejected wake");
             }
-            if kind == UtteranceKind::FollowUp && continuation.is_some() && frozen.is_none() {
-                follow_prefix = adjacent_prefix.and_then(follow_up_prefix::Prefix::after_pause);
-            }
             if let Some(step) = diagnostic {
                 *step = if vad {
                     AmbientStep::LevelRejected
@@ -3710,14 +3716,17 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             if kind == UtteranceKind::FollowUp && interrupted.recent_stop() {
                 segment.recording.leading_speech_cut = true;
             } else if kind == UtteranceKind::FollowUp
-                && frozen.is_none()
                 && let Some(mut prefix) = adjacent_prefix
                 && let Some((_, parent)) = continuation
             {
                 if !ambient_clock.onset_demand_stable() {
                     prefix.invalidate_review();
                 }
-                prefix.apply(&mut segment.recording, parent);
+                prefix.apply(
+                    &mut segment.recording,
+                    parent,
+                    frozen.is_none() && rms >= 0.002,
+                );
             }
             segment
         });

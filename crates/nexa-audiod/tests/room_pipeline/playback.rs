@@ -49,9 +49,9 @@ pub(super) async fn connect<P: PlaybackOutput + 'static>(
 }
 
 // Park the synthetic speaker at drain, after every real 40 ms packet
-// has advanced the service's echo reference. Only cancellation can stop it.
+// has advanced the service's echo reference. Tests can drain it explicitly.
 #[derive(Clone, Default)]
-struct Speaker(Arc<Notify>);
+struct Speaker(Arc<Notify>, Arc<Notify>);
 
 impl PlaybackOutput for Speaker {
     type Session = Self;
@@ -68,7 +68,8 @@ impl PlaybackSession for Speaker {
 
     async fn finish(&mut self) -> Result<(), AudioError> {
         self.0.notify_one();
-        std::future::pending().await
+        self.1.notified().await;
+        Ok(())
     }
 }
 
@@ -148,6 +149,7 @@ struct Lab {
     service: Arc<AudioService<Ma1260, Speaker>>,
     client: AudioServiceClient<Channel>,
     ready: Arc<Notify>,
+    drain: Arc<Notify>,
     _socket: tempfile::TempDir,
     server: ServerTask,
     stop: watch::Sender<bool>,
@@ -162,6 +164,7 @@ impl Lab {
         let (capture, _) = services();
         let speaker = Speaker::default();
         let ready = speaker.0.clone();
+        let drain = speaker.1.clone();
         let zones = [("living", 1), ("hall", 2)].map(|(id, n)| ZoneState {
             zone_id: format!("zone_{id}"),
             room_id: id.into(),
@@ -187,6 +190,7 @@ impl Lab {
             service,
             client,
             ready,
+            drain,
             _socket: socket,
             server,
             stop: watch::channel(false).0,

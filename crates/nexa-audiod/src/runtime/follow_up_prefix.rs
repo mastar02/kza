@@ -1,9 +1,10 @@
 //! Preserve a soft onset split by the endpoint. Never lend PCM across
 //! another frame or count it as a fresh vote. An uncertain split can
-//! only veto the next follow-up, for at most the normal pre-roll.
+//! only veto a follow-up across a bounded acoustic gap.
 
 use super::{
-    FOLLOW_UP_PREROLL_FRAMES as LIMIT, FRAME_SAMPLES, FrameOrigin, Recording, UtteranceKind,
+    FOLLOW_UP_PREROLL_FRAMES as LIMIT, FRAME_SAMPLES, FrameOrigin, InterruptedSpeech,
+    NON_WAKE_END_SILENCE_FRAMES, Recording, UtteranceKind, frame_duration,
 };
 use zeroize::Zeroizing;
 
@@ -13,6 +14,7 @@ const PAUSE: u8 = 2;
 // the contiguous soft run, or just the lifetime of a suspected cutoff.
 #[derive(Default)]
 pub(super) struct Tail {
+    paused: bool,
     quiet: u8,
     clean: u8,
     remaining: usize,
@@ -34,11 +36,13 @@ impl Tail {
         origin: Option<FrameOrigin>,
     ) {
         let threshold = floor * 1.8;
-        let after_pause = self.quiet >= PAUSE || self.remaining != 0;
+        // Retain evidence of a pause through a weak rise. Clean PCM
+        // still requires two quiet frames immediately before the onset.
+        let voiced = (0.5..=1.0).contains(&vad);
+        let audible = self.paused && rms >= threshold;
         // The ordinary follow-up would accept this level, but the
         // endpoint's peak-adjusted release still treats it as quiet.
-        let soft = after_pause && rms >= threshold && rms < release;
-        if soft && (0.5..=1.0).contains(&vad) {
+        if audible && voiced && rms < release {
             // A digital blank, raised background or earlier lost onset
             // cannot justify a splice. Keep the 0.002 command-tail floor
             // even when the local room threshold is lower.
@@ -50,24 +54,30 @@ impl Tail {
                 self.kept = 0;
                 self.invalidate_review();
             }
-            self.remaining = LIMIT + 1;
+            self.remaining = NON_WAKE_END_SILENCE_FRAMES;
         } else {
             // After a pause each borderline frame renews the uncertainty
             // for one frame. It cannot supply PCM or a vote on its own.
-            let ramp = soft && (0.35..0.5).contains(&vad);
+            // AGC quiet may close a command above level release.
+            let ramp = audible && (0.35..0.5).contains(&vad);
             self.remaining = self.remaining.saturating_sub(1).max(usize::from(ramp));
             if self.kept != 0 {
                 self.kept = 0;
                 self.invalidate_review();
             }
         }
-        let quiet = (0.0..0.2).contains(&vad) && (0.0..release).contains(&rms);
+        let quiet = (0.0..0.2).contains(&vad) && rms.is_finite() && rms >= 0.0;
         self.quiet = if quiet {
             self.quiet.saturating_add(1)
         } else {
             0
         };
-        self.clean = if quiet && rms > 0.0 && rms < threshold {
+        if voiced && rms >= release {
+            self.paused = false;
+        } else if self.quiet >= PAUSE {
+            self.paused = true;
+        }
+        self.clean = if quiet && rms > 0.0 && rms < threshold && rms < release {
             self.clean.saturating_add(1)
         } else {
             0
@@ -113,18 +123,57 @@ impl Prefix {
         self.stamps.fill(None);
     }
 
-    pub(super) fn after_pause(mut self) -> Option<Self> {
-        self.pcm = None;
-        self.invalidate_review();
-        self.remaining = self.remaining.saturating_sub(1);
-        (self.remaining > 0).then_some(self)
+    fn veto(parent: uuid::Uuid, remaining: usize) -> Self {
+        Self {
+            parent,
+            remaining,
+            stamps: [None; LIMIT],
+            pcm: None,
+        }
     }
 
-    pub(super) fn apply(self, recording: &mut Recording, parent: uuid::Uuid) {
+    // Advance once per complete input frame, even if a playback, a guard
+    // or a pending wake prevents opening a follow-up. Only this return value
+    // can lend samples. The next frame may inherit a veto, nothing else.
+    pub(super) fn advance(slot: &mut Option<Self>) -> Option<Self> {
+        let now = slot.take()?;
+        if now.remaining > 1 {
+            *slot = Some(Self::veto(now.parent, now.remaining - 1));
+        }
+        Some(now)
+    }
+
+    // A player draining or being replaced cannot prove the previous
+    // speech was complete. Track the acoustic gap independently of the
+    // (shorter under load) wall-clock lifetime of reusable wake samples.
+    pub(super) fn masked(slot: &mut Option<Self>, parent: uuid::Uuid, stopped: bool) {
+        let frames = if stopped {
+            let frame = frame_duration(FRAME_SAMPLES);
+            InterruptedSpeech::LIFETIME
+                .as_nanos()
+                .div_ceil(frame.as_nanos()) as usize
+                - 1
+        } else {
+            NON_WAKE_END_SILENCE_FRAMES
+        };
+        if slot
+            .as_ref()
+            .is_none_or(|v| v.parent != parent || v.remaining < frames)
+        {
+            *slot = Some(Self::veto(parent, frames));
+        }
+    }
+
+    pub(super) fn apply(self, recording: &mut Recording, parent: uuid::Uuid, corroborated: bool) {
         if self.parent != parent || recording.kind != UtteranceKind::FollowUp {
             return;
         }
-        let Some(pcm) = self.pcm.filter(|_| recording.samples.is_empty()) else {
+        // The first fresh frame must also corroborate the parent tail.
+        // A lower idle onset threshold alone cannot justify an overlap.
+        let Some(pcm) = self
+            .pcm
+            .filter(|_| corroborated && recording.samples.is_empty())
+        else {
             recording.leading_speech_cut = true;
             return;
         };
@@ -133,5 +182,35 @@ impl Prefix {
         }
         // The original decision level and the segment cap exclude this context.
         recording.onset_samples = pcm.len();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn only_the_veto_outlives_a_delayed_frame_and_a_replacement_player() {
+        let parent = uuid::Uuid::new_v4();
+        let mut speech = InterruptedSpeech::default();
+        let stream = std::sync::Arc::new(());
+        let start = Instant::now();
+        let mut pending = None;
+        speech.track(Some(&stream), true, start);
+        speech.push(&[0.02; FRAME_SAMPLES], None);
+        Prefix::masked(&mut pending, parent, true);
+        speech.track(None, false, start + InterruptedSpeech::LIFETIME);
+        assert!(speech.frames.is_empty() && !speech.recent_stop());
+        for n in 1..=11 {
+            let now = Prefix::advance(&mut pending).unwrap();
+            assert_eq!(now.parent, parent);
+            assert!(now.pcm.is_none() && now.stamps.iter().all(Option::is_none));
+            if n == 1 {
+                // A less severe event must not shorten the previous veto.
+                Prefix::masked(&mut pending, parent, false);
+            }
+        }
+        assert!(Prefix::advance(&mut pending).is_none());
     }
 }

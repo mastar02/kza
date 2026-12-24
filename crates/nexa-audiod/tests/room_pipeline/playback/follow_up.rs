@@ -183,7 +183,7 @@ async fn mute_during_the_next_inference_closes_the_parent_before_resume() {
 #[tokio::test]
 async fn an_interruption_can_crop_a_follow_up_even_after_a_quiet_parent() {
     tokio::time::timeout(Duration::from_secs(12), async {
-        for (gap, cut) in [(0, true), (1, true), (11, false)] {
+        for (gap, cut) in [(0, true), (1, true), (10, true), (11, false)] {
             let mut lab = Lab::new().await;
             let mic = lab.mic("living");
             start(&mic, 0.045).await;
@@ -218,6 +218,71 @@ async fn an_interruption_can_crop_a_follow_up_even_after_a_quiet_parent() {
             assert_quiet(&mut lab.commands).await;
             lab.close().await;
         }
+    })
+    .await
+    .unwrap();
+}
+
+// A phrase may already be audible as playback drains, even when its
+// first 80 ms are insufficient to operate the interruption detector.
+async fn last_syllable(cancel: bool, initial: f32, repeat: bool, cut: bool) {
+    let mut lab = Lab::new().await;
+    let mic = lab.mic("living");
+    start(&mic, 0.045).await;
+    wait_for_input(&lab.service, Some("living"), 23).await;
+    mic.send(Some(blocks(&[QUIET; 11]))).await.unwrap();
+    let parent = lab.commands.next().await.unwrap().unwrap();
+    assert!(parent.uncontested_wake && !parent.leading_speech_cut);
+    for n in 0..=usize::from(repeat) {
+        let task = lab.play("living", 90 + n).await;
+        // The second block fences the first. Neither has to interrupt.
+        let level = if n == 0 { initial } else { QUIET };
+        mic.send(Some(blocks(&[level, QUIET]))).await.unwrap();
+        lab.assert_playing("living", 36 + n as u64 * 2).await;
+        if cancel {
+            lab.service
+                .cancel_playback(Request::new(nexa_proto::v1::CancelPlaybackRequest {
+                    zone_id: "zone_living".into(),
+                    barge_in_token: "token-living".into(),
+                }))
+                .await
+                .unwrap();
+        } else {
+            lab.drain.notify_one();
+        }
+        let receipt = task.await.unwrap();
+        assert_eq!(receipt.completed, !cancel);
+        assert!(!receipt.interrupted_by_barge_in);
+    }
+    finish_child(&mut lab, &mic, &parent.utterance_id, cut).await;
+    lab.close().await;
+}
+
+#[tokio::test]
+async fn speech_at_normal_drain_is_a_cut_and_silence_is_not() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        last_syllable(false, QUIET, false, false).await;
+        last_syllable(false, 0.021, false, true).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_cannot_restore_the_missing_start() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        last_syllable(true, QUIET, false, false).await;
+        last_syllable(true, 0.015, false, true).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_same_parent_keeps_a_cut_across_two_players_without_audio_transfer() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        last_syllable(false, 0.021, true, true).await;
+        last_syllable(true, 0.021, true, true).await;
     })
     .await
     .unwrap();
