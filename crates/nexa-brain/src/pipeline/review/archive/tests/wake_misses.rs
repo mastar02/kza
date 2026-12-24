@@ -271,6 +271,68 @@ fn only_the_live_or_independent_read_can_supply_the_initial_name() {
     }
 }
 
+#[test]
+fn recovered_reads_never_lend_the_primary_a_name_or_permission() {
+    for (first, named) in [
+        (None, None),
+        (Some(""), None),
+        (Some("Apagá la luz"), Some(false)),
+        (Some(MENTION), Some(false)),
+        (Some("Alexa, apagá la luz"), Some(false)),
+        (Some("Nexa, no apagues la luz"), Some(true)),
+        (Some(NAMED), Some(true)),
+    ] {
+        for late in [false, true] {
+            let mut a = Archive::new().unwrap();
+            let u = clip(1, 12_000, K::RecoveredCommand);
+            assert!(a.insert(0, 1_000, &u, 14_000, None));
+            if let Some(text) = first.filter(|_| !late) {
+                a.annotate(0, &u, text, false);
+            }
+            let (id, alternative) = a.next("es").unwrap();
+            assert!(alternative.hotwords.contains("Nexa"));
+            a.finish(id, Ok(&response(NAMED)));
+            let (other, review) = a.comparison(NOW).unwrap();
+            assert_eq!(other, id);
+            assert_eq!(review.mode(), SttMode::Review);
+            assert!(review.hotwords.is_empty() && review.initial_prompt.is_empty());
+            assert!(review.pcm_f32le == u.pcm_f32le);
+            let mut answer = response(NAMED);
+            answer.model_id = comparison::MODEL.to_owned();
+            a.finish_comparison(id, Ok(&answer));
+            if let Some(text) = first.filter(|_| late) {
+                a.annotate(0, &u, text, false);
+            }
+            if first.is_some() {
+                // A repeated annotation cannot promote a rejected or empty read.
+                a.annotate(0, &u, NAMED, true);
+            }
+            let mut page = a.page(0, "living", 0, NOW).unwrap();
+            Archive::preview(&mut page, "living").unwrap();
+            let row = &page["rows"][0];
+            let e = &row["evaluation"];
+            assert_eq!(row["kind"], "recovered");
+            assert_eq!(e["origin"], "recovered");
+            assert_eq!(row["text"], json!(first.filter(|t| !t.is_empty())));
+            assert_eq!(row["admitted"], json!(first.map(|_| false)));
+            assert_eq!(e["first"]["named"], json!(named));
+            assert_eq!(e["first"].is_null(), named.is_none());
+            if first == Some("Nexa, no apagues la luz") {
+                assert_eq!(e["first"]["intent"], "blocked");
+            }
+            for source in ["second", "third"] {
+                assert_eq!(e[source]["named"], true);
+                assert!(e[source]["target"].is_null());
+            }
+            assert_eq!(e["possible_miss"], false);
+            assert_eq!(snapshot(&a).possible_wake_misses, 0);
+            assert!(a.visible(&page));
+            a.forget(&u.utterance_id);
+            assert!(!a.visible(&page));
+        }
+    }
+}
+
 fn removed(a: &mut Archive, old: &Value, expired: ArchiveWorkRows) {
     assert!(!a.visible(old));
     assert_eq!(a.used, 0);
