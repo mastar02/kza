@@ -11,10 +11,11 @@ struct SoftVad;
 
 impl VadEngine for SoftVad {
     fn speech_probability(&mut self, pcm: &[f32]) -> Result<f32, AudioError> {
-        Ok(if pcm[0] > f32::from(QUIET) / 32768. {
-            0.9
-        } else {
-            0.02
+        Ok(match (pcm[0] * 32768.) as i16 {
+            0..=QUIET | 64 => 0.02,
+            82 => 0.4,
+            84 => 0.35,
+            _ => 0.9,
         })
     }
 }
@@ -22,7 +23,9 @@ impl VadEngine for SoftVad {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Next {
     Immediate,
-    Pause,
+    Pause(usize),
+    QuietRoom,
+    RenewAfterFirst,
     NewWake,
     Gap,
     RenewDuring,
@@ -56,7 +59,7 @@ fn levels(u: &AudioUtterance) -> Vec<i16> {
         .collect()
 }
 
-async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16]) {
+async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16], cut: bool) {
     let (_, service) = services();
     let mut commands = subscribe(&service, false).await;
     let mut review = subscribe(&service, true).await;
@@ -84,7 +87,8 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16]) {
     // 16 idle frames establish the floor. Four before the trigger prime
     // the pre-roll. The initial peak raises the release threshold, so
     // the 13th frame after the wake still closes the original command.
-    for level in [QUIET; 16]
+    let floor = if next == Next::QuietRoom { 16 } else { QUIET };
+    for level in [floor; 16]
         .into_iter()
         .chain([1024; 4])
         .chain([TRIGGER, 1024, 1024])
@@ -106,6 +110,7 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16]) {
     let original = levels(&parent);
     assert_eq!(original.iter().rev().position(|&x| x == TRIGGER), Some(13));
     assert!(original.ends_with(boundary));
+    let closed_at = test_clock_ms();
     match next {
         Next::Gap => {
             writer.mark_discontinuity();
@@ -113,11 +118,19 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16]) {
             assert_eq!(seen.recv().await, Some(None));
         }
         Next::NewWake => feed(&mut writer, &mut seen, TRIGGER).await,
-        Next::Pause => feed(&mut writer, &mut seen, QUIET).await,
+        Next::Pause(n) => {
+            for _ in 0..n {
+                feed(&mut writer, &mut seen, QUIET).await;
+            }
+        }
         Next::RenewAfter => review = renew(&service, &writer, review).await,
         _ => {}
     }
-    for _ in 0..fresh {
+    for n in 0..fresh {
+        if n == 2 && next == Next::RenewAfterFirst {
+            // Once the second frame is scored, the first has been attached.
+            review = renew(&service, &writer, review).await;
+        }
         feed(&mut writer, &mut seen, SPEECH).await;
     }
     for _ in 0..10 {
@@ -142,7 +155,7 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16]) {
             assert_eq!(child.kind(), UtteranceKind::FollowUp);
             assert_eq!(child.follow_up_of, parent.utterance_id);
             assert!(!child.uncontested_wake && !child.ambiguous_source);
-            assert_eq!(child.leading_speech_cut, boundary.len() > 4);
+            assert_eq!(child.leading_speech_cut, cut, "{boundary:?}, {next:?}");
             assert_eq!(child.wake_score, 0.);
             assert_eq!(
                 observed,
@@ -150,10 +163,9 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16]) {
                 "{next:?}"
             );
             // Only borrowed audio is excluded from the original decision RMS.
-            let ordinary = if next == Next::Pause {
-                1.0_f32
-            } else {
-                0.0_f32
+            let ordinary = match next {
+                Next::Pause(n) => n.min(4) as f32,
+                _ => 0.0,
             };
             let power =
                 f32::from(SPEECH).powi(2) * fresh as f32 + f32::from(QUIET).powi(2) * ordinary;
@@ -162,6 +174,9 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16]) {
             if matches!(next, Next::RenewDuring | Next::RenewAfter) {
                 assert!(private.channels.is_none());
                 assert_eq!(private.audio_start_bound_unix_ms, 0);
+            } else if next == Next::RenewAfterFirst {
+                assert!(private.channels.is_none());
+                assert!(private.audio_start_bound_unix_ms <= closed_at);
             } else {
                 let report = private.channels.unwrap();
                 assert_eq!(
@@ -175,6 +190,9 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16]) {
                 assert!(child.audio_start_bound_unix_ms > 0);
             }
         }
+    }
+    if next != Next::Gap {
+        // Insufficient new speech can veto the parent even without a child.
         let tail = service
             .wait_for_command_tail(Request::new(WaitForCommandTailRequest {
                 utterance_id: parent.utterance_id,
@@ -196,12 +214,11 @@ async fn soft_onset_is_kept_once_and_only_after_a_pause() {
     tokio::time::timeout(Duration::from_secs(6), async {
         for n in 1..=4 {
             let run = &[96, 104, 91, 108][..n];
-            replay(run, Next::Immediate, 6, run).await;
+            replay(run, Next::Immediate, 6, run, false).await;
         }
-        replay(&[96; 5], Next::Immediate, 6, &[]).await;
-        replay(&[QUIET; 2], Next::Immediate, 6, &[]).await;
-        replay(&[54; 2], Next::Immediate, 6, &[]).await;
-        replay(&[96, QUIET], Next::Immediate, 6, &[]).await;
+        replay(&[96; 5], Next::Immediate, 6, &[], true).await;
+        replay(&[QUIET; 2], Next::Immediate, 6, &[], false).await;
+        replay(&[54; 2], Next::Immediate, 6, &[], false).await;
     })
     .await
     .unwrap();
@@ -211,7 +228,7 @@ async fn soft_onset_is_kept_once_and_only_after_a_pause() {
 async fn an_onset_cannot_supply_votes_or_move_the_cap() {
     tokio::time::timeout(Duration::from_secs(6), async {
         for frames in [2, 3, 54, 55] {
-            replay(&SOFT, Next::Immediate, frames, &SOFT).await;
+            replay(&SOFT, Next::Immediate, frames, &SOFT, false).await;
         }
     })
     .await
@@ -221,15 +238,14 @@ async fn an_onset_cannot_supply_votes_or_move_the_cap() {
 #[tokio::test]
 async fn no_prefix_after_a_gap_pause_or_another_wake() {
     tokio::time::timeout(Duration::from_secs(6), async {
-        for next in [Next::Gap, Next::Pause, Next::NewWake] {
-            replay(
-                &SOFT,
-                next,
-                6,
-                if next == Next::Pause { &[QUIET] } else { &[] },
-            )
-            .await;
+        for next in [Next::Gap, Next::NewWake] {
+            replay(&SOFT, next, 6, &[], false).await;
         }
+        for n in [1, 2, 4, 5] {
+            // Only the normal pre-roll survives. No late PCM across the gap.
+            replay(&SOFT, Next::Pause(n), 6, &[QUIET; 4][..n.min(4)], n <= 4).await;
+        }
+        replay(&[96; 5], Next::Pause(1), 6, &[QUIET], true).await;
     })
     .await
     .unwrap();
@@ -238,9 +254,46 @@ async fn no_prefix_after_a_gap_pause_or_another_wake() {
 #[tokio::test]
 async fn changing_review_retires_metadata_without_cropping_the_words() {
     tokio::time::timeout(Duration::from_secs(6), async {
-        for next in [Next::RenewDuring, Next::RenewAfter] {
-            replay(&SOFT, next, 6, &SOFT).await;
+        for next in [Next::RenewDuring, Next::RenewAfter, Next::RenewAfterFirst] {
+            replay(&SOFT, next, 6, &SOFT, false).await;
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_ambiguous_onset_before_release_is_a_veto_not_a_splice() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for boundary in [
+            &[96, QUIET][..],
+            &[96, 82],
+            &[84, 96, 104], // pause or VAD ramp
+            &[64, 64, 96, 104],
+            &[0, 0, 96, 104], // raised background or digital blank
+        ] {
+            replay(boundary, Next::Immediate, 6, &[], true).await;
+        }
+        replay(&[49; 2], Next::QuietRoom, 6, &[], true).await;
+        // Neither raised room tone nor a digital pause alone is a vote.
+        replay(&[64; 2], Next::Immediate, 6, &[], false).await;
+        replay(&[0; 2], Next::Immediate, 6, &[], false).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_unbroken_vad_ramp_expires_with_the_first_real_pause() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        // Borderline speech on the last two frames can still hide an
+        // onset. No PCM is lent and the fresh votes remain mandatory.
+        replay(&[84, 82, 96], Next::Immediate, 6, &[], true).await;
+        replay(&[82; 2], Next::Immediate, 6, &[], true).await;
+        replay(&[82; 2], Next::Immediate, 2, &[], true).await;
+        // A provisional ramp alone must not keep the full veto window.
+        replay(&[82, 82, QUIET], Next::Immediate, 6, &[], false).await;
+        replay(&[82; 2], Next::Pause(1), 6, &[QUIET], false).await;
     })
     .await
     .unwrap();

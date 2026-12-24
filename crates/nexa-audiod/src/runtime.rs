@@ -2690,7 +2690,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             biased;
             _ = gate.closed(epoch) => {
                 consumer.compare_during(None);
-                drop((current, standby, non_wake, provisional));
+                drop((current, standby, non_wake, provisional, follow_prefix));
                 inference_job.await.map_err(|error| unavailable("join room inference worker", error))??;
                 return Ok(ProcessExit::Stopped);
             }
@@ -2734,7 +2734,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             tails.frame(speech, rms, speaking);
             None
         };
-        // The only possible recipient is a follow-up opened on this frame.
+        // Only a follow-up opened on this frame may receive PCM.
+        // A pause can preserve a short veto, never samples or stamps.
         let adjacent_prefix = follow_prefix.take();
         let observed = AmbientStamp::now();
         let now = observed.at;
@@ -3171,7 +3172,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                         // before arming a room-local listening window.
                         continuation = (!source.ambiguous && !recording.clipped_prefix())
                             .then_some((now + *follow_up_window, recording.id));
-                        if continuation.is_some() && recording.uncontested_wake {
+                        if continuation.is_some() {
                             follow_prefix = closed.and_then(|tail| tail.finish(&recording));
                         }
                         tokio::select! {
@@ -3666,6 +3667,9 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             {
                 continuation = None;
                 tracing::info!("idle follow-up closed after rejected wake");
+            }
+            if kind == UtteranceKind::FollowUp && continuation.is_some() && frozen.is_none() {
+                follow_prefix = adjacent_prefix.and_then(follow_up_prefix::Prefix::after_pause);
             }
             if let Some(step) = diagnostic {
                 *step = if vad {

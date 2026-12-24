@@ -1,0 +1,181 @@
+//! Interruptions at the boundary between a command and its follow-up.
+//! All samples, speakers and device controllers here are synthetic.
+
+use super::*;
+
+const QUIET: f32 = 0.001;
+const SOFT: f32 = 0.003;
+
+async fn start(mic: &Mic, level: f32) {
+    let mut pcm = blocks(&[QUIET; 16]);
+    pcm.extend(blocks(&[level; 7]));
+    pcm[20 * FRAME_SAMPLES] = 0.8; // only this frame triggers the detector
+    mic.send(Some(pcm)).await.unwrap();
+}
+
+async fn close_parent(mic: &Mic) {
+    let mut pcm = blocks(&[QUIET; 9]);
+    for level in [SOFT, 0.0032] {
+        // TaggedVad sees the marker while RMS stays below AGC release.
+        pcm.push(0.022);
+        pcm.extend(std::iter::repeat_n(level, FRAME_SAMPLES - 1));
+    }
+    mic.send(Some(pcm)).await.unwrap();
+}
+
+async fn finish_child(lab: &mut Lab, mic: &Mic, parent: &str, cut: bool) {
+    let mut pcm = blocks(&[0.04; 6]);
+    pcm.extend(blocks(&[QUIET; 8]));
+    mic.send(Some(pcm)).await.unwrap();
+    let child = lab.commands.next().await.unwrap().unwrap();
+    assert_eq!(child.kind(), UtteranceKind::FollowUp);
+    assert_eq!(child.follow_up_of, parent);
+    assert_eq!(child.room_id, "living");
+    assert_eq!(child.leading_speech_cut, cut);
+    assert!(child.pcm_f32le == 0.04f32.to_le_bytes().repeat(6 * FRAME_SAMPLES));
+    assert_quiet(&mut lab.commands).await;
+}
+
+#[tokio::test]
+async fn starting_playback_drops_the_pending_prefix_before_interruption() {
+    tokio::time::timeout(Duration::from_secs(7), async {
+        let mut lab = Lab::new().await;
+        let mic = lab.mic("living");
+        start(&mic, 0.045).await;
+        wait_for_input(&lab.service, Some("living"), 23).await;
+        close_parent(&mic).await;
+        let parent = lab.commands.next().await.unwrap().unwrap();
+        assert!(parent.uncontested_wake && !parent.leading_speech_cut);
+        let task = lab.play("living", 76).await;
+        mic.send(Some(blocks(&[0.021, 0.022]))).await.unwrap();
+        interrupted(task).await;
+        finish_child(&mut lab, &mic, &parent.utterance_id, false).await;
+        lab.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_disputed_winner_vetoes_instead_of_forwarding_an_onset() {
+    tokio::time::timeout(Duration::from_secs(9), async {
+        for first in [0, 1] {
+            let mut lab = Lab::new().await;
+            let rooms = ["living", "hall"];
+            let inputs = rooms.map(|id| lab.mic(id));
+            for i in [first, 1 - first] {
+                start(&inputs[i], [0.06, 0.014][i]).await;
+                wait_for_input(&lab.service, Some(rooms[i]), 23).await;
+            }
+            for i in [1 - first, first] {
+                close_parent(&inputs[i]).await;
+            }
+            let parent = lab.commands.next().await.unwrap().unwrap();
+            assert_eq!(parent.room_id, "living");
+            assert!(
+                !parent.uncontested_wake && !parent.ambiguous_source && !parent.leading_speech_cut
+            );
+            finish_child(&mut lab, &inputs[0], &parent.utterance_id, true).await;
+            lab.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+struct HoldFrame {
+    arrived: Arc<Notify>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl VadEngine for HoldFrame {
+    fn speech_probability(&mut self, pcm: &[f32]) -> Result<f32, AudioError> {
+        if pcm[0] == 0.25 {
+            self.arrived.notify_one();
+            self.release.recv_timeout(Duration::from_secs(4)).unwrap();
+        }
+        Ok(if pcm[0] > QUIET { 0.9 } else { 0.02 })
+    }
+}
+
+#[tokio::test]
+async fn mute_during_the_next_inference_closes_the_parent_before_resume() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (capture, service) = services();
+        let (stop, shutdown) = watch::channel(false);
+        let (tx, rx) = mpsc::channel(40);
+        let mut stream = service
+            .subscribe_utterances(Request::new(SubscribeUtterancesRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        let arrived = Arc::new(Notify::new());
+        let (resume, release) = std::sync::mpsc::channel();
+        let pipeline = RoomPipeline::new(
+            &room("living"),
+            FrameSource(rx),
+            HoldFrame {
+                arrived: arrived.clone(),
+                release,
+            },
+            Detector,
+            0.4,
+        );
+        let worker = tokio::spawn(pipeline.run(
+            service.clone(),
+            Arc::new(SharedShadow::new(Shadow)),
+            shutdown.clone(),
+        ));
+        let coordinator = tokio::spawn(run_capture_control(capture.clone(), shutdown));
+        for (n, x) in [
+            (16, QUIET),
+            (4, 0.03),
+            (1, 0.8),
+            (2, 0.03),
+            (9, QUIET),
+            (2, SOFT),
+        ] {
+            frames(&tx, n, x).await;
+        }
+        let parent = stream.next().await.unwrap().unwrap();
+        assert!(parent.uncontested_wake && parent.capture_epoch == 0);
+        assert!(
+            parent
+                .pcm_f32le
+                .ends_with(&SOFT.to_le_bytes().repeat(2 * FRAME_SAMPLES))
+        );
+        frames(&tx, 1, 0.25).await;
+        arrived.notified().await;
+        capture.lock().unwrap().set_muted(true, 0).unwrap();
+        let sealing = capture.lock().unwrap().status();
+        assert!(sealing.ingress_sealed && !sealing.total_mute_confirmed);
+        resume.send(()).unwrap();
+        while !capture.lock().unwrap().status().total_mute_confirmed {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(capture.lock().unwrap().status().live_capture_owners, 0);
+        assert_quiet(&mut stream).await;
+        capture.lock().unwrap().set_muted(false, 1).unwrap();
+        // New speech without a wake cannot use the retired window.
+        for (n, x) in [(6, 0.05), (12, QUIET), (1, 0.8), (4, 0.2), (11, QUIET)] {
+            frames(&tx, n, x).await;
+        }
+        let next = stream.next().await.unwrap().unwrap();
+        assert_eq!(next.kind(), UtteranceKind::Command);
+        assert_eq!(next.capture_epoch, 2);
+        assert!(next.follow_up_of.is_empty());
+        assert!(
+            next.pcm_f32le
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|v| *v != SOFT.to_le_bytes() && *v != 0.25_f32.to_le_bytes())
+        );
+        assert_quiet(&mut stream).await;
+        stop.send_replace(true);
+        worker.await.unwrap().unwrap();
+        coordinator.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}

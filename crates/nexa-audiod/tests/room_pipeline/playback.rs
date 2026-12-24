@@ -19,6 +19,8 @@ use tower::service_fn;
 mod coincident;
 #[path = "playback/echo_floor.rs"]
 mod echo_floor;
+#[path = "playback/follow_up.rs"]
+mod follow_up;
 #[path = "playback/in_flight.rs"]
 mod in_flight;
 
