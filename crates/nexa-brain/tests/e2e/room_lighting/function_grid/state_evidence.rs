@@ -16,6 +16,7 @@ enum Case {
     Inverted,
     Agreed,
     ConfiguredEmpty,
+    Blank,
     Weak,
     Borderline,
     NoGrant,
@@ -36,6 +37,7 @@ impl Case {
         match self {
             Self::Agreed => Some(ask.into()),
             Self::ConfiguredEmpty => Some(String::new()),
+            Self::Blank => Some("  ".into()),
             Self::OtherRoom => Some(ask.replace("escritorio", "living")),
             // Same tokens, incompatible surface. Mere token agreement must not suffice.
             Self::Quoted => Some(ask.replace("prendida", "«prendida»")),
@@ -241,9 +243,16 @@ async fn trial(case: Case, ask: &'static str) -> Result {
             reply,
             None | Some("No pude verificar el estado. No hice cambios.")
         ));
-        if case == Case::Cut {
-            assert!(!admitted);
-            assert_eq!(turn["reason"], "preceding_speech_cut");
+        assert!(!admitted);
+        match case {
+            Case::Cut => assert_eq!(turn["reason"], "preceding_speech_cut"),
+            Case::Ambiguous => assert_eq!(turn["reason"], "non_immediate:subjunctive_cond"),
+            // This group contains both conditional clauses and unverified wakes.
+            Case::Negative => assert!(matches!(
+                turn["reason"].as_str(),
+                Some("unverified_wake" | "non_immediate:subjunctive_cond")
+            )),
+            _ => assert_eq!(turn["reason"], "unverified_light_state"),
         }
     }
     Ok(())
@@ -295,7 +304,7 @@ async fn voseo_reads_only_the_explicit_room_without_opening_an_action_window() -
 }
 
 #[tokio::test]
-async fn voseo_requires_recent_uncontested_evidence_above_both_floors() -> Result {
+async fn voseo_requires_uncontested_evidence_above_both_floors() -> Result {
     for case in [
         Case::Borderline,
         Case::Weak,
@@ -314,6 +323,7 @@ async fn voseo_requires_recent_uncontested_evidence_above_both_floors() -> Resul
 async fn voseo_cannot_accept_a_conflicting_or_unmarked_verifier() -> Result {
     for case in [
         Case::Unmarked,
+        Case::Blank,
         Case::OtherRoom,
         Case::Quoted,
         Case::Unsupported,

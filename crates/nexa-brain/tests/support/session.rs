@@ -3,6 +3,12 @@
 use super::*;
 
 impl Harness {
+    /// Hold the ML reply after the mock reports its mode. Use text
+    /// fixtures only. Scripted capture would acquire this same lock.
+    pub(crate) async fn hold_transcription(&self) -> impl Drop + use<> {
+        self.script.clone().lock_owned().await
+    }
+
     pub fn session_now(&self) -> Result<u64> {
         Ok(u64::try_from(self.clock.now())?)
     }

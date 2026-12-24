@@ -19,6 +19,7 @@ mod ft218;
 mod polite;
 mod quoted;
 mod recipient;
+mod voiced_query;
 
 const NOW: u64 = 1_800_000_000_000;
 const ROOM: &str = "escritorio";

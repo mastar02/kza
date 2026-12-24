@@ -973,6 +973,105 @@ async fn a_brightness_slot_on_turn_on_preserves_the_general_followup() -> Result
     Ok(())
 }
 
+const VOSEO_READ: &str = "Nexa, ¿me decís si quedó prendida la luz del escritorio?";
+
+async fn queue_voiced_query(h: &Harness) -> Result {
+    h.capture_clip(
+        VOSEO_READ,
+        v1::AudioUtterance {
+            utterance_id: "direct-query".into(),
+            room_id: "escritorio".into(),
+            kind: Kind::Command.into(),
+            wake_score: 0.8,
+            uncontested_wake: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn voseo_read_cannot_bridge_a_stream_loss_during_recognition() -> Result {
+    for disconnect in [false, true] {
+        let (mut h, ha, mut events) = setup().await?;
+        // The mock reports the STT mode before taking this lock. Do not
+        // let the answer race the subscription's disconnect handler.
+        let blocked = h.hold_transcription().await;
+        queue_voiced_query(&h).await?;
+        assert_eq!(receive(&mut h.modes).await?, SttMode::Command);
+        if disconnect {
+            h.interrupt_and_stall_audio().await?;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let d = h.client.get_health(v1::Empty {}).await?.into_inner().detail;
+                    if d.split("; ").any(|s| s == "stream_losses=1") {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                Ok::<_, tonic::Status>(())
+            })
+            .await??;
+        }
+        drop(blocked);
+        let turn: Value = serde_json::from_str(
+            &event(&mut events, Event::Turn, "direct-query")
+                .await?
+                .payload_json,
+        )?;
+        assert_eq!(turn["admitted"], !disconnect);
+        if disconnect {
+            assert_eq!(turn["reason"], "unverified_light_state");
+            assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
+            assert!(h.spoken.try_recv().is_err());
+        } else {
+            assert_eq!(turn["reason"], "named_local_read");
+            completed(&mut h, &mut events, "direct-query", "La luz está apagada.").await?;
+        }
+        assert!(turn["executed_entity"].is_null() && turn["executed_status"].is_null());
+        h.stop().await?;
+        assert!(posts(&ha).await.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn voseo_read_consumes_a_confirmed_switch_and_grants_no_next_command() -> Result {
+    for private in [false, true] {
+        let (mut h, ha, mut events) = setup().await?;
+        if private {
+            private_review::private_mode(&mut h, true).await?;
+        }
+        prime(&mut h, &mut events, "switch").await?;
+        h.clock.advance(1);
+        queue_voiced_query(&h).await?;
+        let turn: Value = serde_json::from_str(
+            &event(&mut events, Event::Turn, "direct-query")
+                .await?
+                .payload_json,
+        )?;
+        assert_eq!(turn["reason"], "named_local_read");
+        completed(&mut h, &mut events, "direct-query", "La luz está apagada.").await?;
+        h.clock.advance(1);
+        h.capture_from(
+            "escritorio",
+            "after-query",
+            "Prendé la luz",
+            Kind::FollowUp,
+            0.0,
+            "",
+        )
+        .await?;
+        wait_for_expired_followup(&mut h).await?;
+        let again = attempt(&mut h, &mut events, "no-name", Kind::Command, 0.61, "").await?;
+        assert_eq!(again["admitted"], false);
+        assert_eq!(again["reason"], "unverified_wake");
+        h.stop().await?;
+        assert_eq!(posts(&ha).await, ["/api/services/light/turn_off"]);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_state_followup_after_a_switch_is_read_locally_and_spends_the_opportunity() -> Result {
     status_spends_the_light_window(Kind::FollowUp, 0.0).await
