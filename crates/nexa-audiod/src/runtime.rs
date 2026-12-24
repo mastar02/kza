@@ -2740,7 +2740,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         };
         // Only a follow-up opened on this frame may receive PCM.
         // A pause can preserve a short veto, never samples or stamps.
-        let adjacent_prefix = follow_up_prefix::Prefix::advance(&mut follow_prefix);
+        let obscured = echo || frozen.is_some();
+        let adjacent_prefix = follow_up_prefix::Prefix::advance(&mut follow_prefix, obscured);
         let observed = AmbientStamp::now();
         let now = observed.at;
         let frame_time = FrameTime::captured(now, queued_at, arrived).in_epoch(epoch);
@@ -3049,13 +3050,15 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         } else {
             interrupted.track(None, false, now);
         }
+        let masked_voice =
+            !echo && (PREROLL_VAD_THRESHOLD..=1.).contains(&speech) && rms >= noise.floor() * 1.8;
         if current.is_some() {
             interrupted.clear();
         } else if speaking
             && !wake
             && follow_up_window_open
             && let Some((_, parent)) = continuation
-            && (stopped || (!echo && (0.35..=1.0).contains(&speech) && rms >= noise.floor() * 1.8))
+            && (stopped || masked_voice)
         {
             // Even a single non-echo syllable just before drain or
             // cancellation can change the meaning of the next segment.
@@ -3120,8 +3123,8 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 },
             );
             observe_primary(PrimaryStep::Capture(decision));
-            if speaking || frozen.is_some() {
-                follow_tail.break_run();
+            if speaking || obscured {
+                follow_tail.masked(masked_voice, stopped, obscured);
             } else {
                 follow_tail.observe(
                     rms,
@@ -3602,6 +3605,19 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
                 }
                 interrupted.push(frame, origin);
             }
+            // Playback also erases a weak syllable that qualified for
+            // ordinary pre-roll but could not open a segment by itself.
+            if follow_up_window_open
+                && let Some((_, parent)) = continuation
+                && let Some(gap) =
+                    follow_up_prefix::dropped_onset(preroll.iter().rev(), 0, noise.floor())
+            {
+                follow_up_prefix::Prefix::discarded(
+                    &mut follow_prefix,
+                    parent,
+                    gap + usize::from(!obscured),
+                );
+            }
             preroll.clear();
             strong_run = 0;
             voice_times = prefix_time::VoiceTimes::default();
@@ -3660,7 +3676,11 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         {
             // This input already advanced the prefix. Non-echo speech
             // during playback has its own, possibly longer, veto above.
-            follow_up_prefix::Prefix::discarded(&mut follow_prefix, parent, lost.quiet + 1);
+            follow_up_prefix::Prefix::discarded(
+                &mut follow_prefix,
+                parent,
+                lost.quiet + usize::from(!obscured),
+            );
         }
         let vad = (0.5..=1.0).contains(&speech);
         let Some(kind) = kind else {
@@ -3722,7 +3742,15 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             }
             // Frames that stopped playback may contain the beginning
             // of a request. Only a new wake can recover that audio.
-            if kind == UtteranceKind::FollowUp && interrupted.recent_stop() {
+            if kind == UtteranceKind::FollowUp
+                && (interrupted.recent_stop()
+                    || follow_up_prefix::dropped_onset(
+                        preroll.range(..available).rev(),
+                        available - start,
+                        noise.floor(),
+                    )
+                    .is_some())
+            {
                 segment.recording.leading_speech_cut = true;
             } else if kind == UtteranceKind::FollowUp
                 && let Some(mut prefix) = adjacent_prefix

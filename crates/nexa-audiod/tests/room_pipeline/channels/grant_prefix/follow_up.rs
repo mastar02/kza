@@ -25,6 +25,7 @@ impl VadEngine for SoftVad {
 enum Next {
     Immediate,
     AtCap(usize),
+    WeakHistory(usize),
     HalfFrame,
     WeakPause,
     Pause(usize),
@@ -170,7 +171,10 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16], cut:
                 feed(&mut writer, &mut seen, QUIET).await;
             }
         }
-        Next::Pause(n) => {
+        Next::Pause(n) | Next::WeakHistory(n) => {
+            if matches!(next, Next::WeakHistory(_)) {
+                feed(&mut writer, &mut seen, 82).await;
+            }
             for _ in 0..n {
                 feed(&mut writer, &mut seen, QUIET).await;
             }
@@ -212,22 +216,15 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16], cut:
             assert_eq!(child.wake_score, 0.);
             assert_eq!(observed, [prefix, &vec![body; fresh]].concat(), "{next:?}");
             // Only borrowed audio is excluded from the original decision RMS.
-            let ordinary = match next {
-                Next::Pause(n) => n.min(4) as f32,
-                Next::AtCap(n) => n.min(4) as f32,
-                _ => 0.0,
-            };
-            let power =
-                f32::from(body).powi(2) * fresh as f32 + f32::from(QUIET).powi(2) * ordinary;
-            let extra = if matches!(next, Next::AtCap(_)) {
-                4. - ordinary
+            let ordinary = if matches!(next, Next::Pause(_) | Next::AtCap(_) | Next::WeakHistory(_))
+            {
+                prefix
             } else {
-                0.
+                &[]
             };
-            let expected_rms = ((power + f32::from(body).powi(2) * extra)
-                / (fresh as f32 + ordinary + extra))
-                .sqrt()
-                / 32768.;
+            let power = f32::from(body).powi(2) * fresh as f32
+                + ordinary.iter().map(|&q| f32::from(q).powi(2)).sum::<f32>();
+            let expected_rms = (power / (fresh + ordinary.len()) as f32).sqrt() / 32768.;
             assert!((child.rms - expected_rms).abs() < 1e-5);
             if matches!(next, Next::RenewDuring | Next::RenewAfter) {
                 assert!(private.channels.is_none());
@@ -237,8 +234,11 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16], cut:
                 assert!(private.audio_start_bound_unix_ms <= closed_at);
             } else {
                 let report = private.channels.unwrap();
+                // The marker for WeakHistory has VAD 0.40. The wire
+                // deliberately excludes it from both classified bands.
+                let middle = usize::from(matches!(next, Next::WeakHistory(0..=3)));
                 assert_eq!(
-                    report.voice_frames as usize + report.background_frames as usize,
+                    report.voice_frames as usize + report.background_frames as usize + middle,
                     observed.len()
                 );
                 assert_eq!(
@@ -246,6 +246,9 @@ async fn replay(boundary: &[i16], next: Next, fresh: usize, prefix: &[i16], cut:
                     child.audio_start_bound_unix_ms
                 );
                 assert!(child.audio_start_bound_unix_ms > 0);
+                if next == Next::Immediate && !prefix.is_empty() {
+                    assert!(child.audio_start_bound_unix_ms <= closed_at);
+                }
             }
         }
     }
@@ -563,6 +566,47 @@ async fn ambiguous_silence_can_only_veto_an_audible_rise() {
     tokio::time::timeout(Duration::from_secs(8), async {
         replay(&SOFT, Next::WeakPause, 6, &[], true).await;
         replay(&[], Next::WeakPause, 6, &[], false).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn continuous_soft_voice_is_not_a_turn_boundary() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // Level may mark the parent complete despite VAD-positive
+        // speech all the way to the very last frame, without a pause.
+        replay(&[96; 11], Next::Immediate, 6, &[], true).await;
+        for n in [1, 4, 7, 8] {
+            replay(&[96; 11], Next::Pause(n), 6, &[QUIET; 4][..n.min(4)], n < 8).await;
+        }
+        // A real pause lets the parent end naturally.
+        replay(
+            &[
+                96, 96, 96, QUIET, QUIET, QUIET, QUIET, QUIET, QUIET, QUIET, QUIET,
+            ],
+            Next::Immediate,
+            6,
+            &[],
+            false,
+        )
+        .await;
+        // VAD and RMS must corroborate the suspicious continuation.
+        replay(&[49; 11], Next::Immediate, 6, &[], false).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn recent_weak_speech_is_kept_or_vetoes_a_shorter_pre_roll() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for gap in [4, 0, 1, 2, 3, 5, 6, 7, 8, 9] {
+            let mut speech = vec![82];
+            speech.extend(vec![QUIET; gap]);
+            let kept = &speech[speech.len().saturating_sub(4)..];
+            replay(&[], Next::WeakHistory(gap), 6, kept, (4..8).contains(&gap)).await;
+        }
     })
     .await
     .unwrap();

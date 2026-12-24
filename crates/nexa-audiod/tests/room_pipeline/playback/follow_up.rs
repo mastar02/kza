@@ -316,3 +316,64 @@ async fn a_player_starting_after_voice_cannot_erase_a_cut() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn playback_cannot_clear_a_borderline_onset_from_the_ordinary_history() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for (level, wait, cut) in [
+            (0.0035, 0, true),
+            (0.0035, 4, true),
+            (0.0035, 5, false),
+            (QUIET, 0, false),
+        ] {
+            let mut lab = Lab::new().await;
+            let mic = lab.mic("living");
+            start(&mic, 0.045).await;
+            wait_for_input(&lab.service, Some("living"), 23).await;
+            mic.send(Some(blocks(&[QUIET; 11]))).await.unwrap();
+            let parent = lab.commands.next().await.unwrap().unwrap();
+            // VAD marks the first frame at 0.40. This is pre-roll
+            // evidence, never one of the three new speech votes.
+            let mut initial = vec![level, QUIET];
+            initial.extend(vec![QUIET; wait]);
+            mic.send(Some(blocks(&initial))).await.unwrap();
+            wait_for_input(&lab.service, Some("living"), 36 + wait as u64).await;
+            let task = lab.play("living", 123).await;
+            mic.send(Some(blocks(&[QUIET; 2]))).await.unwrap();
+            lab.assert_playing("living", 38 + wait as u64).await;
+            lab.drain.notify_one();
+            assert!(task.await.unwrap().completed);
+            finish_child(&mut lab, &mic, &parent.utterance_id, cut).await;
+            lab.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn playback_during_parent_closure_distinguishes_voice_from_quiet() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for (level, cut) in [(0.0035, true), (QUIET, false)] {
+            let mut lab = Lab::new().await;
+            let mic = lab.mic("living");
+            start(&mic, 0.045).await;
+            wait_for_input(&lab.service, Some("living"), 23).await;
+            mic.send(Some(blocks(&[QUIET; 8]))).await.unwrap();
+            wait_for_input(&lab.service, Some("living"), 31).await;
+            let task = lab.play("living", 133).await;
+            mic.send(Some(blocks(&[QUIET, level, QUIET])))
+                .await
+                .unwrap();
+            let parent = lab.commands.next().await.unwrap().unwrap();
+            assert_eq!(parent.kind(), UtteranceKind::Command);
+            lab.assert_playing("living", 34).await;
+            lab.drain.notify_one();
+            assert!(task.await.unwrap().completed);
+            finish_child(&mut lab, &mic, &parent.utterance_id, cut).await;
+            lab.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}

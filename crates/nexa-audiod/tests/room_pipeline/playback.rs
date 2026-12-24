@@ -114,6 +114,8 @@ impl VadEngine for TaggedVad {
             0.96
         } else if samples[0] > 0.01 {
             0.86
+        } else if samples[0] == 0.0035 {
+            0.40
         } else {
             0.
         })
