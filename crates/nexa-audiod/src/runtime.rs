@@ -2741,13 +2741,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         // Only a follow-up opened on this frame may receive PCM.
         // A pause can preserve a short veto, never samples or stamps.
         let obscured = echo || frozen.is_some();
-        // A soft syllable in ordinary pre-roll can bridge a lost onset.
-        // It does not count as a vote or permit lending parent audio.
-        let rise = follow_prefix.is_some()
-            && !speaking
-            && (PREROLL_VAD_THRESHOLD..0.5).contains(&speech)
-            && rms >= noise.floor() * 1.8;
-        let adjacent_prefix = follow_up_prefix::Prefix::advance(&mut follow_prefix, obscured, rise);
+        // Voice can bridge a lost onset even when cooldown prevents a
+        // strong frame from opening a segment. Admission is checked later.
+        let audible_voice =
+            !echo && (PREROLL_VAD_THRESHOLD..=1.).contains(&speech) && rms >= noise.floor() * 1.8;
+        let incoming = (!speaking && audible_voice).then_some(speech);
+        let adjacent_prefix =
+            follow_up_prefix::Prefix::advance(&mut follow_prefix, obscured, incoming);
         let observed = AmbientStamp::now();
         let now = observed.at;
         let frame_time = FrameTime::captured(now, queued_at, arrived).in_epoch(epoch);
@@ -3056,15 +3056,13 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
         } else {
             interrupted.track(None, false, now);
         }
-        let masked_voice =
-            !echo && (PREROLL_VAD_THRESHOLD..=1.).contains(&speech) && rms >= noise.floor() * 1.8;
         if current.is_some() {
             interrupted.clear();
         } else if speaking
             && !wake
             && follow_up_window_open
             && let Some((_, parent)) = continuation
-            && (stopped || masked_voice)
+            && (stopped || audible_voice)
         {
             // Even a single non-echo syllable just before drain or
             // cancellation can change the meaning of the next segment.
@@ -3130,7 +3128,7 @@ async fn process_frames<A: AmpTransport, P: PlaybackOutput>(
             );
             observe_primary(PrimaryStep::Capture(decision));
             if speaking || obscured {
-                follow_tail.masked(masked_voice, stopped, obscured);
+                follow_tail.masked(audible_voice, stopped, obscured);
             } else {
                 follow_tail.observe(
                     rms,

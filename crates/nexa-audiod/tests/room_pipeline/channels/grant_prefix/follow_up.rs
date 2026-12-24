@@ -730,3 +730,111 @@ async fn a_rise_inside_the_closing_tail_extends_an_existing_cut_only() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn two_rises_straddling_the_endpoint_do_not_hide_the_lost_first_frame() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for gap in [0, 1, 2, 3, 4, 7, 8] {
+            let mut prior = vec![82];
+            prior.extend(vec![QUIET; gap]);
+            let kept = &prior[prior.len().saturating_sub(4)..];
+            replay(&[82], Next::WeakHistory(gap), 6, kept, gap < 8).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "voice-lab")]
+#[tokio::test]
+#[ignore = "30 s of real monotonic guard time with a synthetic microphone"]
+async fn a_blocked_voice_cannot_erase_a_lost_onset_as_cooldown_expires() {
+    async fn replay_cooldown(gap: usize) -> bool {
+        let (_, service) = services();
+        let mut commands = subscribe(&service, false).await;
+        let (writers, mut sessions) = mpsc::unbounded_channel();
+        let (_fail, lost) = mpsc::unbounded_channel();
+        let (progress, mut seen) = mpsc::unbounded_channel();
+        let (stop, shutdown) = watch::channel(false);
+        let pipeline = RoomPipeline::new(
+            &room("escritorio"),
+            Source(writers, lost),
+            SoftVad,
+            Wake(progress),
+            0.4,
+        )
+        .with_lab_guard_rejections(9);
+        let worker = tokio::spawn(pipeline.run(
+            service.clone(),
+            Arc::new(SharedShadow::new(DisabledShadow)),
+            shutdown,
+        ));
+        let mut writer = sessions.recv().await.unwrap();
+        assert_eq!(seen.recv().await, Some(None));
+        let began = tokio::time::Instant::now();
+        for tick in 0..=350 {
+            tokio::time::sleep_until(began + Duration::from_millis(tick * 80)).await;
+            feed(&mut writer, &mut seen, QUIET - ((tick % 2) as i16)).await;
+        }
+        for level in [QUIET; 16]
+            .into_iter()
+            .chain([1024; 4])
+            .chain([TRIGGER, 1024, 1024])
+            .chain([QUIET; 9])
+            .chain(SOFT)
+        {
+            feed(&mut writer, &mut seen, level).await;
+        }
+        let parent = commands.next().await.unwrap().unwrap();
+        assert!(parent.uncontested_wake && !parent.leading_speech_cut);
+        assert!(levels(&parent).ends_with(&SOFT));
+        for _ in 0..gap {
+            feed(&mut writer, &mut seen, QUIET).await;
+        }
+        let snapshot = || async {
+            let m = service
+                .get_microphones(Request::new(Empty {}))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(m.microphones[0].recoveries, 0);
+            m.microphones[0].wake.unwrap()
+        };
+        let prior = snapshot().await;
+        tokio::time::sleep_until(began + Duration::from_millis(29100)).await;
+        // A strong frame arrives before the guard reopens. It is
+        // retained, but cannot start its own segment yet.
+        for level in [SPEECH, QUIET, QUIET, QUIET] {
+            feed(&mut writer, &mut seen, level).await;
+        }
+        let blocked = snapshot().await;
+        assert_eq!(
+            blocked.guard_cooldown_voice_frames,
+            prior.guard_cooldown_voice_frames + 1
+        );
+        assert_eq!(blocked.guard_strict_frames, 0);
+        tokio::time::sleep_until(began + Duration::from_millis(30200)).await;
+        for level in [SPEECH; 6].into_iter().chain([QUIET; 10]) {
+            feed(&mut writer, &mut seen, level).await;
+        }
+        let child = commands.next().await.unwrap().unwrap();
+        let final_counts = snapshot().await;
+        assert_eq!(final_counts.guard_strict_voice_frames, 6);
+        assert_eq!(child.kind(), UtteranceKind::FollowUp);
+        assert_eq!(child.follow_up_of, parent.utterance_id);
+        assert_eq!(
+            levels(&child),
+            [&[SPEECH, QUIET, QUIET, QUIET][..], &[SPEECH; 6]].concat()
+        );
+        stop.send_replace(true);
+        worker.await.unwrap().unwrap();
+        assert!(commands.next().now_or_never().is_none());
+        child.leading_speech_cut
+    }
+    let got = tokio::time::timeout(Duration::from_secs(42), async {
+        tokio::join!(replay_cooldown(5), replay_cooldown(7), replay_cooldown(8))
+    })
+    .await
+    .unwrap();
+    assert_eq!(got, (true, true, false));
+}

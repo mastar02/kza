@@ -40,8 +40,8 @@ pub(super) fn dropped_onset<'a>(
 #[derive(Default)]
 pub(super) struct Tail {
     clean: u8,
-    // A borderline frame alone can veto only the immediate successor.
-    // It can extend, but must not create, a full silence requirement.
+    // A borderline frame at closure seeds a one-frame veto. Another
+    // audible frame just after closure can extend it through a full pause.
     ramp: bool,
     remaining: usize,
     kept: usize,
@@ -158,10 +158,10 @@ fn mask_span(stopped: bool) -> usize {
     }
 }
 
-fn age(remaining: usize, obscured: bool, rise: bool) -> usize {
+fn age(remaining: usize, obscured: bool, audible: bool) -> usize {
     if obscured {
         remaining
-    } else if rise && remaining > 0 {
+    } else if audible && remaining > 0 {
         remaining.max(NON_WAKE_END_SILENCE_FRAMES)
     } else {
         remaining.saturating_sub(1)
@@ -190,15 +190,19 @@ impl Prefix {
         }
     }
 
-    // The next frame can only inherit a veto. A masked frame costs
-    // the chance to lend samples even when it cannot prove a pause.
-    pub(super) fn advance(slot: &mut Option<Self>, obscured: bool, rise: bool) -> Option<Self> {
+    // Only this frame may borrow samples on a confirmed opening.
+    // If it fails to open, the next frame inherits at most a veto.
+    pub(super) fn advance(
+        slot: &mut Option<Self>,
+        obscured: bool,
+        incoming_vad: Option<f32>,
+    ) -> Option<Self> {
         let now = slot.take()?;
-        let remaining = age(now.remaining, obscured, rise);
+        let remaining = age(now.remaining, obscured, incoming_vad.is_some());
         if remaining > 0 {
             *slot = Some(Self::veto(now.parent, remaining));
         }
-        if obscured || rise {
+        if obscured || incoming_vad.is_some_and(|vad| vad < 0.5) {
             Some(Self::veto(now.parent, now.remaining))
         } else {
             Some(now)
@@ -268,7 +272,7 @@ mod tests {
         speech.track(None, false, start + InterruptedSpeech::LIFETIME);
         assert!(speech.frames.is_empty() && !speech.recent_stop());
         for n in 1..=11 {
-            let now = Prefix::advance(&mut pending, false, false).unwrap();
+            let now = Prefix::advance(&mut pending, false, None).unwrap();
             assert_eq!(now.parent, parent);
             assert!(now.pcm.is_none() && now.stamps.iter().all(Option::is_none));
             if n == 1 {
@@ -276,7 +280,7 @@ mod tests {
                 Prefix::masked(&mut pending, parent, false);
             }
         }
-        assert!(Prefix::advance(&mut pending, false, false).is_none());
+        assert!(Prefix::advance(&mut pending, false, None).is_none());
     }
 
     #[test]
@@ -307,6 +311,30 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_syllable_renews_only_an_existing_veto() {
+        let parent = uuid::Uuid::new_v4();
+        for vad in [super::super::PREROLL_VAD_THRESHOLD, 0.499, 0.5, 1.] {
+            let mut pending = None;
+            assert!(Prefix::advance(&mut pending, false, Some(vad)).is_none());
+            assert!(pending.is_none());
+            pending = Some(Prefix {
+                parent,
+                remaining: 1,
+                stamps: [None; LIMIT],
+                pcm: Some(Zeroizing::new(vec![0.003; FRAME_SAMPLES])),
+            });
+            let first = Prefix::advance(&mut pending, false, Some(vad)).unwrap();
+            assert_eq!(first.pcm.is_some(), vad >= 0.5);
+            for remaining in (1..=NON_WAKE_END_SILENCE_FRAMES).rev() {
+                let now = Prefix::advance(&mut pending, false, None).unwrap();
+                assert_eq!((now.parent, now.remaining), (parent, remaining));
+                assert!(now.pcm.is_none() && now.stamps.iter().all(Option::is_none));
+            }
+            assert!(pending.is_none());
+        }
+    }
+
+    #[test]
     fn masked_advance_drops_loan_and_preserves_only_the_remaining_veto() {
         let parent = uuid::Uuid::new_v4();
         let mut pending = Some(Prefix {
@@ -316,12 +344,12 @@ mod tests {
             pcm: Some(Zeroizing::new(vec![0.003; FRAME_SAMPLES])),
         });
         for _ in 0..12 {
-            let now = Prefix::advance(&mut pending, true, false).unwrap();
+            let now = Prefix::advance(&mut pending, true, None).unwrap();
             assert_eq!((now.parent, now.remaining), (parent, 3));
             assert!(now.pcm.is_none() && now.stamps.iter().all(Option::is_none));
         }
         for n in (1..=3).rev() {
-            let now = Prefix::advance(&mut pending, false, false).unwrap();
+            let now = Prefix::advance(&mut pending, false, None).unwrap();
             assert_eq!((now.parent, now.remaining), (parent, n));
             assert!(now.pcm.is_none());
         }
