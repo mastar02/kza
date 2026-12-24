@@ -232,7 +232,11 @@ HF1057_CLOCK = {
     "channel_comparison/other/live.rs": "090dfb00f3b35056d05eafa4cec5e24f302aee68cffc682e8b6447a3049d4e82",
 }
 HF1057_INVENTORY = "65ded8bb82d91703ff48181ff9dcf9bf1d6f0499c9bb57ff61375d800fa77152"
-LAB_RUNTIMES = (HF466_RUNTIME, AF517_RUNTIME, HF1057_RUNTIME)
+# f9a64162. A follow-up can borrow only the immediately adjacent
+# onset. HF6 binds the new producer pair but never runs the follow-up.
+FOLLOW_RUNTIME = "9bb77d786d87f00091328ad064aa84b72b42fdb006c4450a572408d620c396de"
+FOLLOW_INVENTORY = "bd229d411370e0abb9f5b5158a85bbb5d05e17d0d22a959c45f2ed8eb31e5f02"
+LAB_RUNTIMES = (HF466_RUNTIME, AF517_RUNTIME, HF1057_RUNTIME, FOLLOW_RUNTIME)
 RETIREMENT_RUNTIMES = (LP180_RUNTIME, AM1_RUNTIME, *LAB_RUNTIMES)
 JOINT_RUNTIMES = (HF168_RUNTIME, *RETIREMENT_RUNTIMES)
 AFTER_HF65 = {
@@ -249,6 +253,7 @@ AFTER_HF65 = {
     HF466_RUNTIME: (HF466_INVENTORY,),
     AF517_RUNTIME: (AF517_INVENTORY,),
     HF1057_RUNTIME: (HF1057_INVENTORY,),
+    FOLLOW_RUNTIME: (FOLLOW_INVENTORY,),
 }
 TURN_INPUTS = (
     "echo.rs",
@@ -508,6 +513,19 @@ def _bind_lab(base, baseline, signature):
         )
 
 
+def _bind_follow_up(base, baseline):
+    # The module is a single leaf. Its tests live in the same file.
+    # Reject an orphan on every earlier producer, even a dangling link.
+    module = base / "runtime/follow_up_prefix.rs"
+    folder = module.with_suffix("")
+    require(not folder.is_symlink() and not folder.exists(), "hf6_raw")
+    if baseline.get("crates/nexa-audiod/src/runtime.rs") != FOLLOW_RUNTIME:
+        require(not module.is_symlink() and not module.exists(), "hf6_raw")
+        return
+    # _bind_capped checks the complete inventory, including this file.
+    baseline[module.relative_to(exp.ROOT).as_posix()] = _raw_pin(module)
+
+
 def _bind_capped(base, baseline, after_cut, *, hf65):
     require(not (base / "signal_watchdog").is_symlink(), "hf6_raw")
     paths = [base / name for name in TURN_INPUTS]
@@ -604,7 +622,7 @@ def _source():
             expected[runtime] = AFTER_CUT_RUNTIME
         if hf65 and (revision := _raw_pin(runtime)) in AFTER_HF65:
             expected[runtime] = revision
-            if revision == HF1057_RUNTIME:
+            if revision in (HF1057_RUNTIME, FOLLOW_RUNTIME):
                 expected.update(
                     {base / name: pin for name, pin in HF1057_CLOCK.items()}
                 )
@@ -625,6 +643,7 @@ def _source():
     _bind_joint(base, baseline)
     _bind_ambient(base, baseline, signature == AM1_BASE)
     _bind_lab(base, baseline, signature)
+    _bind_follow_up(base, baseline)
     if signature == CAPPED_BASE or hf65:
         revision = baseline["crates/nexa-audiod/src/runtime.rs"]
         _bind_capped(

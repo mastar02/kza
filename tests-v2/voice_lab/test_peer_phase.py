@@ -11,6 +11,7 @@ import peer_phase as study
 import peer_phase_events as ev
 import peer_voice as hf
 import test_peer_phase_clock as clocks
+import test_peer_phase_follow_up as follow
 from experiment import Invalid
 from hybrid_run import encode, sha
 from phase_repeat_inputs import parse
@@ -187,6 +188,7 @@ AM1 = "796074cc"
 HF466 = "49891340"
 AF517 = "b6a65768"
 HF1057 = "6870efcf"
+FOLLOW = "f9a64162"
 # SHA-256 of each scoped Git inventory (63 to 98 entries), independent
 # of the reader's allowlist. These certify provenance, not verifier timing.
 GIT_INVENTORIES = {
@@ -209,6 +211,7 @@ GIT_INVENTORIES = {
     AM1: "b696dbaeb15904140030e31cc0408f3d00ef823c2084999f6c19179732d8ee6b",
     AF517: "53d6b986dc10b6634cd6714b9e3e76f29bcb5db7cd841ed88f417f5a8a1e77c5",
     HF1057: "65ded8bb82d91703ff48181ff9dcf9bf1d6f0499c9bb57ff61375d800fa77152",
+    FOLLOW: "bd229d411370e0abb9f5b5158a85bbb5d05e17d0d22a959c45f2ed8eb31e5f02",
     HF466: "fe335160d5ba9588ed071ef70aa829908c312574dfb5c9db8bebbc1d9d08ed4b",
 }
 HF84_ARBITER = "2d16295d2b0407c67b6d8f061abbad05d08fb71fa0972745cc730e2eea41def6"
@@ -616,7 +619,8 @@ BEFORE_AF517 = {
     TURN_WIRE[0]: "33f4cdb2649f6c4a71534a00ff16155c60159c5d1016a088a8cc712be31a2325",
 }
 HF1057_RUNTIME = clocks.AFTER["runtime.rs"]
-LAB_RUNTIMES = (HF466_RUNTIME, AF517_RUNTIME, HF1057_RUNTIME)
+FOLLOW_RUNTIME = follow.AFTER["runtime.rs"]
+LAB_RUNTIMES = (HF466_RUNTIME, AF517_RUNTIME, HF1057_RUNTIME, FOLLOW_RUNTIME)
 RETIREMENT = (LP180_FILES["runtime.rs"], AM1_RUNTIME, *LAB_RUNTIMES)
 
 
@@ -674,7 +678,8 @@ def _references():
             yield AM1, BEFORE_HF466, ambient
             yield HF466, BEFORE_AF517, (*ambient, *LAB_ONLY)
             yield AF517, clocks.BEFORE, (*ambient, *LAB_ONLY)
-            yield HF1057, {}, (*ambient, *LAB_ONLY)
+            yield HF1057, follow.BEFORE, (*ambient, *LAB_ONLY)
+            yield FOLLOW, {}, (*ambient, *LAB_ONLY, follow.MODULE)
 
 
 def _key(name):
@@ -701,16 +706,18 @@ def _view(monkeypatch, overlay):
     layout = _LAYOUTS.get(frozenset(overlay.items()))
     if layout is not None:
         ref, files = layout
-        if ref not in (HF466, AF517, HF1057):
+        if ref != FOLLOW:
+            absent.add(root / _key(follow.MODULE))
+        if ref not in (HF466, AF517, HF1057, FOLLOW):
             absent.update(root / _key(name) for name in (*LAB_ONLY, SOFT_PAIRS_DIR))
             if LATE in files:
                 pins.setdefault(root / _key("arbiter.rs"), HF168_ARBITER)
-        if ref not in (AM1, HF466, AF517, HF1057):
+        if ref not in (AM1, HF466, AF517, HF1057, FOLLOW):
             absent.update(root / _key(name) for name in (*AMBIENT, AMBIENT_DIR))
             for name, digest in BEFORE_AM1.items():
                 if name in CORE or name in files or overlay == HF25:
                     pins.setdefault(root / _key(name), digest)
-        if ref not in (LP180, LP203, HF287, AM1, HF466, AF517, HF1057):
+        if ref not in (LP180, LP203, HF287, AM1, HF466, AF517, HF1057, FOLLOW):
             # Exact older layouts must not inherit the new retirement rule
             # or the new HF128 assertion. Preserve earlier overrides.
             for name in (GUARD, HF128):
@@ -742,11 +749,11 @@ def _view(monkeypatch, overlay):
             absent.update(root / _key(name) for name in (HANDOFF_DIR, HF128))
         # AF517 also changed audio.proto. Preserve the earlier HF31 wire
         # for pre-AM1 layouts before filling any unchanged historical files.
-        if ref not in (AF517, HF1057):
+        if ref not in (AF517, HF1057, FOLLOW):
             for name, digest in BEFORE_AF517.items():
                 if name in files or overlay == HF25:
                     pins.setdefault(root / _key(name), digest)
-        if ref != HF1057:
+        if ref not in (HF1057, FOLLOW):
             for name, digest in clocks.BEFORE.items():
                 if name in files or overlay == HF25:
                     pins.setdefault(root / _key(name), digest)
@@ -828,8 +835,11 @@ def _full_signature(info):
     )
     lab = {_key(name) for name in LAB_ONLY}
     assert inventory.keys() & lab == (lab if runtime in LAB_RUNTIMES else set())
+    has_prefix = _key(follow.MODULE) in inventory
+    assert has_prefix == (runtime == FOLLOW_RUNTIME)
     assert len(inventory) == (
         63
+        + has_prefix
         + int(_key(HF128) in inventory)
         + 3 * enabled
         + rise
@@ -955,6 +965,7 @@ def test_new_floor_requires_all_the_paired_s16_sources(
             HF466,
             AF517,
             HF1057,
+            FOLLOW,
         )
         for name in (
             *CORE,
@@ -1021,6 +1032,7 @@ def test_original_cap_cannot_take_just_one_new_dependency(monkeypatch, name):
         BEFORE_HF466,
         BEFORE_AF517,
         clocks.BEFORE,
+        follow.BEFORE,
         {},
     ],
     ids=[
@@ -1045,6 +1057,7 @@ def test_original_cap_cannot_take_just_one_new_dependency(monkeypatch, name):
         HF466,
         AF517,
         HF1057,
+        FOLLOW,
     ],
 )
 @pytest.mark.parametrize(
@@ -1102,6 +1115,7 @@ def test_only_matching_proto_trees_belong_to_each_runtime(
         BEFORE_HF466,
         BEFORE_AF517,
         clocks.BEFORE,
+        follow.BEFORE,
         {},
     ],
     ids=[
@@ -1127,6 +1141,7 @@ def test_only_matching_proto_trees_belong_to_each_runtime(
         HF466,
         AF517,
         HF1057,
+        FOLLOW,
     ],
 )
 @pytest.mark.parametrize(
@@ -1277,7 +1292,7 @@ def test_repinning_the_current_handoff_keeps_the_live_tree(monkeypatch):
     monkeypatch.setattr(hf, "_source", dict)
     digest = study.exp.digest(study.exp.ROOT / _key(HANDOFF))
     _view(monkeypatch, {HANDOFF: digest})
-    assert _full_signature(study._source()["hf6"]) == GIT_INVENTORIES[HF1057]
+    assert _full_signature(study._source()["hf6"]) == GIT_INVENTORIES[FOLLOW]
 
 
 def test_noncanonical_view_tracks_late_absences_and_restores_source(monkeypatch):
@@ -1479,6 +1494,11 @@ def test_missing_handoff_tree_rejects_linked_runtime_parent(monkeypatch, overlay
             "a12e0f1a417a3f11f78cdf8797562155c169e5faabfdf83c315f33d11f5fe75d",
             "f16c6446e07c5682f9f73693507ae4fb643f00f4827360a9297ca7eadeef2f6d",
         ),
+        (
+            FOLLOW,
+            "2492a3ca8dd83905e6361c960a438955263346211d4dc2e39834af4392d1d976",
+            "7fc2f2cb21915fb0a4e9bdfde932de3d58d65d6793bb6734b23015f8b5c7aa6d",
+        ),
     ],
     ids=(
         "hf135",
@@ -1495,6 +1515,7 @@ def test_missing_handoff_tree_rejects_linked_runtime_parent(monkeypatch, overlay
         "hf466",
         "af517",
         "hf1057",
+        "follow",
     ),
 )
 def test_handoff_parent_and_child_are_atomic(
@@ -1544,6 +1565,7 @@ def test_handoff_parent_and_child_are_atomic(
         BEFORE_HF466,
         BEFORE_AF517,
         clocks.BEFORE,
+        follow.BEFORE,
         {},
     ),
     ids=(
@@ -1561,6 +1583,7 @@ def test_handoff_parent_and_child_are_atomic(
         "hf466",
         "af517",
         "hf1057",
+        "follow",
     ),
 )
 def test_handoff_module_tree_is_closed(monkeypatch, mutation, overlay):
@@ -1768,7 +1791,7 @@ def test_intermediate_playback_runtime_cannot_stand_in_for_the_final_fix(monkeyp
 
 @pytest.fixture
 def live_tree(monkeypatch, tmp_path):
-    return clocks.copy_tree(monkeypatch, tmp_path)
+    return follow.copy_tree(monkeypatch, tmp_path)
 
 
 @pytest.fixture
@@ -1788,7 +1811,7 @@ def test_secondary_retirement_requires_the_whole_git_trio(monkeypatch):
     root = study.exp.ROOT
     assert {
         name: sha((root / _key(name)).read_bytes()) for name in LP180_FILES
-    } == LP180_FILES | {"runtime.rs": HF1057_RUNTIME}
+    } == LP180_FILES | {"runtime.rs": FOLLOW_RUNTIME}
     # 4c61f446 has the final guard but neither the persistent horizon nor its
     # HF128 test. Cross every actual version, including that intermediate tree.
     interim = {
@@ -1829,7 +1852,8 @@ def test_secondary_retirement_requires_the_whole_git_trio(monkeypatch):
         (AM1, BEFORE_HF466),
         (HF466, BEFORE_AF517),
         (AF517, clocks.BEFORE),
-        (HF1057, {}),
+        (HF1057, follow.BEFORE),
+        (FOLLOW, {}),
     ],
 )
 def test_full_inventory_rejects_absent_or_borrowed_handoff(
@@ -1839,7 +1863,7 @@ def test_full_inventory_rejects_absent_or_borrowed_handoff(
     expected = _inventory(study._source()["hf6"])
     assert _full_signature(expected) == GIT_INVENTORIES[ref]
     module = tmp_path / _key(HF128)
-    if ref in (LP180, LP203, HF287, AM1, HF466, AF517, HF1057):
+    if ref in (LP180, LP203, HF287, AM1, HF466, AF517, HF1057, FOLLOW):
         module.parent.rename(tmp_path / "removed")
         del expected[_key(HF128)]
     else:
@@ -1871,7 +1895,8 @@ def test_full_inventory_rejects_absent_or_borrowed_handoff(
         (AM1, BEFORE_HF466),
         (HF466, BEFORE_AF517),
         (AF517, clocks.BEFORE),
-        (HF1057, {}),
+        (HF1057, follow.BEFORE),
+        (FOLLOW, {}),
     ],
 )
 def test_joint_branches_require_the_matching_runtime_and_arbiter(
@@ -1883,7 +1908,7 @@ def test_joint_branches_require_the_matching_runtime_and_arbiter(
         live = study._source()["hf6"]
     assert _full_signature(live) == GIT_INVENTORIES[ref]
     assert live[_key("arbiter.rs")] == (
-        HF466_ARBITER if ref in (HF466, AF517, HF1057) else HF168_ARBITER
+        HF466_ARBITER if ref in (HF466, AF517, HF1057, FOLLOW) else HF168_ARBITER
     )
     base = study.exp.ROOT / NATIVE
     before_quiet = []
@@ -1909,8 +1934,12 @@ def test_joint_branches_require_the_matching_runtime_and_arbiter(
                 runtime = pins[base / "runtime.rs"]
                 # The raw ring must follow the selected runtime to reach
                 # the arbiter test. Its independent swaps are covered on disk.
-                if ref == HF1057:
-                    clock = clocks.AFTER if runtime == HF1057_RUNTIME else clocks.BEFORE
+                if ref in (HF1057, FOLLOW):
+                    clock = (
+                        clocks.AFTER
+                        if runtime in (HF1057_RUNTIME, FOLLOW_RUNTIME)
+                        else clocks.BEFORE
+                    )
                     for name, digest in clock.items():
                         if name != "runtime.rs":
                             pins[base / name] = digest
@@ -2007,7 +2036,8 @@ def test_absent_branches_reject_even_dangling_links(
         (AM1, BEFORE_HF466),
         (HF466, BEFORE_AF517),
         (AF517, clocks.BEFORE),
-        (HF1057, {}),
+        (HF1057, follow.BEFORE),
+        (FOLLOW, {}),
     ],
 )
 def test_joint_ancestors_cannot_redirect_source_reads(
@@ -2078,7 +2108,8 @@ def test_joint_ancestors_cannot_redirect_source_reads(
         (AM1, BEFORE_HF466),
         (HF466, BEFORE_AF517),
         (AF517, clocks.BEFORE),
-        (HF1057, {}),
+        (HF1057, follow.BEFORE),
+        (FOLLOW, {}),
     ],
 )
 def test_room_pipeline_fixtures_are_outside_the_hf6_inventory(
@@ -2476,6 +2507,7 @@ def _permutation_view(patch, overlay):
         BEFORE_HF466,
         BEFORE_AF517,
         clocks.BEFORE,
+        follow.BEFORE,
         {},
     ),
     ids=(
@@ -2492,6 +2524,7 @@ def _permutation_view(patch, overlay):
         "hf466",
         "af517",
         "hf1057",
+        "follow",
     ),
 )
 def test_lp131_rejects_permuted_modules(monkeypatch, overlay):
@@ -2555,6 +2588,7 @@ def test_lp131_rejects_permuted_modules(monkeypatch, overlay):
         BEFORE_HF466,
         BEFORE_AF517,
         clocks.BEFORE,
+        follow.BEFORE,
         {},
     ),
     ids=(
@@ -2571,6 +2605,7 @@ def test_lp131_rejects_permuted_modules(monkeypatch, overlay):
         "hf466",
         "af517",
         "hf1057",
+        "follow",
     ),
 )
 def test_lp131_requires_closed_module_tree(monkeypatch, name, mutation, overlay):
@@ -2660,6 +2695,7 @@ def test_cap_and_margin_match_independent_git_inventories(monkeypatch):
         (HF466, AM1),
         (AF517, HF466),
         (HF1057, AF517),
+        (FOLLOW, HF1057),
     ],
 )
 def test_cli_with_doubles_reuse_and_verified_without_engine(
@@ -2722,7 +2758,10 @@ def test_cli_with_doubles_reuse_and_verified_without_engine(
     if current == HF135_LP:
         for name in QUIET_MODULES:
             del inventory[_key(name)]
-    if current == HF1057:
+    if current == FOLLOW:
+        del inventory[_key(follow.MODULE)]
+        inventory[_key("runtime.rs")] = HF1057_RUNTIME
+    elif current == HF1057:
         inventory.update({_key(name): pin for name, pin in clocks.BEFORE.items()})
     elif current == AF517:
         inventory.update({_key(name): pin for name, pin in BEFORE_AF517.items()})
@@ -2959,3 +2998,26 @@ def test_s16_reuse_does_not_consume_excess_prior(extra):
     with pytest.raises(Invalid, match="^hf6_unused$"):
         pool.receipt(2)
     assert _pool_state(pool) == before
+
+
+@pytest.mark.parametrize("ref", ["d4f916d7", HF160, AM1, AF517, HF1057])
+def test_historical_producers_reject_a_stray_follow_up(monkeypatch, tmp_path, ref):
+    current = follow.copy_tree(monkeypatch, tmp_path)
+    module = tmp_path / _key(follow.MODULE)
+    overlay = next(pins for code, pins, _ in _references() if code == ref)
+    with monkeypatch.context() as view:
+        _, absent = _view(view, overlay)
+        before = study._source()["hf6"]
+        assert _key(follow.MODULE) not in before
+        absent.remove(module)
+        with pytest.raises(Invalid, match="^hf6_raw$"):
+            study._source()
+        real = module.rename(tmp_path / "retained")
+        for target in (tmp_path / "missing", real):
+            module.symlink_to(target)
+            with pytest.raises(Invalid, match="^hf6_raw$"):
+                study._source()
+            module.unlink()
+        assert study._source()["hf6"] == before
+        real.replace(module)
+    assert study._source()["hf6"] == current

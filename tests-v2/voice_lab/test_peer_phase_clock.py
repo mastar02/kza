@@ -7,6 +7,7 @@ import pytest
 from experiment import Invalid
 from hybrid_run import sha
 import peer_phase as study
+import test_peer_phase_follow_up as follow
 
 NATIVE = "crates/nexa-audiod/src/"
 # Independent inventories of f421a968 and 6870efcf, including the wire.
@@ -132,15 +133,8 @@ def previous(name, raw):
 
 
 def copy_tree(monkeypatch, root):
-    monkeypatch.setattr(study.hf, "_source", dict)
-    current = study._source()["hf6"]
-    for key in current:
-        path = root / key
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes((study.exp.ROOT / key).read_bytes())
-    monkeypatch.setattr(study.exp, "ROOT", root)
-    monkeypatch.setattr(study.exp, "LAB", root / "tests-v2/voice_lab")
-    assert study._source()["hf6"] == current
+    current = follow.copy_tree(monkeypatch, root)
+    follow.restore(root, current)
     return current
 
 
