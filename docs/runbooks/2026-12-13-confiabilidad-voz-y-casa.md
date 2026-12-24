@@ -2605,6 +2605,52 @@ nombres y capacidades concretos dependen de la instalación.
   ofrecida en Casa. Para escenas de mañana, usar «matutina». La palabra
   «mañana» conserva el significado de tiempo futuro.
 
+### Distinguir un ajuste local de una confirmación sin recibo
+
+**Estado** `proposed` · 24 de diciembre de 2026 UTC · candidata posterior a 2.5.86.
+
+Si se oye una confirmación pero la lámpara no cambia, buscar el recibo del
+mismo turno. La respuesta del modelo, el fin de la reproducción y el estado
+actual de la luz por sí solos no demuestran que se haya ejecutado la orden.
+
+1. Revisar la activación y la captura completa, incluido el final. Si hubo
+   habla durante la respuesta anterior, comprobar el inicio retenido del
+   nuevo pedido. Una pausa corta, el cierre del parlante o el fin del período
+   de espera no recuperan por sí solos una sílaba perdida. Distinguir una
+   continuación recortada de una nueva activación completa.
+2. Para «Nexa, dejame la luz al 40%», comprobar que se oyó un nivel absoluto
+   y que el verbo, la luz y el valor corresponden al mismo pedido. También
+   puede haber una pausa tras el nombre. «Un 40% más baja» expresa un cambio
+   relativo. No interpretarlo como un nivel final del 40%.
+3. Para «Nexa, poné la luz de acá de color amarillo», verificar el origen
+   inequívoco, una única luz local autorizada y la capacidad de color RGB.
+   «De acá» y «de aquí» remiten a la sala de origen. No elegir otra sala
+   si falta esa luz, si se nombraron dos destinos o si hubo una retractación.
+   El amarillo solicitado corresponde a `[255, 255, 0]`.
+4. En estas vías directas se exige una activación primaria sin competencia
+   de al menos 0,60 y sin marca de inicio perdido. Un fragmento de conversación,
+   una coincidencia en el segundo canal o una sugerencia del modelo no
+   conceden ese permiso.
+5. Ante una confirmación breve de un ajuste sin recibo, como «Listo» o
+   «Quedó al 40%», buscar el aviso «No puedo confirmar ese cambio» en la voz
+   y en el panel. La afirmación sin respaldo queda fuera del historial
+   del siguiente turno. Puede haberse oído una explicación anterior al
+   aviso. Probar también una negativa y una cita de ejemplo. El filtro
+   reconoce formas concretas y puede omitir otras paráfrasis.
+
+Para comprobar la ruta sin tocar la casa, usar las pruebas con servicios
+simulados desde el checkout de desarrollo.
+
+```bash
+cargo test --locked --offline -p nexa-brain --test e2e -- '::truth::adjustment::' '::brightness_leave::' '::color_here::' --test-threads=1
+```
+
+Si aparece un cambio indebido, suspender la promoción. Si ya se instaló
+sobre 2.5.86, verificar el respaldo, el estado y la caducidad de las
+comparaciones privadas antes de revertir con el instalador de usuario a
+`v2.5.86`. Un reinicio de Brain elimina las muestras de memoria. No reenviar
+el pedido para confirmar un efecto ni ampliar su plazo de conservación.
+
 ## Validación operativa con autorización
 
 1. Antes de promover, completar la revisión independiente y el
