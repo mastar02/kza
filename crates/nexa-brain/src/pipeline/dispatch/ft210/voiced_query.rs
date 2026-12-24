@@ -8,16 +8,16 @@ const QUERY: &str = "Nexa, ¿me decís si quedó prendida la luz del escritorio?
 struct AfterRecognition {
     script: Arc<Script>,
     checks: AtomicUsize,
+    advanced: std::ops::Range<usize>,
 }
 
 impl Clock for AfterRecognition {
     fn now(&self) -> i64 {
-        // Keep the first check after STT recent. All subsequent checks
-        // see the next millisecond. No sleeps or wall-clock tolerances.
         if self.script.reads.load(Ordering::Relaxed) == 0 {
             return self.script.now();
         }
-        self.script.now() + i64::from(self.checks.fetch_add(1, Ordering::Relaxed) > 0)
+        let step = self.checks.fetch_add(1, Ordering::Relaxed);
+        self.script.now() + i64::from(self.advanced.contains(&step))
     }
 
     fn monotonic(&self) -> Duration {
@@ -28,13 +28,22 @@ impl Clock for AfterRecognition {
 #[tokio::test]
 async fn voseo_light_query_rechecks_age_before_reading() -> Result<(), BrainError> {
     let edge = NOW - RECOVERY_MAX_AGE_MS;
-    for (captured, tick, expected) in [
-        (edge + 1, false, true),
-        (edge + 2, true, true),
-        (edge + 1, true, false),
-        (edge, false, false),
-        (NOW + 1, false, false),
-        (0, false, false),
+    // With this input the post-STT wall-clock reads in dispatch are
+    // 0: trusted, 1: review timestamp, 2: evidence at the local read.
+    // A single-read pulse also simulates a clock correction. Neither age
+    // check can borrow a fresher timestamp from the other. Keep the
+    // adjacent steps as controls if dispatch gains another clock read.
+    for (captured, advanced, expected) in [
+        (edge + 1, 0..0, true),
+        (edge + 2, 1..usize::MAX, true),
+        (edge + 1, 1..usize::MAX, false),
+        (edge + 1, 0..1, false),
+        (edge + 1, 1..2, true),
+        (edge + 1, 2..usize::MAX, false),
+        (edge + 1, 3..usize::MAX, true),
+        (edge, 0..0, false),
+        (NOW + 1, 0..0, false),
+        (0, 0..0, false),
     ] {
         let dir = tempfile::tempdir()?;
         let script = Arc::new(Script {
@@ -50,17 +59,21 @@ async fn voseo_light_query_rechecks_age_before_reading() -> Result<(), BrainErro
         let clock = Arc::new(AfterRecognition {
             script: script.clone(),
             checks: AtomicUsize::new(0),
+            advanced: advanced.clone(),
         });
-        if tick {
+        if !advanced.is_empty() {
             Arc::get_mut(&mut brain).expect("isolated test brain").clock = clock.clone();
         }
         let generation = brain.active.followups.generation();
         let result = prepare(&brain, &script, &u, generation).await?;
         let reason = &result.payload["reason"];
-        assert_eq!(result.admitted, expected, "{captured} tick={tick} {reason}");
+        assert_eq!(
+            result.admitted, expected,
+            "{captured} {advanced:?} {reason}"
+        );
         assert_eq!(script.checks.load(Ordering::Relaxed), 0);
-        if tick {
-            assert!(clock.checks.load(Ordering::Relaxed) >= 2);
+        if !advanced.is_empty() {
+            assert!(clock.checks.load(Ordering::Relaxed) > advanced.start);
         }
         if expected {
             assert_eq!(reason, "named_local_read");

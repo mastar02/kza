@@ -20,7 +20,7 @@ enum Case {
     Weak,
     Borderline,
     NoGrant,
-    Negative,
+    Negative(&'static str),
     Unmarked,
     Continued,
     Ambiguous,
@@ -229,10 +229,12 @@ async fn trial(case: Case, ask: &'static str) -> Result {
             reply,
             Some("No tengo ese dispositivo configurado en esa habitación.")
         );
-    } else if matches!(case, Case::Strong | Case::Inverted | Case::Agreed)
-        || (case == Case::ConfiguredEmpty && reply == Some(expected))
-    {
-        // Absence of an optional verifier can still permit a primary read.
+    } else if matches!(
+        case,
+        Case::Strong | Case::Inverted | Case::Agreed | Case::ConfiguredEmpty
+    ) {
+        // Empty denotes an absent optional reading. A supplied but
+        // unsupported reading (even just spaces) must still veto.
         assert!(admitted);
         assert_eq!(turn["path"], State.path());
         assert_eq!(turn["reason"], "named_local_read");
@@ -247,11 +249,7 @@ async fn trial(case: Case, ask: &'static str) -> Result {
         match case {
             Case::Cut => assert_eq!(turn["reason"], "preceding_speech_cut"),
             Case::Ambiguous => assert_eq!(turn["reason"], "non_immediate:subjunctive_cond"),
-            // This group contains both conditional clauses and unverified wakes.
-            Case::Negative => assert!(matches!(
-                turn["reason"].as_str(),
-                Some("unverified_wake" | "non_immediate:subjunctive_cond")
-            )),
+            Case::Negative(reason) => assert_eq!(turn["reason"], reason, "{ask}"),
             _ => assert_eq!(turn["reason"], "unverified_light_state"),
         }
     }
@@ -335,18 +333,44 @@ async fn voseo_cannot_accept_a_conflicting_or_unmarked_verifier() -> Result {
 
 #[tokio::test]
 async fn a_condition_or_a_mention_is_not_a_direct_light_query() -> Result {
-    for text in [
-        "Nexa, si quedó prendida la luz del escritorio, apagala.",
-        "Nexa, ¿me decís si quedó prendida la luz del escritorio y la apagás?",
-        "Nexa, me decís si quedó prendida la luz del escritorio.",
-        "Nexa, ¿le decís a Ana si quedó prendida la luz del escritorio?",
-        "Nexa, «¿me decís si quedó prendida la luz del escritorio?»",
-        "Nexa, ¿me decís si quedó prendida la luz del escritorio? Mejor no.",
-        "Nexa, ¿me decís si quedó prendida la luz del escritorio, Siri?",
-        "Nexa, ¿me decís si quedó prendida la luz?",
-        "¿Me decís si quedó prendida la luz del escritorio?",
+    let conditional = "non_immediate:subjunctive_cond";
+    let unverified = "unverified_wake";
+    for (text, reason) in [
+        (
+            "Nexa, si quedó prendida la luz del escritorio, apagala.",
+            conditional,
+        ),
+        (
+            "Nexa, ¿me decís si quedó prendida la luz del escritorio y la apagás?",
+            conditional,
+        ),
+        (
+            "Nexa, me decís si quedó prendida la luz del escritorio.",
+            conditional,
+        ),
+        (
+            "Nexa, ¿le decís a Ana si quedó prendida la luz del escritorio?",
+            conditional,
+        ),
+        (
+            "Nexa, «¿me decís si quedó prendida la luz del escritorio?»",
+            unverified,
+        ),
+        (
+            "Nexa, ¿me decís si quedó prendida la luz del escritorio? Mejor no.",
+            conditional,
+        ),
+        (
+            "Nexa, ¿me decís si quedó prendida la luz del escritorio, Siri?",
+            unverified,
+        ),
+        ("Nexa, ¿me decís si quedó prendida la luz?", conditional),
+        (
+            "¿Me decís si quedó prendida la luz del escritorio?",
+            unverified,
+        ),
     ] {
-        trial(Case::Negative, text).await?;
+        trial(Case::Negative(reason), text).await?;
     }
     Ok(())
 }

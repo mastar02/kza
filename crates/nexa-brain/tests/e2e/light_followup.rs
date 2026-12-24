@@ -1023,13 +1023,15 @@ async fn voseo_read_cannot_bridge_a_stream_loss_during_recognition() -> Result {
         if disconnect {
             assert_eq!(turn["reason"], "unverified_light_state");
             assert!(turn["transcript"].is_null() && turn["normalized"].is_null());
-            assert!(h.spoken.try_recv().is_err());
         } else {
             assert_eq!(turn["reason"], "named_local_read");
             completed(&mut h, &mut events, "direct-query", "La luz está apagada.").await?;
         }
         assert!(turn["executed_entity"].is_null() && turn["executed_status"].is_null());
+        let mut spoken = std::mem::replace(&mut h.spoken, tokio::sync::mpsc::unbounded_channel().1);
+        let mut played = std::mem::replace(&mut h.played, tokio::sync::mpsc::unbounded_channel().1);
         h.stop().await?;
+        assert!(spoken.try_recv().is_err() && played.try_recv().is_err());
         assert!(posts(&ha).await.is_empty());
     }
     Ok(())
@@ -1037,7 +1039,14 @@ async fn voseo_read_cannot_bridge_a_stream_loss_during_recognition() -> Result {
 
 #[tokio::test]
 async fn voseo_read_consumes_a_confirmed_switch_and_grants_no_next_command() -> Result {
-    for private in [false, true] {
+    // A failed follow-up could itself consume the opportunity. Exercise
+    // each parent as the first attempt in a fresh session.
+    for (private, parent) in [
+        (false, "switch"),
+        (true, "switch"),
+        (false, "direct-query"),
+        (true, "direct-query"),
+    ] {
         let (mut h, ha, mut events) = setup().await?;
         if private {
             private_review::private_mode(&mut h, true).await?;
@@ -1053,13 +1062,15 @@ async fn voseo_read_consumes_a_confirmed_switch_and_grants_no_next_command() -> 
         assert_eq!(turn["reason"], "named_local_read");
         completed(&mut h, &mut events, "direct-query", "La luz está apagada.").await?;
         h.clock.advance(1);
-        h.capture_from(
-            "escritorio",
-            "after-query",
+        h.capture_clip(
             "Prendé la luz",
-            Kind::FollowUp,
-            0.0,
-            "",
+            v1::AudioUtterance {
+                room_id: "escritorio".into(),
+                utterance_id: "after-query".into(),
+                follow_up_of: parent.into(),
+                kind: Kind::FollowUp.into(),
+                ..Default::default()
+            },
         )
         .await?;
         wait_for_expired_followup(&mut h).await?;
