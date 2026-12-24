@@ -15,7 +15,7 @@ from raw_pairs_cross import _varint as varint
 PINS = {
     "validator": "f4d4742b689ae80092b2bcfac3dcb23aa12d2d8350e7a2247b371a003eb8f85d",
     "schema": "80008d3df9e5db7521906232c78510bf92436509363a499945b2d3a361de475b",
-    "reader": "b3be14cfbee4f62a51b29e36bc3c649bcfd91afd27c1d8f539f7ad5e668ab24a",
+    "reader": "edd462f5cf35ad2d634e91f01c5243f3741cba5f49faeba83eb30cf15b974dec",
 }
 # Outer scalar counters, then floor scalars, then fields 8..13 in wire
 # order. Neither starts nor ambient is part of these projections.
